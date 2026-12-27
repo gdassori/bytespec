@@ -100,12 +100,18 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("Buffer size overflows size_t");
         }
         const std::size_t bytes = size * mib;
-        std::vector<std::uint64_t> input(bytes / sizeof(std::uint64_t), 42);
+        std::vector<std::uint64_t> input(bytes / sizeof(std::uint64_t));
+        // Use a reproducible index-dependent pattern; uniform data can hide
+        // repeated reads and incorrect copy offsets. Unsigned wrap is defined.
+        std::uint64_t expected = 0;
+        for (std::size_t i = 0; i < input.size(); ++i) {
+            input[i] = static_cast<std::uint64_t>(i) * UINT64_C(0x9E3779B97F4A7C15) + 42;
+            expected += input[i];
+        }
         std::vector<std::uint64_t> output;
         if (mode == "copy") {
             output.resize(input.size(), 0);
         }
-        const auto expected = std::uint64_t{42} * static_cast<std::uint64_t>(input.size());
         const auto logical_bytes = std::uint64_t{bytes} * (mode == "copy" ? 2 : 1);
         for (std::size_t round = 0; round < warmups + repeats; ++round) {
             const Sample sample = run_pass(input, output, threads);
