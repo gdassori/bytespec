@@ -2,7 +2,7 @@ import random
 import unittest
 from collections import Counter
 
-from speculative.reference import sample, verify_greedy, verify_sampled
+from speculative.reference import normalize, sample, verify_greedy, verify_sampled
 
 
 class ReferenceVerifierTest(unittest.TestCase):
@@ -56,6 +56,10 @@ class ReferenceVerifierTest(unittest.TestCase):
             sample([float("nan"), 1], random.Random(0))
         with self.assertRaises(ValueError):
             sample([0, 0], random.Random(0))
+
+    def test_extreme_finite_weights_normalize(self):
+        self.assertEqual(normalize([1e308, 1e308, 0]), (0.5, 0.5, 0.0))
+        self.assertEqual(normalize([1e-320, 1e-320]), (0.5, 0.5))
 
     def test_first_token_matches_target_distribution(self):
         p, q = (0.1, 0.3, 0.6), (0.7, 0.2, 0.1)

@@ -23,10 +23,14 @@ def normalize(weights: Sequence[float]) -> tuple[float, ...]:
     values = tuple(float(value) for value in weights)
     if not values or any(not math.isfinite(value) or value < 0 for value in values):
         raise ValueError("Probability vector must be finite, non-negative and non-empty")
-    total = math.fsum(values)
-    if total <= 0 or not math.isfinite(total):
+    peak = max(values)
+    if peak <= 0:
         raise ValueError("Probability vector has invalid total mass")
-    return tuple(value / total for value in values)
+    # Scaling by the largest weight prevents overflow in the sum of finite,
+    # non-normalized input weights (and handles very small positive weights).
+    scaled = tuple(value / peak for value in values)
+    total = math.fsum(scaled)
+    return tuple(value / total for value in scaled)
 
 
 def sample(weights: Sequence[float], rng: Random) -> int:
