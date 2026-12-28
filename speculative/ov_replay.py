@@ -1,11 +1,25 @@
 """Bind the OpenVINO greedy adapter to a matched offline replay report."""
 from pathlib import Path
-from typing import Sequence
+from typing import Callable, Sequence
 
 from speculative.depth import Forecast
 from speculative.ov_drafter import GreedyDrafter, load_drafter, require_same_tokenizer
 from speculative.replay_report import compare_drafter
 from speculative.trace_manifest import load_manifest
+
+
+class _DeferredDrafter:
+    """Own one pipeline per replay, creating it only for a positive draft request."""
+
+    def __init__(self, load: Callable[[], GreedyDrafter]):
+        self._load = load
+        self._drafter: GreedyDrafter | None = None
+
+    def propose(self, prefix: Sequence[int], depth: int, remaining: int) -> tuple[int, ...]:
+        # Replay calls the drafter only for a positive, budget-clipped depth.
+        if self._drafter is None:
+            self._drafter = self._load()
+        return self._drafter.propose(prefix, depth, remaining)
 
 
 def compare_openvino(raw: bytes, forecasts: Sequence[Forecast], *,
@@ -29,12 +43,15 @@ def compare_openvino(raw: bytes, forecasts: Sequence[Forecast], *,
     if fingerprint != manifest.tokenizer_sha256:
         raise ValueError("Local tokenizer does not match the trace manifest")
 
-    def factory() -> GreedyDrafter:
+    def load() -> GreedyDrafter:
         if require_same_tokenizer(model / "tokenizer.json", target_tokenizer) != fingerprint:
             raise ValueError("Tokenizer changed during replay")
         return load_drafter(model, target_tokenizer, device=device,
                             vocab_size=manifest.vocab_size,
                             context_limit=manifest.context_limit, eos=manifest.eos)
+
+    def factory() -> _DeferredDrafter:
+        return _DeferredDrafter(load)
 
     report = compare_drafter(
         raw, forecasts, fixed_depths=fixed_depths, drafter_factory=factory,
