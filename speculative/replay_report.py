@@ -147,6 +147,8 @@ def _compare(manifest: TraceManifest, forecasts: Sequence[Forecast],
                             drafter=drafter,
                             controller=controller, forecasts=priors,
                             min_speedup=min_speedup)
+            # Drop this reference before constructing the next model instance.
+            del drafter
             if result.emitted != case.continuation:
                 raise RuntimeError(f"Replay diverged for {case.id} ({policy})")
             rows.append({"case_id": case.id, "workload": case.workload,
