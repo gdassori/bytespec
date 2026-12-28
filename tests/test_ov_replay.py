@@ -77,12 +77,12 @@ class OpenVINOReplayTest(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def run_report(self, **overrides):
+    def run_report(self, forecasts=PRIORS, **overrides):
         options = dict(fixed_depths=[1, 2], model=self.model, target_tokenizer=self.target,
                        device="NPU", drafter_revision="toy-draft",
                        drafter_runtime="simulated OpenVINO API", interval=None)
         options.update(overrides)
-        return compare_openvino(json.dumps(self.manifest).encode(), PRIORS, **options)
+        return compare_openvino(json.dumps(self.manifest).encode(), forecasts, **options)
 
     def test_matched_policies_and_committed_prefix(self):
         report = self.run_report()
@@ -109,6 +109,31 @@ class OpenVINOReplayTest(unittest.TestCase):
                 self.assertEqual(options, dict(max_new_tokens=depth, do_sample=False, num_beams=1,
                                                num_return_sequences=1, echo=False, eos_token_id=9))
         self.assertEqual(json.loads(json.dumps(report, allow_nan=False)), report)
+
+    def test_never_load_for_empty_or_budget_clipped_cases(self):
+        self.manifest["cases"] = [
+            dict(id="empty", workload="code", prompt=[1], continuation=[], max_new_tokens=0),
+            dict(id="one", workload="math", prompt=[1], continuation=[2], max_new_tokens=1),
+            dict(id="context", workload="prose", prompt=[1] * 7, continuation=[2], max_new_tokens=7),
+        ]
+        report = self.run_report()
+        self.assertEqual(self.fake.pipelines, [])
+        self.assertEqual(len(report["cases"]), 12)
+        for row in report["cases"]:
+            self.assertEqual(row["proposed_tokens"], 0)
+
+    def test_adaptive_zero_depth_does_not_load_or_share_pipeline(self):
+        self.manifest["cases"] = self.manifest["cases"][:1]
+        expensive = [Forecast((0.99,) * k, 0, 100 + 1000 * k, 0, 0, 100, 100, 100)
+                     for k in range(3)]
+        report = self.run_report(forecasts=expensive)
+        self.assertEqual(len(self.fake.pipelines), 2)
+        self.assertIsNot(self.fake.pipelines[0][2], self.fake.pipelines[1][2])
+        rows = {row["policy"]: row for row in report["cases"]}
+        self.assertEqual(rows["adaptive"]["requested_depths"], [0] * 5)
+        self.assertEqual(rows["adaptive"]["proposed_tokens"], 0)
+        self.assertGreater(rows["fixed_1"]["proposed_tokens"], 0)
+        self.assertGreater(rows["fixed_2"]["proposed_tokens"], 0)
 
     def test_preflight_rejects_mismatch_and_invalid_device(self):
         with self.assertRaisesRegex(ValueError, "explicit CPU or NPU"):

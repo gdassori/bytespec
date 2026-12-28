@@ -26,8 +26,12 @@ Keep exports immutable during replay. The wrapper checks tokenizer hashes
 again before each pipeline load, but cannot authenticate model weights,
 model/tokenizer binding, runtime configuration or concurrent file changes.
 The actual draft model must support the manifest's token space and context.
-Each speculative case/policy loads a fresh pipeline, including empty cases;
-this is not an efficient model lifecycle or a timing benchmark. Errors are
+Each speculative case/policy owns an independent, lazily loaded pipeline.
+Empty cases, fully budget-clipped cases and adaptive policies that never
+request a positive depth do not compile a pipeline. The first positive
+draft request still rechecks the tokenizer fingerprints; subsequent
+requests reuse only that replay's pipeline. Active policies still compile
+separately, and this is not a timing benchmark. Errors are
 propagated; there is no automatic device fallback. The target is replayed,
 not executed, and all report costs remain modeled logical bytes and seconds.
 
