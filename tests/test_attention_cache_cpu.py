@@ -78,7 +78,7 @@ class AttentionCacheTests(unittest.TestCase):
                 result = verify_cached_block(
                     cache, draft, vocab_size=13, context_limit=64,
                     remaining=remaining, eos=eos)
-                accepted += result.accepted_count if hasattr(result, "accepted_count") else result.accepted
+                accepted += result.accepted_draft_tokens
                 rejected += result.rejected_index is not None
                 committed.extend(result.emitted)
                 remaining -= len(result.emitted)
