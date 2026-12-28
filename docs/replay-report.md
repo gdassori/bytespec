@@ -30,15 +30,64 @@ whole requested block, even for short proposals and early EOS, as in replay.
 
 Keep calibration and evaluation datasets separate; the runner cannot verify
 that priors and costs were independently chosen. Record the code revision
-alongside the report. Prompt lookup only: a CPU/NPU model-drafter comparison
-requires separate runtime and artifact validation. The recorded provenance
-label is not authentication. Modeled logical bytes and seconds are not DRAM
-counter measurements or elapsed inference time.
+alongside the report. The recorded provenance label is not authentication.
+Modeled logical bytes and seconds are not DRAM counter measurements or
+elapsed inference time.
+
+## External greedy drafters
+
+The same report and policy loop are available through `compare_drafter`.
+For example, with a compatible local OpenVINO export and target tokenizer:
+
+```python
+from hashlib import sha256
+from pathlib import Path
+from speculative.ov_drafter import load_drafter
+from speculative.replay_report import compare_drafter
+from speculative.trace_manifest import load_manifest
+
+raw = Path("traces.json").read_bytes()
+manifest = load_manifest(raw)
+tokenizer = Path("target-export/tokenizer.json")
+
+def factory():
+    return load_drafter(
+        Path("draft-export"), tokenizer, device="CPU",
+        vocab_size=manifest.vocab_size, context_limit=manifest.context_limit,
+        eos=manifest.eos,
+    )
+
+# Replace the labels with the exact artifact digest and runtime/driver
+# settings; forecasts must be independently calibrated for this drafter.
+report = compare_drafter(
+    raw, forecasts, fixed_depths=[1, 2], drafter_factory=factory,
+    drafter_revision="replace-with-pinned-export-digest",
+    drafter_runtime="replace-with-runtime-version-and-requested-device",
+    drafter_tokenizer_sha256=sha256(tokenizer.read_bytes()).hexdigest(),
+)
+```
+
+The example requires local artifacts and a compatible runtime; it has not
+been executed against OpenVINO. Use a canonical tokenizer fingerprint matching
+the manifest and verify actual model/tokenizer binding (see
+[OpenVINO drafter](ov-drafter.md)). The runner checks declared fingerprint
+equality, not artifact authenticity or the actual execution device.
+A factory receives no case or continuation and must provide isolated mutable
+state for each speculative case/policy; shared immutable weights are fine.
+The autoregressive baseline does not construct a drafter. Repeated factory
+calls may load or compile the model again, including for empty traces; no
+construction or inference time is measured by this report. Releasing the
+runner's reference does not guarantee immediate device resource reclamation.
+Errors are propagated rather than silently switching devices or producing a
+partial report. The target is always an offline trace. Even when the drafter
+executes a model on CPU or NPU, these are modeled-cost comparisons, not
+end-to-end inference measurements.
 
 Reproduce the combined CPU regressions (synthetic traces):
 
 ```bash
 python3 -m unittest discover -s tests -p 'test_replay_report.py' -v
+python3 -m unittest discover -s tests -p 'test_external_replay_report.py' -v
 python3 -m unittest discover -s tests -p 'test_trace_manifest.py' -v
 python3 -m unittest discover -s tests -p 'test_adaptive_replay.py' -v
 ```

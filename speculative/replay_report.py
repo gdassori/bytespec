@@ -1,14 +1,14 @@
-"""Matched, isolated prompt-lookup replay comparisons with modeled costs."""
+"""Matched, isolated greedy replay comparisons with modeled costs."""
 from collections import Counter
 from dataclasses import asdict, replace
 from math import fsum
-from typing import Sequence
+from typing import Callable, Sequence
 
 from speculative.depth import Forecast, choose_depth
 from speculative.exploration import ExplorationController
 from speculative.prompt_lookup import PromptLookupDrafter
-from speculative.replay import replay
-from speculative.trace_manifest import load_manifest
+from speculative.replay import Drafter, replay
+from speculative.trace_manifest import TraceManifest, load_manifest
 
 
 _COUNT_FIELDS = (
@@ -66,6 +66,58 @@ def compare_prompt_lookup(raw: bytes, forecasts: Sequence[Forecast], *,
     of the evaluation data. Only committed history reaches the drafter.
     """
     manifest = load_manifest(raw)
+
+    def factory() -> Drafter:
+        return PromptLookupDrafter(vocab_size=manifest.vocab_size,
+                                   context_limit=manifest.context_limit,
+                                   eos=manifest.eos, max_ngram=max_ngram)
+
+    return _compare(manifest, forecasts, factory,
+                    {"kind": "prompt_lookup", "max_ngram": max_ngram},
+                    fixed_depths=fixed_depths, prior_strength=prior_strength,
+                    interval=interval, max_probe_cost_ratio=max_probe_cost_ratio,
+                    window=window, max_zero_accepts=max_zero_accepts,
+                    min_speedup=min_speedup)
+
+
+def compare_drafter(raw: bytes, forecasts: Sequence[Forecast], *,
+                    fixed_depths: Sequence[int], drafter_factory: Callable[[], Drafter],
+                    drafter_revision: str, drafter_runtime: str,
+                    drafter_tokenizer_sha256: str, prior_strength: int = 8,
+                    interval: int | None = 8, max_probe_cost_ratio: float = 2.0,
+                    window: int | None = None, max_zero_accepts: int | None = None,
+                    min_speedup: float = 1.05) -> dict:
+    """Replay with an injected greedy drafter, recording declared artifact identity.
+
+    The factory receives no trace or continuation and must return an independent
+    drafter (read-only model weights may be shared) for each speculative policy
+    and case. The baseline never constructs a drafter. Callers must verify the
+    artifact fingerprints and use matching token IDs, EOS and context semantics.
+    A factory may execute a model, but the target is replayed, not executed;
+    report costs are forecasts, never observed timings or DRAM measurements.
+    """
+    manifest = load_manifest(raw)
+    if drafter_tokenizer_sha256 != manifest.tokenizer_sha256:
+        raise ValueError("Drafter and target tokenizer fingerprints must match")
+    if any(not isinstance(value, str) or not value.strip() or value != value.strip()
+           for value in (drafter_revision, drafter_runtime)):
+        raise ValueError("Drafter revision and runtime must be nonempty labels")
+    if not callable(drafter_factory):
+        raise TypeError("Drafter factory must be callable")
+    identity = {"kind": "external", "revision": drafter_revision,
+                "runtime": drafter_runtime, "tokenizer_sha256": drafter_tokenizer_sha256}
+    return _compare(manifest, forecasts, drafter_factory, identity,
+                    fixed_depths=fixed_depths, prior_strength=prior_strength,
+                    interval=interval, max_probe_cost_ratio=max_probe_cost_ratio,
+                    window=window, max_zero_accepts=max_zero_accepts,
+                    min_speedup=min_speedup)
+
+
+def _compare(manifest: TraceManifest, forecasts: Sequence[Forecast],
+             factory: Callable[[], Drafter], identity: dict, *,
+             fixed_depths: Sequence[int], prior_strength: int, interval: int | None,
+             max_probe_cost_ratio: float, window: int | None,
+             max_zero_accepts: int | None, min_speedup: float) -> dict:
     depths = tuple(fixed_depths)
     if not depths or any(type(k) is not int or k <= 0 for k in depths):
         raise ValueError("Fixed depths must be positive integers")
@@ -83,17 +135,20 @@ def compare_prompt_lookup(raw: bytes, forecasts: Sequence[Forecast], *,
     policies = [("baseline", 0), *((f"fixed_{k}", k) for k in depths), ("adaptive", None)]
     rows = []
     for case in manifest.cases:
+        # Validate controller settings before invoking any external factory.
+        adaptive = ExplorationController(**controller_settings)
         for policy, depth in policies:
-            # Never reuse a controller, drafter or its mutable state across cases.
-            drafter = PromptLookupDrafter(vocab_size=manifest.vocab_size,
-                                          context_limit=manifest.context_limit,
-                                          eos=manifest.eos, max_ngram=max_ngram)
-            controller = (ExplorationController(**controller_settings)
-                          if depth is None else None)
+            # Request fresh drafter state for every speculative case and policy.
+            drafter = factory() if depth != 0 else None
+            if depth != 0 and not callable(getattr(drafter, "propose", None)):
+                raise TypeError("Drafter factory must return a drafter")
+            controller = adaptive if depth is None else None
             result = replay(**manifest.replay_kwargs(case), depth=depth or 0,
-                            drafter=drafter if depth != 0 else None,
+                            drafter=drafter,
                             controller=controller, forecasts=priors,
                             min_speedup=min_speedup)
+            # Drop this reference before constructing the next model instance.
+            del drafter
             if result.emitted != case.continuation:
                 raise RuntimeError(f"Replay diverged for {case.id} ({policy})")
             rows.append({"case_id": case.id, "workload": case.workload,
@@ -115,7 +170,7 @@ def compare_prompt_lookup(raw: bytes, forecasts: Sequence[Forecast], *,
         "target_revision": manifest.target_revision,
         "tokenizer_sha256": manifest.tokenizer_sha256,
         "runtime": manifest.runtime,
-        "drafter": {"kind": "prompt_lookup", "max_ngram": max_ngram},
+        "drafter": identity,
         "fixed_depths": list(depths),
         "controller": {**controller_settings, "min_speedup": min_speedup},
         "forecasts": [{**asdict(f), "acceptance": list(f.acceptance)} for f in priors],
