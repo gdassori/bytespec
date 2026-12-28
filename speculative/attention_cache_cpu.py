@@ -107,13 +107,15 @@ class AttentionCache:
             return result
 
     def truncate(self, length: int) -> None:
+        import torch
+
         if type(length) is not int or not 1 <= length <= self.length:
             raise ValueError("Invalid retained cache length")
         if length == self.length:
             return
         old = self._state
         # Clone to release storage for the discarded speculative suffix.
-        with __import__("torch").inference_mode():
+        with torch.inference_mode():
             self._state = _State(old.keys[:length].clone(),
                                  old.values[:length].clone(),
                                  old.logits[:length].clone())
