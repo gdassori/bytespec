@@ -23,13 +23,13 @@ class ExplorationController:
     """
 
     def __init__(self, *, prior_strength: int = 8, interval: int | None = 8,
-                 max_probe_cost_ratio: float = 2.0):
+                 max_probe_cost_ratio: float = 2.0, window: int | None = None):
         if interval is not None and (type(interval) is not int or interval < 2):
             raise ValueError("Probe interval must be an integer >= 2 or None")
         if (isinstance(max_probe_cost_ratio, bool) or
                 not isfinite(max_probe_cost_ratio) or max_probe_cost_ratio < 1):
             raise ValueError("Probe cost ratio must be finite and at least one")
-        self._calibration = AcceptanceCalibration(prior_strength=prior_strength)
+        self._calibration = AcceptanceCalibration(prior_strength=prior_strength, window=window)
         self._interval = interval
         self._max_ratio = max_probe_cost_ratio
         self._completed = 0

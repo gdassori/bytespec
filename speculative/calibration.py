@@ -1,4 +1,5 @@
 """Causal, depth-specific calibration of conditional draft acceptance."""
+from collections import deque
 from dataclasses import replace
 from math import isfinite
 from typing import Sequence
@@ -12,24 +13,44 @@ class AcceptanceCalibration:
     Counts are conditioned on both requested depth and reaching the position.
     A short proposal does not supply evidence for its absent positions, and an
     unexamined tail after rejection is not a sequence of additional failures.
+    An optional window retains the most recent nonempty blocks per depth.
     """
 
-    def __init__(self, *, prior_strength: int = 8):
+    def __init__(self, *, prior_strength: int = 8, window: int | None = None):
         if type(prior_strength) is not int or not 1 <= prior_strength <= 1_000_000:
             raise ValueError("Prior strength must be an integer in [1, 1000000]")
+        if window is not None and (type(window) is not int or window < 1):
+            raise ValueError("Window must be a positive integer or None")
         self._strength = prior_strength
+        self._window = window
+        self._history: dict[int, deque[tuple[int, int]]] = {}
         self._counts: dict[tuple[int, int], tuple[int, int]] = {}
+
+    def _adjust(self, depth: int, proposed: int, accepted: int, delta: int) -> None:
+        reached = min(proposed, accepted + 1)
+        for position in range(reached):
+            key = (depth, position)
+            trials, successes = self._counts.get(key, (0, 0))
+            if trials + delta == 0:
+                del self._counts[key]
+            else:
+                self._counts[key] = (trials + delta,
+                                     successes + delta * int(position < accepted))
 
     def observe(self, depth: int, proposed: int, accepted: int) -> None:
         """Record a completed block; accepted is the matching prefix length."""
         if (any(type(n) is not int for n in (depth, proposed, accepted))
                 or not 0 <= accepted <= proposed <= depth):
             raise ValueError("Expected 0 <= accepted <= proposed <= depth")
-        reached = min(proposed, accepted + 1)
-        for position in range(reached):
-            key = (depth, position)
-            trials, successes = self._counts.get(key, (0, 0))
-            self._counts[key] = (trials + 1, successes + int(position < accepted))
+        if proposed == 0:
+            return
+        if self._window is not None:
+            history = self._history.setdefault(depth, deque())
+            if len(history) == self._window:
+                old_proposed, old_accepted = history.popleft()
+                self._adjust(depth, old_proposed, old_accepted, -1)
+            history.append((proposed, accepted))
+        self._adjust(depth, proposed, accepted, 1)
 
     def counts(self, depth: int) -> tuple[tuple[int, int], ...]:
         """Return immutable (reached, accepted) pairs, ordered by position."""
