@@ -44,6 +44,8 @@ def _paired(draft_rate_scale, fixed_time_scale, seeds, treatments):
                     raise RuntimeError("Exploration changed a fixed policy")
                 if (interval is None or budget == 0) and row["probes"]:
                     raise RuntimeError("Unexpected probe in disabled treatment")
+                if budget == 0 and row != reference[name]:
+                    raise RuntimeError("Zero budget changed the no-probe control")
             for name in ADAPTIVE:
                 row, control = rows[name], reference[name]
                 comparisons.append({
