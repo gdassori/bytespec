@@ -1,8 +1,14 @@
 """Offline controls for the profiling harness; fake timings are not evidence."""
+from hashlib import sha256
+import json
+from pathlib import Path
+import sys
+import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
-from speculative.profile_drafter import profile
+from speculative.profile_drafter import main, profile
 from speculative.trace_manifest import TraceCase
 
 
@@ -77,6 +83,38 @@ class DraftProfileTests(unittest.TestCase):
         self.factory = lambda device: SimpleNamespace(propose=lambda *args: next(proposals))
         with self.assertRaisesRegex(RuntimeError, "Non-deterministic"):
             self.run_profile(devices=("CPU",), depths=(1,), offsets=(0,))
+
+    def test_cli_rejects_missing_device_before_loading(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            model = root / "model"
+            model.mkdir()
+            tokenizer = model / "tokenizer.json"
+            tokenizer.write_bytes(b"fixture")
+            manifest = root / "manifest.json"
+            manifest.write_text(json.dumps({
+                "version": 1, "provenance": "synthetic",
+                "target_revision": "fixture", "runtime": "fake",
+                "tokenizer_sha256": sha256(b"fixture").hexdigest(),
+                "vocab_size": 10, "context_limit": 6, "eos": 9,
+                "cases": [{"id": "a", "workload": "code", "prompt": [1, 2],
+                           "continuation": [3, 4, 5, 6], "max_new_tokens": 4}]
+            }))
+            output = root / "report.json"
+            argv = ["profile_drafter", "--manifest", str(manifest),
+                    "--model", str(model), "--model-revision", "fixture",
+                    "--target-tokenizer", str(tokenizer), "--output", str(output)]
+            fake_ov = SimpleNamespace(Core=lambda: SimpleNamespace(available_devices=["CPU"]))
+            with (patch.object(sys, "argv", argv),
+                  patch.dict(sys.modules, {"openvino": fake_ov}),
+                  patch("speculative.profile_drafter.importlib.metadata.version",
+                        return_value="fake"),
+                  patch("speculative.profile_drafter.load_drafter") as load):
+                self.assertEqual(main(), 2)
+                load.assert_not_called()
+            report = json.loads(output.read_text())
+            self.assertIn("Requested device unavailable: NPU", report["error"])
+            self.assertFalse(report["execution_verified"])
 
     def test_factory_failure_propagates(self):
         def fail(device):
