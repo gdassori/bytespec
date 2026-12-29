@@ -113,7 +113,7 @@ class ExplorationController:
                  if 0 < e.depth < remaining_tokens and e.depth != preferred.depth
                  and e.seconds / baseline.seconds <= self._max_ratio
                  and (self._probe_budget_fraction is None or
-                      e.seconds / baseline.seconds <= self._probe_credit)),
+                      0 < e.seconds / baseline.seconds <= self._probe_credit)),
                 key=lambda e: e.depth,
             )
             if alternatives:
