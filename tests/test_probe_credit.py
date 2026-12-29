@@ -48,6 +48,19 @@ class ProbeCreditTest(unittest.TestCase):
             else:
                 self.assertGreater(controller.exploratory_blocks, 0)
 
+    def test_underflow_cannot_make_a_probe_free(self):
+        controller = ExplorationController(interval=2, probe_budget_fraction=0)
+        priors = [
+            Forecast((), 0, 0, 0, 1e300, 1, 1, 1),
+            Forecast((0.0,), 0, 0, 0, 1e-300, 1, 1, 1),
+            Forecast((0.0, 0.0), 0, 0, 0, 1e-301, 1, 1, 1),
+        ]
+        for _ in range(4):
+            decision = controller.choose(priors, remaining_tokens=10)
+            self.assertFalse(decision.exploratory)
+            controller.observe(proposed=decision.estimate.depth, accepted=0)
+        self.assertEqual(controller.probe_credit, 0)
+
     def test_invalid_budget(self):
         for fraction in (-0.1, 1.01, float("nan"), float("inf"), True):
             with self.assertRaises(ValueError):
