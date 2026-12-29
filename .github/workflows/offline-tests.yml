@@ -78,3 +78,5 @@ jobs:
         run: .venv/bin/python -m speculative.budget_regime_replay
       - name: Record paired stochastic probe-budget replay
         run: .venv/bin/python -m speculative.stochastic_budget_replay
+      - name: Record synthetic hindsight lower bound and policy regret
+        run: .venv/bin/python -m speculative.clairvoyant_bound
