@@ -14,13 +14,19 @@ class AcceptanceCalibration:
     A short proposal does not supply evidence for its absent positions, and an
     unexamined tail after rejection is not a sequence of additional failures.
     An optional window retains the most recent nonempty blocks per depth.
+    Opt-in pooling assumes the conditional match law at each position is
+    shared across requested depths. Its window is global, not per depth.
     """
 
-    def __init__(self, *, prior_strength: int = 8, window: int | None = None):
+    def __init__(self, *, prior_strength: int = 8, window: int | None = None,
+                 pool_depths: bool = False):
         if type(prior_strength) is not int or not 1 <= prior_strength <= 1_000_000:
             raise ValueError("Prior strength must be an integer in [1, 1000000]")
         if window is not None and (type(window) is not int or window < 1):
             raise ValueError("Window must be a positive integer or None")
+        if type(pool_depths) is not bool:
+            raise ValueError("pool_depths must be a boolean")
+        self._pool_depths = pool_depths
         self._strength = prior_strength
         self._window = window
         self._history: dict[int, deque[tuple[int, int]]] = {}
@@ -44,19 +50,24 @@ class AcceptanceCalibration:
             raise ValueError("Expected 0 <= accepted <= proposed <= depth")
         if proposed == 0:
             return
+        # Depth zero has no observations and can safely serve as the pooled key.
+        key = 0 if self._pool_depths else depth
         if self._window is not None:
-            history = self._history.setdefault(depth, deque())
+            history = self._history.setdefault(key, deque())
             if len(history) == self._window:
                 old_proposed, old_accepted = history.popleft()
-                self._adjust(depth, old_proposed, old_accepted, -1)
+                self._adjust(key, old_proposed, old_accepted, -1)
             history.append((proposed, accepted))
-        self._adjust(depth, proposed, accepted, 1)
+        self._adjust(key, proposed, accepted, 1)
 
     def counts(self, depth: int) -> tuple[tuple[int, int], ...]:
-        """Return immutable (reached, accepted) pairs, ordered by position."""
+        """Return immutable (reached, accepted) pairs, ordered by position.
+
+        In pooled mode these are shared counts truncated to the requested depth."""
         if type(depth) is not int or depth < 0:
             raise ValueError("Depth must be a nonnegative integer")
-        return tuple(self._counts.get((depth, i), (0, 0)) for i in range(depth))
+        key = 0 if self._pool_depths else depth
+        return tuple(self._counts.get((key, i), (0, 0)) for i in range(depth))
 
     def calibrate(self, prior: Forecast) -> Forecast:
         """Shrink empirical conditional probabilities toward the supplied prior."""
