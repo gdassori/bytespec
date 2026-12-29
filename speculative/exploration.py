@@ -26,12 +26,16 @@ class ExplorationController:
     Optional expert-cost calibration uses recent completed full-block logical
     expert-byte observations per requested depth, including the K=0 baseline.
     It does not estimate physical DRAM traffic or effective bandwidth.
+    Optional probe credit is earned only on completed non-probe blocks and
+    charged the entire forecast probe cost in baseline-block units. This is
+    an accounting bound on modeled gross spend, not a latency guarantee.
     """
 
     def __init__(self, *, prior_strength: int = 8, interval: int | None = 8,
                  max_probe_cost_ratio: float = 2.0, window: int | None = None,
                  max_zero_accepts: int | None = None,
-                 expert_cost_window: int | None = None):
+                 expert_cost_window: int | None = None,
+                 probe_budget_fraction: float | None = None):
         if interval is not None and (type(interval) is not int or interval < 2):
             raise ValueError("Probe interval must be an integer >= 2 or None")
         if (isinstance(max_probe_cost_ratio, bool) or
@@ -43,6 +47,14 @@ class ExplorationController:
         if expert_cost_window is not None and (type(expert_cost_window) is not int
                                                or not 1 <= expert_cost_window <= 1_000_000):
             raise ValueError("Expert cost window must be an integer in [1, 1000000] or None")
+        if probe_budget_fraction is not None and (
+                isinstance(probe_budget_fraction, bool) or
+                not isfinite(probe_budget_fraction) or
+                not 0 <= probe_budget_fraction <= 1):
+            raise ValueError("Probe budget fraction must be in [0, 1] or None")
+        self._probe_budget_fraction = probe_budget_fraction
+        self._probe_credit = 0.0
+        self._pending_probe_charge = 0.0
         self._expert_cost_window = expert_cost_window
         self._expert_costs: dict[int, deque[int]] = {}
         self._max_zero_accepts = max_zero_accepts
@@ -62,6 +74,11 @@ class ExplorationController:
     @property
     def exploratory_blocks(self) -> int:
         return self._probes
+
+    @property
+    def probe_credit(self) -> float:
+        """Available modeled credit, in units of baseline block cost."""
+        return self._probe_credit
 
     def counts(self, depth: int) -> tuple[tuple[int, int], ...]:
         return self._calibration.counts(depth)
@@ -87,19 +104,24 @@ class ExplorationController:
                  if self._zero_streak.get(f.depth, 0) < self._max_zero_accepts],
                 remaining_tokens=remaining_tokens, min_speedup=min_speedup)
         decision = Decision(preferred, preferred.depth, False)
+        charge = 0.0
         if self._interval is not None and (self._completed + 1) % self._interval == 0:
             estimates = [evaluate(f) for f in forecasts]
             baseline = next(e for e in estimates if e.depth == 0)
             alternatives = sorted(
                 (e for e in estimates
                  if 0 < e.depth < remaining_tokens and e.depth != preferred.depth
-                 and e.seconds / baseline.seconds <= self._max_ratio),
+                 and e.seconds / baseline.seconds <= self._max_ratio
+                 and (self._probe_budget_fraction is None or
+                      e.seconds / baseline.seconds <= self._probe_credit)),
                 key=lambda e: e.depth,
             )
             if alternatives:
                 probe = next((e for e in alternatives if e.depth > self._last_probe_depth),
                              alternatives[0])
                 decision = Decision(probe, preferred.depth, True)
+                charge = probe.seconds / baseline.seconds
+        self._pending_probe_charge = charge
         self._pending = decision
         return decision
 
@@ -152,10 +174,19 @@ class ExplorationController:
         if decision.exploratory:
             self._probes += 1
             self._last_probe_depth = decision.estimate.depth
+        if self._probe_budget_fraction is not None:
+            if decision.exploratory:
+                self._probe_credit -= self._pending_probe_charge
+            else:
+                # Limit accumulated credit to the cost ceiling of one probe.
+                self._probe_credit = min(self._max_ratio,
+                                         self._probe_credit + self._probe_budget_fraction)
+        self._pending_probe_charge = 0.0
         self._pending = None
 
     def abort(self) -> None:
         """Discard an unsuccessful execution without recording acceptance evidence."""
         if self._pending is None:
             raise RuntimeError("No pending block")
+        self._pending_probe_charge = 0.0
         self._pending = None
