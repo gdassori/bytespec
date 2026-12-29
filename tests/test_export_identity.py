@@ -2,6 +2,7 @@
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from speculative.export_identity import fingerprint_export
 
@@ -40,6 +41,16 @@ class ExportIdentityTests(unittest.TestCase):
                 stream.seek(2**20)
                 stream.write(b"y")
             self.assertNotEqual(identity["sha256"], fingerprint_export(root)["sha256"])
+
+    def test_scan_failure_is_not_an_empty_directory(self):
+        def fail_walk(root, *, followlinks, onerror):
+            onerror(PermissionError("unreadable"))
+            yield root, [], []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("speculative.export_identity.os.walk", side_effect=fail_walk):
+                with self.assertRaises(PermissionError):
+                    fingerprint_export(Path(tmp))
 
     def test_empty_and_symlinks_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
