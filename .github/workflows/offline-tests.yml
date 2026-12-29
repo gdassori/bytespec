@@ -72,3 +72,5 @@ jobs:
         run: OMP_NUM_THREADS=1 .venv/bin/python -m speculative.cost_sensitivity
       - name: Record paired synthetic exploration ablation
         run: OMP_NUM_THREADS=1 .venv/bin/python -m speculative.exploration_ablation
+      - name: Record paired synthetic probe-budget ablation
+        run: OMP_NUM_THREADS=1 .venv/bin/python -m speculative.budget_ablation

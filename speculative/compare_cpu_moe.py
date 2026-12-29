@@ -76,11 +76,13 @@ def _oracle(model: TinyMoEAttention) -> tuple[int, ...]:
 
 def _run(model: TinyMoEAttention, drafter: TinyAttention, priors: Sequence[Forecast],
          fixed: int | None, calibrate_cost: bool = False, *,
-         probe_interval: int | None = 4) -> PolicyResult:
+         probe_interval: int | None = 4,
+         probe_budget_fraction: float | None = None) -> PolicyResult:
     cache = MoEAttentionCache(model, PROMPT)
     controller = None if fixed is not None else ExplorationController(
         interval=probe_interval, max_probe_cost_ratio=4.0, window=8,
-        expert_cost_window=8 if calibrate_cost else None)
+        expert_cost_window=8 if calibrate_cost else None,
+        probe_budget_fraction=probe_budget_fraction)
     label = (f"fixed_{fixed}" if fixed is not None else
              "adaptive_expert" if calibrate_cost else "adaptive_acceptance")
     emitted: tuple[int, ...] = ()
@@ -135,7 +137,8 @@ def _run(model: TinyMoEAttention, drafter: TinyAttention, priors: Sequence[Forec
 
 def compare_case(seed: int, *, correlated: bool, draft_rate_scale: float = 1.0,
                  fixed_time_scale: float = 1.0,
-                 probe_interval: int | None = 4) -> dict:
+                 probe_interval: int | None = 4,
+                 probe_budget_fraction: float | None = None) -> dict:
     """Compare fresh policies on the same target, prompt and deterministic drafter.
 
     A correlated dense drafter shares the target's base attention weights but
@@ -144,6 +147,8 @@ def compare_case(seed: int, *, correlated: bool, draft_rate_scale: float = 1.0,
     """
     if probe_interval is not None and (type(probe_interval) is not int or probe_interval < 2):
         raise ValueError("Probe interval must be an integer >= 2 or None")
+    if probe_budget_fraction is not None:
+        ExplorationController(probe_budget_fraction=probe_budget_fraction)
     context = len(PROMPT) + BUDGET
     model = TinyMoEAttention(VOCAB, context, seed=seed)
     drafter = TinyAttention(VOCAB, context, seed=seed if correlated else seed + 1000)
@@ -158,7 +163,8 @@ def compare_case(seed: int, *, correlated: bool, draft_rate_scale: float = 1.0,
         evaluate(prior)
     expected = _oracle(model)
     results = [_run(model, drafter, priors, k) for k in DEPTHS]
-    results.extend(_run(model, drafter, priors, None, enabled, probe_interval=probe_interval)
+    results.extend(_run(model, drafter, priors, None, enabled, probe_interval=probe_interval,
+                        probe_budget_fraction=probe_budget_fraction)
                    for enabled in (False, True))
     if any(result.emitted != expected for result in results):
         raise RuntimeError("Policy output differs from full-prefix greedy oracle")
