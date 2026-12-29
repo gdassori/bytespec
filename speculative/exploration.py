@@ -23,6 +23,8 @@ class ExplorationController:
     aborted without evidence. Only completed blocks advance the cadence.
     An optional zero-acceptance streak limit excludes a depth from normal
     selection until a bounded probe accepts at least one token.
+    Optional acceptance pooling assumes a shared conditional match law across
+    depths; it does not pool expert costs or zero-acceptance streaks.
     Optional expert-cost calibration uses recent completed full-block logical
     expert-byte observations per requested depth, including the K=0 baseline.
     It does not estimate physical DRAM traffic or effective bandwidth.
@@ -35,7 +37,8 @@ class ExplorationController:
                  max_probe_cost_ratio: float = 2.0, window: int | None = None,
                  max_zero_accepts: int | None = None,
                  expert_cost_window: int | None = None,
-                 probe_budget_fraction: float | None = None):
+                 probe_budget_fraction: float | None = None,
+                 pool_acceptance_depths: bool = False):
         if interval is not None and (type(interval) is not int or interval < 2):
             raise ValueError("Probe interval must be an integer >= 2 or None")
         if (isinstance(max_probe_cost_ratio, bool) or
@@ -59,7 +62,9 @@ class ExplorationController:
         self._expert_costs: dict[int, deque[int]] = {}
         self._max_zero_accepts = max_zero_accepts
         self._zero_streak: dict[int, int] = {}
-        self._calibration = AcceptanceCalibration(prior_strength=prior_strength, window=window)
+        self._calibration = AcceptanceCalibration(
+            prior_strength=prior_strength, window=window,
+            pool_depths=pool_acceptance_depths)
         self._interval = interval
         self._max_ratio = max_probe_cost_ratio
         self._completed = 0
