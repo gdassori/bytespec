@@ -1,5 +1,6 @@
 """Bounded, causal exploration of alternative speculative depths."""
-from dataclasses import dataclass
+from collections import deque
+from dataclasses import dataclass, replace
 from math import isfinite
 from typing import Sequence
 
@@ -22,11 +23,15 @@ class ExplorationController:
     aborted without evidence. Only completed blocks advance the cadence.
     An optional zero-acceptance streak limit excludes a depth from normal
     selection until a bounded probe accepts at least one token.
+    Optional expert-cost calibration uses recent completed full-block logical
+    expert-byte observations per requested depth, including the K=0 baseline.
+    It does not estimate physical DRAM traffic or effective bandwidth.
     """
 
     def __init__(self, *, prior_strength: int = 8, interval: int | None = 8,
                  max_probe_cost_ratio: float = 2.0, window: int | None = None,
-                 max_zero_accepts: int | None = None):
+                 max_zero_accepts: int | None = None,
+                 expert_cost_window: int | None = None):
         if interval is not None and (type(interval) is not int or interval < 2):
             raise ValueError("Probe interval must be an integer >= 2 or None")
         if (isinstance(max_probe_cost_ratio, bool) or
@@ -35,6 +40,11 @@ class ExplorationController:
         if max_zero_accepts is not None and (type(max_zero_accepts) is not int
                                              or max_zero_accepts < 1):
             raise ValueError("Maximum zero accepts must be a positive integer or None")
+        if expert_cost_window is not None and (type(expert_cost_window) is not int
+                                               or expert_cost_window < 1):
+            raise ValueError("Expert cost window must be a positive integer or None")
+        self._expert_cost_window = expert_cost_window
+        self._expert_costs: dict[int, deque[int]] = {}
         self._max_zero_accepts = max_zero_accepts
         self._zero_streak: dict[int, int] = {}
         self._calibration = AcceptanceCalibration(prior_strength=prior_strength, window=window)
@@ -62,6 +72,11 @@ class ExplorationController:
         if self._pending is not None:
             raise RuntimeError("Complete or abort the pending block before choosing")
         forecasts = [self._calibration.calibrate(f) for f in priors]
+        if self._expert_cost_window is not None:
+            # Validate original costs before replacing them with observations.
+            for f in forecasts:
+                evaluate(f)
+            forecasts = [self._with_expert_cost(f) for f in forecasts]
         preferred = choose_depth(forecasts, remaining_tokens=remaining_tokens,
                                  min_speedup=min_speedup)
         # Validate all forecasts above, even those excluded from exploitation.
@@ -88,13 +103,37 @@ class ExplorationController:
         self._pending = decision
         return decision
 
-    def observe(self, *, proposed: int, accepted: int) -> None:
-        """Complete the outstanding block, including short or empty proposals."""
+    def _with_expert_cost(self, forecast: Forecast) -> Forecast:
+        history = self._expert_costs.get(forecast.depth)
+        if not history:
+            return forecast
+        # Round up without converting byte counts to floating point.
+        mean = (sum(history) + len(history) - 1) // len(history)
+        return replace(forecast, expert_bytes=mean)
+
+    def observe(self, *, proposed: int, accepted: int,
+                observed_expert_bytes: int | None = None) -> None:
+        """Complete the outstanding block, including short or empty proposals.
+
+        Supply total logical expert-weight bytes across successful passes only
+        for comparable complete blocks with correction/bonus work. Omit for
+        terminal blocks or unknown costs. Short proposals never train costs.
+        An explicit zero is a valid observation, distinct from missing data.
+        """
         decision = self._pending
         if decision is None:
             raise RuntimeError("No pending block")
+        if observed_expert_bytes is not None:
+            if self._expert_cost_window is None:
+                raise ValueError("Expert cost calibration is disabled")
+            if type(observed_expert_bytes) is not int or observed_expert_bytes < 0:
+                raise ValueError("Observed expert bytes must be a nonnegative integer")
         # Validation happens before any cadence or cursor state changes.
         self._calibration.observe(decision.estimate.depth, proposed, accepted)
+        if observed_expert_bytes is not None and proposed == decision.estimate.depth:
+            history = self._expert_costs.setdefault(
+                decision.estimate.depth, deque(maxlen=self._expert_cost_window))
+            history.append(observed_expert_bytes)
         if self._max_zero_accepts is not None and proposed:
             depth = decision.estimate.depth
             if accepted:
