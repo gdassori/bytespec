@@ -1,7 +1,6 @@
 """Small synthetic causal attention control, not a trained model or benchmark."""
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import Sequence
 
 
@@ -55,67 +54,57 @@ class TinyAttention:
             return (x + context) @ self._out
 
 
-@dataclass(frozen=True)
-class _State:
-    keys: object
-    values: object
-    logits: object
-
-
 class AttentionCache:
-    """Retained K/V and next-token rows implementing IncrementalTarget.
+    """Fixed-capacity CPU cache implementing IncrementalTarget.
 
-    Appends project only the new tokens. State is published atomically after
-    computation; truncation restores the matching logits as well as K/V.
-    No eviction, batching across streams, training or device fallback.
+    The logical length is the publication boundary. Append may overwrite
+    unused slots but never the retained prefix; failed appends leave its
+    length unchanged. Truncate only moves the boundary. Discarded slots
+    are not zeroed and are never read by subsequent attention.
+    This synthetic control retains every logit row for rollback.
     """
+
     def __init__(self, model: TinyAttention, prefix: Sequence[int]):
         import torch
 
         self._model = model
+        self._length = 0
         with torch.inference_mode():
-            empty = torch.empty((0, model.width), dtype=torch.float64, device="cpu")
-            self._state = _State(empty, empty.clone(),
-                                 empty.new_empty((0, model.vocab_size)))
+            self._keys = torch.empty((model.context_limit, model.width),
+                                     dtype=torch.float64, device="cpu")
+            self._values = torch.empty_like(self._keys)
+            self._logits = self._keys.new_empty(
+                (model.context_limit, model.vocab_size))
             self.append(tuple(prefix))
 
     @property
     def length(self) -> int:
-        return self._state.keys.shape[0]
+        return self._length
 
     def next_logits(self) -> tuple[float, ...]:
-        return tuple(self._state.logits[-1].tolist())
+        return tuple(self._logits[self._length - 1].tolist())
 
     def append(self, tokens: tuple[int, ...]) -> tuple[tuple[float, ...], ...]:
         import torch
 
-        start = self.length
-        old = self._state
+        start = self._length
+        end = start + len(tokens)
         with torch.inference_mode():
             x, q, k, v = self._model._project(tokens, start)
-            keys = torch.cat((old.keys, k))
-            values = torch.cat((old.values, v))
-            scores = q @ keys.T / self._model.width ** 0.5
-            query_positions = torch.arange(start, start + len(tokens), device="cpu")
-            key_positions = torch.arange(len(keys), device="cpu")
+            self._keys[start:end].copy_(k)
+            self._values[start:end].copy_(v)
+            scores = q @ self._keys[:end].T / self._model.width ** 0.5
+            query_positions = torch.arange(start, end, device="cpu")
+            key_positions = torch.arange(end, device="cpu")
             mask = key_positions[None, :] > query_positions[:, None]
-            context = scores.masked_fill(mask, float("-inf")).softmax(-1) @ values
-            rows = (x + context) @ self._model._out
-            new = _State(keys, values, torch.cat((old.logits, rows)))
+            context = scores.masked_fill(mask, float("-inf")).softmax(-1)
+            rows = (x + context @ self._values[:end]) @ self._model._out
+            self._logits[start:end].copy_(rows)
             result = tuple(tuple(row) for row in rows.tolist())
-            self._state = new
+            self._length = end
             return result
 
     def truncate(self, length: int) -> None:
-        import torch
-
-        if type(length) is not int or not 1 <= length <= self.length:
+        if type(length) is not int or not 1 <= length <= self._length:
             raise ValueError("Invalid retained cache length")
-        if length == self.length:
-            return
-        old = self._state
-        # Clone to release storage for the discarded speculative suffix.
-        with torch.inference_mode():
-            self._state = _State(old.keys[:length].clone(),
-                                 old.values[:length].clone(),
-                                 old.logits[:length].clone())
+        self._length = length
