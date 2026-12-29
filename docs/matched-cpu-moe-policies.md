@@ -27,3 +27,16 @@ No wall-clock time, measured DRAM, NPU execution or speedup is claimed.
 A real held-out trained-model workload and physical measurements remain
 required for the hardware decision. The synthetic comparisons need not favor
 the adaptive policies; a negative result is valid.
+
+## CI evidence
+
+The CPU numeric job runs the same command after the combined offline test
+suite passes. Its "Record matched synthetic MoE policy evidence" step logs
+one `MOE_REPORT` JSON record (scope, versions, prompt, budget and EOS), eight
+`MOE_CASE` records (case identifiers and priors), and 56 `MOE_POLICY`
+records (case identifiers and complete per-policy results). These are
+lossless with respect to the generated report; join by seed and
+`correlated_drafter`. The temporary JSON file is not retained as an artifact;
+retrieve the records from the successful job logs while they are retained.
+A report failure fails the numeric job. Compare all cases including ties
+and losses, and distinguish modeled seconds per token from actual timing.
