@@ -74,3 +74,5 @@ jobs:
         run: OMP_NUM_THREADS=1 .venv/bin/python -m speculative.exploration_ablation
       - name: Record paired synthetic probe-budget ablation
         run: OMP_NUM_THREADS=1 .venv/bin/python -m speculative.budget_ablation
+      - name: Record synthetic probe-budget regime replay
+        run: .venv/bin/python -m speculative.budget_regime_replay
