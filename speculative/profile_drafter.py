@@ -5,6 +5,7 @@ Timing is host wall-clock; requested devices do not establish silicon execution.
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import importlib.metadata
 import json
 from pathlib import Path
@@ -13,6 +14,7 @@ import random
 import statistics
 import time
 
+from benchmarks.npu_probe import device_matches
 from speculative.ov_drafter import load_drafter, require_same_tokenizer
 from speculative.trace_manifest import load_manifest
 
@@ -125,7 +127,10 @@ def main():
         parser.error("Output already exists")
     report = {"schema_version": 1, "type": "matched_draft_profile",
               "status": "error", "execution_verified": False,
-              "kernel": platform.release(), "model_revision": args.model_revision,
+              "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+              "kernel": platform.release(), "architecture": platform.machine(),
+              "model_revision": args.model_revision,
+              "model_revision_verified": False,
               "config": {k: v for k, v in vars(args).items()
                          if k not in ("manifest", "model", "target_tokenizer", "output")}}
     try:
@@ -138,7 +143,10 @@ def main():
         report["packages"] = {name: importlib.metadata.version(name)
                               for name in ("openvino", "openvino-genai", "numpy")}
         import openvino as ov
-        report["available_devices"] = list(ov.Core().available_devices)
+        report["available_devices"] = [str(d) for d in ov.Core().available_devices]
+        for device in args.devices:
+            if not any(device_matches(device, actual) for actual in report["available_devices"]):
+                raise RuntimeError(f"Requested device unavailable: {device}")
 
         def factory(device):
             if require_same_tokenizer(args.model / "tokenizer.json", args.target_tokenizer) != fingerprint:
