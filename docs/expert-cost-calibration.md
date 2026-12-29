@@ -37,6 +37,9 @@ suffix still contributes to evaluated bytes; rollback cannot refund work.
 Terminal blocks (including accepted EOS) should omit cost evidence, and
 short proposals are excluded automatically. K=0 observations calibrate
 the baseline; explicit zero is valid, whereas None is missing evidence.
+If all other modeled costs are zero, retain the prior rather than predict
+zero execution time. Windows are limited to 1,000,000 observations per
+depth and byte observations must fit a nonnegative signed 64-bit integer.
 
 The mean is not a confidence bound. Selection bias, censoring, a small
 sample, or workload drift can make estimates inaccurate. A depth excluded
