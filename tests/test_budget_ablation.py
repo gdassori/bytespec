@@ -35,6 +35,14 @@ class BudgetAblationTests(unittest.TestCase):
                 self.assertEqual(disabled, zero)
                 self.assertEqual(default["results"][:5], zero["results"][:5])
 
+    def test_zero_budget_suppresses_known_positive_probe_control(self):
+        # The existing cadence ablation already establishes this positive control.
+        default = compare_case(202603, correlated=True)
+        zero = compare_case(202603, correlated=True, probe_budget_fraction=0)
+        self.assertGreater(default["results"][-1]["probes"], 0)
+        self.assertEqual(zero["results"][-1]["probes"], 0)
+        self.assertEqual(default["results"][-1]["emitted"], zero["results"][-1]["emitted"])
+
     def test_invalid_budget(self):
         for value in (True, -0.1, 1.1, float("nan"), float("inf")):
             with self.subTest(value=value), self.assertRaises(ValueError):
