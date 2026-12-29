@@ -76,3 +76,5 @@ jobs:
         run: OMP_NUM_THREADS=1 .venv/bin/python -m speculative.budget_ablation
       - name: Record synthetic probe-budget regime replay
         run: .venv/bin/python -m speculative.budget_regime_replay
+      - name: Record paired stochastic probe-budget replay
+        run: .venv/bin/python -m speculative.stochastic_budget_replay
