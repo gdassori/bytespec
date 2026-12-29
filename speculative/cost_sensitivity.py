@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from itertools import product
+from math import isfinite
 
 from speculative.compare_cpu_moe import EVALUATION_SEEDS, compare_case
 
@@ -35,6 +36,8 @@ def summarize_cases(cases):
             tally["tokens"] += len(row["emitted"])
             cost = row["modeled_seconds"]
             reference = baseline["modeled_seconds"]
+            if not all(isfinite(value) and value > 0 for value in (cost, reference)):
+                raise ValueError("Modeled costs must be finite and positive")
             # Relative tolerance avoids numerical noise at equal modeled cost.
             delta = cost - reference
             outcome = "ties" if abs(delta) <= 1e-12 * reference else (
