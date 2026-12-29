@@ -31,8 +31,9 @@ The emitted tokens attributed to a phase can therefore differ from its
 length; phase sums must equal whole-trace totals. The reported first
 matching normal decision delay is the offset of the first **non-probe**
 block with positive depth in a favorable phase, or depth zero in an
-unfavorable phase, relative to the phase start. A null value means no
-such block started. This is a first-hit statistic, not sustained recovery,
+unfavorable phase, relative to the phase start. The final token is excluded
+because the budget forces K=0 even when the policy would prefer to draft.
+A null value means no such eligible block started. This is a first-hit statistic, not sustained recovery,
 and fixed-depth policies can satisfy it trivially. It does not imply
 that the policy detected the regime.
 
