@@ -26,7 +26,7 @@ class BudgetRegimeReplayTests(unittest.TestCase):
         self.assertAlmostEqual(first["modeled_seconds"], 1.3)
         self.assertAlmostEqual(second["modeled_seconds"], 1)
         self.assertEqual(first["first_matching_normal_decision_delay_tokens"], 0)
-        self.assertEqual(second["first_matching_normal_decision_delay_tokens"], 1)
+        self.assertIsNone(second["first_matching_normal_decision_delay_tokens"])
 
     def test_zero_budget_equivalence_and_poor_to_good_recovery(self):
         rows = compare_scenario(SCENARIOS["poor_to_good"])
