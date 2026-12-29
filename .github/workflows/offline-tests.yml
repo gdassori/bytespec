@@ -45,3 +45,26 @@ jobs:
           result = unittest.TextTestRunner(verbosity=2).run(suite)
           sys.exit(not (result.wasSuccessful() and result.testsRun and not result.skipped))
           PY
+      - name: Record matched synthetic MoE policy evidence
+        run: |
+          report="$RUNNER_TEMP/cpu-moe-policies.json"
+          OMP_NUM_THREADS=1 .venv/bin/python -m speculative.compare_cpu_moe > "$report"
+          .venv/bin/python - "$report" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          report = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          cases = report.pop("cases")
+          print("MOE_REPORT " + json.dumps(report, allow_nan=False))
+          for case in cases:
+              results = case.pop("results")
+              print("MOE_CASE " + json.dumps(case, allow_nan=False))
+              for result in results:
+                  record = {
+                      "seed": case["seed"],
+                      "correlated_drafter": case["correlated_drafter"],
+                      **result,
+                  }
+                  print("MOE_POLICY " + json.dumps(record, allow_nan=False))
+          PY
