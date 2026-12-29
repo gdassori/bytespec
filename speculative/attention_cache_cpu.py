@@ -42,6 +42,9 @@ class TinyAttention:
         x = self._embedding[ids] + self._position[start:start + len(tokens)]
         return x, x @ self._q, x @ self._k, x @ self._v
 
+    def _readout(self, hidden):
+        return hidden @ self._out
+
     def full_logits(self, tokens: Sequence[int]):
         """Recompute all rows, with an explicit triangular causal mask."""
         import torch
@@ -51,7 +54,7 @@ class TinyAttention:
             scores = q @ k.T / self.width ** 0.5
             mask = torch.ones_like(scores, dtype=torch.bool).triu(diagonal=1)
             context = scores.masked_fill(mask, float("-inf")).softmax(-1) @ v
-            return (x + context) @ self._out
+            return self._readout(x + context)
 
 
 class AttentionCache:
@@ -84,6 +87,9 @@ class AttentionCache:
     def next_logits(self) -> tuple[float, ...]:
         return tuple(self._logits[self._length - 1].tolist())
 
+    def _readout(self, hidden):
+        return self._model._readout(hidden)
+
     def append(self, tokens: tuple[int, ...]) -> tuple[tuple[float, ...], ...]:
         import torch
 
@@ -98,7 +104,7 @@ class AttentionCache:
             key_positions = torch.arange(end, device="cpu")
             mask = key_positions[None, :] > query_positions[:, None]
             context = scores.masked_fill(mask, float("-inf")).softmax(-1)
-            rows = (x + context @ self._values[:end]) @ self._model._out
+            rows = self._readout(x + context @ self._values[:end])
             self._logits[start:end].copy_(rows)
             result = tuple(tuple(row) for row in rows.tolist())
             self._length = end
