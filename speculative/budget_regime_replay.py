@@ -87,7 +87,6 @@ def compare_scenario(phases: tuple[Phase, ...]) -> dict:
         rows[label] = {
             "summary": summary,
             "phases": _phase_metrics(result, phases),
-            "modeled_speedup_vs_k0": len(truth) / summary["modeled_seconds"],
         }
 
     for k in range(3):
@@ -100,6 +99,9 @@ def compare_scenario(phases: tuple[Phase, ...]) -> dict:
                                            window=8, max_probe_cost_ratio=4,
                                            probe_budget_fraction=fraction)
         record(label, replay((1,), truth, controller=controller, **common))
+    baseline = rows["fixed_0"]["summary"]["modeled_seconds"]
+    for row in rows.values():
+        row["modeled_speedup_vs_k0"] = baseline / row["summary"]["modeled_seconds"]
     return rows
 
 
