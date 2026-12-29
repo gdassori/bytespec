@@ -12,6 +12,7 @@ from pathlib import Path
 import platform
 import random
 import statistics
+import subprocess
 import threading
 import time
 
@@ -183,6 +184,15 @@ def experiment(workloads, duration, rounds, warmup, seed):
     return results
 
 
+def git_revision():
+    try:
+        return subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parents[1],
+            text=True, stderr=subprocess.DEVNULL, timeout=5).strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--width", type=int, default=4096)
@@ -207,6 +217,7 @@ def main():
     report = {"schema_version": 1, "type": "contention_experiment",
               "timestamp_utc": datetime.now(timezone.utc).isoformat(),
               "kernel": platform.release(), "architecture": platform.machine(),
+              "git_revision": git_revision(),
               "cpu_affinity": sorted(os.sched_getaffinity(0)),
               "config": {k: v for k, v in vars(args).items() if k != "output"},
               "traffic_metric": "CPU logical copy bytes only; no DRAM counters collected",
