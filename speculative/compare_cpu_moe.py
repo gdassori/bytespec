@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
+from math import isfinite
 from typing import Sequence
 
 from speculative.attention_cache_cpu import TinyAttention
@@ -131,7 +132,8 @@ def _run(model: TinyMoEAttention, drafter: TinyAttention, priors: Sequence[Forec
                         union, unshared, draft_bytes, other, seconds)
 
 
-def compare_case(seed: int, *, correlated: bool) -> dict:
+def compare_case(seed: int, *, correlated: bool, draft_rate_scale: float = 1.0,
+                 fixed_time_scale: float = 1.0) -> dict:
     """Compare fresh policies on the same target, prompt and deterministic drafter.
 
     A correlated dense drafter shares the target's base attention weights but
@@ -141,7 +143,13 @@ def compare_case(seed: int, *, correlated: bool) -> dict:
     context = len(PROMPT) + BUDGET
     model = TinyMoEAttention(VOCAB, context, seed=seed)
     drafter = TinyAttention(VOCAB, context, seed=seed if correlated else seed + 1000)
-    priors = _priors(model)
+    for scale in (draft_rate_scale, fixed_time_scale):
+        if not isfinite(scale) or scale <= 0:
+            raise ValueError("Cost scales must be finite and positive")
+    priors = tuple(replace(prior,
+                          draft_bytes_per_second=prior.draft_bytes_per_second * draft_rate_scale,
+                          fixed_seconds=prior.fixed_seconds * fixed_time_scale)
+                   for prior in _priors(model))
     for prior in priors:
         evaluate(prior)
     expected = _oracle(model)

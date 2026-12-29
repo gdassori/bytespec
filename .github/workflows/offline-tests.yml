@@ -68,3 +68,5 @@ jobs:
                   }
                   print("MOE_POLICY " + json.dumps(record, allow_nan=False))
           PY
+      - name: Record synthetic cost sensitivity
+        run: OMP_NUM_THREADS=1 .venv/bin/python -m speculative.cost_sensitivity
