@@ -19,7 +19,9 @@ python -m speculative.profile_drafter \
     --warmup 2 --repeats 10 --output results/draft-profile.json
 ```
 
-The runner validates the manifest and tokenizer hash before loading a model.
+The runner validates the manifest and tokenizer hash and rejects an absent
+requested device before loading a model. The model revision is a caller
+label, not an independently verified export fingerprint.
 It clips requests to leave space for a correction or bonus, skips positions
 with no remaining positive draft budget, and uses the same committed target
 prefixes and seeded case order for each device. The device order is shuffled
