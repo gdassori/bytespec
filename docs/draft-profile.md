@@ -21,7 +21,30 @@ python -m speculative.profile_drafter \
 
 The runner validates the manifest and tokenizer hash and rejects an absent
 requested device before loading a model. The model revision is a caller
-label, not an independently verified export fingerprint.
+label, not a verified upstream checkpoint revision. The runner now hashes
+every regular file in the export directory, including IR weights, tokenizer
+and configuration, before and after the profiling phase. The report retains
+the sorted file manifest, total byte count and canonical SHA-256. Hashing is
+outside the timed profiling phase, but may warm the filesystem page cache.
+
+To pin the exact local export across sessions:
+
+```bash
+python -m speculative.export_identity draft-export
+```
+
+Copy the reported SHA-256 into `--expected-export-sha256` for subsequent
+runs. Mismatches fail before model loading; persistent changes during a run
+invalidate the report. The optional expected digest must come from a trusted
+reference, not just a newly generated digest of an unknown export.
+The local directory must be immutable throughout the experiment; copy or
+dereference symlink-based snapshots before use. Symlinks and special files
+are rejected, and outputs and runtime caches must live outside the export.
+This is content identity, not proof of source authenticity, atomic snapshot
+isolation, model compatibility, or actual silicon execution.
+
+See the [OpenVINO GenAI export guide](https://openvinotoolkit.github.io/openvino.genai/docs/guides/model-preparation/convert-to-openvino/)
+for the export workflow.
 It clips requests to leave space for a correction or bonus, skips positions
 with no remaining positive draft budget, and uses the same committed target
 prefixes and seeded case order for each device. The device order is shuffled
