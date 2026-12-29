@@ -45,14 +45,14 @@ class ExpertCostTests(unittest.TestCase):
         self.assertEqual(controller.choose(priors, remaining_tokens=10), d)
 
     def test_invalid_inputs_are_atomic_and_default_is_unchanged(self):
-        for invalid in (0, -1, True, 2.5):
+        for invalid in (0, -1, True, 2.5, 1_000_001):
             with self.assertRaises(ValueError):
                 ExplorationController(expert_cost_window=invalid)
         priors = [forecast(0, 100)]
         for window in (None, 2):
             c = ExplorationController(interval=None, expert_cost_window=window)
             original = c.choose(priors, remaining_tokens=1)
-            for invalid in (-1, True, 1.5, float("nan")):
+            for invalid in (-1, True, 1.5, float("nan"), 2**63):
                 with self.assertRaises(ValueError):
                     c.observe(proposed=0, accepted=0, observed_expert_bytes=invalid)
             with self.assertRaises(ValueError):
@@ -68,6 +68,13 @@ class ExpertCostTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     c.choose([forecast(0, -1)], remaining_tokens=1)
                 self.assertEqual(c.choose(priors, remaining_tokens=1).estimate.bytes, 0)
+
+    def test_zero_observation_cannot_create_zero_execution_time(self):
+        c = ExplorationController(interval=None, expert_cost_window=2)
+        priors = [Forecast((), 0, 100, 0, 0, 100, 100, 100)]
+        first = c.choose(priors, remaining_tokens=1)
+        c.observe(proposed=0, accepted=0, observed_expert_bytes=0)
+        self.assertEqual(c.choose(priors, remaining_tokens=1), first)
 
     def test_cost_controls_probe_ceiling(self):
         c = ExplorationController(interval=2, max_probe_cost_ratio=2,
