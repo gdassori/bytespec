@@ -15,6 +15,7 @@ import statistics
 import time
 
 from benchmarks.npu_probe import device_matches
+from speculative.export_identity import fingerprint_export
 from speculative.ov_drafter import load_drafter, require_same_tokenizer
 from speculative.trace_manifest import load_manifest
 
@@ -114,6 +115,7 @@ def main():
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--model-revision", required=True)
+    parser.add_argument("--expected-export-sha256", help="Expected canonical export fingerprint")
     parser.add_argument("--target-tokenizer", type=Path, required=True)
     parser.add_argument("--devices", nargs="+", choices=("CPU", "NPU"), default=["CPU", "NPU"])
     parser.add_argument("--depths", nargs="+", type=int, default=[1, 2, 4, 8])
@@ -125,6 +127,8 @@ def main():
     args = parser.parse_args()
     if args.output.exists():
         parser.error("Output already exists")
+    if args.output.resolve().is_relative_to(args.model.resolve()):
+        parser.error("Output must be outside the immutable model directory")
     report = {"schema_version": 1, "type": "matched_draft_profile",
               "status": "error", "execution_verified": False,
               "timestamp_utc": datetime.now(timezone.utc).isoformat(),
@@ -148,6 +152,13 @@ def main():
             if not any(device_matches(device, actual) for actual in report["available_devices"]):
                 raise RuntimeError(f"Requested device unavailable: {device}")
 
+        identity = fingerprint_export(args.model)
+        report["export_identity"] = identity
+        report["export_identity_rechecked"] = False
+        if (args.expected_export_sha256 is not None
+                and args.expected_export_sha256 != identity["sha256"]):
+            raise ValueError("Export fingerprint does not match expected identity")
+
         def factory(device):
             if require_same_tokenizer(args.model / "tokenizer.json", args.target_tokenizer) != fingerprint:
                 raise ValueError("Tokenizer changed during profiling")
@@ -158,6 +169,9 @@ def main():
         report.update(profile(manifest, factory, devices=args.devices, depths=args.depths,
                               offsets=args.offsets, repeats=args.repeats, warmup=args.warmup,
                               seed=args.seed))
+        if fingerprint_export(args.model) != identity:
+            raise RuntimeError("Export changed during profiling")
+        report["export_identity_rechecked"] = True
         report["status"] = "ok"
     except Exception as exc:
         report["error"] = f"{type(exc).__name__}: {exc}"

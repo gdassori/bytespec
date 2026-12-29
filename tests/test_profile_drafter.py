@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from speculative.export_identity import fingerprint_export
 from speculative.profile_drafter import main, profile
 from speculative.trace_manifest import TraceCase
 
@@ -115,6 +116,57 @@ class DraftProfileTests(unittest.TestCase):
             report = json.loads(output.read_text())
             self.assertIn("Requested device unavailable: NPU", report["error"])
             self.assertFalse(report["execution_verified"])
+
+    def test_cli_export_identity_gates(self):
+        for mode in ("match", "mismatch", "mutation"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                model = root / "model"
+                model.mkdir()
+                tokenizer = model / "tokenizer.json"
+                tokenizer.write_bytes(b"fixture")
+                weights = model / "openvino_model.bin"
+                weights.write_bytes(b"weights")
+                identity = fingerprint_export(model)
+                manifest = root / "manifest.json"
+                manifest.write_text(json.dumps({
+                    "version": 1, "provenance": "synthetic",
+                    "target_revision": "fixture", "runtime": "fake",
+                    "tokenizer_sha256": sha256(b"fixture").hexdigest(),
+                    "vocab_size": 10, "context_limit": 6, "eos": 9,
+                    "cases": [{"id": "a", "workload": "code", "prompt": [1, 2],
+                               "continuation": [3, 4, 5, 6], "max_new_tokens": 4}]
+                }))
+                output = root / "report.json"
+                argv = ["profile_drafter", "--manifest", str(manifest),
+                        "--model", str(model), "--model-revision", "fixture",
+                        "--target-tokenizer", str(tokenizer), "--output", str(output),
+                        "--expected-export-sha256",
+                        "0" * 64 if mode == "mismatch" else identity["sha256"],
+                        "--devices", "CPU", "--depths", "1", "--offsets", "0",
+                        "--warmup", "0", "--repeats", "1"]
+                fake_ov = SimpleNamespace(
+                    Core=lambda: SimpleNamespace(available_devices=["CPU"]))
+
+                def load(*args, **kwargs):
+                    if mode == "mutation":
+                        weights.write_bytes(b"changed")
+                    return self.factory("CPU")
+
+                with (patch.object(sys, "argv", argv),
+                      patch.dict(sys.modules, {"openvino": fake_ov}),
+                      patch("speculative.profile_drafter.importlib.metadata.version",
+                            return_value="fake"),
+                      patch("speculative.profile_drafter.load_drafter",
+                            side_effect=load) as loader):
+                    self.assertEqual(main(), 0 if mode == "match" else 2)
+                    self.assertEqual(loader.call_count, 0 if mode == "mismatch" else 1)
+                report = json.loads(output.read_text())
+                self.assertEqual(report["export_identity"], identity)
+                self.assertEqual(report["export_identity_rechecked"], mode == "match")
+                self.assertFalse(report["execution_verified"])
+                if mode == "mutation":
+                    self.assertIn("Export changed", report["error"])
 
     def test_factory_failure_propagates(self):
         def fail(device):
