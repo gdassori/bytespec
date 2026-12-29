@@ -41,8 +41,8 @@ class ExplorationController:
                                              or max_zero_accepts < 1):
             raise ValueError("Maximum zero accepts must be a positive integer or None")
         if expert_cost_window is not None and (type(expert_cost_window) is not int
-                                               or expert_cost_window < 1):
-            raise ValueError("Expert cost window must be a positive integer or None")
+                                               or not 1 <= expert_cost_window <= 1_000_000):
+            raise ValueError("Expert cost window must be an integer in [1, 1000000] or None")
         self._expert_cost_window = expert_cost_window
         self._expert_costs: dict[int, deque[int]] = {}
         self._max_zero_accepts = max_zero_accepts
@@ -109,7 +109,13 @@ class ExplorationController:
             return forecast
         # Round up without converting byte counts to floating point.
         mean = (sum(history) + len(history) - 1) // len(history)
-        return replace(forecast, expert_bytes=mean)
+        calibrated = replace(forecast, expert_bytes=mean)
+        # A zero observation cannot establish zero execution time. Retain the
+        # prior when the model has no other positive cost component.
+        if (mean == 0 and not forecast.fixed_seconds and not forecast.draft_bytes
+                and not forecast.other_bytes):
+            return forecast
+        return calibrated
 
     def observe(self, *, proposed: int, accepted: int,
                 observed_expert_bytes: int | None = None) -> None:
@@ -126,8 +132,9 @@ class ExplorationController:
         if observed_expert_bytes is not None:
             if self._expert_cost_window is None:
                 raise ValueError("Expert cost calibration is disabled")
-            if type(observed_expert_bytes) is not int or observed_expert_bytes < 0:
-                raise ValueError("Observed expert bytes must be a nonnegative integer")
+            if (type(observed_expert_bytes) is not int
+                    or not 0 <= observed_expert_bytes <= 2**63 - 1):
+                raise ValueError("Observed expert bytes must fit a nonnegative signed 64-bit integer")
         # Validation happens before any cadence or cursor state changes.
         self._calibration.observe(decision.estimate.depth, proposed, accepted)
         if observed_expert_bytes is not None and proposed == decision.estimate.depth:
