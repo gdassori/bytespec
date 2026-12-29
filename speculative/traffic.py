@@ -49,27 +49,15 @@ class BlockTraffic:
         return self.modeled_bytes / self.accepted_draft_tokens
 
 
-def account_block(
+def account_routes(
     routes: Mapping[int, Sequence[Sequence[int]]],
     expert_sizes: Mapping[int, Mapping[int, int]],
-    *, emitted_tokens: int, accepted_draft_tokens: int,
-    nonexpert_bytes: int, drafter_bytes: int,
-) -> BlockTraffic:
-    """Account for every routed position, including rejected speculative work.
+) -> tuple[LayerTraffic, ...]:
+    """Compute logical expert-weight numerators for one evaluation pass.
 
-    Each layer has the same number of evaluated positions. Expert IDs are
-    local to a layer. Sizes include packed weights and quantization metadata.
-    Union cost assumes a cold block and one complete read per unique expert;
-    unshared cost assumes one complete read per assignment. Neither is a
-    bound on actual DRAM traffic. Other costs are caller-supplied estimates
-    for the entire block, not per token. No target routes are modified.
+    No token emission is implied: a pass may contain rejected positions or
+    be followed by a separate correction pass. Expert IDs are layer-local.
     """
-    _integer(emitted_tokens, 1, "emitted_tokens")
-    _integer(accepted_draft_tokens, 0, "accepted_draft_tokens")
-    _integer(nonexpert_bytes, 0, "nonexpert_bytes")
-    _integer(drafter_bytes, 0, "drafter_bytes")
-    if accepted_draft_tokens > emitted_tokens:
-        raise ValueError("Accepted tokens exceed emitted tokens")
     if not routes or routes.keys() != expert_sizes.keys():
         raise ValueError("Expected identical nonempty layer sets")
     for layer in (*routes, *expert_sizes):
@@ -101,7 +89,32 @@ def account_block(
             seen.update(unique)
         stats.append(LayerTraffic(layer, positions, assignments, len(seen),
                                   unshared, sum(sizes[e] for e in seen)))
-    return BlockTraffic(tuple(stats), emitted_tokens, accepted_draft_tokens,
+    return tuple(stats)
+
+
+def account_block(
+    routes: Mapping[int, Sequence[Sequence[int]]],
+    expert_sizes: Mapping[int, Mapping[int, int]],
+    *, emitted_tokens: int, accepted_draft_tokens: int,
+    nonexpert_bytes: int, drafter_bytes: int,
+) -> BlockTraffic:
+    """Account for every routed position, including rejected speculative work.
+
+    Each layer has the same number of evaluated positions. Expert IDs are
+    local to a layer. Sizes include packed weights and quantization metadata.
+    Union cost assumes a cold block and one complete read per unique expert;
+    unshared cost assumes one complete read per assignment. Neither is a
+    bound on actual DRAM traffic. Other costs are caller-supplied estimates
+    for the entire block, not per token. No target routes are modified.
+    """
+    _integer(emitted_tokens, 1, "emitted_tokens")
+    _integer(accepted_draft_tokens, 0, "accepted_draft_tokens")
+    _integer(nonexpert_bytes, 0, "nonexpert_bytes")
+    _integer(drafter_bytes, 0, "drafter_bytes")
+    if accepted_draft_tokens > emitted_tokens:
+        raise ValueError("Accepted tokens exceed emitted tokens")
+    stats = account_routes(routes, expert_sizes)
+    return BlockTraffic(stats, emitted_tokens, accepted_draft_tokens,
                         nonexpert_bytes, drafter_bytes)
 
 
