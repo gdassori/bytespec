@@ -1,4 +1,6 @@
 """Deterministic accounting tests; fakes do not represent accelerator execution."""
+import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -48,6 +50,30 @@ class ContentionTest(unittest.TestCase):
         for w in workloads.values():
             self.assertEqual(w.run.call_count, 16)
             self.assertEqual(w.validate.call_count, 8)
+
+    def test_workers_really_overlap_host_calls(self):
+        rendezvous = threading.Barrier(2, timeout=5)
+
+        class FakeWorkload:
+            logical_bytes = 0
+
+            def __init__(self):
+                self.first = True
+
+            def run(self):
+                if self.first:
+                    self.first = False
+                    rendezvous.wait()
+                time.sleep(0.002)
+
+            def validate(self):
+                pass
+
+        result = contention.measure({"A": FakeWorkload(), "B": FakeWorkload()}, 0.25)
+        self.assertEqual(result["status"], "ok")
+        self.assertGreater(result["host_call_overlap_seconds"], 0)
+        self.assertLessEqual(result["host_call_overlap_fraction"], 1)
+        self.assertEqual(set(result["workers"]), {"A", "B"})
 
     def test_invalid_duration(self):
         for seconds in (0, -1, float("nan"), float("inf")):
