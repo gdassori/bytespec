@@ -8,7 +8,7 @@ from speculative.attention_cache_cpu import AttentionCache, TinyAttention
 from speculative.cached import verify_cached_block
 from speculative.reference import VerificationResult
 from speculative.route_capture import capture_selected_routes
-from speculative.traffic import LayerTraffic, account_block
+from speculative.traffic import LayerTraffic, account_routes
 
 
 class TinyMoEAttention(TinyAttention):
@@ -106,12 +106,8 @@ class MoEAttentionCache(AttentionCache):
         rows, ids = self._model._routed_readout(hidden)
         if self._trace is not None:
             routes = capture_selected_routes({0: ids})
-            # Use account_block only for its layer numerator. The pass is not
-            # an emission boundary; normalize once after verification instead.
-            traffic = account_block(
-                routes, {0: self._model.expert_sizes()}, emitted_tokens=1,
-                accepted_draft_tokens=0, nonexpert_bytes=0, drafter_bytes=0)
-            self._trace.append(ExpertPass(routes[0], traffic.layers[0]))
+            traffic = account_routes(routes, {0: self._model.expert_sizes()})
+            self._trace.append(ExpertPass(routes[0], traffic[0]))
         return rows
 
     def verify_with_traffic(self, proposed: Sequence[int], *,
