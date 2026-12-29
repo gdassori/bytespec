@@ -44,6 +44,7 @@ def _phase_metrics(result: Replay, phases: tuple[Phase, ...]) -> list[dict]:
     # a boundary-crossing block. Do not pretend to know its per-token cost.
     assert result.decisions is not None
     rows = []
+    total_tokens = sum(p.length for p in phases)
     start = 0
     for phase in phases:
         end = start + phase.length
@@ -52,6 +53,7 @@ def _phase_metrics(result: Replay, phases: tuple[Phase, ...]) -> list[dict]:
                  if start <= block.offset < end]
         matching = next((block.offset - start for block, decision in pairs
                          if not decision.exploratory and
+                         block.offset < total_tokens - 1 and
                          (decision.estimate.depth > 0) == phase.favorable), None)
         rows.append({
             "start": start,
