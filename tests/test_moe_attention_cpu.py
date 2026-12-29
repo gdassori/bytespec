@@ -125,9 +125,16 @@ class MoEAttentionTests(unittest.TestCase):
         eos = next(t for t in range(13) if t not in (first, wrong))
         cache = MoEAttentionCache(self.model, prefix)
         original = self.model._routed_readout
-        with patch.object(self.model, "_routed_readout",
-                          side_effect=[original(self.model._embedding[:1]),
-                                       RuntimeError("Injected correction failure")]):
+        calls = 0
+
+        def fail_correction(hidden):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise RuntimeError("Injected correction failure")
+            return original(hidden)
+
+        with patch.object(self.model, "_routed_readout", side_effect=fail_correction):
             with self.assertRaisesRegex(RuntimeError, "Injected correction"):
                 cache.verify_with_traffic((wrong,), remaining=3, eos=eos)
         self.assertEqual(cache.length, len(prefix))
