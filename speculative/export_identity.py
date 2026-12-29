@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import stat
 
@@ -14,13 +15,18 @@ def _signature(info):
 
 def _members(root):
     paths = []
-    for path in root.rglob("*"):
-        mode = path.lstat().st_mode
-        if stat.S_ISDIR(mode):
-            continue
-        if not stat.S_ISREG(mode):
-            raise ValueError(f"Export must contain only regular files: {path.relative_to(root)}")
-        paths.append(path)
+    def raise_error(error):
+        raise error
+
+    for directory, dirs, files in os.walk(root, followlinks=False, onerror=raise_error):
+        for name in dirs + files:
+            path = Path(directory) / name
+            mode = path.lstat().st_mode
+            if stat.S_ISDIR(mode):
+                continue
+            if not stat.S_ISREG(mode):
+                raise ValueError(f"Export must contain only regular files: {path.relative_to(root)}")
+            paths.append(path)
     return sorted(paths, key=lambda p: p.relative_to(root).as_posix())
 
 
