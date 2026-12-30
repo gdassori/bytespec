@@ -167,5 +167,20 @@ class Qwen4Q8ProjectionSmoke(unittest.TestCase):
                                        rtol=1e-5, atol=1e-4)
 
 
+class Qwen4FrontSmoke(unittest.TestCase):
+    def test_packed_front_cpu(self):
+        from speculative.qwen4_mtp_front import build_front
+        from test_qwen4_mtp_front import fixture
+        weights, token, hidden, oracle = fixture()
+        compiled = ov.Core().compile_model(
+            build_front(weights), "CPU",
+            {"INFERENCE_PRECISION_HINT": "f32", "DYNAMIC_QUANTIZATION_GROUP_SIZE": 0})
+        self.assertEqual(list(compiled.get_property("EXECUTION_DEVICES")), ["CPU"])
+        outputs = compiled([token, hidden])
+        for i, expected in enumerate(oracle):
+            np.testing.assert_allclose(outputs[i], expected, rtol=1e-5, atol=1e-5)
+
+
 if __name__ == "__main__":
     unittest.main()
+
