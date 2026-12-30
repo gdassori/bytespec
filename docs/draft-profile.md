@@ -67,3 +67,29 @@ GenAI execution. The report always sets execution_verified=false. Obtain
 separate runtime/device tracing before claiming NPU LLM execution. No physical
 DRAM bytes, SRAM residency, energy or target speedup are established here.
 Synthetic trace and fake-runtime tests are not physical accelerator evidence.
+
+## Proposal depth consistency (GUI-157 / GUI-160)
+
+For each device independently, the report compares every pair of requests
+at the same case and committed offset. A longer greedy proposal should
+start with the shorter proposal if the backend is depth-invariant. The
+diagnostic records both requested and effective depths, overlap length,
+and the zero-based first mismatch index (null for a match). A shared early
+EOS is a valid match. Requests clipped to the same effective depth are
+reported separately rather than counted as cross-depth evidence.
+
+A status of `no_mismatch_observed` means only that the sampled positive
+cross-depth pairs matched and no clipping control failed.
+`insufficient_cross_depth_coverage` means no distinct effective depths
+were compared; `mismatch` identifies at least one inconsistent pair.
+These diagnostics reuse the existing repeated proposals without additional
+inference calls or changes to the timed intervals. A report can have
+status ok while containing a mismatch: preserving this evidence is
+intentional.
+
+This is not a statistical guarantee on unseen prompts, nor a test of
+silicon execution or acceptance calibration under future workloads.
+Do not enable pooled acceptance automatically based on a passing audit.
+Keep the exact export fingerprint, runtime configuration and device
+separate when comparing results. See [pooling ablation](pooling-ablation.md)
+for the synthetic negative control.
