@@ -2,6 +2,7 @@
 import importlib.util
 import random
 import unittest
+from dataclasses import replace
 from unittest.mock import patch
 
 from speculative.moe_attention_cpu import MoEAttentionCache, TinyMoEAttention
@@ -38,6 +39,24 @@ class MoEAttentionTests(unittest.TestCase):
         emitted = len(trace.result.emitted)
         self.assertEqual(trace.expert_bytes_per_emitted_token,
                          union / emitted if emitted else None)
+
+        if not emitted:
+            with self.assertRaises(ValueError):
+                trace.modeled_traffic()
+            return
+        self.assertEqual(dict(trace.expert_sizes), sizes)
+        report = trace.modeled_traffic(nonexpert_bytes=11, drafter_bytes=7)
+        pooled = {e for p in trace.passes for row in p.routes for e in row}
+        self.assertEqual(report.cold_pass_expert_bytes, union)
+        self.assertEqual(report.pooled.union_expert_bytes,
+                         sum(sizes[e] for e in pooled))
+        self.assertEqual(report.pooled.unshared_expert_bytes, unshared)
+        self.assertEqual(report.cold_pass_modeled_bytes, union + 18)
+        self.assertEqual(report.cold_pass_bytes_per_emitted_token,
+                         (union + 18) / emitted)
+        self.assertEqual(report.pooled.emitted_tokens, emitted)
+        self.assertEqual(report.pooled.accepted_draft_tokens,
+                         trace.result.accepted_draft_tokens)
 
     def test_grouped_dispatch_matches_scalar_experts_and_ties(self):
         torch = self.torch
@@ -78,6 +97,10 @@ class MoEAttentionTests(unittest.TestCase):
         self.assertEqual(trace.result.rejected_index, 1)
         self.assertEqual([len(p.routes) for p in trace.passes], [3, 1])
         self.assert_accounting(trace)
+        corrupted = replace(trace, expert_sizes=tuple(
+            (e, size * 2) for e, size in trace.expert_sizes))
+        with self.assertRaisesRegex(ValueError, "disagree"):
+            corrupted.modeled_traffic()
         # Independent full-prefix causal route reconstruction.
         for tokens, p in ((prefix + draft, trace.passes[0]),
                           (prefix + (first, second), trace.passes[1])):
