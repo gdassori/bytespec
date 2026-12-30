@@ -92,7 +92,9 @@ def dispersion(summary):
 
 
 def audit(report, revision, run_id, attempt):
-    expected = dict(type="maple_cpu", schema_version=1, status="ok", phase="complete",
+    version = report["schema_version"]
+    require(type(version) is int and version in (1, 2), "Unexpected schema")
+    expected = dict(type="maple_cpu", status="ok", phase="complete",
                     git_revision=revision, run_id=run_id, attempt=attempt, flags=m.FLAGS,
                     llama_commit=m.COMMIT, release=m.RELEASE, model_source=m.SOURCE,
                     start_below_c=hw.START_C, stop_at_c=hw.STOP_C)
@@ -104,6 +106,14 @@ def audit(report, revision, run_id, attempt):
     require(isinstance(report["cpu"], str) and "255H" in report["cpu"] and isinstance(affinity, list)
             and all(type(c) is int and c >= 0 for c in affinity)
             and len(set(affinity)) >= m.THREADS, "Unexpected CPU or affinity")
+    if version == 2:
+        available = report["available_cpus"]
+        require(isinstance(available, list) and all(type(c) is int and c >= 0 for c in available)
+                and available == sorted(set(available)) and isinstance(report["cpu_atom"], str)
+                and affinity == m.efficiency_mask(report["cpu_atom"], available),
+                "Unexpected efficiency core allocation")
+    else:
+        require("cpu_atom" not in report and "available_cpus" not in report, "Mixed schema")
     pins = {"llama.tar.gz": m.ARCHIVE_SHA, **{m.filename(v): h for v, h in m.MODELS.items()}}
     require(report["files"].keys() == pins.keys(), "Unexpected files")
     for name, digest in pins.items():
@@ -127,7 +137,8 @@ def audit(report, revision, run_id, attempt):
     require(json.dumps(summary, sort_keys=True) == json.dumps(report["summary"], sort_keys=True),
             "Summary disagrees with raw timings")
     return {"git_revision": revision, "run_id": run_id, "attempt": attempt,
-            "files": report["files"], "guarded_commands": guards,
+            "files": report["files"], "guarded_commands": guards, "affinity": affinity,
+            "cpu_atom": report.get("cpu_atom"),
             "tests": {k: {**v, **dispersion(v)} for k, v in summary.items()}}
 
 

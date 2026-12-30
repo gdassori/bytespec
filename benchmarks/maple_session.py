@@ -1,6 +1,7 @@
 """Run the fixed, paired Maple CPU control on the dedicated ByteSpec runner."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -34,6 +35,39 @@ FLAGS = ["-ngl", "0", "-t", str(THREADS), "-p", "512", "-n", "128",
 
 def filename(variant):
     return f"maple-preview-{variant}-head-Q4_K.gguf"
+
+
+def efficiency_mask(cpu_list, available):
+    """Use the kernel's hybrid PMU mask, never assume CPU numbers identify core type."""
+    atoms = set()
+    for item in cpu_list.strip().split(","):
+        lo, dash, hi = item.partition("-")
+        first, last = int(lo), int(hi) if dash else int(lo)
+        if not 0 <= first <= last <= 4095:
+            raise ValueError("Invalid cpu_atom range")
+        atoms.update(range(first, last + 1))
+    eligible = sorted(atoms.intersection(available))
+    if len(eligible) < THREADS:
+        raise ValueError("Need four available efficiency cores")
+    # Space workers across the first eight eligible CPUs if possible.
+    return eligible[:THREADS * 2:2] if len(eligible) >= THREADS * 2 else eligible[:THREADS]
+
+
+@contextmanager
+def efficiency_cores(report):
+    """Restrict this session and its child processes only."""
+    original = sorted(os.sched_getaffinity(0))
+    cpus = Path("/sys/bus/event_source/devices/cpu_atom/cpus").read_text().strip()
+    selected = efficiency_mask(cpus, original)
+    report.update(available_cpus=original, cpu_atom=cpus)
+    os.sched_setaffinity(0, selected)
+    try:
+        report["affinity"] = sorted(os.sched_getaffinity(0))
+        if report["affinity"] != selected:
+            raise RuntimeError("Could not confirm efficiency core affinity")
+        yield
+    finally:
+        os.sched_setaffinity(0, original)
 
 
 def guarded(report, command, work, timeout, env=None):
@@ -226,7 +260,7 @@ def measure(report, binary, work):
 
 def session(output):
     report = {
-        "schema_version": 1, "type": "maple_cpu", "status": "failed", "phase": "preflight",
+        "schema_version": 2, "type": "maple_cpu", "status": "failed", "phase": "preflight",
         "started_utc": hw.now(), "kernel": platform.release(), "flags": FLAGS,
         "git_revision": os.environ["GITHUB_SHA"], "run_id": os.environ["GITHUB_RUN_ID"],
         "attempt": os.environ["GITHUB_RUN_ATTEMPT"], "llama_commit": COMMIT,
@@ -236,11 +270,11 @@ def session(output):
     try:
         cpu = next(line.split(":", 1)[1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
                    if line.startswith("model name"))
-        report.update(cpu=cpu, affinity=sorted(os.sched_getaffinity(0)))
-        if "255H" not in cpu or len(report["affinity"]) < THREADS:
-            raise RuntimeError("Expected the 255H with at least four available CPUs")
+        report["cpu"] = cpu
+        if "255H" not in cpu:
+            raise RuntimeError("Expected the 255H")
         hw.wait_ready(report)
-        with tempfile.TemporaryDirectory(dir=output) as tmp:
+        with efficiency_cores(report), tempfile.TemporaryDirectory(dir=output) as tmp:
             work = Path(tmp)
             binary = prepare(report, work)
             measure(report, binary, work)
