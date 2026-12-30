@@ -102,3 +102,63 @@ process. The 145-minute job limit leaves time for verification, cooling,
 benchmarks and artifact collection. All models use the same AC and thermal
 checks. Each benchmark process still has 150 seconds. The shared concurrency
 group can delay an hourly session during the first fill.
+
+## Which weights could a two-position verifier reuse? (GUI-165)
+
+Run `python3 -m benchmarks.maple_weights` offline. The 24 scenarios vary the
+packing, reuse of the output head, reuse of the attention projections and
+synthetic routing overlap. No model download or hardware run is involved.
+
+The [Maple config](https://huggingface.co/deepgrove/maple-preview/blob/main/config.json)
+and [layer definitions](https://huggingface.co/deepgrove/maple-preview/blob/main/modeling_maple.py)
+give 24 layers with 8 of 256 experts active. Each expert has three
+2048 by 512 projections. Q and O each span 2048 channels, K and V each
+span 512. The full output head projects 2048 channels to 151936 logits.
+Assume the [published variants](https://huggingface.co/deepgrove/maple-preview-GGUF)
+use ternary matrices for experts and attention, with the same Q4_K head.
+[GGML b13810 layouts](https://github.com/ggml-org/llama.cpp/blob/2bbde6cd123cb9e344cb7fe4f58746c7f28a204d/ggml/src/ggml-common.h#L300-L372)
+use 54, 66 and 144 bytes per 256 weights respectively, including metadata.
+
+| Modeled packed weights per position (MiB) | TQ1_0 | TQ2_0 |
+| --- | ---: | ---: |
+| Full Q4_K output head | 166.92 | 166.92 |
+| Q, K, V and O projections | 50.63 | 61.88 |
+| Selected experts | 121.50 | 148.50 |
+| Total of these projections | 339.05 | 377.30 |
+
+Counting **all** experts for storage instead reproduces the pinned files'
+917,766,144-byte size difference. Common tensors cancel in the subtraction.
+Independently, replacing the head alone predicts 447,299,584 extra bytes for
+both [TQ1_0 with F16 head](https://huggingface.co/deepgrove/maple-preview-GGUF/raw/main/maple-preview-TQ1_0-head-F16.gguf)
+and [TQ2_0 with F16 head](https://huggingface.co/deepgrove/maple-preview-GGUF/raw/main/maple-preview-TQ2_0-head-F16.gguf).
+Both differences match the published file sizes without downloading weights.
+These checks cannot establish the actual loaded layout, repacking,
+cache hits, DRAM traffic, latency or quality. The table omits embeddings,
+routers, norms, activations, KV state and all execution overhead.
+
+For K=1 the target evaluates two positions. With no truncation or early
+stop it emits one correction on rejection or two tokens on acceptance.
+Let S be the single-position projection bytes, P the pair bytes and a the
+mean acceptance probability. Long-run projection bytes per emitted token
+fall below S when `P / (1 + a) < S`, or `a > (P - S) / S`. Charge rejected
+work too. The ratio uses totals over blocks, never an average of per-block
+ratios. A threshold of one or more leaves no possible saving.
+
+| Assumptions for two positions | TQ1_0 break-even | TQ2_0 break-even |
+| --- | ---: | ---: |
+| Disjoint experts, reuse attention only | 85.07% | 83.60% |
+| Disjoint experts, reuse head only | 50.77% | 55.76% |
+| Disjoint experts, reuse both | 35.84% | 39.36% |
+| Four shared experts per layer, reuse both | 17.92% | 19.68% |
+
+These are illustrative thresholds with zero incremental draft cost.
+`pair_budget` also accepts actual selected IDs, two rows of eight distinct
+IDs per layer, and `extra_pair_bytes` for incremental work. It charges
+[the union of experts per layer](expert-traffic.md) once. Full reuse
+requires implementation support even when IDs match. Keep the same
+accounting boundary for the single and paired cases.
+
+Profile the output head and attention alongside the ternary kernels.
+Compare a two-row head to two single-row calls with identical logits and
+include dispatch, packing, draft, verification and rollback in end-to-end
+timing. The model alone cannot predict a throughput gain.
