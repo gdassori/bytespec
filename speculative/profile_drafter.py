@@ -20,6 +20,56 @@ from speculative.ov_drafter import load_drafter, require_same_tokenizer
 from speculative.trace_manifest import load_manifest
 
 
+def depth_consistency(rows):
+    """Compare observed proposal prefixes at matched committed contexts.
+
+    This is a finite-sample diagnostic, not proof of depth invariance.
+    Equal-effective-depth requests are tracked separately as clipping controls.
+    Input rows have already passed proposal length, EOS and token validation.
+    """
+    from itertools import combinations
+
+    groups = {}
+    for row in rows:
+        key = (row["case"], row["offset"])
+        groups.setdefault(key, []).append(row)
+    pairs = []
+    for (case, offset), group in sorted(groups.items()):
+        ordered = sorted(group, key=lambda row: (row["effective_depth"], row["depth"]))
+        for short, long in combinations(ordered, 2):
+            a, b = short["proposal"], long["proposal"]
+            # Valid early stops must end in EOS, so a shorter matching
+            # sequence ending in EOS cannot be extended by a valid proposal.
+            mismatch = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), None)
+            same_effective = short["effective_depth"] == long["effective_depth"]
+            if mismatch is None and (len(a) > len(b) or (same_effective and len(a) != len(b))):
+                mismatch = min(len(a), len(b))
+            pairs.append({
+                "case": case, "offset": offset,
+                "short_requested_depth": short["depth"],
+                "long_requested_depth": long["depth"],
+                "short_effective_depth": short["effective_depth"],
+                "long_effective_depth": long["effective_depth"],
+                "same_effective_depth": same_effective,
+                "compared_tokens": min(len(a), len(b)),
+                "first_mismatch_index": mismatch,
+                "prefix_match": mismatch is None,
+            })
+    distinct = [p for p in pairs if not p["same_effective_depth"]]
+    clipped = [p for p in pairs if p["same_effective_depth"]]
+    failures = sum(not p["prefix_match"] for p in distinct)
+    clipping_failures = sum(not p["prefix_match"] for p in clipped)
+    return {
+        "status": ("mismatch" if failures or clipping_failures else
+                   "no_mismatch_observed" if distinct else "insufficient_cross_depth_coverage"),
+        "cross_depth_pairs": len(distinct),
+        "cross_depth_mismatches": failures,
+        "equal_effective_depth_pairs": len(clipped),
+        "equal_effective_depth_mismatches": clipping_failures,
+        "pairs": pairs,
+    }
+
+
 def profile(manifest, factory, *, devices, depths, offsets, repeats, warmup,
             seed=42, clock=time.perf_counter):
     """Match exact prefixes and budgets across devices; keep all samples."""
@@ -97,7 +147,8 @@ def profile(manifest, factory, *, devices, depths, offsets, repeats, warmup,
                          "proposal": list(first), "accepted_prefix_tokens": accepted,
                          "first_call_seconds": first_seconds, "sample_seconds": samples,
                          "median_seconds": statistics.median(samples)})
-        results[device] = {"pipeline_load_seconds": load_seconds, "rows": rows}
+        results[device] = {"pipeline_load_seconds": load_seconds, "rows": rows,
+                           "depth_consistency": depth_consistency(rows)}
         del draft
     comparisons = []
     if len(devices) == 2:
