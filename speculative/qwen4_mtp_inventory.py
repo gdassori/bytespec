@@ -58,6 +58,22 @@ def describe_mtp(reader):
     if not required.issubset(by_name):
         raise ValueError("Missing required trained MTP tensors: " +
                          ", ".join(sorted(required - by_name.keys())))
+    embedding = tuple(int(x) for x in by_name["token_embd.weight"].shape)
+    if len(embedding) != 2 or min(embedding) <= 0:
+        raise ValueError("Invalid shared token embedding shape")
+    if output == "split":
+        hi = tuple(int(x) for x in by_name["output_hi.weight"].shape)
+        lo = tuple(int(x) for x in by_name["output_lo.weight"].shape)
+        inv = by_name["output_inv_perm"]
+        if (len(hi) != 2 or len(lo) != 2 or min(*hi, *lo) <= 0
+                or hi[0] != embedding[0] or lo[0] != embedding[0]
+                or hi[1] + lo[1] != embedding[1]
+                or inv.tensor_type.name != "I32"
+                or tuple(int(x) for x in inv.shape) != (embedding[1],)):
+            raise ValueError("Invalid split vocabulary head geometry or permutation type")
+    elif output == "separate":
+        if tuple(int(x) for x in by_name["output.weight"].shape) != embedding:
+            raise ValueError("Invalid separate vocabulary head geometry")
     selected = sorted(required | {n for n in by_name if n.startswith(prefix)})
     p = "prism.hadamard."
     names = _field(reader, p + "weight_names", [])
@@ -96,26 +112,45 @@ def _file_identity(path):
     return s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns
 
 
-def inspect_core(path, runtime):
-    path, runtime = Path(path).resolve(strict=True), Path(runtime).resolve(strict=True)
-    before = _file_identity(path)
-    if not path.is_file() or before[2] != CORE_BYTES:
-        raise ValueError("Expected exact GUI-225 core file size")
+def _verified_reader_root(runtime):
+    runtime = Path(runtime).resolve(strict=True)
+    top = subprocess.check_output(["git", "-C", str(runtime), "rev-parse", "--show-toplevel"],
+                                  text=True).strip()
+    if Path(top).resolve() != runtime:
+        raise ValueError("Expected the pinned runtime checkout root")
+    package = runtime / "gguf-py" / "gguf"
+    for name in ("__init__.py", "gguf_reader.py"):
+        source = package / name
+        if not source.is_file() or source.resolve().parent != package:
+            raise ValueError("Missing pinned GGUF reader source")
     rev = subprocess.check_output(["git", "-C", str(runtime), "rev-parse", "HEAD"],
                                   text=True).strip()
     clean = subprocess.check_output(["git", "-C", str(runtime), "status", "--porcelain",
                                      "--untracked-files=all", "--", "gguf-py"], text=True)
     if rev != PIN or clean:
         raise ValueError("Expected unmodified pinned gguf-py source")
+    return package
+
+
+def inspect_core(path, runtime):
+    path = Path(path).resolve(strict=True)
+    before = _file_identity(path)
+    if not path.is_file() or before[2] != CORE_BYTES:
+        raise ValueError("Expected exact GUI-225 core file size")
+    package = _verified_reader_root(runtime)
+    if any(n == "gguf" or n.startswith("gguf.") for n in sys.modules):
+        raise RuntimeError("Run inventory in a fresh interpreter")
     with path.open("rb") as f:
         actual = hashlib.file_digest(f, "sha256").hexdigest()
     if actual != CORE_SHA256 or _file_identity(path) != before:
         raise ValueError("Core checkpoint fingerprint mismatch")
-    if "gguf" in sys.modules:
-        raise RuntimeError("Run inventory in a fresh interpreter")
-    sys.path.insert(0, str(runtime / "gguf-py"))
+    sys.path.insert(0, str(package.parent))
     try:
         from gguf import GGUFReader
+        defining = sys.modules.get(GGUFReader.__module__)
+        source = getattr(defining, "__file__", None)
+        if source is None or Path(source).resolve() != package / "gguf_reader.py":
+            raise RuntimeError("GGUF reader did not originate from pinned checkout")
         reader = GGUFReader(path, mode="r")
         report = describe_mtp(reader)
     finally:
