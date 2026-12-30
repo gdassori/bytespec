@@ -16,12 +16,13 @@ $(BUILD)/bytespec-inspect: src/gguf.cpp src/inspect.cpp include/bytespec/gguf.hp
 $(BUILD)/gguf-test: src/gguf.cpp tests/gguf_test.cpp include/bytespec/gguf.hpp | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) src/gguf.cpp tests/gguf_test.cpp $(LDFLAGS) -o "$@"
 
-test: all $(BUILD)/gguf-test $(BUILD)/quant-test $(BUILD)/qwen4-config-test $(BUILD)/hc-test $(BUILD)/mtp-hc-test
+test: all $(BUILD)/gguf-test $(BUILD)/quant-test $(BUILD)/qwen4-config-test $(BUILD)/hc-test $(BUILD)/mtp-hc-test $(BUILD)/mtp-qkv-test
 	"$(BUILD)/gguf-test"
 	"$(BUILD)/quant-test"
 	"$(BUILD)/qwen4-config-test"
 	"$(BUILD)/hc-test"
 	"$(BUILD)/mtp-hc-test"
+	"$(BUILD)/mtp-qkv-test"
 
 $(BUILD)/quant-test: src/gguf.cpp src/quant.cpp src/trit_dot_x86_64.S tests/quant_test.cpp include/bytespec/gguf.hpp include/bytespec/quant.hpp | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) src/gguf.cpp src/quant.cpp src/trit_dot_x86_64.S tests/quant_test.cpp $(LDFLAGS) -o "$@"
@@ -37,3 +38,6 @@ $(BUILD)/hc-test: src/gguf.cpp src/quant.cpp src/trit_dot_x86_64.S src/hc.cpp te
 
 $(BUILD)/mtp-hc-test: src/gguf.cpp src/quant.cpp src/trit_dot_x86_64.S src/hc.cpp src/mtp_hc.cpp tests/mtp_hc_test.cpp include/bytespec/mtp_hc.hpp include/bytespec/hc.hpp include/bytespec/quant.hpp include/bytespec/gguf.hpp include/bytespec/qwen4_config.hpp | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) src/gguf.cpp src/quant.cpp src/trit_dot_x86_64.S src/hc.cpp src/mtp_hc.cpp tests/mtp_hc_test.cpp $(LDFLAGS) -o "$@"
+
+$(BUILD)/mtp-qkv-test: src/gguf.cpp src/quant.cpp src/trit_dot_x86_64.S src/mtp_qkv.cpp tests/mtp_qkv_test.cpp include/bytespec/mtp_qkv.hpp include/bytespec/gguf.hpp include/bytespec/quant.hpp include/bytespec/qwen4_config.hpp | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) src/gguf.cpp src/quant.cpp src/trit_dot_x86_64.S src/mtp_qkv.cpp tests/mtp_qkv_test.cpp $(LDFLAGS) -o "$@"
