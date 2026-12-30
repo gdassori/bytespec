@@ -34,6 +34,8 @@ class PolicyResult:
     modeled_draft_bytes: int
     modeled_other_bytes: int
     modeled_seconds: float
+    ideal_pooled_expert_bytes: int
+    verification_passes: int
 
     @property
     def logical_expert_bytes_per_token(self) -> float:
@@ -89,6 +91,7 @@ def _run(model: TinyMoEAttention, drafter: TinyAttention, priors: Sequence[Forec
     counts = dict.fromkeys(DEPTHS, 0)
     blocks = proposed_count = accepted = union = unshared = draft_bytes = other = 0
     seconds = 0.0
+    pooled = passes = 0
     while len(emitted) < BUDGET:
         remaining = BUDGET - len(emitted)
         if controller is None:
@@ -99,28 +102,34 @@ def _run(model: TinyMoEAttention, drafter: TinyAttention, priors: Sequence[Forec
         try:
             proposal = _draft(drafter, PROMPT + emitted, depth)
             trace = cache.verify_with_traffic(proposal, remaining=remaining, eos=EOS)
+            result = trace.result
+            if not result.emitted:
+                raise RuntimeError("Verifier made no progress")
+            # Charge all proposed tokens, including rejected work. Other byte
+            # estimates apply once to the whole block, not to each pass.
+            traffic = trace.modeled_traffic(
+                nonexpert_bytes=prior.other_bytes,
+                drafter_bytes=priors[len(proposal)].draft_bytes)
         except Exception:
             if controller is not None:
                 controller.abort()
             raise
-        result = trace.result
-        if not result.emitted:
-            raise RuntimeError("Verifier made no progress")
         if controller is not None:
             controller.observe(
                 proposed=len(proposal), accepted=result.accepted_draft_tokens,
-                observed_expert_bytes=trace.union_expert_bytes
+                observed_expert_bytes=traffic.cold_pass_expert_bytes
                 if calibrate_cost and not result.terminated else None)
-        # Charge actual proposal length, including rejected tokens, and actual
-        # logical expert bytes from all completed verification passes.
-        draft_cost = priors[len(proposal)].draft_bytes
-        union += trace.union_expert_bytes
-        unshared += trace.unshared_expert_bytes
-        draft_bytes += draft_cost
-        other += prior.other_bytes
-        seconds += (prior.fixed_seconds + draft_cost / prior.draft_bytes_per_second
-                    + trace.union_expert_bytes / prior.expert_bytes_per_second
-                    + prior.other_bytes / prior.other_bytes_per_second)
+        # Cross-pass pooling is diagnostic only, never a controller observation.
+        union += traffic.cold_pass_expert_bytes
+        unshared += traffic.pooled.unshared_expert_bytes
+        pooled += traffic.pooled.union_expert_bytes
+        passes += len(traffic.passes)
+        draft_bytes += traffic.pooled.drafter_bytes
+        other += traffic.pooled.nonexpert_bytes
+        seconds += (prior.fixed_seconds
+                    + traffic.pooled.drafter_bytes / prior.draft_bytes_per_second
+                    + traffic.cold_pass_expert_bytes / prior.expert_bytes_per_second
+                    + traffic.pooled.nonexpert_bytes / prior.other_bytes_per_second)
         blocks += 1
         counts[depth] += 1
         proposed_count += len(proposal)
@@ -132,7 +141,7 @@ def _run(model: TinyMoEAttention, drafter: TinyAttention, priors: Sequence[Forec
             break
     return PolicyResult(label, emitted, blocks, proposed_count, accepted, counts,
                         controller.exploratory_blocks if controller else 0,
-                        union, unshared, draft_bytes, other, seconds)
+                        union, unshared, draft_bytes, other, seconds, pooled, passes)
 
 
 def compare_case(seed: int, *, correlated: bool, draft_rate_scale: float = 1.0,
