@@ -25,6 +25,7 @@ inline std::vector<float> selected_attention(
         throw std::invalid_argument("invalid attention geometry or scale");
     }
     const auto rows = keys.size() / query.size();
+    if (selected.size() > rows) throw std::invalid_argument("too many selected KV rows");
     for (const auto q : query) {
         if (!std::isfinite(q)) throw std::invalid_argument("nonfinite query");
     }
