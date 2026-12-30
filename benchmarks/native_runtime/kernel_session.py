@@ -49,7 +49,7 @@ def identity(path):
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
-def session(report, output, binary):
+def prepare(report):
     report["cpu"] = tqwen.preflight()
     report["affinity"] = sorted(os.sched_getaffinity(0))
     if len(report["affinity"]) < 6:
@@ -74,6 +74,11 @@ def session(report, output, binary):
     if identity(core) != before:
         raise ValueError("Core changed during hashing")
     report["core"] = {"bytes": CORE_BYTES, "sha256": CORE_SHA256}
+    return core, before
+
+
+def session(report, output, binary):
+    core, before = prepare(report)
     report["phase"] = "discover"
     kinds = guarded(report, [binary, str(core), "--list"], output, "kernel-formats")
     if (not isinstance(kinds, list) or not kinds or any(type(k) is not int or k not in KINDS for k in kinds)
