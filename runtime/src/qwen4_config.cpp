@@ -63,13 +63,13 @@ std::vector<std::uint32_t> uint_array(const ModelFile& model,std::string_view su
     const auto n=integer(data.subspan(4,8));
     if(n>cap) throw std::runtime_error("Invalid metadata array size: "+name);
     if(boolean && kind!=7) throw std::runtime_error("Expected boolean array");
-    const auto width=boolean?1:unsigned_width(kind);
+    const auto width=boolean?1:kind==5?4:unsigned_width(kind);
     if(data.size()-12!=n*width) throw std::runtime_error("Invalid metadata array byte length");
     std::vector<std::uint32_t> result;
     result.reserve(static_cast<std::size_t>(n));
     for(std::size_t i=0;i<n;++i) {
         const auto value=integer(data.subspan(12+i*width,width));
-        if(value>std::numeric_limits<std::uint32_t>::max() || (boolean && value>1))
+        if(value>std::numeric_limits<std::uint32_t>::max() || (kind==5 && value>std::numeric_limits<std::int32_t>::max()) || (boolean && value>1))
             throw std::runtime_error("Invalid metadata array value");
         result.push_back(static_cast<std::uint32_t>(value));
     }
@@ -117,7 +117,7 @@ Qwen4Config Qwen4Config::read(const ModelFile& model) {
     c.norm_epsilon=real(model,"attention.layer_norm_rms_epsilon");
     c.rope_base=real(model,"rope.freq_base");
     if(c.layers<=c.nextn_layers || c.heads%c.kv_heads || c.rope_width>c.key_width ||
-       c.rope_width%2 || c.active_experts>c.experts || c.indexer_top_k>c.context)
+       c.rope_width%2 || c.hc<2 || c.active_experts>c.experts || c.indexer_top_k>c.context)
         throw std::runtime_error("Inconsistent Qwen4 model dimensions");
     const auto recurrent=uint_array(model,"attention.recurrent_layers",c.layers,true);
     c.compress_ratios=uint_array(model,"attention.compress_ratios",c.layers);
@@ -125,7 +125,9 @@ Qwen4Config Qwen4Config::read(const ModelFile& model) {
        recurrent.back()!=0 || !c.compress_ratios.back())
         throw std::runtime_error("Invalid Qwen4 per-layer state configuration");
     for(std::size_t i=0;i<c.layers;++i) {
-        if(c.compress_ratios[i]>64 || (recurrent[i] && c.compress_ratios[i]))
+        if(c.compress_ratios[i]>64 || (recurrent[i] && c.compress_ratios[i]) ||
+           (c.compress_ratios[i] && (c.compress_ratios[i]<=1 ||
+             c.compress_ratios[i]!=c.compress_ratios.back() || c.indexer_top_k%c.compress_ratios[i])))
             throw std::runtime_error("Unsupported Qwen4 attention state");
         c.recurrent.push_back(recurrent[i]!=0);
     }
@@ -134,10 +136,12 @@ Qwen4Config Qwen4Config::read(const ModelFile& model) {
     if(present(model,"ple.layers")) {
         c.ple_embedding=positive(model,"embedding_length_per_layer_input",65536);
         c.ple_layers=uint_array(model,"ple.layers",c.layers);
-        if(c.ple_layers.empty() || !std::is_sorted(c.ple_layers.begin(),c.ple_layers.end()) ||
+        if(c.ple_layers.size()!=1 || !std::is_sorted(c.ple_layers.begin(),c.ple_layers.end()) ||
            std::adjacent_find(c.ple_layers.begin(),c.ple_layers.end())!=c.ple_layers.end() ||
            c.ple_layers.back()>=c.layers-c.nextn_layers)
             throw std::runtime_error("Invalid Qwen4 PLE layer list");
+        for(auto layer:c.ple_layers)
+            if(!c.recurrent[layer]) throw std::runtime_error("PLE layer must be recurrent");
     }
     const auto& emb=model.directory().at("token_embd.weight");
     if(emb.shape.size()!=2 || emb.shape[0]!=c.embedding || !emb.shape[1] ||
