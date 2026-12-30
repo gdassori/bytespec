@@ -58,3 +58,41 @@ tokens, application latency, throughput or quality.
 Run the offline suite with `python3 -m unittest discover -s tests -p 'test_maple_head*.py'`.
 The native fixture requires Linux, cc, AVX2 and F16C. The fixture uses
 independently encoded blocks, never real weights.
+
+## TQ2_0 attention projections
+
+Select `tq2` in the same workflow or opt in with `[run-tq2]` on an eligible
+push. Use exactly one marker. Manual dispatch defaults to `head`. The same
+runner, cache, affinity and thermal checks apply. This option also requires
+AVX-VNNI and compiler support for both ISA builds.
+
+The supervisor verifies the entire file and extracts Q, K, V and output
+matrices from each of 24 layers in that order. They contain 2048, 512, 512
+and 2048 rows per layer respectively, all with input width 2048. The 96
+packed tensors occupy 64,880,640 bytes in total. Each block uses 64 bytes
+of two-bit codes and an FP16 scale. The integer dot uses the unsigned codes
+and subtracts the activation sum for the block to center the codes at zero.
+
+The two fixed input vectors described above are reused across all matrices.
+This isolates projection costs. No intermediate results feed the next
+matrix. No routing, attention, KV updates, output head or sampling is timed.
+
+| ID | Instruction set | Two positions |
+| --- | --- | --- |
+| A | AVX2 | Separate passes |
+| B | AVX2 | Fused pass |
+| C | AVX-VNNI | Separate passes |
+| D | AVX-VNNI | Fused pass |
+
+The program checks 1,966,080 integer block dots per method against a scalar
+reference before measurement. All 245,760 outputs per method must match
+the scalar float results bitwise every round. The eight rounds repeat
+`ABDC BCAD CDBA DACB` twice, balancing position and immediate predecessors
+within each set of four rounds. In `tq2.json`, the `ns` array is always
+in ABCD order, independent of the execution order. Each entry includes both
+positions. Verify the recorded spans, digests, compile flags and guard history,
+then recompute `benchmarks.maple_tq2.summarize(raw)`. Ratios above one favor
+the denominator. Inspect wins and total times alongside paired medians.
+
+Run `python3 -m unittest discover -s tests -p 'test_maple_tq2.py'` for the
+layout, integer and timing controls. Native comparisons require AVX-VNNI.

@@ -74,7 +74,8 @@ class SessionTests(unittest.TestCase):
         raw = dict(rows=151936, verified_values_per_path=303872,
                    pairs=[dict(order=order, separate_ns=12, fused_ns=11) for order in s.head.ORDERS])
 
-        def extract(report, root, target):
+        def extract(report, root, target, *, ternary):
+            self.assertFalse(ternary)
             target.write_bytes(b"temporary")
 
         def execute(report, args, work, timeout, env):
@@ -101,3 +102,31 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(result["summary"]["wins"], 8)
         self.assertEqual(result["status"], "ok")
         self.assertEqual((result["git_revision"], result["attempt"]), ("a"*40, "2"))
+
+    def test_ternary_requires_vnni(self):
+        with patch.object(Path, "read_text", return_value=CPU), \
+                patch.object(s.maple, "guarded") as execute:
+            with self.assertRaisesRegex(s.hw.Deferred, "AVX-VNNI"):
+                s.run({"type": "maple_tq2"}, self.root, self.root)
+            execute.assert_not_called()
+
+    def test_ternary_isolated_from_head(self):
+        raw = dict(vnni=True, rows=122880, checked_dots=1966080, checked_outputs=245760,
+                   rounds=[dict(order=o, ns=[8, 6, 4, 2]) for o in s.tq.ORDERS])
+        with patch.dict(os.environ, ENV), patch.object(s.hw, "conditions", return_value=AC), \
+                patch.object(s, "cached_head") as extract, \
+                patch.object(s.maple, "efficiency_cores", single), \
+                patch.object(s.maple, "guarded", side_effect=[b"cc test", b"", b"", json.dumps(raw)]) as run, \
+                patch.object(Path, "read_text", return_value=CPU.strip() + " avx_vnni"), \
+                patch.object(s.shutil, "which", return_value="/bin/cc"), \
+                patch.object(s, "time"), patch("builtins.print"):
+            self.assertEqual(s.session(self.root, ternary=True), 0)
+        self.assertTrue(extract.call_args.kwargs["ternary"])
+        self.assertEqual(len(run.call_args_list), 4)
+        self.assertEqual(run.call_args_list[1].args[1][-3], str(s.tq.SOURCE))
+        self.assertEqual(Path(run.call_args_list[-1].args[1][-1]).name, "tq2.bin")
+        self.assertEqual(list(self.root.iterdir()), [self.root / "tq2.json"])
+        result = json.loads((self.root / "tq2.json").read_bytes())
+        self.assertEqual(result["type"], "maple_tq2")
+        self.assertEqual(result["isa_flags"], ["-mavxvnni", "-mno-avxvnni"])
+        self.assertEqual(result["summary"], s.tq.summarize(raw))
