@@ -8,8 +8,8 @@ concurrency group, runner identity checks and AC/temperature rules. A deferred
 run exits unsuccessfully so that it cannot be mistaken for evidence.
 
 Each attempt needs curl, Python 3.12+ and 15 GiB free on the temporary
-volume. The first session with an empty model cache downloads about 10.9 GB
-of weights. Later sessions recheck both local files before reusing them.
+volume. A cold session fetches about 5 GB of TQ1_0 weights and constructs
+TQ2_0 locally. Later sessions recheck both local files before reusing them.
 The [official CPU build](https://github.com/ggml-org/llama.cpp/releases/tag/b13810)
 and both [GGUFs](https://huggingface.co/deepgrove/maple-preview-GGUF/tree/main)
 are SHA-256 pinned. No model code is loaded. Temporary model links and binaries
@@ -72,8 +72,8 @@ unprivileged runner account. Verified entries use the full expected SHA-256 as t
 The weights stay on that machine across job cleanup. GitHub receives only the
 report. The executable archive is fetched and verified separately for each job.
 
-- A hit rehashes the entire file locally. A miss or corrupt entry downloads
-  into a private staging file. Only a complete digest match is published by
+- A hit rehashes the entire file locally. A miss or corrupt entry uses
+  a private staging file. Only a complete digest match is published by
   atomic rename. Incomplete files cannot be linked into the benchmark.
 - Sessions link read-only files into the temporary directory under the original
   model names. A separate filesystem uses a local copy. The cache allows one
@@ -83,12 +83,29 @@ report. The executable archive is fetched and verified separately for each job.
   are spared. Downloads defer if the limit or 4 GiB free-space reserve cannot
   be met. The original 15 GiB temporary-volume check still applies.
 - Look under `files[filename]` for `cache` (`hit`, `miss`, `repaired` or `recovered`),
-  `downloaded`, `bytes` and `sha256`. A hit avoids a model download.
+  `downloaded`, `repacked`, `bytes` and `sha256`. A hit avoids a model download.
   File size does not measure network traffic or retry overhead. Earlier reports
   omit the cache fields.
 - Future pinned weight loaders can use `benchmarks.model_cache.materialize`
   with a fresh destination, digest, byte limit, bounded download callback and
   power/temperature check. Keep runtime executables out of this cache.
+
+### Local TQ2_0 preparation
+
+When TQ2_0 is absent, use the verified TQ1_0 cache entry to generate the
+same file locally. The [GGML reference block layouts](https://github.com/ggml-org/llama.cpp/blob/b13810/ggml/src/ggml-quants.c)
+represent the same ternary integers. Each block retains both original scale
+bytes. The repacker translates the 168 ternary tensors and updates their
+directory entries and all offsets. Other data, including the Q4_K head, are
+copied. This is specific to the pinned Maple GGUFs. It runs outside the timer,
+with AC and thermal checks and a 600-second conversion limit.
+
+If metadata differs, try replacing only the header with the same-length
+prefix from DeepGrove. In either case, the cache independently requires the
+original TQ2_0 SHA-256 before publication. A failed conversion publishes
+nothing. A successful conversion records `repacked: true`, `downloaded: false`
+and whether a header transfer occurred in `model_transfers[name].network_header`.
+Only TQ1_0 weight downloads use the resumable path below.
 
 ### Resuming an interrupted transfer
 
@@ -106,7 +123,7 @@ file. A complete staged file verified without a new request is `recovered`.
 For transfers, `model_transfers` records the initial offset and staged byte
 count. Neither field certifies file integrity or bytes on the wire.
 
-The two downloads share a 110-minute window with a 900-second cap per curl
+Model transfers share a 110-minute window with a 900-second cap per curl
 process. The 145-minute job limit leaves time for verification, cooling,
 benchmarks and artifact collection. All models use the same AC and thermal
 checks. Each benchmark process still has 150 seconds. The shared concurrency

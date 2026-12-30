@@ -13,7 +13,7 @@ import tarfile
 import tempfile
 import time
 
-from benchmarks import model_cache, model_download, thinkpad_session as hw
+from benchmarks import model_cache, model_download, maple_repack, thinkpad_session as hw
 
 RELEASE = "https://github.com/ggml-org/llama.cpp/releases/download/b13810/llama-b13810-bin-ubuntu-x64.tar.gz"
 ARCHIVE_SHA = "b706b790b13ab9320bcfe9e1c6ea9c7d0bd67b9f29d6859cb7fa708b3fa6438d"
@@ -72,7 +72,40 @@ def verify(report, path, expected):
     report["files"][path.name] = {"bytes": path.stat().st_size, "sha256": expected}
 
 
-def fetch(report, path, url, expected, maximum, *, model=False, deadline=None):
+def local_tq2(report, source, target, expected, size, url, invoke, progress):
+    """Build from the already verified TQ1 file, outside the timed experiment."""
+    hw.wait_ready(report)
+    start = last = time.monotonic()
+
+    def monitor():
+        nonlocal last
+        now = time.monotonic()
+        if now - last >= 1:
+            hw.check(report)
+            last = now
+        if now - start > 600:
+            raise RuntimeError("Maple repack timed out")
+
+    header = maple_repack.repack(source, target, size, monitor)
+    hw.check(report)
+    progress.update(source=source.name, header_bytes=header, network_header=False)
+    if model_cache.fingerprint(target, lambda: hw.check(report)) == expected:
+        return
+    # Some exporters rewrite metadata. Never parse or execute fetched bytes.
+    # A different header is acceptable only if the complete file matches the pin.
+    with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".partial-") as tmp:
+        code = invoke(["curl", "-q", "--http1.1", "--retry-all-errors",
+                       *model_download.curl_options(header), "--range", f"0-{header-1}",
+                       "--write-out", "%{response_code}", "-o", tmp.name, url])
+        data = tmp.read(header + 1)
+        if code.strip() != b"206" or len(data) != header:
+            raise ValueError("Incomplete reference header")
+        with target.open("r+b") as dst:
+            dst.write(data)
+        progress["network_header"] = True
+
+
+def fetch(report, path, url, expected, maximum, *, model=False, deadline=None, source=None):
     report["phase"] = "fetch-" + path.name
     print(report["phase"], flush=True)
 
@@ -88,14 +121,18 @@ def fetch(report, path, url, expected, maximum, *, model=False, deadline=None):
                     raise hw.Deferred("Transfer window exhausted, retaining verified files and partials")
                 return guarded(report, command, target.parent, remaining)
 
-            model_download.append_ranges(target, url, maximum, invoke, lambda: hw.check(report), progress)
+            if source is not None:
+                local_tq2(report, source, target, expected, maximum, url, invoke, progress)
+            else:
+                model_download.append_ranges(target, url, maximum, invoke, lambda: hw.check(report), progress)
 
         outcome = model_cache.materialize(path, expected, maximum, download, lambda: hw.check(report),
-                                          resume=True, scratch=model_download.SCRATCH)
+                                          resume=source is None, scratch=model_download.SCRATCH)
         if outcome != "hit" and not progress:
             outcome = "recovered"
         report["files"][path.name] = {"bytes": path.stat().st_size, "sha256": expected,
-                                      "cache": outcome, "downloaded": bool(progress)}
+                                      "cache": outcome, "downloaded": bool(progress) and source is None,
+                                      "repacked": bool(progress) and source is not None}
         print("Model cache", outcome, path.name, flush=True)
     else:
         guarded(report, ["curl", "-q", *model_download.curl_options(maximum), "-o", path.name, url],
@@ -116,7 +153,7 @@ def prepare(report, work):
     for variant, digest in MODELS.items():
         name = filename(variant)
         fetch(report, work / name, SOURCE + name, digest, MODEL_BYTES[variant],
-              model=True, deadline=deadline)
+              model=True, deadline=deadline, source=work / filename(A) if variant == B else None)
     return binary
 
 
