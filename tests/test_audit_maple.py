@@ -35,8 +35,16 @@ def fixture():
                 files={k: dict(sha256=h, bytes=1024) for k, h in pins.items()},
                 started_utc=UTC, ended_utc=UTC, start_below_c=80, stop_at_c=95,
                 conditions=[dict(phase=p, ac_online=True, cpu_max_c=t, utc=UTC)
-                            for p in phases for t in (81, 74, 85)],
+                            for p in phases for t in temperatures(p)],
                 runs=runs, summary=m.summarize(runs))
+
+
+def temperatures(phase):
+    if phase == "preflight":
+        return (81, 74)
+    if phase.startswith("fetch-"):
+        return (81, 74, 85, 70)
+    return (81, 74, 85)
 
 
 class MapleAuditTests(unittest.TestCase):
@@ -101,3 +109,11 @@ class MapleAuditTests(unittest.TestCase):
             change(report)
             with self.assertRaises(ValueError):
                 audit.audit(report, *IDENTITY)
+
+    def test_post_download_checks_cannot_substitute_for_a_cool_start(self):
+        report = fixture()
+        fetch = [s for s in report["conditions"] if s["phase"] == "fetch-llama.tar.gz"]
+        for sample, temp in zip(fetch, (81, 80, 74, 70)):
+            sample["cpu_max_c"] = temp
+        with self.assertRaisesRegex(ValueError, "No valid start"):
+            audit.audit(report, *IDENTITY)

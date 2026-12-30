@@ -63,11 +63,16 @@ def conditions(report, filenames):
     require([k for k, _ in groups] == phases, "Incomplete or reordered guard history")
     starts = {}
     for phase, group in groups:
-        # wait_ready allows seven checks. Each command also has a final sensor check.
-        candidates = group if phase == "preflight" else group[:-1]
+        # Exclude the process exit check and, for downloads, the post-hash check.
+        if phase == "preflight":
+            candidates = group
+        else:
+            candidates = group[:-2] if phase.startswith("fetch-") else group[:-1]
         start = next((i for i, s in enumerate(candidates[:7]) if s["cpu_max_c"] < hw.START_C), None)
         require(start is not None, f"No valid start for {phase}")
-        if phase != "preflight":
+        if phase == "preflight":
+            require(start == len(group) - 1, "Unexpected extra preflight readings")
+        else:
             starts[phase] = {"start_c": group[start]["cpu_max_c"], "cooldown_polls": start,
                              "peak_observed_c": max(s["cpu_max_c"] for s in group[start:])}
     return starts
@@ -96,7 +101,7 @@ def audit(report, revision, run_id, attempt):
     for key, value in expected.items():
         require(type(report[key]) is type(value) and report[key] == value, f"Unexpected {key}")
     affinity = report["affinity"]
-    require("255H" in report["cpu"] and isinstance(affinity, list)
+    require(isinstance(report["cpu"], str) and "255H" in report["cpu"] and isinstance(affinity, list)
             and all(type(c) is int and c >= 0 for c in affinity)
             and len(set(affinity)) >= m.THREADS, "Unexpected CPU or affinity")
     pins = {"llama.tar.gz": m.ARCHIVE_SHA, **{m.filename(v): h for v, h in m.MODELS.items()}}
@@ -112,7 +117,8 @@ def audit(report, revision, run_id, attempt):
         for row in run["raw"]:
             require(row["backends"] == "CPU" and row["devices"] == "auto"
                     and row["gpu_info"] == "", "Unexpected backend")
-            require(len(row["samples_ts"]) == m.REPEATS, "Missing throughput samples")
+            require(isinstance(row["samples_ts"], list) and len(row["samples_ts"]) == m.REPEATS,
+                    "Missing throughput samples")
             tokens = row["n_prompt"] + row["n_gen"]
             for ns, speed in zip(row["samples_ns"], row["samples_ts"]):
                 # llama-bench emits six significant digits in its secondary rate array.
