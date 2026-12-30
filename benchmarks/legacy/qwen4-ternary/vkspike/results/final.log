@@ -1,0 +1,38 @@
+AC online: 1  battery: 26%
+== llama-bench cpu
+| qwen4exp 35B.A3B (guessed) all F32 |  30.55 GiB |    56.38 B | CPU        |       6 |            pp64 |         74.25 ± 7.01 |
+| qwen4exp 35B.A3B (guessed) all F32 |  30.55 GiB |    56.38 B | CPU        |       6 |           pp512 |        107.96 ± 6.38 |
+| qwen4exp 35B.A3B (guessed) all F32 |  30.55 GiB |    56.38 B | CPU        |       6 |            tg64 |         13.60 ± 0.19 |
+== llama-bench gpu
+| qwen4exp 35B.A3B (guessed) all F32 |  30.55 GiB |    56.38 B | Vulkan     |  99 |       6 |            pp64 |        103.34 ± 9.52 |
+| qwen4exp 35B.A3B (guessed) all F32 |  30.55 GiB |    56.38 B | Vulkan     |  99 |       6 |           pp512 |        124.26 ± 0.26 |
+| qwen4exp 35B.A3B (guessed) all F32 |  30.55 GiB |    56.38 B | Vulkan     |  99 |       6 |            tg64 |         15.64 ± 0.20 |
+cpu run 1: 52.07 tokens per second 12.32 tokens per second 
+gpu run 1: 40.07 tokens per second 15.94 tokens per second 
+cpu run 2: 59.24 tokens per second 11.86 tokens per second 
+gpu run 2: 35.95 tokens per second 14.72 tokens per second 
+cpu run 3: 55.82 tokens per second 13.08 tokens per second 
+gpu run 3: 36.93 tokens per second 15.75 tokens per second 
+== greedy text
+-- cpu
+The capital of France is Paris. The capital of Italy is Rome. The capital of Spain is Madrid. The capital of Germany is Berlin. The capital of Japan is Tokyo. The capital of China is Beijing. The capital of Russia is Moscow. The capital of the United Kingdom is London. The capital of the United States is Washington, D.C. The capital of Canada is Ottawa
+-- gpu
+The capital of France is Paris. The capital of Italy is Rome. The capital of Spain is Madrid. The capital of Germany is Berlin. The capital of Japan is Tokyo. The capital of China is Beijing. The capital of Russia is Moscow. The capital of the United Kingdom is London. The capital of the United States is Washington, D.C. The capital of Canada is Ottawa
+== tq-gpu.sh chat
+	dry_multiplier = 0.000, dry_base = 1.750, dry_allowed_length = 2, dry_penalty_last_n = 64
+	top_k = 20, top_p = 0.950, min_p = 0.000, xtc_probability = 0.000, xtc_threshold = 0.100, typical_p = 1.000, top_n_sigma = -1.000, temp = 0.000
+	mirostat = 0, mirostat_lr = 0.100, mirostat_ent = 5.000, adaptive_target = -1.000, adaptive_decay = 0.900
+system
+Reasoning effort is set to high.
+user
+Spiega in due frasi perche il cielo e blu.
+assistant
+The user asks in Italian: "Explain in two sentences why the sky is blue." I should give a concise two-sentence explanation in Italian.
+
+Key physics: sunlight (containing all wavelengths) enters the atmosphere; air molecules scatter light via Rayleigh scattering, which is much stronger for shorter wavelengths (blue/violet) — scattering intensity ∝ 1/λ⁴. So blue light is scattered in all directions, reaching our eyes from all parts of the sky. Why not violet? Because the sky appears blue because the sun emits more red/orange light, and our eyes are less sensitive to violet, plus violet is partly absorbed by ozone/upper atmosphere.
+
+Two sentences.Il sole emette luce di tutti i colori, ma quando questa attraversa l'atmosfera le molecole d'aria la scatterano (scattering di Rayleigh) con intensità inversamente proporzionale alla quarta potenza della lunghezza d'onda: le lunghezze d'onda corte, cioè il blu, vengono quindi deviate molto più delle altre e raggiungono i nostri occhi da ogni punto del cielo. Il cielo non appare violetto perché il sole emette meno luce violetta e i nostri occhi, oltre a essere meno sensibili a quella lunghezza d'onda, ricevono anche parte di essa mista al blu, che il sistema visivo interpreta come blu. [end of text]
+
+
+AC online: 1  battery: 28%
+FINAL-DONE

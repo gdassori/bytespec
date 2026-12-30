@@ -1,0 +1,60 @@
+ninja: Entering directory `/v/tq-build-vk'
+[0/2] Re-checking globbed directories...
+[1/49] Performing build step for 'vulkan-shaders-gen'
+ninja: no work to do.
+[2/49] Provisioning UI assets
+CMake Warning at /src/scripts/ui-assets.cmake:679 (message):
+  UI: no assets available - building without an embedded UI.  In a
+  disconnected environment, download the pre-built UI from a llama.cpp
+  release at https://github.com/ggml-org/llama.cpp/releases and extract to
+  ui/apps/chat/dist.
+
+
+-- UI: embedded 0 assets
+[3/49] Performing install step for 'vulkan-shaders-gen'
+-- Up-to-date: /v/tq-build-vk/Release/./vulkan-shaders-gen
+[4/49] Completed 'vulkan-shaders-gen'
+[5/49] Building CXX object ui/apps/chat/CMakeFiles/llama-ui.dir/ui.cpp.o
+[6/49] Building CXX object vendor/hash/CMakeFiles/vendor-hash.dir/sha1/sha1.c.o
+[7/49] Building CXX object vendor/hash/CMakeFiles/vendor-hash.dir/hash.cpp.o
+[8/49] Building C object vendor/hash/CMakeFiles/vendor-hash.dir/sha256/sha256.c.o
+[9/49] Building CXX object tools/mtmd/CMakeFiles/mtmd.dir/mtmd-helper-video-ffmpeg.cpp.o
+[10/49] Building C object vendor/hash/CMakeFiles/vendor-hash.dir/xxhash/xxhash.c.o
+[11/49] Linking CXX static library vendor/hash/libvendor-hash.a
+[12/49] Building CXX object tools/mtmd/CMakeFiles/mtmd.dir/Unity/unity_4_cxx.cxx.o
+[13/49] Building CXX object tools/mtmd/CMakeFiles/mtmd.dir/Unity/unity_1_cxx.cxx.o
+[14/49] Building CXX object tools/mtmd/CMakeFiles/mtmd.dir/Unity/unity_0_cxx.cxx.o
+[15/49] Building CXX object tools/mtmd/CMakeFiles/mtmd.dir/mtmd-graph.cpp.o
+[16/49] Building CXX object tools/mtmd/CMakeFiles/mtmd.dir/mtmd-image.cpp.o
+[17/49] Building CXX object tools/mtmd/CMakeFiles/mtmd.dir/Unity/unity_2_cxx.cxx.o
+[18/49] Building CXX object tools/mtmd/CMakeFiles/mtmd.dir/mtmd-audio.cpp.o
+[19/49] Building CXX object tools/server/CMakeFiles/server-context.dir/server-chat.cpp.o
+[20/49] Linking CXX static library ui/apps/chat/libllama-ui.a
+[21/49] Building CXX object tools/server/CMakeFiles/server-context.dir/server-queue.cpp.o
+[22/49] Building CXX object tools/mtmd/CMakeFiles/mtmd.dir/Unity/unity_3_cxx.cxx.o
+[23/49] Building CXX object tools/server/CMakeFiles/server-context.dir/server-mcp.cpp.o
+[24/49] Building CXX object tools/mtmd/CMakeFiles/mtmd.dir/mtmd-helper-gen.cpp.o
+[25/49] Building CXX object tools/server/CMakeFiles/server-context.dir/server-slot-sched.cpp.o
+[26/49] Building CXX object tools/server/CMakeFiles/server-context.dir/server-task.cpp.o
+[27/49] Building CXX object tools/server/CMakeFiles/llama-server.dir/main.cpp.o
+[28/49] Building CXX object tools/server/CMakeFiles/server-context.dir/server-stream.cpp.o
+[29/49] Building CXX object tools/server/CMakeFiles/llama-server-impl.dir/server-connect.cpp.o
+[30/49] Building CXX object tools/server/CMakeFiles/server-context.dir/server-schema.cpp.o
+[31/49] Building CXX object tools/mtmd/CMakeFiles/mtmd.dir/mtmd-subcontext.cpp.o
+[32/49] Building CXX object tools/mtmd/CMakeFiles/mtmd.dir/mtmd.cpp.o
+[33/49] Building CXX object tools/server/CMakeFiles/server-context.dir/server-common.cpp.o
+[34/49] Building CXX object tools/server/CMakeFiles/server-context.dir/server-realtime.cpp.o
+[35/49] Building CXX object tools/server/CMakeFiles/llama-server-impl.dir/server-http.cpp.o
+[36/49] Building CXX object tools/server/CMakeFiles/server-context.dir/server-decision.cpp.o
+[37/49] Building CXX object tools/mtmd/CMakeFiles/mtmd.dir/mtmd-helper.cpp.o
+[38/49] Building CXX object tools/server/CMakeFiles/llama-server-impl.dir/server-models-sched.cpp.o
+[39/49] Building CXX object tools/server/CMakeFiles/llama-server-impl.dir/server.cpp.o
+[40/49] Building CXX object tools/mtmd/CMakeFiles/mtmd.dir/mtmd-model.cpp.o
+[41/49] Linking CXX shared library bin/libmtmd.so.1.1.0
+[42/49] Creating library symlink bin/libmtmd.so.1 bin/libmtmd.so
+[43/49] Building CXX object tools/server/CMakeFiles/server-context.dir/server-context.cpp.o
+[44/49] Building CXX object tools/server/CMakeFiles/server-context.dir/server-tools.cpp.o
+[45/49] Linking CXX static library tools/server/libserver-context.a
+[46/49] Building CXX object tools/server/CMakeFiles/llama-server-impl.dir/server-models.cpp.o
+[47/49] Linking CXX shared library bin/libllama-server-impl.so
+[48/49] Linking CXX executable bin/llama-server

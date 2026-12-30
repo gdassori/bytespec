@@ -1,0 +1,3 @@
+| qwen4exp 35B.A3B (guessed) all F32 |  30.55 GiB |    56.38 B | CPU        |       6 |           pp256 |         92.47 ± 5.46 |
+| qwen4exp 35B.A3B (guessed) all F32 |  30.55 GiB |    56.38 B | Vulkan     |  99 |       6 |           pp256 |        116.97 ± 7.47 |
+DONE

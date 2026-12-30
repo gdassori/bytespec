@@ -1,0 +1,24 @@
+== cpu -m /t/T-Qwen4-35B-A3B-9.8GB-00001-of-00002.gguf --ple /t/T-Qwen4-35B-A3B-9.8GB-00002-of-00002.gguf
+| model                          |       size |     params | backend    | threads |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | ------: | --------------: | -------------------: |
+| qwen4exp 35B.A3B (guessed) all F32 |  30.55 GiB |    56.38 B | CPU        |       6 |           pp512 |        107.93 ± 2.82 |
+| qwen4exp 35B.A3B (guessed) all F32 |  30.55 GiB |    56.38 B | CPU        |       6 |            tg64 |         13.22 ± 0.48 |
+peak extra RAM: 10 GiB
+== gpu -m /t/T-Qwen4-35B-A3B-9.8GB-00001-of-00002.gguf --ple /t/T-Qwen4-35B-A3B-9.8GB-00002-of-00002.gguf
+| model                          |       size |     params | backend    | ngl | threads |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | --: | ------: | --------------: | -------------------: |
+| qwen4exp 35B.A3B (guessed) all F32 |  30.55 GiB |    56.38 B | Vulkan     |  99 |       6 |           pp512 |       121.25 ± 10.17 |
+| qwen4exp 35B.A3B (guessed) all F32 |  30.55 GiB |    56.38 B | Vulkan     |  99 |       6 |            tg64 |         15.75 ± 0.48 |
+peak extra RAM: 25 GiB
+== cpu -m /q/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf
+| model                          |       size |     params | backend    | threads |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | ------: | --------------: | -------------------: |
+| qwen35moe 35B.A3B Q4_K - Medium |  20.60 GiB |    34.66 B | CPU        |       6 |           pp512 |         49.15 ± 3.55 |
+| qwen35moe 35B.A3B Q4_K - Medium |  20.60 GiB |    34.66 B | CPU        |       6 |            tg64 |         13.63 ± 0.30 |
+peak extra RAM: 10 GiB
+== gpu -m /q/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf
+| model                          |       size |     params | backend    | ngl | threads |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | --: | ------: | --------------: | -------------------: |
+| qwen35moe 35B.A3B Q4_K - Medium |  20.60 GiB |    34.66 B | Vulkan     |  99 |       6 |           pp512 |       221.89 ± 13.63 |
+| qwen35moe 35B.A3B Q4_K - Medium |  20.60 GiB |    34.66 B | Vulkan     |  99 |       6 |            tg64 |         15.38 ± 1.73 |
+peak extra RAM: 21 GiB

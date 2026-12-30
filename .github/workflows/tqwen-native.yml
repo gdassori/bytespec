@@ -1,0 +1,50 @@
+name: T-Qwen4 native CPU and Vulkan build
+on:
+  pull_request:
+    paths:
+      - .github/workflows/tqwen-native.yml
+      - benchmarks/tqwen/native_*.py
+      - benchmarks/tqwen/native_runtime.sh
+      - benchmarks/legacy/qwen4-ternary/**
+      - tests/test_tqwen_native.py
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths:
+      - .github/workflows/tqwen-native.yml
+      - benchmarks/tqwen/native_*.py
+      - benchmarks/tqwen/native_runtime.sh
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.repository == 'gdassori/bytespec'
+    runs-on: ubuntu-24.04
+    # Match the original Vulkan toolchain's distribution; the 24.04 glslc
+    # lacks GL_EXT_integer_dot_product. This container runs only on hosted CI.
+    container: ubuntu:26.04
+    timeout-minutes: 60
+    steps:
+      - name: Install build dependencies in the disposable container
+        run: |
+          apt-get update
+          apt-get install -y git ca-certificates python3 cmake ninja-build build-essential glslc libvulkan-dev spirv-headers
+          glslc --version
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Test offline result validation and build both variants
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s tests -p test_tqwen_native.py
+          bash benchmarks/tqwen/native_runtime.sh "$RUNNER_TEMP/tqwen-native"
+          sha256sum "$RUNNER_TEMP/tqwen-native/bin/"*
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: tqwen-native-build-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/tqwen-native/bin/
+          if-no-files-found: error
+          retention-days: 14
