@@ -8,6 +8,7 @@ from speculative.cached_generate import generate_cached
 from speculative.full_prefix_target import from_openvino_compiled
 from speculative.qwen4_mtp_hc import (build_mix_model, build_combine_model,
                                       mix_reference, combine_reference)
+from speculative.qwen4_ternary_bridge import build_ternary_matmul, decode_groups, dense_f32
 from speculative.qwen4_mtp_ingress import build_ingress_model, ingress_reference
 
 
@@ -112,6 +113,26 @@ class Qwen4MTPHyperConnectionSmoke(unittest.TestCase):
                 actual = scatter([r, block, result[1]])[0]
                 np.testing.assert_allclose(actual, combine_reference(residual, block, raw),
                                            rtol=1e-5, atol=1e-5)
+
+
+class Qwen4TernarySmoke(unittest.TestCase):
+    def test_packed_ternary_matmul_cpu(self):
+        core = ov.Core()
+        config = {"INFERENCE_PRECISION_HINT": "f32"}
+        for fmt, size, header in (("T3_1", 28, bytes.fromhex("0034")),
+                                  ("T3_3", 30, bytes.fromhex("00340038")),
+                                  ("T3_2", 108, bytes([8, 9, 40, 41]))):
+            with self.subTest(fmt=fmt):
+                raw = np.stack([np.frombuffer(header + bytes([fill]) *
+                                              (size - len(header)), dtype=np.uint8)
+                                for fill in (0, 255)])
+                codes, scales = decode_groups(raw, fmt)
+                dense = dense_f32(codes, scales)
+                x = np.linspace(-0.2, 0.7, dense.shape[1], dtype=np.float32)[None, :]
+                graph = build_ternary_matmul(codes, scales)
+                compiled = core.compile_model(graph, "CPU", config)
+                actual = compiled([x])[0]
+                np.testing.assert_allclose(actual, x @ dense.T, rtol=1e-5, atol=1e-5)
 
 
 if __name__ == "__main__":
