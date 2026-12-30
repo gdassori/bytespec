@@ -118,7 +118,8 @@ class Qwen4MTPHyperConnectionSmoke(unittest.TestCase):
 class Qwen4TernarySmoke(unittest.TestCase):
     def test_packed_ternary_matmul_cpu(self):
         core = ov.Core()
-        config = {"INFERENCE_PRECISION_HINT": "f32"}
+        # Keep this reference control free from implicit activation quantization.
+        config = {"INFERENCE_PRECISION_HINT": "f32", "DYNAMIC_QUANTIZATION_GROUP_SIZE": 0}
         for fmt, size, header in (("T3_1", 28, bytes.fromhex("0034")),
                                   ("T3_3", 30, bytes.fromhex("00340038")),
                                   ("T3_2", 108, bytes([8, 9, 40, 41]))):
