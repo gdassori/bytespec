@@ -4,13 +4,12 @@ from fractions import Fraction
 from hashlib import sha256
 from math import isfinite
 from pathlib import Path
-from statistics import median
 import argparse
 import json
 import re
 
 from speculative.calibration import AcceptanceCalibration
-from speculative.profile_drafter import depth_consistency
+from speculative.profile_drafter import depth_consistency, warm_sample_median
 from speculative.trace_manifest import _unique_object, load_manifest
 
 
@@ -65,7 +64,7 @@ def _check_row(manifest, row, pending, repeats):
     if (type(samples) is not list or len(samples) != repeats
             or any(type(t) not in (int, float) or not isfinite(t) or t < 0
                    for t in (row["first_call_seconds"], row["median_seconds"], *samples))
-            or row["median_seconds"] != median(samples)):
+            or row["median_seconds"] != warm_sample_median(samples)):
         raise ValueError("Invalid draft timing")
     return case.workload, len(truth)
 
@@ -206,6 +205,10 @@ def summarize(raw: bytes, manifest) -> dict:
                 or any(d not in ("CPU", "NPU") for d in devices) or set(devices) != set(results)):
             raise ValueError("Invalid devices or repeats")
         expected = _requests(manifest, config)
+        load_times = {d: results[d]["pipeline_load_seconds"] for d in devices}
+        if any(type(t) not in (int, float) or not isfinite(t) or t < 0
+               for t in load_times.values()):
+            raise ValueError("Invalid pipeline construction timing")
         summaries = {d: _summarize_device(manifest, results[d]["rows"], expected, repeats)
                      for d in devices}
         consistency = {d: depth_consistency(results[d]["rows"]) for d in devices}
@@ -220,6 +223,7 @@ def summarize(raw: bytes, manifest) -> dict:
         "model_revision": report["model_revision"], "model_revision_verified": False,
         "export_sha256": export, "execution_verified": False,
         "timing_scope": report["timing_scope"],
+        "pipeline_load_seconds": load_times,
         "results": summaries, "paired_devices": paired,
         "depth_consistency": consistency,
     }

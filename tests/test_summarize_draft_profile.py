@@ -72,6 +72,37 @@ class DraftSummaryTests(unittest.TestCase):
         self.assertEqual(groups[2]["median_first_call_seconds"], 5)
         self.assertEqual(groups[2]["median_warm_seconds"], 2.5)
 
+    def test_pipeline_load_times_preserved_separately(self):
+        self.report["results"]["CPU"]["pipeline_load_seconds"] = 3.25
+        self.report["results"]["NPU"]["pipeline_load_seconds"] = 9
+        self.assertEqual(self.summary()["pipeline_load_seconds"], {"CPU": 3.25, "NPU": 9})
+        del self.report["results"]["NPU"]
+        self.report["config"]["devices"] = ["CPU"]
+        self.assertEqual(self.summary()["pipeline_load_seconds"], {"CPU": 3.25})
+
+    def test_pipeline_load_timing_requires_valid_evidence(self):
+        for bad in (True, -1, float("nan"), float("inf"), None, "1"):
+            report = deepcopy(self.report)
+            report["results"]["CPU"]["pipeline_load_seconds"] = bad
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.summary(report)
+        del self.report["results"]["CPU"]["pipeline_load_seconds"]
+        with self.assertRaises(ValueError):
+            self.summary()
+
+    def test_even_sample_median_overflow_control(self):
+        self.report["config"]["repeats"] = 2
+        for result in self.report["results"].values():
+            for row in result["rows"]:
+                row.update(sample_seconds=[1e308, 1e308], median_seconds=1e308)
+        summary = self.summary()
+        json.dumps(summary, allow_nan=False)
+        self.assertTrue(all(g["median_warm_seconds"] == 1e308
+                            for g in summary["results"]["CPU"]))
+        self.report["results"]["CPU"]["rows"][0]["median_seconds"] = 1
+        with self.assertRaises(ValueError):
+            self.summary()
+
     def test_reject_mismatched_evidence(self):
         for key, value in (("type", "other"), ("schema_version", True), ("status", "error"),
                            ("execution_verified", True), ("timing_scope", "device"),
