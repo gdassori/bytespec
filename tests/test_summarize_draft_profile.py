@@ -180,6 +180,24 @@ class DraftSummaryTests(unittest.TestCase):
         self.assertEqual(paired["median_cpu_over_npu_warm_ratio"], 1e308)
         self.assertEqual(paired["identical_proposals_without_ratio"], len(cpu) - 2)
 
+    def test_reconstruct_depth_consistency_from_validated_rows(self):
+        for result in self.report["results"].values():
+            result["depth_consistency"] = {"status": "untrusted"}
+            result["rows"].reverse()
+        cpu = self.report["results"]["CPU"]["rows"]
+        changed = next(row for row in cpu if
+                       (row["case"], row["offset"], row["depth"]) == ("0", 0, 8))
+        changed["proposal"] = [3, 7, 5]
+        summary = self.summary()["depth_consistency"]
+        self.assertEqual(summary["CPU"]["status"], "mismatch")
+        self.assertEqual(summary["CPU"]["cross_depth_pairs"], 0)
+        self.assertEqual(summary["CPU"]["equal_effective_depth_mismatches"], 1)
+        pair = next(p for p in summary["CPU"]["pairs"] if not p["prefix_match"])
+        self.assertEqual((pair["case"], pair["offset"], pair["first_mismatch_index"]),
+                         ("0", 0, 1))
+        self.assertEqual(summary["NPU"]["status"], "insufficient_cross_depth_coverage")
+        self.assertEqual(summary["NPU"]["equal_effective_depth_mismatches"], 0)
+
     def test_cli_binds_source_and_preserves_existing_output(self):
         with tempfile.TemporaryDirectory() as tmp:
             trace, source, output = (Path(tmp) / p for p in ("trace", "profile", "summary"))
