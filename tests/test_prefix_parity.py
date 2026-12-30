@@ -43,7 +43,7 @@ class PrefixParityTests(unittest.TestCase):
     def test_exact_parity(self):
         result = self.audit()
         self.assertTrue(result.passed)
-        self.assertEqual(result.checked_rows, 8)
+        self.assertEqual(result.checked_rows, 10)
         self.assertEqual(result.max_abs_error, 0.0)
 
     def test_future_leak(self):
@@ -68,12 +68,21 @@ class PrefixParityTests(unittest.TestCase):
         def factory(_):
             self.fail("Invalid input reached factory")
         for kwargs in ({"atol": float("nan")}, {"rtol": -1},
-                       {"atol": True}):
+                       {"atol": True}, {"atol": 10**400}):
             with self.assertRaises(ValueError):
                 self.audit(factory, **kwargs)
         with self.assertRaises(ValueError):
             audit_prefix_parity(factory, (1,), (True,), vocab_size=7,
                                 context_limit=5)
+
+    def test_stale_cache_after_rollback(self):
+        class Stale(Target):
+            def append(self, tokens):
+                rows = super().append(tokens)
+                if self.rolled_back:
+                    return tuple(tuple(x + 1 for x in row) for row in rows)
+                return rows
+        self.assertFalse(self.audit(Stale).passed)
 
     def test_bad_rows_fail_closed(self):
         class Nonfinite(Target):
