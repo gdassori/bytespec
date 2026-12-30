@@ -26,8 +26,9 @@ MAX_RELATIVE_L2 = 0.03
 MAX_SCALED_ERROR = 0.05
 
 
-def load_weights(stream):
+def _tensor_readers(stream):
     import numpy as np
+    stream.seek(0)
     directory = read_directory(stream, CORE_BYTES)
     inventory = describe_mtp(directory)
     if inventory["mtp_layer"] != 40 or inventory["selected_rotated_tensors"]:
@@ -62,11 +63,29 @@ def load_weights(stream):
         blocks = np.frombuffer(repack(raw, 66), dtype=[("s", "<f2"), ("q", "i1", (32,))])
         return (blocks["q"] * blocks["s"].astype(np.float32)[:, None]).reshape(2048)
 
+    return norm, packed, embedding, directory.metadata["qwen4exp.attention.layer_norm_rms_epsilon"]
+
+
+def load_qkv_weights(stream):
+    """Read the five projection tensors from a previously verified block-40 checkpoint."""
+    from speculative.qwen4_mtp_qkv import QKVWeights
+
+    norm, packed, _, epsilon = _tensor_readers(stream)
+    weights = QKVWeights(packed("attn_q", 2048, 8192), packed("attn_k", 2048, 512),
+                         packed("attn_v", 2048, 512), norm("attn_q_norm", 256),
+                         norm("attn_k_norm", 256), epsilon)
+    weights.geometry(2048)
+    return weights
+
+
+def load_weights(stream):
+    import numpy as np
+    norm, packed, embedding, epsilon = _tensor_readers(stream)
     weights = FrontWeights(
         norm("nextn.enorm", 2048), norm("nextn.hnorm", 8192).reshape(4, 2048),
         packed("nextn.eh_proj", 4096, 2048), norm("hc_attn_norm", 8192).reshape(4, 2048),
         packed("hc_attn_down_inject", 8192, 260), packed("hc_attn_up", 256, 8192),
-        directory.metadata["qwen4exp.attention.layer_norm_rms_epsilon"])
+        epsilon)
     cases = [(t, embedding(t)[None, :], np.stack([embedding(t+i) for i in range(1, 5)]))
              for t in TOKENS]
     if not all(np.isfinite(t).all() and np.isfinite(h).all() for _, t, h in cases):
