@@ -31,3 +31,32 @@ jobs:
           PYCODE
       - name: Build pinned AVX2 profiler without GPU dependencies
         run: bash benchmarks/tqwen/runtime.sh "$RUNNER_TEMP/tqwen"
+
+  dot-layout:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Inspect the pinned CPU dot ABI and packing before specialization
+        shell: bash
+        run: |
+          set -euo pipefail
+          rev=7e927804233956317cd350fb9cc5d4f6e2ee5cb4
+          grep -q "revision=$rev" benchmarks/tqwen/runtime.sh
+          git init -q "$RUNNER_TEMP/abi"
+          cd "$RUNNER_TEMP/abi"
+          git fetch --depth 1 -q --no-tags https://github.com/TernaryNet/llama.cpp.git "$rev"
+          git checkout -q --detach FETCH_HEAD
+          [[ "$(git rev-parse HEAD)" == "$rev" ]]
+          git grep -inE 'u27_1|unpack_u27|unpack_27' -- ggml/src/ggml-cpu ggml/src/ggml-common.h ggml/src/ggml-quants.c | cut -c1-200 | head -130 || true
+          python3 - <<'PY'
+          from pathlib import Path
+          import re, hashlib
+          for f in list(Path('ggml/src/ggml-cpu').rglob('*.c')) + [Path('ggml/src/ggml-quants.c')]:
+              code = f.read_text()
+              for m in re.finditer(r'(?m)^(?:static )?(?:inline )?void (?:ggml_vec_dot_u27_1\w*|dequantize_row_u27_1)\(', code):
+                  end = code.index('\n}', m.end()) + 2
+                  print(f, hashlib.sha256(f.read_bytes()).hexdigest(), code[m.start():end][:5000])
+          PY
