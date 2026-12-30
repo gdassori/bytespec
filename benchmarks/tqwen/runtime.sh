@@ -15,6 +15,8 @@ git -C "$src" checkout -q --detach FETCH_HEAD
 echo "Runtime revision $revision"
 cd "$src"
 sha256sum include/llama.h ggml/include/ggml.h ggml/src/ggml-cpu/ggml-cpu.c
+git grep -n -E 'fork_v32|fork_acc_fmadd|fork_acc_sum|fork_v16' -- ggml/src/ggml-cpu/arch/x86/ | sed -n '1,75p'
+git grep -n -E 'fork_v32|fork_acc_fmadd|fork_acc_sum|fork_v16' -- 'ggml/src/*.h' 'ggml/src/*.inc' | sed -n '1,60p'
 python3 -Es "$here/instrument.py" "$src"
 cp "$here/driver.cpp" bytespec_driver.cpp
 c++ -std=c++17 -Iinclude -Iggml/include -fsyntax-only bytespec_driver.cpp
