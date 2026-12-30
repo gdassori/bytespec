@@ -56,6 +56,8 @@ class RequestPaths(unittest.TestCase):
             def get_output_tensor(self, index):
                 if self.pending:
                     raise AssertionError("Read before wait")
+                if corrupt == "broadcast":
+                    return SimpleNamespace(data=self.output[0])
                 return SimpleNamespace(data=self.output)
 
             def infer(self, args=None, share_outputs=False):
@@ -108,3 +110,8 @@ class RequestPaths(unittest.TestCase):
             core, ov, _ = self.fake(["NPU.0"], corrupt)
             with self.assertRaisesRegex(ValueError, "numerical"):
                 calls.experiment(core, ov, np, "NPU", 16)
+
+    def test_reject_implicitly_broadcast_output(self):
+        core, ov, _ = self.fake("NPU.0", "broadcast")
+        with self.assertRaisesRegex(ValueError, "shape or dtype"):
+            calls.experiment(core, ov, np, "NPU", 16)

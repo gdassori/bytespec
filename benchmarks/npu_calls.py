@@ -48,12 +48,16 @@ def invoke(request, mode, source, destination, tensor, np):
         else:
             raise ValueError("Unknown request path")
     # Consume before the next request can overwrite a shared result.
-    np.copyto(destination, request.get_output_tensor(0).data)
+    result = request.get_output_tensor(0).data
+    if result.shape != destination.shape or result.dtype != destination.dtype:
+        raise ValueError("Unexpected output tensor shape or dtype")
+    np.copyto(destination, result)
 
 
 def run_block(request, mode, inputs, expected, np):
     tensor = request.get_input_tensor(0).data
     outputs = np.empty_like(inputs)
+    outputs.fill(0)  # Fault in destination pages outside the measured block.
     samples = []
     before = resource.getrusage(resource.RUSAGE_SELF)
     start = time.perf_counter_ns()
@@ -97,7 +101,8 @@ def experiment(core, ov, np, device, width):
     param = ov.opset13.parameter([1, width], np.float16, name="input")
     product = ov.opset13.matmul(param, ov.opset13.constant(weights), False, False)
     compiled = core.compile_model(ov.Model([product], [param]), device, {"PERFORMANCE_HINT": "LATENCY"})
-    devices = list(compiled.get_property("EXECUTION_DEVICES"))
+    reported = compiled.get_property("EXECUTION_DEVICES")
+    devices = [reported] if isinstance(reported, str) else list(reported)
     if not verified_execution(device, devices):
         raise ValueError(f"Unexpected execution devices {devices}")
     request = compiled.create_infer_request()
