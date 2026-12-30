@@ -7,10 +7,12 @@ one session. There is no schedule. It shares the [ThinkPad](thinkpad-runner.md)
 concurrency group, runner identity checks and AC/temperature rules. A deferred
 run exits unsuccessfully so that it cannot be mistaken for evidence.
 
-Each attempt needs curl, Python 3.12+, 15 GiB free and about 10.9 GB of downloads.
+Each attempt needs curl, Python 3.12+ and 15 GiB free on the temporary
+volume. The first session with an empty model cache downloads about 10.9 GB
+of weights. Later sessions recheck both local files before reusing them.
 The [official CPU build](https://github.com/ggml-org/llama.cpp/releases/tag/b13810)
 and both [GGUFs](https://huggingface.co/deepgrove/maple-preview-GGUF/tree/main)
-are SHA-256 pinned. No model code is loaded. Temporary weights and binaries
+are SHA-256 pinned. No model code is loaded. Temporary model links and binaries
 are removed on normal completion, failure or thermal deferral. Only maple.json
 is archived for seven days.
 
@@ -53,3 +55,28 @@ The output gives sample standard deviations across four round medians
 median TQ2_0/TQ1_0 ratio with TQ1_0 first (AB) and second (BA). Values above
 1 favor TQ2_0. Each order has only two pairs, so use this split as a check
 for order sensitivity. It cannot establish causation or statistical significance.
+
+## Persistent model cache
+
+The runner keeps the GGUFs in `~/.cache/bytespec/models-v1/` under the
+unprivileged runner account. Each filename is the full expected SHA-256.
+The weights stay on that machine across job cleanup. GitHub receives only the
+report. The executable archive is fetched and verified separately for each job.
+
+- A hit rehashes the entire file locally. A miss or corrupt entry downloads
+  into a private staging file. Only a complete digest match is published by
+  atomic rename. Failed transfers leave earlier verified models available.
+- Sessions link read-only files into the temporary directory under the original
+  model names. A separate filesystem uses a local copy. The cache allows one
+  writer at a time and removes interrupted staging files on the next lock.
+- The 24 GiB limit includes reserved space for the incoming file at its maximum
+  size. On a miss, older unused entries are evicted first. Active hard links
+  are spared. Downloads defer if the limit or 4 GiB free-space reserve cannot
+  be met. The original 15 GiB temporary-volume check still applies.
+- Look under `files[filename]` for `cache` (`hit`, `miss` or `repaired`),
+  `downloaded`, `bytes` and `sha256`. A hit avoids a model download.
+  File size does not measure network traffic or retry overhead. Earlier reports
+  omit the cache fields.
+- Future pinned weight loaders can use `benchmarks.model_cache.materialize`
+  with a fresh destination, digest, byte limit, bounded download callback and
+  power/temperature check. Keep runtime executables out of this cache.
