@@ -265,4 +265,23 @@ std::span<const std::byte> ModelFile::metadata_value(std::string_view name) cons
     return {mapping_+static_cast<std::size_t>(entry.offset),static_cast<std::size_t>(entry.bytes)};
 }
 
+void ModelFile::require_unrotated(std::string_view name) const {
+    for (const auto key : {"prism.hadamard.weight_names", "prism.hadamard.inverse_weight_names"}) {
+        const auto& fields = directory_.metadata;
+        const auto it = std::find_if(fields.begin(), fields.end(),
+                                     [key](const auto& field) { return field.name == key; });
+        if (it == fields.end()) continue;
+        const auto data = metadata_value(key);
+        Reader reader(data);
+        if (it->type != 9 || reader.integer(4) != 8) invalid("Invalid rotation name array");
+        const auto count = reader.integer(8);
+        if (count > 1000000) invalid("Oversized rotation name array");
+        for (std::uint64_t i = 0; i < count; ++i) {
+            if (reader.string() == name)
+                throw std::runtime_error("Unsupported rotated weight: " + std::string(name));
+        }
+        if (reader.position() != data.size()) invalid("Invalid rotation metadata size");
+    }
+}
+
 } // namespace bytespec

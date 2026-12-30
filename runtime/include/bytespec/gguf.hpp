@@ -64,6 +64,8 @@ public:
     // The returned view is valid only while the ModelFile remains alive.
     std::span<const std::byte> tensor(std::string_view name) const;
     std::span<const std::byte> metadata_value(std::string_view name) const;
+    // Reject either direction of a PRISM transform on the selected weight.
+    void require_unrotated(std::string_view name) const;
 
 private:
     const std::byte* mapping_ = nullptr;
