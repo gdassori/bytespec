@@ -68,6 +68,15 @@ def _check_row(manifest, row, pending, repeats):
     return case.workload, len(truth)
 
 
+def _median_nonnegative(values):
+    """Median of nonempty, finite nonnegative samples without sum overflow."""
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    if len(ordered) % 2:
+        return ordered[mid]
+    return ordered[mid - 1] + (ordered[mid] - ordered[mid - 1]) / 2
+
+
 def _summarize_device(manifest, rows, expected, repeats):
     pending = expected.copy()
     groups = defaultdict(list)
@@ -91,11 +100,10 @@ def _summarize_device(manifest, rows, expected, repeats):
         summaries.append({
             "workload": workload, "effective_depth": k, "requested_depth": depth,
             "contexts": len(group), "conditional_positions": positions,
-            "median_first_call_seconds": median(r["first_call_seconds"] for r, _ in group),
-            "median_warm_seconds": median(r["median_seconds"] for r, _ in group),
+            "median_first_call_seconds": _median_nonnegative(r["first_call_seconds"] for r, _ in group),
+            "median_warm_seconds": _median_nonnegative(r["median_seconds"] for r, _ in group),
         })
     return summaries
-
 
 
 def _paired_devices(results):
@@ -128,12 +136,10 @@ def _paired_devices(results):
                       "cpu_over_npu_warm_ratio": ratio})
     ratios = sorted(p["cpu_over_npu_warm_ratio"] for p in pairs
                     if p["cpu_over_npu_warm_ratio"] is not None)
-    # Avoid overflow when averaging two very large, finite positive ratios.
-    mid = len(ratios) // 2
-    center = (None if not ratios else ratios[mid] if len(ratios) % 2 else
-              ratios[mid - 1] + (ratios[mid] - ratios[mid - 1]) / 2)
+    center = _median_nonnegative(ratios) if ratios else None
     matches = sum(p["token_parity"] for p in pairs)
-    return {"matched_requests": len(pairs), "identical_proposals": matches,
+    return {"timing_scope": "requested CPU/NPU host warm medians; identical proposals only",
+            "matched_requests": len(pairs), "identical_proposals": matches,
             "divergent_proposals": len(pairs) - matches,
             "usable_timing_pairs": len(ratios),
             "identical_proposals_without_ratio": matches - len(ratios),
