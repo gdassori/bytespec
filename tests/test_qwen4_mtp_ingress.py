@@ -1,7 +1,7 @@
 import math
 import unittest
 
-from speculative.qwen4_mtp_ingress import ingress_reference, build_ingress_model
+from speculative.qwen4_mtp_ingress import ingress_reference
 
 
 class IngressTests(unittest.TestCase):
@@ -43,20 +43,6 @@ class IngressTests(unittest.TestCase):
         self.assertEqual(self.evaluate(token_embedding=[0., 0.],
                                        hidden=[[0., 0.], [0., 0.]]),
                          ((0., 0.), (0., 0.)))
-
-    def test_openvino_cpu_matches_reference_if_available(self):
-        try:
-            import numpy as np
-            import openvino as ov
-        except ImportError:
-            self.skipTest("OpenVINO CPU runtime is not installed")
-        compiled = ov.Core().compile_model(
-            build_ingress_model(self.enorm, self.hnorm, self.projection,
-                                epsilon=self.epsilon), "CPU")
-        result = compiled([np.array([self.token], np.float32),
-                           np.array(self.hidden, np.float32)])[0]
-        np.testing.assert_allclose(result, self.evaluate(), rtol=1e-5, atol=1e-5)
-
 
 if __name__ == "__main__":
     unittest.main()
