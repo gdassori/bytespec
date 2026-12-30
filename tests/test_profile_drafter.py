@@ -240,11 +240,12 @@ class DraftProfileTests(unittest.TestCase):
         self.assertEqual(report["results"]["CPU"]["pipeline_load_seconds"], 0)
         self.assertEqual(report["results"]["CPU"]["rows"][0]["median_seconds"], 0)
 
-    def test_unrepresentable_warm_median_fails(self):
+    def test_warm_median_does_not_overflow(self):
         ticks = [0, 1, 2, 3, 4, 5, 0, 1e308, 0, 1e308]
-        with self.assertRaisesRegex(ValueError, "warm median"):
-            self.run_profile(devices=("CPU",), depths=(1,), offsets=(0,),
-                             clock=iter(ticks).__next__)
+        report = self.run_profile(devices=("CPU",), depths=(1,), offsets=(0,),
+                                  clock=iter(ticks).__next__)
+        self.assertEqual(report["results"]["CPU"]["rows"][0]["median_seconds"], 1e308)
+        json.dumps(report, allow_nan=False)
 
     def test_factory_failure_propagates(self):
         def fail(device):

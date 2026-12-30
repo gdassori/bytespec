@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+from fractions import Fraction
 import importlib.metadata
 import json
 from math import isfinite
@@ -33,6 +34,19 @@ def _elapsed_seconds(start, end):
     except (TypeError, OverflowError) as exc:
         raise ValueError("Invalid clock interval") from exc
     return elapsed
+
+
+def warm_sample_median(samples):
+    """Retain finite legacy medians, avoiding overflow in even-sized samples."""
+    result = statistics.median(samples)
+    if isfinite(result):
+        return result
+    # Finite, nonnegative inputs have a representable midpoint even when
+    # adding the middle pair would overflow. Keep the legacy finite result
+    # for compatibility with existing schema-v1 profiles.
+    ordered = sorted(samples)
+    mid = len(ordered) // 2
+    return float((Fraction(ordered[mid - 1]) + Fraction(ordered[mid])) / 2)
 
 
 def depth_consistency(rows):
@@ -152,9 +166,7 @@ def profile(manifest, factory, *, devices, depths, offsets, repeats, warmup,
                 if tokens != first:
                     raise RuntimeError("Non-deterministic greedy proposal")
                 samples.append(elapsed)
-            warm_median = statistics.median(samples)
-            if not isfinite(warm_median):
-                raise ValueError("Unrepresentable warm median")
+            warm_median = warm_sample_median(samples)
             accepted = 0
             for proposed, expected in zip(first, case.continuation[offset:]):
                 if proposed != expected:

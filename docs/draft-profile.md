@@ -56,8 +56,9 @@ not online verifier throughput.
 
 Pipeline construction, first call at each case, and warm repeated calls
 are reported separately. Every measured interval, including discarded warmups,
-must be finite and nonnegative; invalid clocks or unrepresentable warm
-medians fail the profile. First call at a case is not necessarily a cold
+must be finite and nonnegative; invalid clocks fail the profile. Even-sized
+sample medians avoid intermediate overflow while preserving finite legacy
+schema-v1 medians. First call at a case is not necessarily a cold
 runtime call. Full-prefix replay may benefit from implementation-specific
 caching. Timing includes host orchestration and does not isolate prefill,
 decode, compilation or device execution. Run independent processes and

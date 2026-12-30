@@ -4,13 +4,12 @@ from fractions import Fraction
 from hashlib import sha256
 from math import isfinite
 from pathlib import Path
-from statistics import median
 import argparse
 import json
 import re
 
 from speculative.calibration import AcceptanceCalibration
-from speculative.profile_drafter import depth_consistency
+from speculative.profile_drafter import depth_consistency, warm_sample_median
 from speculative.trace_manifest import _unique_object, load_manifest
 
 
@@ -65,7 +64,7 @@ def _check_row(manifest, row, pending, repeats):
     if (type(samples) is not list or len(samples) != repeats
             or any(type(t) not in (int, float) or not isfinite(t) or t < 0
                    for t in (row["first_call_seconds"], row["median_seconds"], *samples))
-            or row["median_seconds"] != median(samples)):
+            or row["median_seconds"] != warm_sample_median(samples)):
         raise ValueError("Invalid draft timing")
     return case.workload, len(truth)
 

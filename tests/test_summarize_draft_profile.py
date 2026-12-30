@@ -90,6 +90,19 @@ class DraftSummaryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.summary()
 
+    def test_even_sample_median_overflow_control(self):
+        self.report["config"]["repeats"] = 2
+        for result in self.report["results"].values():
+            for row in result["rows"]:
+                row.update(sample_seconds=[1e308, 1e308], median_seconds=1e308)
+        summary = self.summary()
+        json.dumps(summary, allow_nan=False)
+        self.assertTrue(all(g["median_warm_seconds"] == 1e308
+                            for g in summary["results"]["CPU"]))
+        self.report["results"]["CPU"]["rows"][0]["median_seconds"] = 1
+        with self.assertRaises(ValueError):
+            self.summary()
+
     def test_reject_mismatched_evidence(self):
         for key, value in (("type", "other"), ("schema_version", True), ("status", "error"),
                            ("execution_verified", True), ("timing_scope", "device"),
