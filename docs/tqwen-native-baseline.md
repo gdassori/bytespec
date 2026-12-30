@@ -28,16 +28,10 @@ controller (GUI-226). The public workflow never dispatches the ThinkPad.
 The private hardware job is serialized with existing ThinkPad jobs and requires the
 dedicated non-root runner, verified binary digests, the two pinned cached
 weights, six available CPUs, Intel Vulkan device, AC, memory headroom, and
-the versioned native thermal policy. No Docker or privilege changes.
-At the owner’s request the native ABBA schema v2 removes the application
-legacy 80/95°C thresholds, while retaining AC admission, readable temperature
-telemetry, fixed cooldowns, bounded command timeouts, and a fail-safe at the
-[manufacturer-specified 255H maximum operating temperature](https://www.intel.com/content/www/us/en/products/sku/241751/intel-core-ultra-7-processor-255h-24m-cache-up-to-5-10-ghz/specifications.html)
-of 110°C. This policy does not guarantee a lack of throttling. Hardware and
-firmware thermal throttling/shutdown settings are not modified.
-All other benchmark protocols retain their original software thresholds.
-Report schema v1 remains the guarded historical protocol; do not pool
-or silently compare thermally different sessions as matched evidence.
+the [ThinkPad session policy](thinkpad-runner.md). Native ABBA v3 records
+CPU temperature when available and leaves thermal management to the system.
+Keep reports from v1 (80/95 °C) and v2 (110 °C stop) separate from v3.
+The offline audit still enforces the original limits for historical reports.
 Run CPU/Vulkan/Vulkan/CPU (each six threads, pp64/pp512/tg64, three repetitions).
 Cool 90 seconds before each invocation. Preserve stdout, stderr, samples,
 condition observations and revision metadata. Incomplete sessions do not

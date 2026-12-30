@@ -99,12 +99,11 @@ def measure(report, output, work, binaries):
 
 
 def run(output, build):
-    report = dict(type="tqwen_native_abba", schema_version=2, status="failed", phase="preflight",
+    report = dict(type="tqwen_native_abba", schema_version=3, status="failed", phase="preflight",
                   git_revision=os.environ["GITHUB_SHA"], run_id=os.environ["GITHUB_RUN_ID"],
                   attempt=os.environ["GITHUB_RUN_ATTEMPT"], kernel=platform.release(),
                   runtime_revision=tqwen.REVISION, conditions=[], files={}, runs=[],
-                  started_utc=hw.now(), start_below_c=None, stop_at_c=hw.NATIVE_MAX_C,
-                  thermal_policy=hw.NATIVE_THERMAL_POLICY,
+                  started_utc=hw.now(), **hw.telemetry_policy(),
                   cooldown_seconds=COOLDOWN)
     try:
         hw.wait_ready(report)

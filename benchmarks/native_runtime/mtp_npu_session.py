@@ -15,7 +15,7 @@ import time
 from benchmarks import thinkpad_session as hw
 from benchmarks.native_runtime.kernel_session import guarded, identity, prepare
 from benchmarks.native_runtime.mtp_npu_worker import (
-    MAX_RELATIVE_L2, MAX_SCALED_ERROR, NAMES, REPEATS, TOKENS,
+    MAX_RELATIVE_L2, MAX_SCALED_ERROR, OUTPUTS, REPEATS, TOKENS,
 )
 from benchmarks.npu_probe import verified_execution
 
@@ -52,7 +52,9 @@ def validate(output, result):
         times = sample["infer_ns"]
         if len(times) != REPEATS or any(type(t) is not int or t <= 0 for t in times):
             raise ValueError("Invalid request timings")
-        for name, count in zip(NAMES, (8192, 2048, 4)):
+        if set(sample["errors"]) != set(OUTPUTS) or set(sample["hashes"]) != set(OUTPUTS):
+            raise ValueError("Incomplete block-40 evidence")
+        for name, count in OUTPUTS.items():
             arrays = []
             for device in ("cpu", "npu"):
                 path = output / f"front-{sample['token']}-{name}-{device}.txt"
@@ -106,11 +108,11 @@ def session(report, output):
 
 
 def run(output):
-    report = dict(type="qwen4_mtp_npu_front", schema_version=1, status="failed",
+    report = dict(type="qwen4_mtp_npu_front", schema_version=2, status="failed",
                   requested_device="NPU", phase="preflight", git_revision=os.environ["GITHUB_SHA"],
                   run_id=os.environ["GITHUB_RUN_ID"], attempt=os.environ["GITHUB_RUN_ATTEMPT"],
-                  conditions=[], started_utc=hw.now(), start_below_c=hw.START_C, stop_at_c=hw.STOP_C,
-                  scope="Trained Qwen4 layer 40 ingress and first HC mix only. Adjacent token "
+                  conditions=[], started_utc=hw.now(), **hw.telemetry_policy(),
+                  scope="Trained Qwen4 layer 40 ingress, HC and pre-RoPE Q/K/V with raw gate. Adjacent token "
                         "embeddings as control residuals. No target state, proposal or tok/s.")
     try:
         hw.wait_ready(report)

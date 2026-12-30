@@ -78,8 +78,8 @@ class MapleTest(unittest.TestCase):
                 m.prepare(self.report, self.work)
             fetch.assert_not_called()
 
-    def test_guard_terminates_on_heat_and_unplug(self):
-        for sample in (dict(AC, cpu_max_c=95), dict(AC, ac_online=False)):
+    def test_guard_terminates_on_unplug_or_unknown_power(self):
+        for sample in (dict(AC, ac_online=None), dict(AC, ac_online=False)):
             with patch.object(m.hw, "conditions", side_effect=[AC, sample]), \
                     patch.object(m.subprocess, "Popen") as popen:
                 proc = popen.return_value.__enter__.return_value
@@ -109,7 +109,8 @@ class MapleTest(unittest.TestCase):
                           f"if 'TQ1_0' in sys.argv[2] else {json.dumps(rows(m.B))!r})\n")
         binary.chmod(0o700)
         # Popen may sleep while reaping children. Only mock the supervisor's clock.
-        with patch.object(m.hw, "conditions", return_value=AC), patch.object(m, "time", wraps=time) as clock, \
+        with patch.object(m.hw, "conditions", return_value=dict(AC, cpu_max_c=98)), \
+                patch.object(m, "time", wraps=time) as clock, \
                 patch.object(m, "prepare", return_value=binary), \
                 patch.object(Path, "read_text", side_effect=["model name : Intel 255H", "0-3"]), \
                 patch.object(os, "sched_getaffinity", side_effect=[range(4), [0]]), \
@@ -120,7 +121,8 @@ class MapleTest(unittest.TestCase):
             self.assertEqual(m.session(self.work), 0)
         report = json.loads((self.work / "maple.json").read_bytes())
         self.assertEqual(report["status"], "ok")
-        self.assertEqual((report["schema_version"], report["affinity"]), (3, [0]))
+        self.assertEqual((report["schema_version"], report["affinity"]), (4, [0]))
+        self.assertEqual(report["thermal_policy"], "cpu_telemetry_only")
         self.assertEqual(report["flags"][3], "1")
         self.assertEqual(report["cooldown_seconds"], 90)
         self.assertEqual([c.args for c in clock.sleep.call_args_list], [(90,)] * 8)

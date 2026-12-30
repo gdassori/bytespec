@@ -13,17 +13,30 @@ import time
 
 DEVICES = ("CPU", "GPU", "NPU")
 PACKAGES = ("openvino==2026.5.1", "numpy==2.5.5", "openvino-telemetry==2026.5.1")
+# Historical evidence only. These constants never govern a new session.
 START_C, STOP_C = 80, 95
 NATIVE_THERMAL_POLICY = "native_hardware_managed"
 # Intel 255H product specification, maximum operating temperature.
 NATIVE_MAX_C = 110
 
 
-def native_hardware_managed(report):
-    """Only the versioned native ABBA protocol uses hardware-managed thermals."""
-    return (report.get("type") == "tqwen_native_abba"
-            and report.get("schema_version") == 2
-            and report.get("thermal_policy") == NATIVE_THERMAL_POLICY)
+def telemetry_policy():
+    """Identify new reports separately from historical threshold-based sessions."""
+    return dict(thermal_policy="cpu_telemetry_only", start_below_c=None, stop_at_c=None)
+
+
+def require_telemetry_policy(report):
+    if any(key not in report or report[key] != value for key, value in telemetry_policy().items()):
+        raise ValueError("Unexpected CPU telemetry policy")
+
+
+def valid_temperature(temp):
+    """Match the optional Linux sensor reading, independent of admission."""
+    return temp is None or (type(temp) in (int, float) and 0 < temp <= 150)
+
+
+def peak_temperature(samples):
+    return max((s["cpu_max_c"] for s in samples if s["cpu_max_c"] is not None), default=None)
 
 
 class Deferred(Exception):
@@ -85,28 +98,11 @@ def check(report):
     report["conditions"].append(dict(sample, phase=report["phase"], utc=now()))
     if sample["ac_online"] is not True:
         raise Deferred("AC offline or unknown")
-    temperature = sample["cpu_max_c"]
-    if temperature is None:
-        raise Deferred("CPU temperature unavailable")
-    if native_hardware_managed(report):
-        if temperature >= NATIVE_MAX_C:
-            raise Deferred("CPU temperature reached manufacturer maximum")
-    elif temperature >= STOP_C:
-        raise Deferred("CPU temperature reached stop threshold")
-    return temperature
 
 
 def wait_ready(report):
-    """Record admission; other protocols retain temperature-based waiting."""
-    if native_hardware_managed(report):
-        check(report)
-        return
-    for attempt in range(7):
-        if check(report) < START_C:
-            return
-        if attempt < 6:
-            time.sleep(10)
-    raise Deferred("CPU remained at or above start threshold for 60 seconds")
+    """Check power once. CPU temperatures are observations only."""
+    check(report)
 
 
 def now():
@@ -114,7 +110,7 @@ def now():
 
 
 def invoke(report, python, script, path, *args):
-    """Poll outside the timed workers and stop a hot or unplugged session."""
+    """Poll outside the timed workers and stop on AC loss or timeout."""
     check(report)
     start = time.monotonic()
     with subprocess.Popen([str(python), "benchmarks/" + script, *args,
@@ -195,11 +191,11 @@ def run(report, python, output):
 
 def session(output):
     report = {
-        "schema_version": 1, "type": "thinkpad_session", "status": "failed",
+        "schema_version": 2, "type": "thinkpad_session", "status": "failed",
         "git_revision": os.environ["GITHUB_SHA"], "run_id": os.environ["GITHUB_RUN_ID"],
         "attempt": os.environ["GITHUB_RUN_ATTEMPT"], "event": os.environ["GITHUB_EVENT_NAME"],
         "started_utc": now(), "kernel": platform.release(), "supervisor_python": platform.python_version(),
-        "start_below_c": START_C, "stop_at_c": STOP_C,
+        **telemetry_policy(),
         "seed": int(os.environ["GITHUB_RUN_ID"]), "phase": "preflight",
         "conditions": [], "probes": {}, "median_triple_ratio_to_solo": {},
         "scope": "Synthetic host requests; CPU copy logical bytes only; no DRAM counters",

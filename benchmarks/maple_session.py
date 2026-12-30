@@ -122,8 +122,7 @@ def paced_repack(report, source, target, size):
         nonlocal last, burst
         now = time.monotonic()
         if now - last >= 0.5:
-            if hw.check(report) >= hw.START_C:
-                hw.wait_ready(report)
+            hw.check(report)
             last = time.monotonic()
         # Yield for 120 ms after about 40 ms of streaming work. The callback
         # runs between chunks, so the actual duty cycle depends on chunk time.
@@ -268,13 +267,13 @@ def measure(report, binary, work):
 
 def session(output):
     report = {
-        "schema_version": 3, "type": "maple_cpu", "status": "failed", "phase": "preflight",
+        "schema_version": 4, "type": "maple_cpu", "status": "failed", "phase": "preflight",
         "cooldown_seconds": COOLDOWN_SECONDS,
         "started_utc": hw.now(), "kernel": platform.release(), "flags": FLAGS,
         "git_revision": os.environ["GITHUB_SHA"], "run_id": os.environ["GITHUB_RUN_ID"],
         "attempt": os.environ["GITHUB_RUN_ATTEMPT"], "llama_commit": COMMIT,
         "release": RELEASE, "model_source": SOURCE, "files": {}, "runs": [], "conditions": [],
-        "start_below_c": hw.START_C, "stop_at_c": hw.STOP_C,
+        **hw.telemetry_policy(),
     }
     try:
         cpu = next(line.split(":", 1)[1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()

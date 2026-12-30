@@ -7,11 +7,9 @@ positions on one E-core of the ThinkPad 255H. It is separate from the
 
 ## Contract
 
-Use the [Maple head workflow](../.github/workflows/thinkpad-maple-head.yml)
-on private master only. Use manual dispatch or an opt-in `[run-head]` push
-touching the workflow or its supervisor. There is no scheduled model run.
-The dedicated user, serialized ThinkPad group, AC, initial temperature
-below 80 °C and stop at 95 °C are unchanged. No privileged access is used.
+Use a reviewed private controller request in `head` mode. The dedicated
+account, serialized ThinkPad group, AC checks and passive CPU temperature
+telemetry follow the [ThinkPad session policy](thinkpad-runner.md).
 A missing system C compiler, missing weight file or unsuitable environment
 defers the job. Reuse the verified TQ2_0 variant from the runner cache
 without any network fallback. No input weights or binaries are uploaded.
@@ -61,9 +59,8 @@ independently encoded blocks, never real weights.
 
 ## TQ2_0 attention projections
 
-Select `tq2` in the same workflow or opt in with `[run-tq2]` on an eligible
-push. Use exactly one marker. Manual dispatch defaults to `head`. The same
-runner, cache, affinity and thermal checks apply. This option also requires
+Select `tq2` in a separate reviewed request with the same runner, cache,
+affinity, power checks and temperature telemetry. This option also requires
 AVX-VNNI and compiler support for both ISA builds.
 
 The supervisor verifies the entire file and extracts Q, K, V and output

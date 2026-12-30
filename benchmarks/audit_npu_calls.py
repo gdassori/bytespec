@@ -10,6 +10,7 @@ import re
 from statistics import median
 
 from benchmarks import npu_calls as calls
+from benchmarks import thinkpad_session as hw
 from benchmarks.npu_probe import verified_execution
 from benchmarks.summarize_contention import (
     equal_metric, finite_float, reject_constant, require, unique_object,
@@ -35,15 +36,20 @@ def nonnegative_integer(value):
 def validate_session(session, revision, run_id, attempt):
     require(isinstance(revision, str) and re.fullmatch(r"[0-9a-f]{40}", revision)
             is not None, "Expected full commit SHA")
-    require(type(session["schema_version"]) is int and session["schema_version"] == 1
+    version = session["schema_version"]
+    require(type(version) is int and version in (1, 2)
             and session["type"] == "thinkpad_session" and session["status"] == "ok"
-            and session["phase"] == "complete", "Expected completed v1 session")
+            and session["phase"] == "complete", "Expected completed ThinkPad session")
     require(session["git_revision"] == revision and session["run_id"] == str(run_id)
             and session["attempt"] == str(attempt), "Session identity mismatch")
-    require(session["event"] in ("push", "schedule", "workflow_dispatch"),
-            "Unexpected session event")
-    require(session["start_below_c"] == 80 and session["stop_at_c"] == 95,
-            "Unexpected thermal guard policy")
+    events = ("push", "schedule", "workflow_dispatch")
+    if version == 2:
+        hw.require_telemetry_policy(session)
+        events += ("pull_request",)
+    else:
+        require("thermal_policy" not in session and session.get("start_below_c") == 80
+                and session.get("stop_at_c") == 95, "Unexpected thermal guard policy")
+    require(session["event"] in events, "Unexpected session event")
     require(set(session["probes"]) == {"CPU", "GPU", "NPU"},
             "Missing device probe reports")
     for device, reported in session["probes"].items():
@@ -57,25 +63,26 @@ def validate_session(session, revision, run_id, attempt):
     order = []
     for sample in samples:
         phase = sample["phase"]
-        temp = sample["cpu_max_c"]
-        require(phase in grouped and sample["ac_online"] is True
-                and type(temp) in (float, int) and math.isfinite(temp)
-                and 0 < temp < 95, "Invalid guarded condition")
+        temp = sample.get("cpu_max_c")
+        require(phase in grouped and sample.get("ac_online") is True
+                and "cpu_max_c" in sample and hw.valid_temperature(temp)
+                and (version == 2 or temp is not None and temp < 95), "Invalid condition")
         if not order or order[-1] != phase:
             order.append(phase)
         grouped[phase].append(temp)
     require(tuple(order) == PHASES, "Incomplete or out-of-order guard phases")
-    for phase in ("preflight", "dependencies", "cooldown-copy", "cooldown-matmul"):
-        require(grouped[phase][-1] < 80, f"Missing cool admission: {phase}")
+    if version == 1:
+        for phase in ("preflight", "dependencies", "cooldown-copy", "cooldown-matmul"):
+            require(grouped[phase][-1] < 80, f"Missing cool admission: {phase}")
     for phase in ("probe-CPU", "probe-GPU", "probe-NPU",
                   "contention-copy", "contention-matmul"):
         require(len(grouped[phase]) >= 2, f"Missing start/end samples: {phase}")
     for device in DEVICES:
         temps = grouped["request-paths-" + device]
-        ready = next((i for i, t in enumerate(temps[:7]) if t < 80), None)
+        ready = 0 if version == 2 else next((i for i, t in enumerate(temps[:7]) if t < 80), None)
         require(ready is not None and len(temps) >= ready + 3,
                 f"Missing admission or worker guard samples: {device}")
-    return max(t for values in grouped.values() for t in values)
+    return hw.peak_temperature(samples)
 
 
 def validate_report(report, session, device):

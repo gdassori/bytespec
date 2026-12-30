@@ -90,7 +90,7 @@ def evidence(report):
     conditions = report["conditions"]
     compact.update(checks=len(conditions), ac=all(c["ac_online"] is True for c in conditions),
                    power=sorted({str(c.get("power_profile")) for c in conditions}),
-                   first_c=conditions[0]["cpu_max_c"], peak_c=max(c["cpu_max_c"] for c in conditions),
+                   first_c=conditions[0]["cpu_max_c"], peak_c=hw.peak_temperature(conditions),
                    load_ns=report["raw"]["load_ns"], prompt_tokens=report["raw"]["prompt_tokens"])
     compact["comparison"] = {k: v for k, v in result.items() if k not in ("stock", "cached")}
     for key in ("stock", "cached"):
@@ -112,10 +112,10 @@ def evidence(report):
 
 
 def session(out, binary, expected):
-    report = dict(type="tqwen_cpu_profile", schema_version=1, git_revision=os.environ["GITHUB_SHA"],
+    report = dict(type="tqwen_cpu_profile", schema_version=2, git_revision=os.environ["GITHUB_SHA"],
                   run_id=os.environ["GITHUB_RUN_ID"], attempt=os.environ["GITHUB_RUN_ATTEMPT"],
                   kernel=platform.release(), started_utc=hw.now(), conditions=[], files={},
-                  start_below_c=hw.START_C, stop_at_c=hw.STOP_C, runtime_revision=REVISION,
+                  **hw.telemetry_policy(), runtime_revision=REVISION,
                   phase="preflight", status="failed")
     try:
         hw.wait_ready(report)

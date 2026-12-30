@@ -60,11 +60,10 @@ def inventory(report, root):
 
 
 def session(output):
-    report = dict(type="qwen4_mtp_inventory", schema_version=1, status="failed",
+    report = dict(type="qwen4_mtp_inventory", schema_version=2, status="failed",
                   phase="preflight", git_revision=os.environ["GITHUB_SHA"],
                   run_id=os.environ["GITHUB_RUN_ID"], attempt=os.environ["GITHUB_RUN_ATTEMPT"],
-                  conditions=[], started_utc=hw.now(), start_below_c=hw.START_C,
-                  stop_at_c=hw.STOP_C, runtime_type_layout_revision=PIN,
+                  conditions=[], started_utc=hw.now(), **hw.telemetry_policy(), runtime_type_layout_revision=PIN,
                   scope="read-only metadata; no model inference or throughput")
     try:
         hw.wait_ready(report)

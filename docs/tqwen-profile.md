@@ -6,16 +6,11 @@ with its original Q8_0 per-layer table, text only. The marketing size excludes
 the second shard. The two files occupy about 32.8 GB on disk. The existing
 cache can retain these files alongside Maple up to 44 GiB with a 4 GiB reserve.
 
-1. Run [cache staging](../.github/workflows/thinkpad-tqwen-cache.yml) once.
-   Only the pinned core and per-layer table are accepted. On a failed transfer
-   inspect the report before a manual retry. Verified entries survive and the
-   downloader resumes from complete ranges. This is separate from inference.
-2. On a free ThinkPad queue, run [the profile](../.github/workflows/thinkpad-tqwen-profile.yml).
-   Both workflows restrict the device to private master. The explicit push
-   markers are `[stage-tqwen]` and `[profile-tqwen]` respectively, restricted
-   to changes to the corresponding workflow or supervisor. Neither is scheduled.
-   The same dedicated account, single hardware group, AC power, admission
-   below 80 °C and stop at 95 °C apply. Keep security mitigations enabled.
+1. Use the private controller's `cache` mode to stage the pinned core and
+   per-layer table once. Check the report and hashes before profiling.
+2. Use a reviewed private request in `profile` or `u27` mode on a free runner.
+   The [ThinkPad session policy](thinkpad-runner.md) requires AC, records CPU
+   temperature when available and leaves security mitigations enabled.
 3. Check the master SHA, runner name, build and measurement job outcomes,
    binary SHA-256, attempt, ZIP digest and the two independently rechecked
    cache pins. Only profile.json is uploaded from the ThinkPad. Never execute
