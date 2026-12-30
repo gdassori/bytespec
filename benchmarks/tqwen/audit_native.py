@@ -1,12 +1,11 @@
 """Recompute native ABBA timing evidence offline; never execute benchmark files."""
 import argparse
 import json
-import math
 import re
 from pathlib import Path
 from statistics import median
 
-from benchmarks.thinkpad_session import NATIVE_MAX_C, NATIVE_THERMAL_POLICY
+from benchmarks import thinkpad_session as hw
 from benchmarks.tqwen.native_summary import WORKLOADS, validate
 
 MODES = ("cpu", "vulkan", "vulkan", "cpu")
@@ -18,30 +17,36 @@ def audit(report, raw, *, revision, run_id, attempt):
     This is consistency checking, not hardware authentication or numerical parity.
     Raw maps each run index to its JSON rows and stderr text.
     """
-    if (report.get("type") != "tqwen_native_abba" or report.get("schema_version") not in (1, 2)
+    version = report.get("schema_version")
+    if (report.get("type") != "tqwen_native_abba" or type(version) is not int or version not in (1, 2, 3)
             or report.get("status") != "ok" or report.get("phase") != "complete"):
         raise ValueError("Expected a complete native session")
     if (not re.fullmatch(r"[0-9a-f]{40}", revision)
             or report.get("git_revision") != revision
             or report.get("run_id") != str(run_id) or report.get("attempt") != str(attempt)):
         raise ValueError("Session provenance mismatch")
-    legacy = report["schema_version"] == 1
-    policy = report.get("thermal_policy")
-    limits = (report.get("start_below_c"), report.get("stop_at_c"), report.get("cooldown_seconds"))
-    if (not {"start_below_c", "stop_at_c", "cooldown_seconds"} <= report.keys()
-            or legacy and (policy is not None or limits != (80, 95, 90))
-            or not legacy and (policy != NATIVE_THERMAL_POLICY or limits != (None, NATIVE_MAX_C, 90))):
-        raise ValueError("Unexpected guard configuration")
+    if report.get("cooldown_seconds") != 90:
+        raise ValueError("Unexpected native cooldown")
+    if version == 3:
+        hw.require_telemetry_policy(report)
+    else:
+        limits = (report.get("start_below_c"), report.get("stop_at_c"))
+        if (not {"start_below_c", "stop_at_c"} <= report.keys()
+                or version == 1 and ("thermal_policy" in report or limits != (80, 95))
+                or version == 2 and (report.get("thermal_policy") != hw.NATIVE_THERMAL_POLICY
+                                     or limits != (None, hw.NATIVE_MAX_C))):
+            raise ValueError("Unexpected guard configuration")
     conditions = report.get("conditions")
     if not isinstance(conditions, list) or not conditions:
         raise ValueError("Missing guard observations")
     ready_phases = set()
     for sample in conditions:
         temp = sample.get("cpu_max_c")
-        if (sample.get("ac_online") is not True or type(temp) not in (int, float)
-                or not math.isfinite(temp) or not 0 < temp < (95 if legacy else NATIVE_MAX_C)):
+        if (sample.get("ac_online") is not True or "cpu_max_c" not in sample
+                or not hw.valid_temperature(temp)
+                or version < 3 and (temp is None or temp >= report["stop_at_c"])):
             raise ValueError("Invalid AC or thermal observation")
-        if not legacy or temp < 80:
+        if version != 1 or temp < 80:
             ready_phases.add(sample.get("phase"))
     expected_phases = {"preflight", "device-discovery"} | {
         f"benchmark-{index}-{mode}" for index, mode in enumerate(MODES)
@@ -71,8 +76,8 @@ def audit(report, raw, *, revision, run_id, attempt):
     return {"scope": "Reported timings and offload logs only; no independent device execution or logit parity",
             "revision": revision, "run_id": str(run_id), "attempt": str(attempt),
             "pooled_tokens_s": pooled, "paired_vulkan_over_cpu": paired,
-            "thermal_policy": "legacy_80_95" if legacy else policy,
-            "max_observed_c": max(sample["cpu_max_c"] for sample in conditions)}
+            "thermal_policy": report.get("thermal_policy", "legacy_80_95"),
+            "max_observed_c": hw.peak_temperature(conditions)}
 
 
 def main():

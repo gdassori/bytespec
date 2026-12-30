@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from zipfile import ZipFile
 
+from benchmarks import thinkpad_session as hw
 from benchmarks.tqwen import attribution, session, weights
 
 
@@ -37,13 +38,18 @@ def audit(blob, pin):
                 or abs(file["bytes"] - approx) > 10_000_000):
             raise ValueError("Wrong cached weights")
     conditions = doc["conditions"]
-    if (not conditions or doc["affinity"] != [6] or doc["start_below_c"] != 80
-            or doc["stop_at_c"] != 95 or conditions[0]["cpu_max_c"] >= 80
-            or any(c["ac_online"] is not True or c["power_profile"] != "performance"
-                   or not 0 < c["cpu_max_c"] < 95 for c in conditions)):
+    # Attribution has already checked the v2 policy and each AC/telemetry record.
+    if (not conditions or doc["affinity"] != [6]
+            or any(c.get("power_profile") != "performance" for c in conditions)):
         raise ValueError("Unexpected 255H comparison conditions")
+    if doc["schema_version"] == 1:
+        if (doc.get("start_below_c") != 80 or doc.get("stop_at_c") != 95
+                or any(c.get("ac_online") is not True or type(c.get("cpu_max_c")) not in (int, float)
+                       or not 0 < c["cpu_max_c"] < 95 for c in conditions)
+                or conditions[0]["cpu_max_c"] >= 80):
+            raise ValueError("Unexpected legacy 255H conditions")
     result.update(zip_sha256=pin["zip_sha256"], checks=len(conditions),
-                  peak_c=max(c["cpu_max_c"] for c in conditions))
+                  peak_c=hw.peak_temperature(conditions))
     return result
 
 

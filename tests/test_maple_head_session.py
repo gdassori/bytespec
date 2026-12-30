@@ -52,8 +52,8 @@ class SessionTests(unittest.TestCase):
             with self.assertRaises(s.hw.Deferred):
                 s.cached_head({}, self.root, target)
 
-    def test_session_stops_before_work(self):
-        for sample in (dict(AC, cpu_max_c=95), dict(AC, ac_online=False), dict(AC, cpu_max_c=None)):
+    def test_session_stops_without_confirmed_ac(self):
+        for sample in (dict(AC, ac_online=None), dict(AC, ac_online=False)):
             with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, ENV), \
                     patch.object(s.hw, "conditions", return_value=sample), \
                     patch.object(s, "run") as run, patch("builtins.print"):
@@ -89,7 +89,7 @@ class SessionTests(unittest.TestCase):
             self.assertTrue((work / "head.bin").exists())
             return json.dumps(raw).encode()
 
-        with patch.dict(os.environ, ENV), patch.object(s.hw, "conditions", return_value=AC), \
+        with patch.dict(os.environ, ENV), patch.object(s.hw, "conditions", return_value=dict(AC, cpu_max_c=None)), \
                 patch.object(s, "cached_head", side_effect=extract), \
                 patch.object(s.maple, "efficiency_cores", single), \
                 patch.object(s.maple, "guarded", side_effect=execute), \

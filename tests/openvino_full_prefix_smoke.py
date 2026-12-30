@@ -181,6 +181,28 @@ class Qwen4FrontSmoke(unittest.TestCase):
             np.testing.assert_allclose(outputs[i], expected, rtol=1e-5, atol=1e-5)
 
 
+class Qwen4FrontQKVSmoke(unittest.TestCase):
+    def test_front_through_pre_rope_on_cpu(self):
+        from dataclasses import replace
+        from speculative.qwen4_mtp_qkv import build_front_qkv
+        from test_qwen4_mtp_front import fixture as make_front
+        from test_qwen4_mtp_qkv import fixture as make_qkv
+
+        front, token, hidden, expected = make_front()
+        qkv, _, projected = make_qkv(expected[1])
+        with self.assertRaises(ValueError):
+            build_front_qkv(front, replace(qkv, epsilon=1e-3))
+        graph = build_front_qkv(front, qkv)
+        compiled = ov.Core().compile_model(
+            graph, "CPU", {"INFERENCE_PRECISION_HINT": "f32",
+                           "DYNAMIC_QUANTIZATION_GROUP_SIZE": 0})
+        self.assertEqual(list(compiled.get_property("EXECUTION_DEVICES")), ["CPU"])
+        actual = compiled([token, hidden])
+        self.assertEqual(len(actual), 7)
+        for i, reference in enumerate((*expected, *projected)):
+            np.testing.assert_allclose(actual[i], reference, rtol=1e-5, atol=1e-5)
+
+
 if __name__ == "__main__":
     unittest.main()
 
