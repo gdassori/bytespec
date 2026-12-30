@@ -23,20 +23,20 @@ def fixture():
         for v in order:
             phases.append(f"round-{i}-{v}")
             speed = (10, 50, 20, 40)[i] if v == m.B else 10
-            rows = [dict(model_filename=m.filename(v), n_threads=m.THREADS, n_gpu_layers=0,
+            rows = [dict(model_filename=m.filename(v), n_threads=4, n_gpu_layers=0,
                          n_batch=512, n_ubatch=512, n_prompt=p, n_gen=g, n_depth=0,
                          build_commit=m.COMMIT[:8], backends="CPU", devices="auto", gpu_info="",
                          samples_ns=[(p + g) * 10**9 // speed] * m.REPEATS,
                          samples_ts=[speed] * m.REPEATS) for p, g in m.TESTS.values()]
             runs.append(dict(round=i, variant=v, raw=rows))
     return dict(type="maple_cpu", schema_version=1, status="ok", phase="complete", cpu="255H",
-                affinity=list(range(m.THREADS)), git_revision=revision, run_id=run_id, attempt=attempt,
-                flags=m.FLAGS.copy(), llama_commit=m.COMMIT, release=m.RELEASE, model_source=m.SOURCE,
+                affinity=list(range(4)), git_revision=revision, run_id=run_id, attempt=attempt,
+                flags=m.bench_flags(4), llama_commit=m.COMMIT, release=m.RELEASE, model_source=m.SOURCE,
                 files={k: dict(sha256=h, bytes=1024) for k, h in pins.items()},
                 started_utc=UTC, ended_utc=UTC, start_below_c=80, stop_at_c=95,
                 conditions=[dict(phase=p, ac_online=True, cpu_max_c=t, utc=UTC)
                             for p in phases for t in temperatures(p)],
-                runs=runs, summary=m.summarize(runs))
+                runs=runs, summary=m.summarize(runs, 4))
 
 
 def temperatures(phase):
@@ -48,6 +48,21 @@ def temperatures(phase):
 
 
 class MapleAuditTests(unittest.TestCase):
+    def test_single_core_requires_consistent_mask_flags_and_rows(self):
+        report = dict(fixture(), schema_version=3, cpu_atom="6-13", flags=m.FLAGS.copy(),
+                      available_cpus=list(range(16)), affinity=[6])
+        for run in report["runs"]:
+            for row in run["raw"]:
+                row["n_threads"] = 1
+        self.assertEqual(audit.audit(report, *IDENTITY)["threads"], 1)
+        for invalid in (dict(affinity=[6, 8, 10, 12]), dict(flags=m.bench_flags(4)),
+                        dict(schema_version=2), dict(affinity=[0])):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                audit.audit(dict(report, **invalid), *IDENTITY)
+        report["runs"][-1]["raw"][1]["n_threads"] = 4
+        with self.assertRaises(ValueError):
+            audit.audit(report, *IDENTITY)
+
     def test_efficiency_core_provenance(self):
         report = dict(fixture(), schema_version=2, cpu_atom="6-15",
                       available_cpus=list(range(16)), affinity=[6, 8, 10, 12])

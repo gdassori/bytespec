@@ -16,9 +16,15 @@ are SHA-256 pinned. No model code is loaded. Temporary model links and binaries
 are removed on normal completion, failure or thermal deferral. Only maple.json
 is archived for seven days.
 
-- Compare TQ1_0 (A) and TQ2_0 (B), both with the Q4_K output head. Use four
-  CPU threads, no GPU layers, 512 batch and microbatch, default warmup, synthetic
+- Compare TQ1_0 (A) and TQ2_0 (B), both with the Q4_K output head. Use one
+  thread, no GPU layers, 512 batch and microbatch, default warmup, synthetic
   pp512 and tg128 separately, both starting at zero depth.
+- Schema v3 selects the first available E-core in the kernel's cpu_atom list
+  and checks process affinity before launching any children. The session
+  restores its original CPU mask on exit. The four-thread trials with
+  [unrestricted affinity](https://github.com/gdassori/bytespec/actions/runs/52698893134)
+  and [four E-cores](https://github.com/gdassori/bytespec/actions/runs/52700093606/attempts/2)
+  hit the thermal stop. Keep v1 and v2 reports separate from v3.
 - Run four paired rounds AB, BA, AB, BA. Each invocation is a fresh process
   with two timed repetitions per test. Pause five seconds and require AC and
   a temperature below 80 C before every command. Poll during commands and
@@ -28,7 +34,7 @@ is archived for seven days.
   Take median tokens/s within each invocation from raw nanoseconds, then the
   median across rounds. For speedup, divide B by A within each round, then
   take the median of those four ratios. File sizes are on-disk bytes.
-- This measures short synthetic throughput under OS scheduling. It does not
+- This measures short synthetic throughput on one E-core. It does not
   establish a quality difference, application latency, memory traffic, optimal
   thread count or sustained performance. The four rounds share a session.
 
@@ -123,10 +129,10 @@ file. A complete staged file verified without a new request is `recovered`.
 For transfers, `model_transfers` records the initial offset and staged byte
 count. Neither field certifies file integrity or bytes on the wire.
 
-Model transfers share a 110-minute window with a 900-second cap per curl
+Model transfers share a 75-minute window with a 900-second cap per curl
 process. The 145-minute job limit leaves time for verification, cooling,
 benchmarks and artifact collection. All models use the same AC and thermal
-checks. Each benchmark process still has 150 seconds. The shared concurrency
+checks. Each single-thread benchmark process has 300 seconds. The shared concurrency
 group can delay an hourly session during the first fill.
 
 ## Which weights could a two-position verifier reuse? (GUI-165)

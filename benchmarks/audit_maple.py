@@ -93,9 +93,10 @@ def dispersion(summary):
 
 def audit(report, revision, run_id, attempt):
     version = report["schema_version"]
-    require(type(version) is int and version in (1, 2), "Unexpected schema")
+    require(type(version) is int and version in (1, 2, 3), "Unexpected schema")
+    threads = 1 if version == 3 else 4
     expected = dict(type="maple_cpu", status="ok", phase="complete",
-                    git_revision=revision, run_id=run_id, attempt=attempt, flags=m.FLAGS,
+                    git_revision=revision, run_id=run_id, attempt=attempt, flags=m.bench_flags(threads),
                     llama_commit=m.COMMIT, release=m.RELEASE, model_source=m.SOURCE,
                     start_below_c=hw.START_C, stop_at_c=hw.STOP_C)
     require(re.fullmatch("[0-9a-f]{40}", revision) and all(re.fullmatch("[1-9][0-9]*", x)
@@ -105,12 +106,12 @@ def audit(report, revision, run_id, attempt):
     affinity = report["affinity"]
     require(isinstance(report["cpu"], str) and "255H" in report["cpu"] and isinstance(affinity, list)
             and all(type(c) is int and c >= 0 for c in affinity)
-            and len(set(affinity)) >= m.THREADS, "Unexpected CPU or affinity")
-    if version == 2:
+            and len(set(affinity)) >= threads, "Unexpected CPU or affinity")
+    if version >= 2:
         available = report["available_cpus"]
         require(isinstance(available, list) and all(type(c) is int and c >= 0 for c in available)
                 and available == sorted(set(available)) and isinstance(report["cpu_atom"], str)
-                and affinity == m.efficiency_mask(report["cpu_atom"], available),
+                and affinity == m.efficiency_mask(report["cpu_atom"], available, threads),
                 "Unexpected efficiency core allocation")
     else:
         require("cpu_atom" not in report and "available_cpus" not in report, "Mixed schema")
@@ -121,7 +122,7 @@ def audit(report, revision, run_id, attempt):
         require(item["sha256"] == digest and type(item["bytes"]) is int and item["bytes"] > 0,
                 f"Invalid file metadata for {name}")
     guards = conditions(report, pins)
-    summary = m.summarize(report["runs"])
+    summary = m.summarize(report["runs"], threads)
     for run in report["runs"]:
         require(type(run["round"]) is int, "Invalid round index")
         for row in run["raw"]:
@@ -138,7 +139,7 @@ def audit(report, revision, run_id, attempt):
             "Summary disagrees with raw timings")
     return {"git_revision": revision, "run_id": run_id, "attempt": attempt,
             "files": report["files"], "guarded_commands": guards, "affinity": affinity,
-            "cpu_atom": report.get("cpu_atom"),
+            "cpu_atom": report.get("cpu_atom"), "threads": threads,
             "tests": {k: {**v, **dispersion(v)} for k, v in summary.items()}}
 
 
