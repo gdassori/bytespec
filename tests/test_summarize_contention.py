@@ -131,6 +131,14 @@ class PairedSummaryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.summary()
 
+    def test_reject_overflow_and_mapping_shaped_case(self):
+        raw = json.dumps(self.report).encode()
+        with self.assertRaises(ValueError):
+            summarize(raw.replace(b'"seed": 3', b'"seed": 3, "extra": 1e309'))
+        self.report["observations"][0]["case"] = {"CPU": True}
+        with self.assertRaises(ValueError):
+            self.summary()
+
     def test_cli_preserves_existing_output(self):
         with tempfile.TemporaryDirectory() as tmp:
             source, out = Path(tmp) / "raw.json", Path(tmp) / "summary.json"
