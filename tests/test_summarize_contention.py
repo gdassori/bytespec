@@ -126,6 +126,11 @@ class PairedSummaryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             summarize(b'{"schema_version": 1, "schema_version": 1}')
 
+    def test_reject_nonfinite_json_constants(self):
+        self.report["config"]["seconds"] = float("nan")
+        with self.assertRaises(ValueError):
+            self.summary()
+
     def test_cli_preserves_existing_output(self):
         with tempfile.TemporaryDirectory() as tmp:
             source, out = Path(tmp) / "raw.json", Path(tmp) / "summary.json"
