@@ -80,3 +80,25 @@ jobs:
         run: .venv/bin/python -m speculative.stochastic_budget_replay
       - name: Record synthetic hindsight lower bound and policy regret
         run: .venv/bin/python -m speculative.clairvoyant_bound
+      - name: Record paired acceptance pooling ablation
+        run: |
+          report="$RUNNER_TEMP/pooling-ablation.json"
+          .venv/bin/python -m speculative.pooling_ablation > "$report"
+          .venv/bin/python - "$report" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          report = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          print(report["scope"])
+          for case in report["cases"]:
+              samples = case.pop("samples")
+              print("POOLING_CASE " + json.dumps(case, allow_nan=False))
+              for sample in samples:
+                  print("POOLING_SEED " + json.dumps({
+                      "depth_dependent": case["depth_dependent"],
+                      "probability": case["probability"],
+                      "persistence": case["persistence"],
+                      **sample,
+                  }, allow_nan=False))
+          PY
