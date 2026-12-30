@@ -1,7 +1,10 @@
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from unittest.mock import patch
 import unittest
 
-from speculative.qwen4_mtp_inventory import describe_mtp
+from speculative.qwen4_mtp_inventory import describe_mtp, _verified_reader_root
 
 
 def fixture():
@@ -19,6 +22,12 @@ def fixture():
     tensors = [SimpleNamespace(name=n, tensor_type=SimpleNamespace(
         name="T3_1" if n.endswith("ffn_gate_exps.weight") else "F32"),
                                shape=[128, 2], n_bytes=64) for n in names]
+    for tensor in tensors:
+        if tensor.name in ("output_hi.weight", "output_lo.weight"):
+            tensor.shape = [128, 1]
+        if tensor.name == "output_inv_perm":
+            tensor.shape = [2]
+            tensor.tensor_type = SimpleNamespace(name="I32")
     return SimpleNamespace(get_field=attrs.get, tensors=tensors)
 
 
@@ -27,7 +36,7 @@ class InventoryTests(unittest.TestCase):
         report = describe_mtp(fixture())
         self.assertEqual(report["mtp_layer"], 2)
         self.assertEqual(report["output_mode"], "split")
-        self.assertEqual(report["format_counts"], {"F32": 10, "T3_1": 1})
+        self.assertEqual(report["format_counts"], {"F32": 9, "I32": 1, "T3_1": 1})
         self.assertEqual(report["native_ov_unlisted_tensors"], ["blk.2.ffn_gate_exps.weight"])
         self.assertEqual(report["selected_rotated_tensors"], ["blk.2.nextn.eh_proj.weight"])
         self.assertFalse(report["execution_verified"])
@@ -38,6 +47,24 @@ class InventoryTests(unittest.TestCase):
             reader.tensors = [t for t in reader.tensors if not t.name.endswith(suffix)]
             with self.assertRaises(ValueError):
                 describe_mtp(reader)
+
+    def test_reject_subdirectory_runtime(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            child = root / "subdir"
+            child.mkdir()
+            with patch("speculative.qwen4_mtp_inventory.subprocess.check_output",
+                       return_value=str(root)) as git:
+                with self.assertRaisesRegex(ValueError, "checkout root"):
+                    _verified_reader_root(child)
+                self.assertEqual(git.call_count, 1)
+
+    def test_reject_bad_output_permutation(self):
+        reader = fixture()
+        inv = next(t for t in reader.tensors if t.name == "output_inv_perm")
+        inv.tensor_type = SimpleNamespace(name="F32")
+        with self.assertRaisesRegex(ValueError, "permutation"):
+            describe_mtp(reader)
 
     def test_reject_duplicate(self):
         reader = fixture()
