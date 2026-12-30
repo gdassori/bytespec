@@ -1,0 +1,13 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "local": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "local llama.cpp",
+      "options": { "baseURL": "http://127.0.0.1:8080/v1", "apiKey": "sk-local" },
+      "models": { "local": { "name": "local 35B", "tool_call": true, "limit": { "context": 32768, "output": 8192 } } }
+    }
+  },
+  "model": "local/local",
+  "small_model": "local/local"
+}

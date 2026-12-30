@@ -1,0 +1,57 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_integer_dot_product : require
+// y = W x for one T3_2 matrix (one invocation per row). x: int8, one scale per 32 values.
+layout(local_size_x = 64) in;
+layout(set=0, binding=0) readonly buffer W  { uint w[]; };       // 27 words per 512-weight block
+layout(set=0, binding=1) readonly buffer X  { uint x[]; };       // 4 int8 activations per word
+layout(set=0, binding=2) readonly buffer S  { vec2 xs[]; };      // per 32: scale, sum of int8
+layout(set=0, binding=3) readonly buffer D  { float grid[256]; };
+layout(set=0, binding=4) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform P { uint cols; uint rows; uint wofs; uint yofs; };
+
+const uint M = 0x00FF00FFu;
+// trit n of the four bytes of v (SWAR on two 16-bit lane pairs); result: four bytes in 0..2
+uint digits(uint v, uint pw) {
+    uint lo = ((((v      ) & M) * pw & M) * 3u >> 8) & M;
+    uint hi = ((((v >> 8u) & M) * pw & M) * 3u >> 8) & M;
+    return lo | (hi << 8u);
+}
+uint dig(uint b, uint pw) { return ((b * pw & 255u) * 3u) >> 8u; }
+int dotu(uint d, uint a) { return dotPacked4x8EXT(d, int(a)); } // unsigned digits . signed activations
+
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    if (row >= rows) return;
+    uint nb = cols / 512u;
+    float total = 0.0;
+    for (uint b = 0u; b < nb; b++) {
+        uint base = wofs + (row * nb + b) * 27u;
+        uint k = w[base];
+        for (uint s = 0u; s < 4u; s++) {
+            uint q = base + 3u + 6u * s;
+            float acc = 0.0;
+            for (uint c = 0u; c < 4u; c++) {
+                uint chunk = b * 16u + s * 4u + c;
+                uint a = chunk * 8u;
+                uint v = w[q + c];
+                int sum = dotu(digits(v, 1u), x[a]) + dotu(digits(v, 3u), x[a+1u])
+                        + dotu(digits(v, 9u), x[a+2u]) + dotu(digits(v, 27u), x[a+3u])
+                        + dotu(digits(v, 81u), x[a+4u]);
+                // bytes qs[16+2c], qs[17+2c]
+                uint pair = (w[q + 4u + c / 2u] >> (16u * (c & 1u))) & 0xFFFFu;
+                uint x0 = pair & 255u, x1 = pair >> 8u;
+                uint t0 = dig(x0,1u) | dig(x0,3u)<<8u | dig(x0,9u)<<16u | dig(x0,27u)<<24u;
+                uint t1 = dig(x1,1u) | dig(x1,3u)<<8u | dig(x1,9u)<<16u | dig(x1,27u)<<24u;
+                uint sh = (w[base + 1u + (s * 2u + c / 2u) / 4u] >> (8u * ((s * 2u + c / 2u) & 3u))) & 255u;
+                uint p = 2u * (c & 1u);
+                uint pw = p == 0u ? 1u : 9u;
+                uint t2 = dig(x0,81u) | dig(x1,81u)<<8u | dig(sh,pw)<<16u | dig(sh,pw*3u)<<24u;
+                sum += dotu(t0, x[a+5u]) + dotu(t1, x[a+6u]) + dotu(t2, x[a+7u]);
+                acc += xs[chunk].x * (float(sum) - xs[chunk].y);   // codes = digits - 1
+            }
+            total += grid[(k >> (8u * s)) & 255u] * acc;
+        }
+    }
+    y[yofs + row] = total;
+}

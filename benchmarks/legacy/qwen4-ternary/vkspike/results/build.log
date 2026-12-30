@@ -1,0 +1,25 @@
+ninja: Entering directory `/v/tq-build-vk'
+[0/2] Re-checking globbed directories...
+[1/22] Performing build step for 'vulkan-shaders-gen'
+ninja: no work to do.
+[2/22] Performing install step for 'vulkan-shaders-gen'
+-- Up-to-date: /v/tq-build-vk/Release/./vulkan-shaders-gen
+[3/22] Completed 'vulkan-shaders-gen'
+[4/22] Generate vulkan shaders for fork_id_groups.comp
+[5/22] Generate vulkan shaders for fork_mul_mat.comp
+[6/22] Building CXX object ggml/src/ggml-vulkan/CMakeFiles/ggml-vulkan.dir/fork_id_groups.comp.cpp.o
+[7/22] Building CXX object ggml/src/ggml-vulkan/CMakeFiles/ggml-vulkan.dir/fork_mul_mat.comp.cpp.o
+[8/22] Building CXX object ggml/src/ggml-vulkan/CMakeFiles/ggml-vulkan.dir/ggml-vulkan.cpp.o
+[9/22] Linking CXX shared library bin/libggml-vulkan.so.1.1.1
+[10/22] Creating library symlink bin/libggml-vulkan.so.1 bin/libggml-vulkan.so
+[11/22] Linking CXX shared library bin/libggml.so.1.1.1
+[12/22] Creating library symlink bin/libggml.so.1 bin/libggml.so
+[13/22] Linking CXX executable bin/test-backend-ops
+[14/22] Linking CXX shared library bin/libllama.so.1.1.0
+[15/22] Creating library symlink bin/libllama.so.1 bin/libllama.so
+[16/22] Linking CXX shared library bin/libllama-common.so.1.1.0
+[17/22] Creating library symlink bin/libllama-common.so.1 bin/libllama-common.so
+[18/22] Linking CXX shared library bin/libllama-completion-impl.so
+[19/22] Linking CXX shared library bin/libllama-bench-impl.so
+[20/22] Linking CXX executable bin/llama-completion
+[21/22] Linking CXX executable bin/llama-bench

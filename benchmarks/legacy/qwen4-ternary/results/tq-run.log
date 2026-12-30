@@ -1,0 +1,57 @@
+0.00.002.320 I llama_completion: llama backend init
+0.00.004.607 I llama_completion: load the model and apply lora adapter, if any
+0.00.344.336 W llama_model_loader: unknown type u27_1
+0.00.439.162 W model has unused tensor blk.40.hc_attn_norm.weight (size = 32768 bytes) -- ignoring
+0.00.439.168 W model has unused tensor blk.40.hc_attn_up.weight (size = 2228224 bytes) -- ignoring
+0.00.439.177 W model has unused tensor blk.40.hc_attn_down_inject.weight (size = 2263040 bytes) -- ignoring
+0.00.439.204 W model has unused tensor blk.40.hc_ffn_norm.weight (size = 32768 bytes) -- ignoring
+0.00.439.205 W model has unused tensor blk.40.hc_ffn_up.weight (size = 2228224 bytes) -- ignoring
+0.00.439.213 W model has unused tensor blk.40.hc_ffn_down_inject.weight (size = 2263040 bytes) -- ignoring
+0.00.439.251 W model has unused tensor blk.40.attn_q.weight (size = 17825792 bytes) -- ignoring
+0.00.439.260 W model has unused tensor blk.40.attn_k.weight (size = 1114112 bytes) -- ignoring
+0.00.439.270 W model has unused tensor blk.40.attn_v.weight (size = 1114112 bytes) -- ignoring
+0.00.439.282 W model has unused tensor blk.40.attn_output.weight (size = 8912896 bytes) -- ignoring
+0.00.439.291 W model has unused tensor blk.40.attn_q_norm.weight (size = 1024 bytes) -- ignoring
+0.00.439.293 W model has unused tensor blk.40.attn_k_norm.weight (size = 1024 bytes) -- ignoring
+0.00.439.294 W model has unused tensor blk.40.indexer.q_proj.weight (size = 1114112 bytes) -- ignoring
+0.00.439.305 W model has unused tensor blk.40.indexer.k_proj.weight (size = 278528 bytes) -- ignoring
+0.00.439.315 W model has unused tensor blk.40.indexer.q_norm.weight (size = 512 bytes) -- ignoring
+0.00.439.317 W model has unused tensor blk.40.indexer.k_norm.weight (size = 512 bytes) -- ignoring
+0.00.439.319 W model has unused tensor blk.40.ffn_gate_inp.weight (size = 2097152 bytes) -- ignoring
+0.00.439.330 W model has unused tensor blk.40.ffn_down_exps.weight (size = 285212672 bytes) -- ignoring
+0.00.439.350 W model has unused tensor blk.40.ffn_gate_exps.weight (size = 285212672 bytes) -- ignoring
+0.00.439.362 W model has unused tensor blk.40.ffn_up_exps.weight (size = 285212672 bytes) -- ignoring
+0.00.439.372 W model has unused tensor blk.40.ffn_gate_inp_shexp.weight (size = 8192 bytes) -- ignoring
+0.00.439.382 W model has unused tensor blk.40.ffn_gate_shexp.weight (size = 1114112 bytes) -- ignoring
+0.00.439.394 W model has unused tensor blk.40.ffn_up_shexp.weight (size = 1114112 bytes) -- ignoring
+0.00.439.404 W model has unused tensor blk.40.ffn_down_shexp.weight (size = 1114112 bytes) -- ignoring
+0.00.439.415 W model has unused tensor blk.40.nextn.eh_proj.weight (size = 8912896 bytes) -- ignoring
+0.00.439.425 W model has unused tensor blk.40.nextn.enorm.weight (size = 8192 bytes) -- ignoring
+0.00.439.427 W model has unused tensor blk.40.nextn.hnorm.weight (size = 32768 bytes) -- ignoring
+0.00.439.429 W model has unused tensor blk.40.nextn.hc_head_norm.weight (size = 32768 bytes) -- ignoring
+0.00.439.430 W model has unused tensor blk.40.nextn.hc_head_down.weight (size = 2228224 bytes) -- ignoring
+0.00.439.441 W model has unused tensor blk.40.nextn.hc_head_up.weight (size = 2228224 bytes) -- ignoring
+0.10.802.458 I cmn          init: llama threadpool init, n_threads = 8
+0.11.008.031 I 
+0.11.008.096 I system_info: n_threads = 8 (n_threads_batch = 8) / 16 | CPU : SSE3 = 1 | SSSE3 = 1 | AVX = 1 | AVX_VNNI = 1 | AVX2 = 1 | F16C = 1 | FMA = 1 | BMI2 = 1 | LLAMAFILE = 1 | OPENMP = 1 | REPACK = 1 | 
+0.11.008.097 I 
+0.11.009.845 I sampler seed: 4294967295
+0.11.009.856 I sampler params: 
+	repeat_last_n = 64, repeat_penalty = 1.000, frequency_penalty = 0.000, presence_penalty = 0.000
+	dry_multiplier = 0.000, dry_base = 1.750, dry_allowed_length = 2, dry_penalty_last_n = 64
+	top_k = 20, top_p = 0.950, min_p = 0.050, xtc_probability = 0.000, xtc_threshold = 0.100, typical_p = 1.000, top_n_sigma = -1.000, temp = 0.000
+	mirostat = 0, mirostat_lr = 0.100, mirostat_ent = 5.000, adaptive_target = -1.000, adaptive_decay = 0.900
+0.11.009.862 I sampler chain: logits -> ?penalties -> ?dry -> ?top-n-sigma -> top-k -> ?typical -> top-p -> min-p -> ?xtc -> temp-ext -> greedy 
+0.11.009.864 I generate: n_ctx = 4096, n_batch = 2048, n_predict = 128, n_keep = 0
+0.11.009.864 I 
+Write a Python function that merges two sorted lists. 1. Write a Python function that merges two sorted lists into a single sorted list. 2. Implement a function that merges k sorted lists into one sorted list. 3. Write a function that merges two lists without using extra space (in-place merge). 4. Implement a function that merges two sorted lists using a merge sort approach. 5. Write a function that merges two sorted lists and returns the median. 6. Implement a function that merges two sorted lists and removes duplicates. 7. Write a function that merges two sorted lists and returns the k-th smallest element. 8. Implement a function that merges0.22.136.532 I common_perf_print:    sampling time =      50.20 ms
+0.22.136.533 I common_perf_print:    samplers time =      14.07 ms /   139 tokens
+0.22.136.537 I common_perf_print:        load time =   10624.57 ms
+0.22.136.538 I common_perf_print: prompt eval time =     317.53 ms /    11 tokens (   28.87 ms per token,    34.64 tokens per second)
+0.22.136.539 I common_perf_print:        eval time =   10460.95 ms /   127 runs   (   82.37 ms per token,    12.14 tokens per second)
+0.22.136.539 I common_perf_print:       total time =   11128.51 ms /   138 tokens
+0.22.136.540 I common_perf_print: unaccounted time =     299.84 ms /   2.7 %      (total - sampling - prompt eval - eval) / (total)
+0.22.136.543 I common_perf_print:    graphs reused =        126
+0.22.136.544 I common_perf_print:   graph reallocs =          0    /     0        (same size) / (changed size)
+ two
+
