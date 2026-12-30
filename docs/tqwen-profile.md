@@ -96,3 +96,20 @@ pair ratios and report setup, memory, page faults and trace perturbation.
 Traced U27_1 times cover entire matrix operations and exclude cache binding.
 This is a short, repeated prompt comparison, with no guarantee for cold
 pages, other prompts, long contexts or more threads.
+
+## Offline archive replay
+
+For the reviewed CPU 6 performance run in `benchmarks/tqwen_evidence.json`,
+obtain the original GitHub artifact ZIP before it expires. Keep its ZIP and
+profile.json SHA-256 pins from separate upload and driver logs. Run
+`python3 -Es -m benchmarks.audit_tqwen comparison.zip attribution.json`
+with a new output path. This checks both digests, expected run and build
+identity, conditions and model pins before accepting the recorded summary
+and ranking the raw operator keys separately for each path.
+
+The [hosted replay](../.github/workflows/audit-tqwen.yml) reads only the
+reviewed artifact ID from this repository on private master via manual
+dispatch or an eligible `[audit-tqwen]` push. It never runs the model,
+extracts archive files to disk or schedules the ThinkPad. The result
+depends on the provenance of the reviewed pins. It cannot authenticate
+the original hardware independently.
