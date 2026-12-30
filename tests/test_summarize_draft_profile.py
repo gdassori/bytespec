@@ -119,7 +119,6 @@ class DraftSummaryTests(unittest.TestCase):
             with self.subTest(key=key, value=value), self.assertRaises(ValueError):
                 self.summary(report)
 
-
     def test_paired_devices_recompute_by_request_not_producer_order(self):
         report = self.report
         cpu = report["results"]["CPU"]["rows"]
@@ -172,7 +171,11 @@ class DraftSummaryTests(unittest.TestCase):
                            (1e308, 1e-300) if i % 2 else (1e-300, 1e308))
             for row, seconds in ((a, left), (b, right)):
                 row.update(median_seconds=seconds, sample_seconds=[seconds] * 3)
-        paired = self.summary()["paired_devices"]
+        # Also ensure the pre-existing grouped timing summaries serialize
+        # without overflow when averaging two large finite row medians.
+        summary = self.summary()
+        json.dumps(summary, allow_nan=False)
+        paired = summary["paired_devices"]
         self.assertEqual(paired["usable_timing_pairs"], 2)
         self.assertEqual(paired["median_cpu_over_npu_warm_ratio"], 1e308)
         self.assertEqual(paired["identical_proposals_without_ratio"], len(cpu) - 2)
