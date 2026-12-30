@@ -27,17 +27,23 @@ MODELS = {
 A, B = MODELS
 MODEL_BYTES = {A: 4_984_016_416, B: 5_901_782_560}
 PAIRS = ((A, B), (B, A)) * 2
-THREADS, REPEATS = 4, 2
+THREADS, REPEATS = 1, 2
 TESTS = {"pp512": (512, 0), "tg128": (0, 128)}
-FLAGS = ["-ngl", "0", "-t", str(THREADS), "-p", "512", "-n", "128",
-         "-b", "512", "-ub", "512", "-r", str(REPEATS), "-o", "json"]
+
+
+def bench_flags(threads):
+    return ["-ngl", "0", "-t", str(threads), "-p", "512", "-n", "128",
+            "-b", "512", "-ub", "512", "-r", str(REPEATS), "-o", "json"]
+
+
+FLAGS = bench_flags(THREADS)
 
 
 def filename(variant):
     return f"maple-preview-{variant}-head-Q4_K.gguf"
 
 
-def efficiency_mask(cpu_list, available):
+def efficiency_mask(cpu_list, available, threads=THREADS):
     """Use the kernel's hybrid PMU mask, never assume CPU numbers identify core type."""
     atoms = set()
     for item in cpu_list.strip().split(","):
@@ -47,10 +53,10 @@ def efficiency_mask(cpu_list, available):
             raise ValueError("Invalid cpu_atom range")
         atoms.update(range(first, last + 1))
     eligible = sorted(atoms.intersection(available))
-    if len(eligible) < THREADS:
-        raise ValueError("Need four available efficiency cores")
-    # Space workers across the first eight eligible CPUs if possible.
-    return eligible[:THREADS * 2:2] if len(eligible) >= THREADS * 2 else eligible[:THREADS]
+    if len(eligible) < threads:
+        raise ValueError("Not enough available efficiency cores")
+    # Schema v2 spaced four workers across eight eligible CPUs when possible.
+    return eligible[:threads * 2:2] if len(eligible) >= threads * 2 else eligible[:threads]
 
 
 @contextmanager
@@ -195,7 +201,7 @@ def prepare(report, work):
     with tarfile.open(archive, "r:gz") as bundle:
         bundle.extractall(work / "runtime", filter="data")
     binary, = (work / "runtime").rglob("llama-bench")
-    deadline = time.monotonic() + 110 * 60
+    deadline = time.monotonic() + 75 * 60
     for variant, digest in MODELS.items():
         name = filename(variant)
         fetch(report, work / name, SOURCE + name, digest, MODEL_BYTES[variant],
@@ -203,13 +209,13 @@ def prepare(report, work):
     return binary
 
 
-def rates(rows, variant):
+def rates(rows, variant, threads=THREADS):
     """Use the raw integer durations and require the exact two experiment cells."""
     if not isinstance(rows, list) or len(rows) != len(TESTS):
         raise ValueError("Incomplete benchmark output")
     result = {}
     for row, (name, (prompt, generated)) in zip(rows, TESTS.items()):
-        expected = dict(model_filename=filename(variant), n_threads=THREADS, n_gpu_layers=0,
+        expected = dict(model_filename=filename(variant), n_threads=threads, n_gpu_layers=0,
                         n_batch=512, n_ubatch=512, n_prompt=prompt, n_gen=generated, n_depth=0)
         if any(type(row[key]) is not type(v) or row[key] != v for key, v in expected.items()):
             raise ValueError("Unexpected model or benchmark parameters")
@@ -224,12 +230,12 @@ def rates(rows, variant):
     return result
 
 
-def summarize(runs):
+def summarize(runs, threads=THREADS):
     """Pair the two formats within each round before taking the median ratio."""
     plan = [(i, v) for i, order in enumerate(PAIRS) for v in order]
     if [(r["round"], r["variant"]) for r in runs] != plan:
         raise ValueError("Missing, repeated or reordered benchmark")
-    cells = {(r["round"], r["variant"]): rates(r["raw"], r["variant"]) for r in runs}
+    cells = {(r["round"], r["variant"]): rates(r["raw"], r["variant"], threads) for r in runs}
     result = {}
     for test in TESTS:
         samples = {v: [cells[i, v][test] for i in range(len(PAIRS))] for v in MODELS}
@@ -251,7 +257,7 @@ def measure(report, binary, work):
             print(report["phase"], flush=True)
             time.sleep(5)
             command = [str(binary), "-m", filename(variant), *FLAGS]
-            data = guarded(report, command, work, 150, env)
+            data = guarded(report, command, work, 300, env)
             rows = json.loads(data)
             report["runs"].append(dict(round=index, variant=variant, raw=rows))
             rates(rows, variant)
@@ -260,7 +266,7 @@ def measure(report, binary, work):
 
 def session(output):
     report = {
-        "schema_version": 2, "type": "maple_cpu", "status": "failed", "phase": "preflight",
+        "schema_version": 3, "type": "maple_cpu", "status": "failed", "phase": "preflight",
         "started_utc": hw.now(), "kernel": platform.release(), "flags": FLAGS,
         "git_revision": os.environ["GITHUB_SHA"], "run_id": os.environ["GITHUB_RUN_ID"],
         "attempt": os.environ["GITHUB_RUN_ATTEMPT"], "llama_commit": COMMIT,

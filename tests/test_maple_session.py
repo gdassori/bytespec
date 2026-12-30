@@ -14,7 +14,7 @@ AC = {"ac_online": True, "cpu_max_c": 53, "power_profile": "balanced"}
 
 
 def rows(variant, speed=10):
-    return [dict(model_filename=m.filename(variant), n_threads=4, n_gpu_layers=0,
+    return [dict(model_filename=m.filename(variant), n_threads=m.THREADS, n_gpu_layers=0,
                  build_commit=m.COMMIT[:8], n_prompt=p, n_gen=g, n_depth=0,
                  n_batch=512, n_ubatch=512, samples_ns=[(p+g)*10**9 // speed] * 2)
             for p, g in m.TESTS.values()]
@@ -89,17 +89,17 @@ class MapleTest(unittest.TestCase):
                 proc.kill.assert_called_once()
 
     def test_cpu_atom_selection_and_restoration(self):
-        self.assertEqual(m.efficiency_mask("1-2,7,9-11", {0, 1, 7, 9, 11}), [1, 7, 9, 11])
-        for mask in ("", "0-2", "0-3,5-2", "0-50000", "0-1,4-7"):
+        self.assertEqual(m.efficiency_mask("1-2,7,9-11", {0, 7, 9, 11}), [7])
+        for mask in ("", "5-9", "0-3,5-2", "0-50000", "6,9-11"):
             with self.subTest(mask=mask), self.assertRaises(ValueError):
                 m.efficiency_mask(mask, range(4))
-        for actual, message in (([6, 7, 8, 9], "confirm"), ([6, 8, 10, 12], "simulated")):
+        for actual, message in (([6, 8, 10, 12], "confirm"), ([6], "simulated")):
             with patch.object(Path, "read_text", return_value="6-15"), \
                     patch.object(os, "sched_getaffinity", side_effect=[range(16), actual]), \
                     patch.object(os, "sched_setaffinity") as set_cpu:
                 with self.assertRaisesRegex(RuntimeError, message), m.efficiency_cores({}):
                     raise RuntimeError("simulated child failure")
-                self.assertEqual(set_cpu.call_args_list[0].args, (0, [6, 8, 10, 12]))
+                self.assertEqual(set_cpu.call_args_list[0].args, (0, [6]))
                 self.assertEqual(set_cpu.call_args_list[-1].args, (0, list(range(16))))
 
     def test_offline_session(self):
@@ -110,13 +110,15 @@ class MapleTest(unittest.TestCase):
         with patch.object(m.hw, "conditions", return_value=AC), patch("time.sleep"), \
                 patch.object(m, "prepare", return_value=binary), \
                 patch.object(Path, "read_text", side_effect=["model name : Intel 255H", "0-3"]), \
-                patch.object(os, "sched_getaffinity", return_value=range(4)), \
+                patch.object(os, "sched_getaffinity", side_effect=[range(4), [0]]), \
                 patch.object(os, "sched_setaffinity"), \
                 patch.dict(os.environ, GITHUB_SHA="a"*40, GITHUB_RUN_ID="2", GITHUB_RUN_ATTEMPT="1"), \
                 patch("builtins.print"):
             self.assertEqual(m.session(self.work), 0)
         report = json.loads((self.work / "maple.json").read_bytes())
         self.assertEqual(report["status"], "ok")
+        self.assertEqual((report["schema_version"], report["affinity"]), (3, [0]))
+        self.assertEqual(report["flags"][3], "1")
         self.assertEqual([r["variant"] for r in report["runs"]], [m.A, m.B, m.B, m.A] * 2)
         self.assertEqual(m.summarize(report["runs"]), report["summary"])
 
