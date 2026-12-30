@@ -40,3 +40,28 @@ for uncertainty estimates; this initial runner does not calculate confidence
 intervals or physical DRAM counters. No hardware-dependent issue is completed
 until actual target results are collected. A hung native driver call is not
 interruptible by the Python worker; use an external session timeout if needed.
+
+## Offline paired report validation
+
+```bash
+python -m benchmarks.summarize_contention --input results/contention-copy.json \
+    --output results/contention-copy-summary.json
+```
+
+Analyze a raw report only after the parent hardware session and provenance
+have been independently checked. This command reads JSON as data; it does not
+run workloads or load model files. It checks the complete round/case grid,
+workload identity, declared device execution, request intervals, completed
+counts, duration, throughput, latency percentiles, logical copy bytes and
+host-call overlap. Each ratio is recomputed against the solo control in the
+same round. Input SHA-256 binds the summary to the exact original bytes.
+
+The output includes each paired ratio and its descriptive median and range,
+plus median absolute request throughput for each case/device. Keep copy and
+MatMul configurations separate. Do not interpret the range across three
+within-session rounds as a confidence interval. Independent sessions and
+their thermal/runtime conditions must be validated before any uncertainty
+estimate across sessions. A successful offline consistency check does not
+authenticate the producer, establish physical device overlap, measure DRAM
+traffic or certify a parent session. Failed or deferred hardware sessions
+remain excluded even if a partial raw report passes this check.
