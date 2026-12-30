@@ -10,7 +10,7 @@ class IngressTests(unittest.TestCase):
         self.hidden = [[1., 0.], [0., 2.]]
         self.enorm = [2., 3.]
         self.hnorm = [[4., 5.], [6., 7.]]
-        self.projection = [[1., 0., 1., 0.], [0., 1., 0., 1.]]
+        self.projection = [[2., 0., 1., 0.], [0., 3., 0., 1.]]
         self.epsilon = 0.5
 
     def evaluate(self, **changes):
@@ -22,10 +22,10 @@ class IngressTests(unittest.TestCase):
     def test_lanes_and_projection(self):
         out = self.evaluate()
         e0, e1 = 6 / math.sqrt(13), 12 / math.sqrt(13)
-        self.assertAlmostEqual(out[0][0], e0 + 4)
-        self.assertAlmostEqual(out[0][1], e1)
-        self.assertAlmostEqual(out[1][0], e0)
-        self.assertAlmostEqual(out[1][1], e1 + 14 / math.sqrt(2.5))
+        self.assertAlmostEqual(out[0][0], 2 * e0 + 4)
+        self.assertAlmostEqual(out[0][1], 3 * e1)
+        self.assertAlmostEqual(out[1][0], 2 * e0)
+        self.assertAlmostEqual(out[1][1], 3 * e1 + 14 / math.sqrt(2.5))
 
     def test_rejects_final_mixed_embedding(self):
         with self.assertRaises(ValueError):
