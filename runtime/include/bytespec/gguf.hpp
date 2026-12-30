@@ -28,16 +28,25 @@ struct Tensor {
     std::uint64_t bytes;
 };
 
+struct MetadataEntry {
+    std::string name;
+    std::uint32_t type;
+    std::uint64_t offset; // Absolute offset of encoded metadata value.
+    std::uint64_t bytes;
+};
+
 struct Directory {
     std::string architecture;
     std::uint32_t alignment;
     std::uint64_t data_offset;
     std::vector<Tensor> tensors;
+    std::vector<MetadataEntry> metadata;
 
     // Inspects only the directory and checks every declared tensor range.
     // The input span must describe the entire file.
     static Directory parse(std::span<const std::byte> file);
     const Tensor& at(std::string_view name) const;
+    const MetadataEntry& field(std::string_view name) const;
 };
 
 // Linux read-only mapping. The underlying regular file must remain immutable
@@ -54,6 +63,7 @@ public:
     const Directory& directory() const noexcept { return directory_; }
     // The returned view is valid only while the ModelFile remains alive.
     std::span<const std::byte> tensor(std::string_view name) const;
+    std::span<const std::byte> metadata_value(std::string_view name) const;
 
 private:
     const std::byte* mapping_ = nullptr;
