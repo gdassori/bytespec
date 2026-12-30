@@ -56,6 +56,12 @@ void controls() {
     rejected([&]{bytespec::matvec(8,two,x,std::span(result).first(1));});
     x[0]=std::numeric_limits<float>::infinity();
     rejected([&]{(void)bytespec::dot_row(8,q8,x);});
+    auto huge=hex_bytes("ffff7f7f"); // Largest finite FP32.
+    std::array<float,1> huge_x{2.0F}, huge_y{};
+    rejected([&]{bytespec::matvec(0,huge,huge_x,huge_y);});
+    auto large_trit=hex_bytes("ff7b"+std::string(52,'f'));
+    std::vector<float> large_x(128,std::numeric_limits<float>::max());
+    rejected([&]{bytespec::matvec_optimized(63,large_trit,large_x,huge_y);});
     q8[0]=std::byte{0};q8[1]=std::byte{0x7c};
     rejected([&]{bytespec::decode_row(8,q8,decoded);});
     q8[0]=std::byte{0};q8[1]=std::byte{0x80};
