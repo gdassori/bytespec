@@ -61,6 +61,56 @@ class DraftProfileTests(unittest.TestCase):
         self.assertEqual(cpu, npu)
         self.assertEqual(len(cpu), 16)
 
+    def test_depth_consistency_separates_clipped_requests(self):
+        report = self.run_profile(devices=("CPU",), depths=(4, 1, 2), offsets=(0, 2))
+        audit = report["results"]["CPU"]["depth_consistency"]
+        self.assertEqual(audit["status"], "no_mismatch_observed")
+        self.assertEqual(audit["cross_depth_pairs"], 3)
+        self.assertEqual(audit["cross_depth_mismatches"], 0)
+        self.assertEqual(audit["equal_effective_depth_pairs"], 3)
+        self.assertEqual(audit["equal_effective_depth_mismatches"], 0)
+        self.assertTrue(all(p["prefix_match"] for p in audit["pairs"]))
+        self.assertTrue(all(p["first_mismatch_index"] is None for p in audit["pairs"]))
+
+    def test_depth_consistency_detects_device_specific_divergence(self):
+        def factory(device):
+            def propose(prefix, depth, remaining):
+                k = min(depth, remaining - 1)
+                tokens = (3, 4, 5)[:k]
+                if device == "NPU" and k == 3:
+                    return (3, 8, 5)
+                return tokens
+            return SimpleNamespace(propose=propose)
+        self.factory = factory
+        report = self.run_profile(depths=(2, 3), offsets=(0,))
+        cpu = report["results"]["CPU"]["depth_consistency"]
+        npu = report["results"]["NPU"]["depth_consistency"]
+        self.assertEqual(cpu["status"], "no_mismatch_observed")
+        self.assertEqual(npu["status"], "mismatch")
+        self.assertEqual(npu["cross_depth_mismatches"], 1)
+        self.assertEqual(npu["pairs"][0]["first_mismatch_index"], 1)
+        self.assertEqual(npu["pairs"][0]["compared_tokens"], 2)
+
+    def test_depth_consistency_eos_is_valid_shared_prefix(self):
+        self.factory = lambda device: SimpleNamespace(propose=lambda *args: (9,))
+        audit = self.run_profile(devices=("CPU",), depths=(1, 3), offsets=(0,)
+                                 )["results"]["CPU"]["depth_consistency"]
+        self.assertEqual(audit["status"], "no_mismatch_observed")
+        self.assertEqual(audit["pairs"][0]["compared_tokens"], 1)
+
+    def test_depth_consistency_insufficient_coverage_and_clipping_failure(self):
+        config = dict(devices=("CPU",), depths=(2, 4), offsets=(2,))
+        audit = self.run_profile(**config)["results"]["CPU"]["depth_consistency"]
+        self.assertEqual(audit["status"], "insufficient_cross_depth_coverage")
+        self.assertEqual(audit["cross_depth_pairs"], 0)
+        self.assertEqual(audit["equal_effective_depth_pairs"], 1)
+        self.factory = lambda device: SimpleNamespace(
+            propose=lambda prefix, depth, remaining: (5 if depth == 2 else 8,))
+        audit = self.run_profile(**config)["results"]["CPU"]["depth_consistency"]
+        self.assertEqual(audit["status"], "mismatch")
+        self.assertEqual(audit["equal_effective_depth_mismatches"], 1)
+        self.assertEqual(audit["pairs"][0]["first_mismatch_index"], 0)
+
     def test_invalid_configuration_precedes_factory(self):
         for config in ({"devices": ("AUTO",)}, {"devices": ("CPU", "CPU")},
                        {"depths": (0,)}, {"offsets": (3,)}, {"repeats": 0},
