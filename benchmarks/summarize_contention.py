@@ -23,6 +23,10 @@ def unique_object(pairs):
     return result
 
 
+def reject_constant(value):
+    raise ValueError(f"Non-finite JSON constant: {value}")
+
+
 def require(condition, message):
     if not condition:
         raise ValueError(message)
@@ -155,7 +159,7 @@ def _validate(report):
 def summarize(raw: bytes) -> dict:
     """Recompute paired metrics; do not authenticate the producer or device."""
     try:
-        report = json.loads(raw, object_pairs_hook=unique_object)
+        report = json.loads(raw, object_pairs_hook=unique_object, parse_constant=reject_constant)
         summaries = _validate(report)
         return {
             "schema_version": 1, "type": "offline_contention_summary",
