@@ -1,0 +1,99 @@
+name: ThinkPad T-Qwen4 profile
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths:
+      - .github/workflows/thinkpad-tqwen-profile.yml
+      - benchmarks/tqwen/session.py
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: >-
+      github.repository == 'gdassori/bytespec' &&
+      github.event.repository.private == true &&
+      github.ref == 'refs/heads/master' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'push' && contains(github.event.head_commit.message, '[profile-tqwen]')))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Build the reviewed CPU driver on the hosted worker
+        id: build
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          bash benchmarks/tqwen/runtime.sh "$RUNNER_TEMP/tqwen"
+          digest="$(sha256sum "$RUNNER_TEMP/tqwen/bytespec-profile" | cut -d' ' -f1)"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - id: upload
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: tqwen-build-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/tqwen/bytespec-profile
+          if-no-files-found: error
+          retention-days: 1
+
+  profile:
+    needs: build
+    concurrency:
+      group: bytespec-thinkpad-255h
+      cancel-in-progress: false
+    runs-on: [self-hosted, Linux, X64, bytespec, thinkpad, intel-npu, intel-igpu]
+    timeout-minutes: 22
+    steps:
+      - name: Verify the dedicated runner before checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RUNNER_NAME" == thinkpad-255h && "$(id -un)" == bytespec && "$(id -u)" != 0 ]] || {
+            echo "::error::Expected the dedicated thinkpad-255h runner under the bytespec user"
+            exit 1
+          }
+          if id -nG | tr ' ' '\n' | grep -Ex 'sudo|docker|wheel' > /dev/null; then
+            echo "::error::Refusing privileged runner group membership"
+            exit 1
+          fi
+          out="$(mktemp -d "$RUNNER_TEMP/bytespec.XXXXXXXX")"
+          echo "SESSION_DIR=$out" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Get only the current build by artifact ID
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact }}
+          path: ${{ env.SESSION_DIR }}/build
+          merge-multiple: true
+
+      - name: Verify driver and both resident cache entries before profiling
+        shell: bash
+        env:
+          EXPECTED_BINARY: ${{ needs.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          python3 -Es -m benchmarks.tqwen.session "$SESSION_DIR" "$SESSION_DIR/build/bytespec-profile"
+
+      - name: Preserve this attempt's raw evidence and diagnostics
+        if: always() && env.SESSION_DIR != ''
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: tqwen-profile-255h-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.SESSION_DIR }}/profile.json
+          if-no-files-found: error
+          retention-days: 7
