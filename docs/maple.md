@@ -29,3 +29,27 @@ is archived for seven days.
 - This measures short synthetic throughput under OS scheduling. It does not
   establish a quality difference, application latency, memory traffic, optimal
   thread count or sustained performance. The four rounds share a session.
+
+## Offline artifact check
+
+Check the successful job, runner name `thinkpad-255h`, expected workflow
+inputs and matching attempt in Actions first. Use the original ZIP without
+extracting it. Supply the ZIP's SHA-256 from Actions, the 40-character ByteSpec
+revision, run ID and attempt from the run page. Use the matching session
+protocol when replaying older results.
+
+```sh
+python3 -m benchmarks.audit_maple "$ZIP" --sha256 "$DIGEST" \
+  --revision "$SHA" --run-id "$RUN_ID" --attempt "$ATTEMPT"
+```
+
+The verifier checks the recorded file pins, session identity, ordered guard
+samples, CPU configuration, raw timings and saved summary. Only the ZIP is
+hashed offline. The runner performed the model and runtime hashes. Sampled
+temperatures cannot rule out spikes or throttling between observations.
+
+The output gives sample standard deviations across four round medians
+(tokens/s) and four paired ratios (unitless). `ratio_by_order` gives the
+median TQ2_0/TQ1_0 ratio with TQ1_0 first (AB) and second (BA). Values above
+1 favor TQ2_0. Each order has only two pairs, so use this split as a check
+for order sensitivity. It cannot establish causation or statistical significance.
