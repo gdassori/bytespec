@@ -49,14 +49,16 @@ def timestamp(value):
 def conditions(report, filenames):
     phases = ["preflight", *("fetch-" + name for name in filenames)]
     phases.extend(f"round-{i}-{v}" for i, pair in enumerate(m.PAIRS) for v in pair)
+    telemetry = report["schema_version"] == 4
     samples = report["conditions"]
     previous = timestamp(report["started_utc"])
     for sample in samples:
-        temp = sample["cpu_max_c"]
+        temp = sample.get("cpu_max_c")
         current = timestamp(sample["utc"])
         require(previous <= current, "Out-of-order observation")
-        require(sample["ac_online"] is True and type(temp) in (int, float)
-                and 0 < temp < hw.STOP_C, "Missing AC or invalid temperature")
+        require(sample.get("ac_online") is True and "cpu_max_c" in sample
+                and hw.valid_temperature(temp) and (telemetry or temp is not None and temp < hw.STOP_C),
+                "Missing AC or invalid temperature")
         previous = current
     require(previous <= timestamp(report["ended_utc"]), "Observation outside session")
     groups = [(key, list(group)) for key, group in groupby(samples, key=lambda s: s["phase"])]
@@ -68,13 +70,14 @@ def conditions(report, filenames):
             candidates = group
         else:
             candidates = group[:-2] if phase.startswith("fetch-") else group[:-1]
-        start = next((i for i, s in enumerate(candidates[:7]) if s["cpu_max_c"] < hw.START_C), None)
+        start = next((i for i, s in enumerate(candidates[:7])
+                      if telemetry or s["cpu_max_c"] < hw.START_C), None)
         require(start is not None, f"No valid start for {phase}")
         if phase == "preflight":
             require(start == len(group) - 1, "Unexpected extra preflight readings")
         else:
             starts[phase] = {"start_c": group[start]["cpu_max_c"], "cooldown_polls": start,
-                             "peak_observed_c": max(s["cpu_max_c"] for s in group[start:])}
+                             "peak_observed_c": hw.peak_temperature(group[start:])}
     return starts
 
 
@@ -93,12 +96,16 @@ def dispersion(summary):
 
 def audit(report, revision, run_id, attempt):
     version = report["schema_version"]
-    require(type(version) is int and version in (1, 2, 3), "Unexpected schema")
-    threads = 1 if version == 3 else 4
+    require(type(version) is int and version in (1, 2, 3, 4), "Unexpected schema")
+    threads = 1 if version >= 3 else 4
     expected = dict(type="maple_cpu", status="ok", phase="complete",
                     git_revision=revision, run_id=run_id, attempt=attempt, flags=m.bench_flags(threads),
-                    llama_commit=m.COMMIT, release=m.RELEASE, model_source=m.SOURCE,
-                    start_below_c=hw.START_C, stop_at_c=hw.STOP_C)
+                    llama_commit=m.COMMIT, release=m.RELEASE, model_source=m.SOURCE)
+    if version == 4:
+        hw.require_telemetry_policy(report)
+    else:
+        require("thermal_policy" not in report, "Unexpected legacy thermal policy")
+        expected.update(start_below_c=hw.START_C, stop_at_c=hw.STOP_C)
     require(re.fullmatch("[0-9a-f]{40}", revision) and all(re.fullmatch("[1-9][0-9]*", x)
             for x in (run_id, attempt)), "Invalid Actions identifiers")
     for key, value in expected.items():

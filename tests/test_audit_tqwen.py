@@ -39,6 +39,20 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual(result["modes"]["cached"]["measured_tokens"], 20)
         self.assertEqual(result["peak_c"], 60)
 
+    def test_v2_uses_telemetry_only_and_retains_power_validation(self):
+        doc = dict(fixture(), schema_version=2, thermal_policy="cpu_telemetry_only",
+                   start_below_c=None, stop_at_c=None)
+        doc["conditions"][0]["cpu_max_c"] = None
+        self.assertIsNone(replay.audit(*package(doc))["peak_c"])
+        doc["conditions"].append(dict(doc["conditions"][0], cpu_max_c=98))
+        self.assertEqual(replay.audit(*package(doc))["peak_c"], 98)
+        for bad in (dict(schema_version=1), dict(stop_at_c=95), dict(conditions=[])):
+            with self.subTest(change=bad), self.assertRaises(ValueError):
+                replay.audit(*package(dict(doc, **bad)))
+        doc["conditions"][-1]["ac_online"] = False
+        with self.assertRaises(ValueError):
+            replay.audit(*package(doc))
+
     def test_invalid_identity_digest_member_and_size(self):
         blob, pin = package(fixture())
         for key in pin:

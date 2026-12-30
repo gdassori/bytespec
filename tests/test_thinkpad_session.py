@@ -52,6 +52,10 @@ class ThinkPadSessionTest(unittest.TestCase):
         self.assertIn("THINKPAD_SESSION ", log.getvalue())
         self.assertEqual(record["attempt"], "2")
         self.assertEqual(record["probes"], {})
+        self.assertEqual(record["schema_version"], 2)
+        self.assertEqual(record["thermal_policy"], "cpu_telemetry_only")
+        self.assertIsNone(record["start_below_c"])
+        self.assertIsNone(record["stop_at_c"])
         return code, record["status"]
 
     def test_battery_is_deferred_without_launching_commands(self):
@@ -60,53 +64,22 @@ class ThinkPadSessionTest(unittest.TestCase):
     def test_device_permission_failure_is_visible(self):
         self.assertEqual(self.session(AC, "denied"), (1, "failed"))
 
-    def test_unknown_and_hot_conditions_fail_closed(self):
-        for key, value in (("ac_online", None), ("cpu_max_c", None), ("cpu_max_c", 95)):
-            with self.subTest(key=key), patch.object(hw, "conditions", return_value={**AC, key: value}):
-                with self.assertRaises(hw.Deferred):
-                    hw.wait_ready(self.report)
+    def test_unknown_ac_defers_even_with_valid_telemetry(self):
+        self.assertEqual(self.session(dict(AC, ac_online=None), "read_write"), (0, "deferred"))
 
     @patch("time.sleep")
-    def test_native_policy_records_heat_without_legacy_stop(self, sleep):
-        report = dict(self.report, type="tqwen_native_abba", schema_version=2,
-                      thermal_policy=hw.NATIVE_THERMAL_POLICY)
-        sample = dict(AC, cpu_max_c=100)
-        with patch.object(hw, "conditions", return_value=sample):
-            hw.wait_ready(report)
-            self.assertEqual(hw.check(report), 100)
-        self.assertEqual([s["cpu_max_c"] for s in report["conditions"]], [100, 100])
+    def test_temperature_samples_never_delay_admission_or_stop_work(self, sleep):
+        for temp in (None, 79.999, 80, 95, 98, 110, 112):
+            with self.subTest(temp=temp), patch.object(
+                    hw, "conditions", return_value=dict(AC, cpu_max_c=temp)) as read:
+                report = dict(phase="preflight", conditions=[], **hw.telemetry_policy())
+                hw.wait_ready(report)
+                report["phase"] = "benchmark"
+                hw.check(report)
+                self.assertEqual(read.call_count, 2)
+                self.assertEqual([(s["phase"], s["cpu_max_c"]) for s in report["conditions"]],
+                                 [("preflight", temp), ("benchmark", temp)])
         sleep.assert_not_called()
-        for invalid in (dict(sample, ac_online=False), dict(sample, cpu_max_c=None),
-                        dict(sample, cpu_max_c=110)):
-            with patch.object(hw, "conditions", return_value=invalid):
-                with self.assertRaises(hw.Deferred):
-                    hw.check(report)
-        with patch.object(hw, "conditions", return_value=sample):
-            for report in (dict(self.report, thermal_policy=hw.NATIVE_THERMAL_POLICY),
-                           dict(report, schema_version=1)):
-                with self.assertRaises(hw.Deferred):
-                    hw.check(report)
-
-    @patch("time.sleep")
-    def test_admit_71_and_just_below_80_without_waiting(self, sleep):
-        for temp in (71, 79.999):
-            with patch.object(hw, "conditions", return_value=dict(AC, cpu_max_c=temp)):
-                hw.wait_ready(self.report)
-        sleep.assert_not_called()
-        self.assertEqual((hw.START_C, hw.STOP_C), (80, 95))
-
-    @patch("time.sleep")
-    def test_wait_out_transient_heat_and_defer_sustained_heat(self, sleep):
-        warm = dict(AC, cpu_max_c=81)
-        with patch.object(hw, "conditions", side_effect=[warm, warm, AC]):
-            hw.wait_ready(self.report)
-        self.assertEqual(sleep.call_count, 2)
-        sleep.reset_mock()
-        with patch.object(hw, "conditions", return_value=dict(AC, cpu_max_c=80)):
-            with self.assertRaises(hw.Deferred):
-                hw.wait_ready(self.report)
-        self.assertEqual(sleep.call_count, 6)
-        sleep.assert_called_with(10)
 
     def test_device_diagnostics_show_stale_process_groups(self):
         from types import SimpleNamespace
@@ -122,11 +95,11 @@ class ThinkPadSessionTest(unittest.TestCase):
         self.assertEqual(result["gpu_render_nodes"], {})
 
     @patch("subprocess.Popen")
-    def test_stop_running_worker_if_host_heats_up(self, popen):
+    def test_stop_running_worker_if_unplugged(self, popen):
         process = popen.return_value.__enter__.return_value
         process.poll.return_value = None
         process.wait.side_effect = subprocess.TimeoutExpired("fake", 2)
-        with patch.object(hw, "conditions", side_effect=[AC, dict(AC, cpu_max_c=95)]):
+        with patch.object(hw, "conditions", side_effect=[dict(AC, cpu_max_c=98), dict(AC, ac_online=False)]):
             with self.assertRaises(hw.Deferred):
                 hw.invoke(self.report, "python", "test.py", self.root / "result")
         process.kill.assert_called_once()

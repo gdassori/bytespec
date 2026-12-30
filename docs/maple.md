@@ -1,11 +1,7 @@
 # Maple CPU comparison (GUI-218)
 
-Use [ThinkPad Maple](https://github.com/gdassori/bytespec/actions/workflows/thinkpad-maple.yml)
-on private master. This is an on-demand, fixed workload. A master push changing
-the workflow, supervisor or range downloader with `[run-maple]` in its commit message also starts
-one session. There is no schedule. It shares the [ThinkPad](thinkpad-runner.md)
-concurrency group, runner identity checks and AC/temperature rules. A deferred
-run exits unsuccessfully so that it cannot be mistaken for evidence.
+Use a reviewed private request in `maple` mode. It shares the
+[ThinkPad](thinkpad-runner.md) concurrency group and runner identity checks.
 
 Each attempt needs curl, Python 3.12+ and 15 GiB free on the temporary
 volume. A cold session fetches about 5 GB of TQ1_0 weights and constructs
@@ -13,7 +9,7 @@ TQ2_0 locally. Later sessions recheck both local files before reusing them.
 The [official CPU build](https://github.com/ggml-org/llama.cpp/releases/tag/b13810)
 and both [GGUFs](https://huggingface.co/deepgrove/maple-preview-GGUF/tree/main)
 are SHA-256 pinned. No model code is loaded. Temporary model links and binaries
-are removed on normal completion, failure or thermal deferral. Only maple.json
+are removed on normal completion, failure or deferral. Only maple.json
 is archived for seven days.
 
 - Compare TQ1_0 (A) and TQ2_0 (B), both with the Q4_K output head. Use one
@@ -29,8 +25,8 @@ is archived for seven days.
   with two timed repetitions per test. Idle for 90 seconds before each of
   the eight invocations, outside the timed work. The session with five-second
   pauses had a [thermal stop in the second pair](https://github.com/gdassori/bytespec/actions/runs/52701993920).
-  Require AC and a temperature below 80 C before every command. Poll during commands and
-  stop on missing AC/temperature or a reading at or above 95 C.
+  Schema v4 retains one E-core and the fixed intervals. It requires AC and
+  records optional CPU temperature. Use the original limits to audit v1–v3.
 - Only use a completed job with status `ok`, verified runner, SHA and file
   digests. Recompute with `benchmarks.maple_session.summarize(report["runs"])`.
   Take median tokens/s within each invocation from raw nanoseconds, then the
@@ -96,7 +92,7 @@ report. The executable archive is fetched and verified separately for each job.
   omit the cache fields.
 - Future pinned weight loaders can use `benchmarks.model_cache.materialize`
   with a fresh destination, digest, byte limit, bounded download callback and
-  power/temperature check. Keep runtime executables out of this cache.
+  power check. Keep runtime executables out of this cache.
 
 ### Local TQ2_0 preparation
 
@@ -106,7 +102,7 @@ represent the same ternary integers. Each block retains both original scale
 bytes. The repacker translates the 168 ternary tensors and updates their
 directory entries and all offsets. Other data, including the Q4_K head, are
 copied. This is specific to the pinned Maple GGUFs. It runs outside the timer,
-with AC and thermal checks and a 600-second conversion limit.
+with AC checks and temperature telemetry and a 600-second conversion limit.
 
 If metadata differs, try replacing only the header with the same-length
 prefix from DeepGrove. In either case, the cache independently requires the
@@ -133,8 +129,8 @@ count. Neither field certifies file integrity or bytes on the wire.
 
 Model transfers share a 75-minute window with a 900-second cap per curl
 process. The 145-minute job limit leaves time for verification, cooling,
-benchmarks and artifact collection. All models use the same AC and thermal
-checks. Each single-thread benchmark process has 300 seconds. The shared concurrency
+benchmarks and artifact collection. All models use the same AC checks and CPU
+temperature telemetry. Each single-thread benchmark process has 300 seconds. The shared concurrency
 group can delay an hourly session during the first fill.
 
 ## Which weights could a two-position verifier reuse? (GUI-165)

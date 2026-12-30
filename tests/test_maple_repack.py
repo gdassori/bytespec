@@ -73,7 +73,6 @@ class RepackTest(unittest.TestCase):
 
     def test_paced_preparation_and_guard_boundaries(self):
         cool = dict(ac_online=True, cpu_max_c=60)
-        warm = dict(cool, cpu_max_c=80)
 
         def simulate(samples, work):
             clock = 0
@@ -100,8 +99,10 @@ class RepackTest(unittest.TestCase):
             return pauses
 
         self.assertEqual(simulate([cool, cool], [0.03, 0.02, 0.01]), [0.12])
-        self.assertEqual(simulate([cool, warm, warm, cool, cool], [0.51]), [10, 0.12])
-        for unsafe in (dict(cool, cpu_max_c=95), dict(cool, ac_online=False)):
+        for temp in (80, 95, 110, None):
+            with self.subTest(temp=temp):
+                self.assertEqual(simulate([cool, dict(cool, cpu_max_c=temp), cool], [0.51]), [0.12])
+        for unsafe in (dict(cool, ac_online=None), dict(cool, ac_online=False)):
             with self.assertRaises(m.hw.Deferred):
                 simulate([cool, unsafe], [0.51])
         with self.assertRaisesRegex(RuntimeError, "timed out"):

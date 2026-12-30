@@ -78,10 +78,10 @@ def run(report, work, root):
 def session(output, *, ternary=False):
     kind = "tq2" if ternary else "head"
     layout = "TQ2_0 Q/K/V/O" if ternary else "Q4_K output"
-    report = dict(schema_version=1, type="maple_" + kind, git_revision=os.environ["GITHUB_SHA"],
+    report = dict(schema_version=2, type="maple_" + kind, git_revision=os.environ["GITHUB_SHA"],
                   run_id=os.environ["GITHUB_RUN_ID"], attempt=os.environ["GITHUB_RUN_ATTEMPT"],
                   started_utc=hw.now(), kernel=platform.release(), conditions=[], phase="preflight",
-                  status="failed", start_below_c=hw.START_C, stop_at_c=hw.STOP_C,
+                  status="failed", **hw.telemetry_policy(),
                   scope=f"Real {layout} weights and synthetic int8 inputs. Projection time only.")
     try:
         hw.wait_ready(report)

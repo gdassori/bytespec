@@ -58,12 +58,11 @@ def session(report, output, binary):
 
 
 def run(output, binary_path):
-    report = dict(type="bytespec_native_mtp_ingress", schema_version=1, status="failed",
+    report = dict(type="bytespec_native_mtp_ingress", schema_version=2, status="failed",
                   scope="real Qwen4 checkpoint weights and token embeddings; adjacent embeddings as test HC input, NOT target hidden state, proposals, or tok/s",
                   phase="preflight", git_revision=os.environ["GITHUB_SHA"],
                   run_id=os.environ["GITHUB_RUN_ID"], attempt=os.environ["GITHUB_RUN_ATTEMPT"],
-                  conditions=[], started_utc=hw.now(), start_below_c=hw.START_C,
-                  stop_at_c=hw.STOP_C, samples=[], summary=[])
+                  conditions=[], started_utc=hw.now(), **hw.telemetry_policy(), samples=[], summary=[])
     try:
         hw.wait_ready(report)
         expected = os.environ["EXPECTED_BINARY"]

@@ -64,6 +64,24 @@ class RequestAudit(unittest.TestCase):
         self.assertFalse(result["mitigation_cost_measured"])
         self.assertFalse(result["numerics_independently_recomputed"])
 
+    def test_v2_telemetry_still_requires_request_path_observations(self):
+        items = fixture()
+        session = items[0]
+        session.update(schema_version=2, event="pull_request", thermal_policy="cpu_telemetry_only",
+                       start_below_c=None, stop_at_c=None)
+        for row in session["conditions"]:
+            row["cpu_max_c"] = None
+        self.assertIsNone(run(items)["max_sampled_cpu_c"])
+        session["conditions"][0]["cpu_max_c"] = 98
+        self.assertEqual(run(items)["max_sampled_cpu_c"], 98)
+        for bad in (dict(schema_version=1), dict(thermal_policy="unknown"),
+                    dict(start_below_c=80), dict(conditions=session["conditions"][:-2])):
+            with self.subTest(change=list(bad)), self.assertRaises(ValueError):
+                run((dict(session, **bad), *items[1:]))
+        session["conditions"][-1]["ac_online"] = False
+        with self.assertRaises(ValueError):
+            run(items)
+
     def test_totals_use_the_same_blocks_and_units(self):
         items = fixture()
         row = items[2]["results"][1]

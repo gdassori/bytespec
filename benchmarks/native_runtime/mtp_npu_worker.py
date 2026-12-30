@@ -14,12 +14,14 @@ if __name__ == "__main__":
 
 from benchmarks.npu_probe import verified_execution
 from speculative.qwen4_gguf_header import read_directory
-from speculative.qwen4_mtp_front import FrontWeights, build_front, dense_reference
+from speculative.qwen4_mtp_front import FrontWeights, dense_reference
+from speculative.qwen4_mtp_qkv import QKVWeights, build_front_qkv, dense_qkv
 from speculative.qwen4_mtp_inventory import CORE_BYTES, describe_mtp
 from speculative.qwen4_shared_repack import repack
 
 TOKENS = (1, 248044)
-NAMES = ("ingress", "hc_mixed", "hc_inject")
+OUTPUTS = {"ingress": 8192, "hc_mixed": 2048, "hc_inject": 4,
+           "q_pre_rope": 4096, "k_pre_rope": 512, "value": 512, "raw_gate": 4096}
 REPEATS = 6
 # Diagnostic thresholds for this subgraph only. They do not certify logits.
 MAX_RELATIVE_L2 = 0.03
@@ -68,8 +70,6 @@ def _tensor_readers(stream):
 
 def load_qkv_weights(stream):
     """Read the five projection tensors from a previously verified block-40 checkpoint."""
-    from speculative.qwen4_mtp_qkv import QKVWeights
-
     norm, packed, _, epsilon = _tensor_readers(stream)
     weights = QKVWeights(packed("attn_q", 2048, 8192), packed("attn_k", 2048, 512),
                          packed("attn_v", 2048, 512), norm("attn_q_norm", 256),
@@ -108,6 +108,15 @@ def compare(ref, actual):
             "passed": relative <= MAX_RELATIVE_L2 and maximum <= MAX_SCALED_ERROR * scale}
 
 
+def checked_output(value, reference):
+    """Check the tensor boundary on every repeat, including byte-identical reshapes."""
+    import numpy as np
+    current = np.asarray(value)
+    if current.dtype != np.float32 or current.shape != reference.shape:
+        raise ValueError("Expected matching FP32 output shape and dtype")
+    return current
+
+
 def save(name, array):
     raw = array.astype("<f4").tobytes()
     with Path(name + ".txt").open("xb") as f:
@@ -121,7 +130,8 @@ def run(path):
 
     with path.open("rb") as stream:
         weights, cases = load_weights(stream)
-    graph = build_front(weights)
+        qkv = load_qkv_weights(stream)
+    graph = build_front_qkv(weights, qkv)
     core = ov.Core()
     start = time.perf_counter()
     compiled = core.compile_model(graph, "NPU")
@@ -133,6 +143,7 @@ def run(path):
     samples = []
     for token, embedding, hidden in cases:
         reference = dense_reference(weights, embedding, hidden)
+        reference += dense_qkv(qkv, reference[1])
         inputs = [embedding, hidden]
         request.infer(inputs)
         times, errors, digests = [], {}, {}
@@ -140,11 +151,11 @@ def run(path):
             start = time.perf_counter_ns()
             result = request.infer(inputs)
             times.append(time.perf_counter_ns() - start)
-            for k, name in enumerate(NAMES):
-                current = np.asarray(result[k])
+            if len(result) != len(OUTPUTS):
+                raise ValueError("Incomplete block-40 output set")
+            for k, name in enumerate(OUTPUTS):
+                current = checked_output(result[k], reference[k])
                 key = f"front-{token}-{name}"
-                if current.dtype != np.float32:
-                    raise ValueError("Expected FP32 output boundary")
                 if i == 0:
                     errors[name] = compare(reference[k], current)
                     digests[name] = {"cpu": save(key+"-cpu", reference[k]),

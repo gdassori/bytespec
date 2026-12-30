@@ -63,6 +63,28 @@ class MapleAuditTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             audit.audit(report, *IDENTITY)
 
+    def test_v4_records_heat_without_cool_admission(self):
+        report = dict(fixture(), schema_version=4, cpu_atom="6-13", flags=m.FLAGS.copy(),
+                      available_cpus=list(range(16)), affinity=[6], cooldown_seconds=90,
+                      thermal_policy="cpu_telemetry_only", start_below_c=None, stop_at_c=None)
+        for run in report["runs"]:
+            for row in run["raw"]:
+                row["n_threads"] = 1
+        report["conditions"].pop(0)  # One preflight observation.
+        for sample in report["conditions"]:
+            sample["cpu_max_c"] = None
+        self.assertEqual(audit.audit(report, *IDENTITY)["threads"], 1)
+        report["conditions"][-1]["cpu_max_c"] = 98
+        guards = audit.audit(report, *IDENTITY)["guarded_commands"]
+        self.assertEqual(guards[report["conditions"][-1]["phase"]]["peak_observed_c"], 98)
+        for bad in (dict(schema_version=3), dict(stop_at_c=95),
+                    dict(conditions=report["conditions"][:-2])):
+            with self.subTest(change=list(bad)), self.assertRaises(ValueError):
+                audit.audit(dict(report, **bad), *IDENTITY)
+        report["conditions"][-1]["ac_online"] = None
+        with self.assertRaises(ValueError):
+            audit.audit(report, *IDENTITY)
+
     def test_efficiency_core_provenance(self):
         report = dict(fixture(), schema_version=2, cpu_atom="6-15",
                       available_cpus=list(range(16)), affinity=[6, 8, 10, 12])

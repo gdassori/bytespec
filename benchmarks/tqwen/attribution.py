@@ -9,6 +9,7 @@ from pathlib import Path
 import argparse
 import json
 
+from benchmarks import thinkpad_session as hw
 from benchmarks.tqwen import summary
 
 
@@ -118,9 +119,20 @@ def analyze_report(data):
     """Recheck the stored summary and bind the offline output to source bytes."""
     report = json.loads(data.decode("utf-8"), object_pairs_hook=_unique)
     if (type(report) is not dict or type(report.get("schema_version")) is not int
-            or report["schema_version"] != 1 or report.get("status") != "ok"
+            or report["schema_version"] not in (1, 2) or report.get("status") != "ok"
             or report.get("phase") != "complete"):
         raise ValueError("Expected a complete profile report")
+    if report["schema_version"] == 2:
+        hw.require_telemetry_policy(report)
+        samples = report.get("conditions")
+        if (not isinstance(samples, list) or not samples
+                or any(not isinstance(s, dict) or s.get("ac_online") is not True
+                       or "cpu_max_c" not in s or not hw.valid_temperature(s["cpu_max_c"])
+                       for s in samples)):
+            raise ValueError("Invalid profile observations")
+    elif ("thermal_policy" in report or report.get("start_below_c", 80) != 80
+          or report.get("stop_at_c", 95) != 95):
+        raise ValueError("Unexpected legacy profile policy")
     raw = report["raw"]
     kind = report.get("type")
     if kind == "tqwen_cpu_profile":

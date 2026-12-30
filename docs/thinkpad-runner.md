@@ -1,11 +1,9 @@
 # ThinkPad 255H hardware workflow (GUI-217)
 
-[Hardware runs](https://github.com/gdassori/bytespec/actions/workflows/thinkpad-hardware.yml)
-are separate from hosted PR tests. The private repository uses the exact
-`master` event SHA at minute 07 UTC each hour, on manual dispatch from
-`master`, and on master pushes that change the workflow or its supervisor.
-A single concurrency group serializes jobs. Scheduling can slip when GitHub
-is busy or the laptop is asleep. An offline runner cannot record a session.
+Hardware runs on the private self-hosted controller after a same-repository
+PR updating the reviewed request merges to master. The controller verifies
+the public master revision and its successful CI receipt. A single concurrency
+group serializes jobs. Public CI never executes benchmark code on the laptop.
 
 ## Host and boundaries
 
@@ -34,24 +32,27 @@ workflows. Keep PRs on hosted runners. To pause a foreground runner, stop
 
 ## Evidence and recovery
 
-- Start on confirmed AC with the hottest reported CPU package/core sensor
-  below 80 °C. A warm start gets up to six 10-second cooling intervals before
-  deferral. Recheck after dependency setup and before each experiment.
-  Unknown readings defer the session. During benchmark commands
-  the supervisor polls at roughly two-second intervals, stops on loss of AC,
-  missing temperature or 95 °C and above, and caps each command at 150 seconds.
-  These are experimental guardrails. Firmware retains control of thermal safety.
+- Require confirmed AC before starting and throughout the session. Unknown
+  or lost AC defers work. Command timeouts remain in force.
+- New sessions record `thermal_policy=cpu_telemetry_only`. The fields
+  `start_below_c` and `stop_at_c` are null. The supervisor logs the hottest
+  readable package or core sensor as `cpu_max_c`, or null if unavailable.
+  Temperature never delays or terminates a benchmark. System and firmware
+  settings stay unchanged. Keep fixed intervals between trials. Samples
+  cannot establish the absence of throttling. Audit older reports under
+  their recorded schema and keep different protocols separate.
+- The version 2 MTP NPU diagnostic checks two adjacent-embedding controls
+  against the real pinned Qwen4 block 40. It collects six timed calls per
+  input and compares ingress, HC mix, injection, pre-rotation Q and K, V
+  and raw gate against CPU outputs. These times cover only that subgraph.
 - Run strict CPU, GPU and NPU MatMul probes at width 256 before the
   [paired experiments](contention-benchmark.md). Wait 30 seconds and recheck
   starting conditions before each CPU mode. Each mode covers 3 randomized
   rounds of 7 cases, 2 seconds per case, width 4096, 256 MiB for copy.
   The run ID seeds both modes. Total job timeout is 12 minutes.
-- Read the `THINKPAD_SESSION` log record and `session.json` in the seven-day
-  artifact named with SHA, run ID and attempt. Keep the raw probe and
-  contention JSON files with it. Only `ok` qualifies as a complete session.
-  A green workflow may be `deferred`. Exclude deferred and failed sessions,
-  even if partial files exist. A failure before the supervisor starts or a hard
-  cancellation may leave only job logs. Inspect these before any retry.
+- Verify the private log archive, all numbered chunks, every file digest
+  and the session identity. Retain raw observations privately. Only complete
+  `ok` sessions qualify. Inspect any failure or deferral before another run.
 - The reported triple ratios are medians of within-round request throughput
   divided by that device's solo throughput. Compare the same workload, device,
   conditions and versions across independent sessions. Host call overlap

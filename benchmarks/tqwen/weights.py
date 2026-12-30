@@ -63,10 +63,10 @@ def stage(report, work):
 
 
 def session(out):
-    report = dict(type="tqwen_cache", schema_version=1, git_revision=os.environ["GITHUB_SHA"],
+    report = dict(type="tqwen_cache", schema_version=2, git_revision=os.environ["GITHUB_SHA"],
                   run_id=os.environ["GITHUB_RUN_ID"], attempt=os.environ["GITHUB_RUN_ATTEMPT"],
                   started_utc=hw.now(), conditions=[], files={}, phase="preflight", status="failed",
-                  start_below_c=hw.START_C, stop_at_c=hw.STOP_C, model=MODEL)
+                  **hw.telemetry_policy(), model=MODEL)
     try:
         hw.wait_ready(report)
         with runner.efficiency_cores(report), tempfile.TemporaryDirectory(dir=out) as work:

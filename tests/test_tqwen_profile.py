@@ -70,8 +70,8 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(summary.category("GET_ROWS", "q8_0", "per_layer_token_embd.weight"), "engram lookup")
         self.assertEqual(summary.category("MUL_MAT", "u27_1", "z"), "other matrix U27_1")
 
-    def test_fail_closed_without_ac_or_on_hot_runner(self):
-        for ac, temp in ((False, 70), (True, 95), (True, None)):
+    def test_fail_closed_without_confirmed_ac(self):
+        for ac, temp in ((False, 70), (None, 95), (False, None)):
             with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, GITHUB_SHA="a"*40,
                     GITHUB_RUN_ID="1", GITHUB_RUN_ATTEMPT="1"), patch("builtins.print"), \
                     patch.object(s.hw, "conditions", return_value=dict(ac_online=ac, cpu_max_c=temp)), \
@@ -126,7 +126,7 @@ class ProfileTests(unittest.TestCase):
             digest = sha256(binary.read_bytes()).hexdigest()
             with patch.dict(os.environ, GITHUB_SHA="a"*40, GITHUB_RUN_ID="1", GITHUB_RUN_ATTEMPT="1"), \
                     patch.object(s.runner, "efficiency_cores", affinity), patch("builtins.print"), \
-                    patch.object(s.hw, "conditions", return_value=dict(ac_online=True, cpu_max_c=63)), \
+                    patch.object(s.hw, "conditions", return_value=dict(ac_online=True, cpu_max_c=98)), \
                     patch.object(s, "preflight", return_value="expected"), patch.object(s, "time"), \
                     patch.object(s, "link_cached", return_value=["core", "table"]), \
                     patch.object(s, "available_kib", return_value=16 * 1024**2), \
@@ -169,8 +169,11 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(result["cached"]["u27_mean_ms"], 5e-6)
         self.assertEqual(result["cached"]["u27_by_name_ms"], {"output.weight": 5e-6})
         self.assertEqual((result["total_rows"], result["cached_rows"]), (100, 75))
-        compact = s.evidence(dict(conditions=[dict(ac_online=True, cpu_max_c=60)],
-                                  summary=result, raw=raw))
+        for temperatures in ([None, 98, None], [None, None]):
+            conditions = [dict(ac_online=True, cpu_max_c=t) for t in temperatures]
+            compact = s.evidence(dict(conditions=conditions, summary=result, raw=raw))
+            self.assertIsNone(compact["first_c"])
+            self.assertEqual(compact["peak_c"], temperatures[1])
         self.assertEqual(compact["passes"][2]["wall_ns"], [50]*10)
         self.assertEqual(compact["passes"][6]["u27_ns"], [5]*10)
         self.assertEqual(compact["comparison"]["speedup"], 2.5)

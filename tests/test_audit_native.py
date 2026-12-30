@@ -88,6 +88,35 @@ class NativeAuditTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.run_audit(report, raw)
 
+    def test_v3_requires_matching_policy_and_complete_ac_history(self):
+        report, raw = fixture()
+        report.update(schema_version=3, thermal_policy="cpu_telemetry_only",
+                      start_below_c=None, stop_at_c=None)
+        for sample in report["conditions"]:
+            sample["cpu_max_c"] = None
+        self.assertIsNone(self.run_audit(report, raw)["max_observed_c"])
+        report["conditions"][0]["cpu_max_c"] = 111
+        self.assertEqual(self.run_audit(report, raw)["max_observed_c"], 111)
+        for bad in (dict(thermal_policy="native_hardware_managed"), dict(stop_at_c=110),
+                    dict(schema_version=2), dict(conditions=report["conditions"][:-1])):
+            with self.subTest(change=list(bad)), self.assertRaises(ValueError):
+                self.run_audit(dict(report, **bad), raw)
+        for key in ("thermal_policy", "start_below_c", "stop_at_c"):
+            malformed = dict(report)
+            del malformed[key]
+            with self.subTest(missing=key), self.assertRaises(ValueError):
+                self.run_audit(malformed, raw)
+        missing = copy.deepcopy(report)
+        del missing["conditions"][1]["cpu_max_c"]
+        with self.assertRaises(ValueError):
+            self.run_audit(missing, raw)
+        for bad in (dict(ac_online=False), dict(ac_online=None), dict(cpu_max_c=True),
+                    dict(cpu_max_c=float("nan")), dict(cpu_max_c=float("inf"))):
+            with self.subTest(change=bad), self.assertRaises(ValueError):
+                malformed = copy.deepcopy(report)
+                malformed["conditions"][1].update(bad)
+                self.run_audit(malformed, raw)
+
     def test_raw_and_report_mismatch(self):
         report, raw = fixture()
         raw[1][0][0]["samples_ns"][0] += 1
