@@ -52,6 +52,20 @@ class ResumeTests(unittest.TestCase):
         with patch.object(m, "guarded", side_effect=invoke):
             m.fetch(self.report, self.dest, URL, PIN, len(DATA), model=True, deadline=deadline)
 
+    def test_transport_settings_on_every_range(self):
+        def inspect(report, command, cwd, timeout):
+            for part in " ".join(command).split(" --next "):
+                args = part.split()
+                self.assertIn("--http1.1", args)
+                self.assertIn("--retry-all-errors", args)
+                self.assertEqual(args[args.index("--retry") + 1], "2")
+                self.assertEqual(args[args.index("--proto") + 1], "=https")
+            return self.curl(report, command, cwd, timeout)
+
+        self.fetch(inspect)
+        self.assertEqual(self.dest.read_bytes(), DATA)
+        self.assertEqual(self.starts, [0, 3, 6, 9, 12, 15, 18])
+
     def test_second_batch_interrupted_then_resume_and_hit(self):
         def interrupted(*args):
             if self.starts:

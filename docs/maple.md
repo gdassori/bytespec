@@ -2,7 +2,7 @@
 
 Use [ThinkPad Maple](https://github.com/gdassori/bytespec/actions/workflows/thinkpad-maple.yml)
 on private master. This is an on-demand, fixed workload. A master push changing
-the workflow or supervisor with `[run-maple]` in its commit message also starts
+the workflow, supervisor or range downloader with `[run-maple]` in its commit message also starts
 one session. There is no schedule. It shares the [ThinkPad](thinkpad-runner.md)
 concurrency group, runner identity checks and AC/temperature rules. A deferred
 run exits unsuccessfully so that it cannot be mistaken for evidence.
@@ -55,6 +55,15 @@ The output gives sample standard deviations across four round medians
 median TQ2_0/TQ1_0 ratio with TQ1_0 first (AB) and second (BA). Values above
 1 favor TQ2_0. Each order has only two pairs, so use this split as a check
 for order sensitivity. It cannot establish causation or statistical significance.
+
+## Range transfer recovery
+
+A dropped HTTP/2 stream interrupted the first TQ2_0 batch on the ThinkPad.
+The model downloader uses HTTPS with HTTP/1.1 and up to two retries per
+range, including interrupted transfers. Each GET writes to a separate
+temporary file so curl can discard incomplete data on retry. Use curl 7.71+
+with parallel transfer support. The existing time limits, HTTP 206 checks,
+byte counts and whole-file digest check still apply.
 
 ## Persistent model cache
 

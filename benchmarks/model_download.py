@@ -31,7 +31,10 @@ def append_ranges(target, url, size, invoke, check, progress):
                 )
                 if parts:
                     command.append("--next")
-                command.extend([*curl_options(length), "--range", f"{offset}-{offset+length-1}",
+                # Each --next resets local options. Retry the individual GET to
+                # its own seekable file if the response stream ends prematurely.
+                command.extend(["--http1.1", "--retry-all-errors", *curl_options(length),
+                                "--range", f"{offset}-{offset+length-1}",
                                 "--write-out", "%{response_code}\\n", "-o", part.name, url])
                 parts.append((part, length))
             codes = invoke(command).split()

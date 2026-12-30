@@ -6,6 +6,7 @@ on:
     paths:
       - .github/workflows/thinkpad-maple.yml
       - benchmarks/maple_session.py
+      - benchmarks/model_download.py
 
 permissions:
   contents: read
