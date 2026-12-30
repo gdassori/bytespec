@@ -44,7 +44,7 @@ class ThinkPadSessionTest(unittest.TestCase):
         env = dict(GITHUB_SHA="a" * 40, GITHUB_RUN_ID="23", GITHUB_RUN_ATTEMPT="2",
                    GITHUB_EVENT_NAME="schedule", GITHUB_STEP_SUMMARY=str(self.root / "job.md"))
         with patch.dict(os.environ, env), patch.object(hw, "conditions", return_value=conditions), \
-                patch("os.access", return_value=access), patch("sys.stdout", new=io.StringIO()) as log, \
+                patch.object(hw, "device_access", return_value={"npu": access}), patch("sys.stdout", new=io.StringIO()) as log, \
                 patch("subprocess.run") as command:
             code = hw.session(self.root)
             command.assert_not_called()
@@ -55,16 +55,50 @@ class ThinkPadSessionTest(unittest.TestCase):
         return code, record["status"]
 
     def test_battery_is_deferred_without_launching_commands(self):
-        self.assertEqual(self.session(dict(AC, ac_online=False), True), (0, "deferred"))
+        self.assertEqual(self.session(dict(AC, ac_online=False), "read_write"), (0, "deferred"))
 
     def test_device_permission_failure_is_visible(self):
-        self.assertEqual(self.session(AC, False), (1, "failed"))
+        self.assertEqual(self.session(AC, "denied"), (1, "failed"))
 
     def test_unknown_and_hot_conditions_fail_closed(self):
-        for key, value in (("ac_online", None), ("cpu_max_c", None), ("cpu_max_c", 70)):
+        for key, value in (("ac_online", None), ("cpu_max_c", None), ("cpu_max_c", 95)):
             with self.subTest(key=key), patch.object(hw, "conditions", return_value={**AC, key: value}):
                 with self.assertRaises(hw.Deferred):
-                    hw.check(self.report, starting=True)
+                    hw.wait_ready(self.report)
+
+    @patch("time.sleep")
+    def test_admit_71_and_just_below_80_without_waiting(self, sleep):
+        for temp in (71, 79.999):
+            with patch.object(hw, "conditions", return_value=dict(AC, cpu_max_c=temp)):
+                hw.wait_ready(self.report)
+        sleep.assert_not_called()
+        self.assertEqual((hw.START_C, hw.STOP_C), (80, 95))
+
+    @patch("time.sleep")
+    def test_wait_out_transient_heat_and_defer_sustained_heat(self, sleep):
+        warm = dict(AC, cpu_max_c=81)
+        with patch.object(hw, "conditions", side_effect=[warm, warm, AC]):
+            hw.wait_ready(self.report)
+        self.assertEqual(sleep.call_count, 2)
+        sleep.reset_mock()
+        with patch.object(hw, "conditions", return_value=dict(AC, cpu_max_c=80)):
+            with self.assertRaises(hw.Deferred):
+                hw.wait_ready(self.report)
+        self.assertEqual(sleep.call_count, 6)
+        sleep.assert_called_with(10)
+
+    def test_device_diagnostics_show_stale_process_groups(self):
+        from types import SimpleNamespace
+        (self.root / "accel").mkdir()
+        (self.root / "accel/accel0").touch()
+        with patch("grp.getgrnam", return_value=SimpleNamespace(gr_gid=999)), \
+                patch("os.getgrouplist", return_value=[999]), patch("os.getgroups", return_value=[]), \
+                patch("os.getegid", return_value=111), patch("os.access", return_value=False):
+            result = hw.device_access(self.root)
+        self.assertFalse(result["render_in_process"])
+        self.assertTrue(result["render_on_login"])
+        self.assertEqual(result["npu"], "denied")
+        self.assertEqual(result["gpu_render_nodes"], {})
 
     @patch("subprocess.Popen")
     def test_stop_running_worker_if_host_heats_up(self, popen):
