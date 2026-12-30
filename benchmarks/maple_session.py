@@ -28,6 +28,7 @@ A, B = MODELS
 MODEL_BYTES = {A: 4_984_016_416, B: 5_901_782_560}
 PAIRS = ((A, B), (B, A)) * 2
 THREADS, REPEATS = 1, 2
+COOLDOWN_SECONDS = 90
 TESTS = {"pp512": (512, 0), "tg128": (0, 128)}
 
 
@@ -255,7 +256,8 @@ def measure(report, binary, work):
         for variant in order:
             report["phase"] = f"round-{index}-{variant}"
             print(report["phase"], flush=True)
-            time.sleep(5)
+            # Give the chassis time to cool before the usual start check.
+            time.sleep(COOLDOWN_SECONDS)
             command = [str(binary), "-m", filename(variant), *FLAGS]
             data = guarded(report, command, work, 300, env)
             rows = json.loads(data)
@@ -267,6 +269,7 @@ def measure(report, binary, work):
 def session(output):
     report = {
         "schema_version": 3, "type": "maple_cpu", "status": "failed", "phase": "preflight",
+        "cooldown_seconds": COOLDOWN_SECONDS,
         "started_utc": hw.now(), "kernel": platform.release(), "flags": FLAGS,
         "git_revision": os.environ["GITHUB_SHA"], "run_id": os.environ["GITHUB_RUN_ID"],
         "attempt": os.environ["GITHUB_RUN_ATTEMPT"], "llama_commit": COMMIT,

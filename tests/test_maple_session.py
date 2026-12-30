@@ -107,7 +107,7 @@ class MapleTest(unittest.TestCase):
         binary.write_text(f"#!{sys.executable}\nimport sys\nprint({json.dumps(rows(m.A))!r} "
                           f"if 'TQ1_0' in sys.argv[2] else {json.dumps(rows(m.B))!r})\n")
         binary.chmod(0o700)
-        with patch.object(m.hw, "conditions", return_value=AC), patch("time.sleep"), \
+        with patch.object(m.hw, "conditions", return_value=AC), patch("time.sleep") as sleep, \
                 patch.object(m, "prepare", return_value=binary), \
                 patch.object(Path, "read_text", side_effect=["model name : Intel 255H", "0-3"]), \
                 patch.object(os, "sched_getaffinity", side_effect=[range(4), [0]]), \
@@ -119,6 +119,8 @@ class MapleTest(unittest.TestCase):
         self.assertEqual(report["status"], "ok")
         self.assertEqual((report["schema_version"], report["affinity"]), (3, [0]))
         self.assertEqual(report["flags"][3], "1")
+        self.assertEqual(report["cooldown_seconds"], 90)
+        self.assertEqual([c.args for c in sleep.call_args_list], [(90,)] * 8)
         self.assertEqual([r["variant"] for r in report["runs"]], [m.A, m.B, m.B, m.A] * 2)
         self.assertEqual(m.summarize(report["runs"]), report["summary"])
 
