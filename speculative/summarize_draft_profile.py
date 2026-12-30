@@ -9,6 +9,7 @@ import json
 import re
 
 from speculative.calibration import AcceptanceCalibration
+from speculative.profile_drafter import depth_consistency
 from speculative.trace_manifest import _unique_object, load_manifest
 
 
@@ -180,6 +181,7 @@ def summarize(raw: bytes, manifest) -> dict:
         expected = _requests(manifest, config)
         summaries = {d: _summarize_device(manifest, results[d]["rows"], expected, repeats)
                      for d in devices}
+        consistency = {d: depth_consistency(results[d]["rows"]) for d in devices}
         paired = _paired_devices(results)
     except (KeyError, TypeError, AttributeError, OverflowError) as exc:
         raise ValueError("Malformed draft profile") from exc
@@ -192,6 +194,7 @@ def summarize(raw: bytes, manifest) -> dict:
         "export_sha256": export, "execution_verified": False,
         "timing_scope": report["timing_scope"],
         "results": summaries, "paired_devices": paired,
+        "depth_consistency": consistency,
     }
 
 
