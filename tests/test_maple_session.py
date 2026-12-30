@@ -88,6 +88,20 @@ class MapleTest(unittest.TestCase):
                     m.guarded(self.report, ["bench"], self.work, 150)
                 proc.kill.assert_called_once()
 
+    def test_cpu_atom_selection_and_restoration(self):
+        self.assertEqual(m.efficiency_mask("1-2,7,9-11", {0, 1, 7, 9, 11}), [1, 7, 9, 11])
+        for mask in ("", "0-2", "0-3,5-2", "0-50000", "0-1,4-7"):
+            with self.subTest(mask=mask), self.assertRaises(ValueError):
+                m.efficiency_mask(mask, range(4))
+        for actual, message in (([6, 7, 8, 9], "confirm"), ([6, 8, 10, 12], "simulated")):
+            with patch.object(Path, "read_text", return_value="6-15"), \
+                    patch.object(os, "sched_getaffinity", side_effect=[range(16), actual]), \
+                    patch.object(os, "sched_setaffinity") as set_cpu:
+                with self.assertRaisesRegex(RuntimeError, message), m.efficiency_cores({}):
+                    raise RuntimeError("simulated child failure")
+                self.assertEqual(set_cpu.call_args_list[0].args, (0, [6, 8, 10, 12]))
+                self.assertEqual(set_cpu.call_args_list[-1].args, (0, list(range(16))))
+
     def test_offline_session(self):
         binary = self.work / "llama-bench"
         binary.write_text(f"#!{sys.executable}\nimport sys\nprint({json.dumps(rows(m.A))!r} "
@@ -95,8 +109,9 @@ class MapleTest(unittest.TestCase):
         binary.chmod(0o700)
         with patch.object(m.hw, "conditions", return_value=AC), patch("time.sleep"), \
                 patch.object(m, "prepare", return_value=binary), \
-                patch.object(Path, "read_text", return_value="model name : Intel 255H"), \
+                patch.object(Path, "read_text", side_effect=["model name : Intel 255H", "0-3"]), \
                 patch.object(os, "sched_getaffinity", return_value=range(4)), \
+                patch.object(os, "sched_setaffinity"), \
                 patch.dict(os.environ, GITHUB_SHA="a"*40, GITHUB_RUN_ID="2", GITHUB_RUN_ATTEMPT="1"), \
                 patch("builtins.print"):
             self.assertEqual(m.session(self.work), 0)

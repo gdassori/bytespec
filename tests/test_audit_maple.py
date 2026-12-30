@@ -48,6 +48,16 @@ def temperatures(phase):
 
 
 class MapleAuditTests(unittest.TestCase):
+    def test_efficiency_core_provenance(self):
+        report = dict(fixture(), schema_version=2, cpu_atom="6-15",
+                      available_cpus=list(range(16)), affinity=[6, 8, 10, 12])
+        self.assertEqual(audit.audit(report, *IDENTITY)["affinity"], [6, 8, 10, 12])
+        for key, value in (("cpu_atom", "0-5"), ("affinity", [6, 8, 10, 13]),
+                           ("available_cpus", [6, 8, 10]), ("schema_version", 1),
+                           ("schema_version", True)):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                audit.audit(dict(report, **{key: value}), *IDENTITY)
+
     def test_zip_through_paired_dispersion(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "artifact.zip"
