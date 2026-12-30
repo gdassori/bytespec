@@ -60,7 +60,17 @@ not system call counts. Driver work, scheduler activity, memory copies and
 Python overhead are not individually isolated. No residual or counter
 identifies the causal cost of CPU mitigations.
 
-Read the [offline audit](thinkpad-runner.md) in two ways. `paired_wins`
+After verifying the Actions ZIP digest, run the [offline audit](../benchmarks/audit_npu_calls.py)
+from the repository root with the three JSON reports there. Set the environment
+variables to the tested commit, Actions run ID and attempt number.
+
+```sh
+python3 -m benchmarks.audit_npu_calls --session session.json \
+    --cpu calls-CPU.json --npu calls-NPU.json --sha "$TESTED_SHA" \
+    --run-id "$RUN_ID" --attempt "$ATTEMPT" --output calls-audit.json
+```
+
+Read `median_ratio` alongside the aggregate results. `paired_wins`
 counts rounds with a strictly faster median request than mapping. Ties do
 not count. `total_wall_mapping_over_mode` divides summed mapping block
 time by summed alternative block time at the same width on the same device.
