@@ -1,0 +1,192 @@
+"""Run the fixed, paired Maple CPU control on the dedicated ByteSpec runner."""
+from __future__ import annotations
+
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+from statistics import median
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+
+from benchmarks import thinkpad_session as hw
+
+RELEASE = "https://github.com/ggml-org/llama.cpp/releases/download/b13810/llama-b13810-bin-ubuntu-x64.tar.gz"
+ARCHIVE_SHA = "b706b790b13ab9320bcfe9e1c6ea9c7d0bd67b9f29d6859cb7fa708b3fa6438d"
+COMMIT = "2bbde6cd123cb9e344cb7fe4f58746c7f28a204d"
+SOURCE = "https://huggingface.co/deepgrove/maple-preview-GGUF/resolve/main/"
+MODELS = {
+    "TQ1_0": "54016e4d543bd688829e67103fc85b8396db94b7f8eb3f81fa95884e44393872",
+    "TQ2_0": "221f792cc9760d27a34f449b4229e258fa968a63bd4213993e45d9c0bb477a9e",
+}
+A, B = MODELS
+PAIRS = ((A, B), (B, A)) * 2
+THREADS, REPEATS = 4, 2
+TESTS = {"pp512": (512, 0), "tg128": (0, 128)}
+FLAGS = ["-ngl", "0", "-t", str(THREADS), "-p", "512", "-n", "128",
+         "-b", "512", "-ub", "512", "-r", str(REPEATS), "-o", "json"]
+
+
+def filename(variant):
+    return f"maple-preview-{variant}-head-Q4_K.gguf"
+
+
+def guarded(report, command, work, timeout, env=None):
+    """Supervise only a single curl or llama-bench process, without a shell."""
+    hw.wait_ready(report)
+    start = time.monotonic()
+    with subprocess.Popen(command, cwd=work, env=env, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        try:
+            while True:
+                try:
+                    data, errors = proc.communicate(timeout=1)
+                    break
+                except subprocess.TimeoutExpired:
+                    hw.check(report)
+                    if time.monotonic() - start >= timeout:
+                        raise RuntimeError(f"Timed out after {timeout} seconds")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate()
+    hw.check(report)
+    if proc.returncode:
+        if env is not None:
+            report["bench_stderr_tail"] = errors[-1000:].decode(errors="replace")
+        raise RuntimeError(f"{Path(command[0]).name} exited with {proc.returncode}")
+    return data
+
+
+def verify(report, path, expected):
+    digest = sha256()
+    with path.open("rb") as stream:
+        while chunk := stream.read(4 * 1024**2):
+            digest.update(chunk)
+    if digest.hexdigest() != expected:
+        raise ValueError(f"Wrong SHA-256 for {path.name}")
+    hw.check(report)
+    report["files"][path.name] = {"bytes": path.stat().st_size, "sha256": expected}
+
+
+def fetch(report, path, url, expected, maximum):
+    report["phase"] = "fetch-" + path.name
+    print(report["phase"], flush=True)
+    guarded(report, ["curl", "-q", "--fail", "--silent", "--location", "--proto", "=https",
+                     "--connect-timeout", "20", "--retry", "2", "--speed-limit", "1024",
+                     "--speed-time", "45", "--max-filesize", str(maximum), "-o", path.name, url],
+            path.parent, 900)
+    verify(report, path, expected)
+    print("Verified", path.name, path.stat().st_size, flush=True)
+
+
+def prepare(report, work):
+    if shutil.disk_usage(work).free < 15 * 1024**3:
+        raise hw.Deferred("Need at least 15 GiB free on the runner temporary volume")
+    archive = work / "llama.tar.gz"
+    fetch(report, archive, RELEASE, ARCHIVE_SHA, 25_000_000)
+    with tarfile.open(archive, "r:gz") as bundle:
+        bundle.extractall(work / "runtime", filter="data")
+    binary, = (work / "runtime").rglob("llama-bench")
+    for variant, digest in MODELS.items():
+        name = filename(variant)
+        fetch(report, work / name, SOURCE + name, digest, 6_000_000_000)
+    return binary
+
+
+def rates(rows, variant):
+    """Use the raw integer durations and require the exact two experiment cells."""
+    if not isinstance(rows, list) or len(rows) != len(TESTS):
+        raise ValueError("Incomplete benchmark output")
+    result = {}
+    for row, (name, (prompt, generated)) in zip(rows, TESTS.items()):
+        expected = dict(model_filename=filename(variant), n_threads=THREADS, n_gpu_layers=0,
+                        n_batch=512, n_ubatch=512, n_prompt=prompt, n_gen=generated, n_depth=0)
+        if any(type(row[key]) is not type(v) or row[key] != v for key, v in expected.items()):
+            raise ValueError("Unexpected model or benchmark parameters")
+        commit = row["build_commit"]
+        if not isinstance(commit, str) or len(commit) < 7 or not COMMIT.startswith(commit):
+            raise ValueError("Unexpected llama.cpp revision")
+        samples = row["samples_ns"]
+        if (not isinstance(samples, list) or len(samples) != REPEATS
+                or any(type(ns) is not int or ns <= 0 for ns in samples)):
+            raise ValueError("Invalid timing sample")
+        result[name] = median((prompt + generated) * 1e9 / ns for ns in samples)
+    return result
+
+
+def summarize(runs):
+    """Pair the two formats within each round before taking the median ratio."""
+    plan = [(i, v) for i, order in enumerate(PAIRS) for v in order]
+    if [(r["round"], r["variant"]) for r in runs] != plan:
+        raise ValueError("Missing, repeated or reordered benchmark")
+    cells = {(r["round"], r["variant"]): rates(r["raw"], r["variant"]) for r in runs}
+    result = {}
+    for test in TESTS:
+        samples = {v: [cells[i, v][test] for i in range(len(PAIRS))] for v in MODELS}
+        ratios = [b / a for a, b in zip(samples[A], samples[B])]
+        result[test] = {
+            "round_tokens_per_s": samples,
+            "median_tokens_per_s": {v: median(x) for v, x in samples.items()},
+            "paired_tq2_over_tq1": ratios, "median_ratio": median(ratios),
+        }
+    return result
+
+
+def measure(report, binary, work):
+    env = {"PATH": os.defpath, "LC_ALL": "C", "LD_LIBRARY_PATH": str(binary.parent),
+           "OMP_NUM_THREADS": str(THREADS), "OPENBLAS_NUM_THREADS": "1"}
+    for index, order in enumerate(PAIRS):
+        for variant in order:
+            report["phase"] = f"round-{index}-{variant}"
+            print(report["phase"], flush=True)
+            time.sleep(5)
+            command = [str(binary), "-m", filename(variant), *FLAGS]
+            data = guarded(report, command, work, 150, env)
+            rows = json.loads(data)
+            report["runs"].append(dict(round=index, variant=variant, raw=rows))
+            rates(rows, variant)
+    report["summary"] = summarize(report["runs"])
+
+
+def session(output):
+    report = {
+        "schema_version": 1, "type": "maple_cpu", "status": "failed", "phase": "preflight",
+        "started_utc": hw.now(), "kernel": platform.release(), "flags": FLAGS,
+        "git_revision": os.environ["GITHUB_SHA"], "run_id": os.environ["GITHUB_RUN_ID"],
+        "attempt": os.environ["GITHUB_RUN_ATTEMPT"], "llama_commit": COMMIT,
+        "release": RELEASE, "model_source": SOURCE, "files": {}, "runs": [], "conditions": [],
+        "start_below_c": hw.START_C, "stop_at_c": hw.STOP_C,
+    }
+    try:
+        cpu = next(line.split(":", 1)[1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
+                   if line.startswith("model name"))
+        report.update(cpu=cpu, affinity=sorted(os.sched_getaffinity(0)))
+        if "255H" not in cpu or len(report["affinity"]) < THREADS:
+            raise RuntimeError("Expected the 255H with at least four available CPUs")
+        hw.wait_ready(report)
+        with tempfile.TemporaryDirectory(dir=output) as tmp:
+            work = Path(tmp)
+            binary = prepare(report, work)
+            measure(report, binary, work)
+        report.update(status="ok", phase="complete")
+    except hw.Deferred as exc:
+        report.update(status="deferred", reason=str(exc))
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, tarfile.TarError,
+            StopIteration, subprocess.SubprocessError) as exc:
+        report["error"] = f"{type(exc).__name__}: {exc}"
+    report["ended_utc"] = hw.now()
+    with (output / "maple.json").open("x", encoding="utf-8") as file:
+        json.dump(report, file, indent=2, allow_nan=False)
+    summary = {k: v for k, v in report.items() if k not in ("conditions", "runs", "bench_stderr_tail")}
+    print("MAPLE_SESSION " + json.dumps(summary, allow_nan=False))
+    return int(report["status"] != "ok")
+
+
+if __name__ == "__main__":
+    raise SystemExit(session(Path(sys.argv[1])))
