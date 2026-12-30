@@ -86,7 +86,7 @@ report. The executable archive is fetched and verified separately for each job.
 - Sessions link read-only files into the temporary directory under the original
   model names. A separate filesystem uses a local copy. The cache allows one
   writer at a time. The next lock clears abandoned range scratch files.
-- The 24 GiB limit includes reserved space for the incoming file at its maximum
+- The shared 44 GiB limit (Maple and T-Qwen4) includes reserved space for the incoming file at its maximum
   size. On a miss, older unused entries are evicted first. Active hard links
   are spared. Downloads defer if the limit or 4 GiB free-space reserve cannot
   be met. The original 15 GiB temporary-volume check still applies.
