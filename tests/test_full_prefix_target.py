@@ -161,12 +161,24 @@ class FullPrefixTargetTests(unittest.TestCase):
         kwargs = dict(vocab_size=13, context_limit=18)
         target = from_openvino_compiled(compiled(Request()), (1, 2), **kwargs)
         self.assertEqual(target.next_logits(), self.make().next_logits())
+        class MaskedRequest(Request):
+            def infer(inner, inputs):
+                ids = inputs[1]
+                self.np.testing.assert_array_equal(inputs[0], self.np.ones_like(ids))
+                self.np.testing.assert_array_equal(
+                    inputs[2], self.np.arange(ids.shape[1], dtype=self.np.int64)[None, :])
+                inner.output = self.infer(ids)
+
+        masked = compiled(MaskedRequest())
+        masked.inputs = [Port("attention_mask"), Port("input_ids"), Port("position_ids")]
+        masked_target = from_openvino_compiled(masked, (1, 2), **kwargs)
+        self.assertEqual(masked_target.next_logits(), target.next_logits())
         calls = len(self.calls)
         with self.assertRaisesRegex(ValueError, "Stateful"):
             from_openvino_compiled(compiled(Request(True)), (1, 2), **kwargs)
         bad = compiled(Request())
-        bad.inputs.append(Port("attention_mask"))
-        with self.assertRaisesRegex(ValueError, "one input_ids"):
+        bad.inputs.append(Port("past_key_values.0.key"))
+        with self.assertRaisesRegex(ValueError, "int64 input_ids"):
             from_openvino_compiled(bad, (1, 2), **kwargs)
         bad = compiled(Request())
         bad.inputs = [Port("input_ids", "i32")]
