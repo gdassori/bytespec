@@ -1,0 +1,33 @@
+name: T-Qwen4 CPU profile
+on:
+  pull_request:
+    paths:
+      - .github/workflows/tqwen-profile.yml
+      - benchmarks/tqwen/**
+      - tests/test_tqwen*.py
+
+permissions:
+  contents: read
+
+jobs:
+  runtime:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Verify both 9.8 GB and Q8_0 LFS entries without downloading weights
+        run: |
+          python3 - <<'PYCODE'
+          import json
+          import urllib.request
+          from benchmarks.tqwen.weights import MODEL, sizes
+
+          base = f"https://huggingface.co/api/models/{MODEL}"
+          with urllib.request.urlopen(base + "?blobs=true", timeout=30) as response:
+              model = json.load(response)
+          print(model["sha"], sizes(model))
+          PYCODE
+      - name: Build pinned AVX2 profiler without GPU dependencies
+        run: bash benchmarks/tqwen/runtime.sh "$RUNNER_TEMP/tqwen"
