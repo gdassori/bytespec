@@ -1,0 +1,36 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <span>
+
+namespace bytespec {
+
+// Scalar reference operations, intentionally independent of any accelerator
+// runtime. The input and output storage must not overlap.
+// Supported: F32, Q8_0, T3_1, T3_2, T3_3, U27_1, U81_1.
+void decode_row(std::uint32_t type, std::span<const std::byte> packed,
+                std::span<float> output);
+
+// Float weights are decoded exactly; accumulation in FP64 is a numerical
+// reference, not an assertion of bit-identical target activation arithmetic.
+double dot_row(std::uint32_t type, std::span<const std::byte> packed,
+               std::span<const float> activation);
+
+// Dispatches T3_1/T3_2/T3_3 to the handwritten AVX2 kernel where supported.
+// The reference is used on unsupported architectures and for other formats.
+// Parallel summation may differ slightly from the sequential FP64 reference.
+bool ternary_avx2_available() noexcept;
+double dot_row_optimized(std::uint32_t type, std::span<const std::byte> packed,
+                         std::span<const float> activation);
+
+// Packed rows use GGML's innermost dimension as width. Supports a flattened
+// expert stack, provided the caller selects the correct contiguous row range.
+// Results must not overlap activation or packed weight storage.
+void matvec(std::uint32_t type, std::span<const std::byte> packed,
+            std::span<const float> activation, std::span<float> result);
+
+void matvec_optimized(std::uint32_t type, std::span<const std::byte> packed,
+                      std::span<const float> activation, std::span<float> result);
+
+} // namespace bytespec
