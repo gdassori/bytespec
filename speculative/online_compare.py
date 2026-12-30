@@ -25,24 +25,31 @@ def _validate(prompt, vocab_size, context_limit, eos, max_new_tokens):
 
 
 def compare(factory: Callable, drafter, prompt: Sequence[int], *,
-            vocab_size: int, context_limit: int, eos: int, max_new_tokens: int) -> dict:
+            vocab_size: int, context_limit: int, eos: int, max_new_tokens: int, depth: int = 1, reverse: bool = False) -> dict:
     """Fresh target requests per policy, identical committed input semantics."""
     prompt = tuple(prompt)
     _validate(prompt, vocab_size, context_limit, eos, max_new_tokens)
     settings = dict(vocab_size=vocab_size, context_limit=context_limit,
                     eos=eos, max_new_tokens=max_new_tokens)
+    if type(depth) is not int or not 1 <= depth < context_limit:
+        raise ValueError("Invalid positive depth")
+    if type(reverse) is not bool:
+        raise ValueError("Invalid execution order")
     results = {}
     finals = {}
-    for depth in (0, 1):
+    order = (depth, 0) if reverse else (0, depth)
+    for k in order:
         target = factory(prompt)
         started = perf_counter()
-        generated = generate_cached(target, prompt, depth=depth,
-                                    drafter=drafter if depth else None, **settings)
+        generated = generate_cached(target, prompt, depth=k,
+                                    drafter=drafter if k else None, **settings)
         elapsed = perf_counter() - started
-        finals[depth] = tuple(target.next_logits())
-        if len(finals[depth]) != vocab_size or not all(map(math.isfinite, finals[depth])):
+        if not math.isfinite(elapsed) or elapsed < 0:
+            raise ValueError("Invalid generation interval")
+        finals[k] = tuple(target.next_logits())
+        if len(finals[k]) != vocab_size or not all(map(math.isfinite, finals[k])):
             raise ValueError("Invalid final target logits")
-        results[depth] = {
+        results[k] = {
             "tokens": list(generated.emitted), "terminated": generated.terminated,
             "blocks": len(generated.blocks),
             "proposed": sum(len(b.proposed) for b in generated.blocks),
@@ -50,16 +57,51 @@ def compare(factory: Callable, drafter, prompt: Sequence[int], *,
             "generation_wall_seconds": elapsed,
         }
     parity = (results[0]["tokens"], results[0]["terminated"]) == (
-        results[1]["tokens"], results[1]["terminated"])
+        results[depth]["tokens"], results[depth]["terminated"])
     final_logits_match = all(math.isclose(a, b, rel_tol=1e-4, abs_tol=1e-5)
-                             for a, b in zip(finals[0], finals[1]))
+                             for a, b in zip(finals[0], finals[depth]))
     if not parity or not final_logits_match:
         raise ValueError("Matched greedy output or final target logits diverged")
     return {"scope": "full_prefix_real_export_correctness_control",
             "token_parity": parity, "final_logits_match": final_logits_match,
             "logit_tolerance": {"relative": 1e-4, "absolute": 1e-5},
             "policies": {str(k): v for k, v in results.items()},
-            "proposal_exercised": results[1]["proposed"] > 0,
+            "proposal_exercised": results[depth]["proposed"] > 0,
+            "execution_verified": False}
+
+
+def _validate_sweep(depths, repeats, context_limit):
+    if (not depths or len(depths) > 8 or any(type(k) is not int or
+            not 1 <= k < context_limit for k in depths)
+            or len(set(depths)) != len(depths)):
+        raise ValueError("Expected 1–8 unique positive draft depths below context limit")
+    if type(repeats) is not int or not 1 <= repeats <= 10:
+        raise ValueError("Expected 1–10 paired repetitions")
+
+
+def compare_sweep(factory, drafter, prompt, *, depths, repeats, **settings):
+    """Pair each positive K with its own K=0 control; reverse order each round."""
+    prompt = tuple(prompt)
+    _validate(prompt, **settings)
+    depths = tuple(depths)
+    _validate_sweep(depths, repeats, settings["context_limit"])
+    pairs = []
+    baseline = None
+    for repeat in range(repeats):
+        for k in (depths if repeat % 2 == 0 else reversed(depths)):
+            # Alternate within each K across repetitions.
+            reverse = bool(repeat % 2)
+            report = compare(factory, drafter, prompt, depth=k, reverse=reverse, **settings)
+            control = report["policies"]["0"]
+            identity = (control["tokens"], control["terminated"])
+            if baseline is None:
+                baseline = identity
+            elif identity != baseline:
+                raise ValueError("Target-only output diverged across pairs")
+            pairs.append({"repeat": repeat, "depth": k, "order": [k, 0] if reverse else [0, k],
+                          "comparison": report})
+    return {"scope": "full_prefix_real_export_paired_depth_control",
+            "depths": list(depths), "repeats": repeats, "pairs": pairs,
             "execution_verified": False}
 
 
@@ -74,10 +116,13 @@ def _check_export(path: Path, expected: str) -> dict:
 
 def run_exports(*, target: Path, draft: Path, target_sha256: str, draft_sha256: str,
                 target_device: str, draft_device: str, prompt: Sequence[int],
-                vocab_size: int, context_limit: int, eos: int, max_new_tokens: int) -> dict:
+                vocab_size: int, context_limit: int, eos: int, max_new_tokens: int,
+                depths: Sequence[int] = (1,), repeats: int = 1) -> dict:
     """Load only trusted local, immutable exports; never fetch/install models."""
     prompt = tuple(prompt)
     _validate(prompt, vocab_size, context_limit, eos, max_new_tokens)
+    depths = tuple(depths)
+    _validate_sweep(depths, repeats, context_limit)
     if target_device not in ("CPU", "GPU") or draft_device not in ("CPU", "NPU"):
         raise ValueError("Expected explicit CPU/GPU target and CPU/NPU draft")
     target, draft = Path(target), Path(draft)
@@ -100,8 +145,12 @@ def run_exports(*, target: Path, draft: Path, target_sha256: str, draft_sha256: 
     settings = dict(vocab_size=vocab_size, context_limit=context_limit)
     drafter = load_drafter(draft, target / "tokenizer.json", device=draft_device,
                            eos=eos, **settings)
-    report = compare(lambda prefix: from_openvino_compiled(compiled, prefix, **settings),
-                     drafter, prompt, eos=eos, max_new_tokens=max_new_tokens, **settings)
+    factory = lambda prefix: from_openvino_compiled(compiled, prefix, **settings)
+    if depths == (1,) and repeats == 1:
+        report = compare(factory, drafter, prompt, eos=eos, max_new_tokens=max_new_tokens, **settings)
+    else:
+        report = compare_sweep(factory, drafter, prompt, depths=depths, repeats=repeats,
+                               eos=eos, max_new_tokens=max_new_tokens, **settings)
     if (_check_export(target, target_sha256) != before_target
             or _check_export(draft, draft_sha256) != before_draft):
         raise RuntimeError("Export changed during comparison")
@@ -125,6 +174,8 @@ def main():
     parser.add_argument("--prompt", type=Path, required=True, help="JSON array of token IDs")
     for name in ("eos", "vocab-size", "context-limit", "max-new-tokens"):
         parser.add_argument("--" + name, type=int, required=True)
+    parser.add_argument("--depths", type=int, nargs="+", default=[1])
+    parser.add_argument("--repeats", type=int, default=1)
     args = vars(parser.parse_args())
     args["prompt"] = json.loads(args["prompt"].read_text(encoding="utf-8"))
     if type(args["prompt"]) is not list:
@@ -134,3 +185,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

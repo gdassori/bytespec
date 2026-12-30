@@ -5,7 +5,7 @@ from unittest.mock import patch
 import unittest
 
 from speculative.export_identity import fingerprint_export
-from speculative.online_compare import compare, run_exports
+from speculative.online_compare import compare, compare_sweep, run_exports
 
 
 class Target:
@@ -57,6 +57,52 @@ class OnlineCompareTests(unittest.TestCase):
         self.assertEqual(report["policies"]["0"]["tokens"], [2] * 5)
         self.assertEqual(report["policies"]["1"]["accepted"], 2)
         self.assertFalse(report["execution_verified"])
+
+    def test_depth_sweep_fresh_pairs_and_order(self):
+        opened = []
+
+        def factory(prompt):
+            target = Target(prompt)
+            opened.append(target)
+            return target
+
+        report = compare_sweep(factory, Draft(), (1, 2), depths=(1, 3),
+                               repeats=2, **self.settings)
+        self.assertEqual(len(opened), 8)
+        self.assertEqual(len({id(t) for t in opened}), 8)
+        self.assertEqual([p["order"] for p in report["pairs"]],
+                         [[0, 1], [0, 3], [3, 0], [1, 0]])
+        for pair in report["pairs"]:
+            policies = pair["comparison"]["policies"]
+            self.assertEqual(policies["0"]["tokens"], [2] * 5)
+            self.assertEqual(policies[str(pair["depth"])]["tokens"], [2] * 5)
+            self.assertTrue(pair["comparison"]["proposal_exercised"])
+        self.assertFalse(report["execution_verified"])
+
+    def test_invalid_sweep_rejected_before_factory(self):
+        def factory(prompt):
+            self.fail("Target should not be opened")
+        for depths, repeats in (((), 1), ((0,), 1), ((1, 1), 1), ((True,), 1),
+                                ((12,), 1), ((1,), 0), ((1,), True), ((1,), 11)):
+            with self.subTest(depths=depths, repeats=repeats), self.assertRaises(ValueError):
+                compare_sweep(factory, Draft(), (1, 2), depths=depths,
+                              repeats=repeats, **self.settings)
+
+    def test_sweep_rejects_cross_pair_output_drift(self):
+        opened = []
+        def factory(prompt):
+            target = Target(prompt, offset=len(opened) // 2)
+            opened.append(target)
+            return target
+        with self.assertRaisesRegex(ValueError, "across pairs"):
+            compare_sweep(factory, Draft(), (1, 2), depths=(1,), repeats=2,
+                          **self.settings)
+
+    def test_invalid_generation_interval(self):
+        for end in (-1, float("inf"), float("nan")):
+            with patch("speculative.online_compare.perf_counter", side_effect=[0, end]):
+                with self.assertRaisesRegex(ValueError, "interval"):
+                    compare(Target, Draft(), (1, 2), **self.settings)
 
     def test_reject_divergence(self):
         targets = []
@@ -123,3 +169,4 @@ class OnlineCompareTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

@@ -49,3 +49,15 @@ loading and after the comparison; directories must remain immutable. The
 caller must independently validate causal masking, special-token semantics,
 runtime settings and model provenance. Results are not comparable to native
 Qwen4 ternary CPU/Vulkan throughput.
+
+
+For an explicitly paired depth sweep, add `--depths 1 2 4 8 --repeats 2`.
+Each requested K gets a fresh K=0 control in every repeat; the next round
+reverses both depth order and within-pair execution order. The sweep retains
+all per-pair generation durations, emitted tokens, proposal/acceptance counts
+and parity outcomes rather than collapsing unequal workloads into one ratio.
+Target-only token output must also agree across pairs. Requested K can be
+clipped by context, EOS or remaining output budget; inspect proposal counts.
+The default command retains the original single K=0/K=1 report. Sweeps are
+bounded to eight unique positive depths and ten repeats, and are still
+full-prefix correctness controls, not hardware-qualified performance evidence.
