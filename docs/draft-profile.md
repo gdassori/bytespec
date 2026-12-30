@@ -55,7 +55,9 @@ Accepted-prefix counts are comparisons against the offline target trace,
 not online verifier throughput.
 
 Pipeline construction, first call at each case, and warm repeated calls
-are reported separately. First call at a case is not necessarily a cold
+are reported separately. Every measured interval, including discarded warmups,
+must be finite and nonnegative; invalid clocks or unrepresentable warm
+medians fail the profile. First call at a case is not necessarily a cold
 runtime call. Full-prefix replay may benefit from implementation-specific
 caching. Timing includes host orchestration and does not isolate prefill,
 decode, compilation or device execution. Run independent processes and
@@ -118,6 +120,9 @@ an observable comparison, including the first mismatch. `accepted` counts
 matches there. The conditional fraction is null if no comparison was made.
 Neither a discarded suffix nor positions beyond EOS supply further trials.
 
+The summary retains the validated `pipeline_load_seconds` once per device,
+separately from proposal costs. A single construction measurement is not a
+cold-start distribution or evidence of device compilation time alone.
 `median_first_call_seconds` summarizes first calls across contexts.
 `median_warm_seconds` is the median of per-context repeated-call medians.
 Both describe full-prefix host wall time for the proposal, including short

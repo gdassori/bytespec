@@ -206,6 +206,10 @@ def summarize(raw: bytes, manifest) -> dict:
                 or any(d not in ("CPU", "NPU") for d in devices) or set(devices) != set(results)):
             raise ValueError("Invalid devices or repeats")
         expected = _requests(manifest, config)
+        load_times = {d: results[d]["pipeline_load_seconds"] for d in devices}
+        if any(type(t) not in (int, float) or not isfinite(t) or t < 0
+               for t in load_times.values()):
+            raise ValueError("Invalid pipeline construction timing")
         summaries = {d: _summarize_device(manifest, results[d]["rows"], expected, repeats)
                      for d in devices}
         consistency = {d: depth_consistency(results[d]["rows"]) for d in devices}
@@ -220,6 +224,7 @@ def summarize(raw: bytes, manifest) -> dict:
         "model_revision": report["model_revision"], "model_revision_verified": False,
         "export_sha256": export, "execution_verified": False,
         "timing_scope": report["timing_scope"],
+        "pipeline_load_seconds": load_times,
         "results": summaries, "paired_devices": paired,
         "depth_consistency": consistency,
     }

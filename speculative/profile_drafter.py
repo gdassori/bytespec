@@ -8,6 +8,7 @@ import argparse
 from datetime import datetime, timezone
 import importlib.metadata
 import json
+from math import isfinite
 from pathlib import Path
 import platform
 import random
@@ -18,6 +19,20 @@ from benchmarks.npu_probe import device_matches
 from speculative.export_identity import fingerprint_export
 from speculative.ov_drafter import load_drafter, require_same_tokenizer
 from speculative.trace_manifest import load_manifest
+
+
+def _elapsed_seconds(start, end):
+    """Reject invalid clock intervals outside the measured operation."""
+    try:
+        if any(type(value) not in (int, float) or not isfinite(value)
+               for value in (start, end)):
+            raise ValueError("Invalid clock sample")
+        elapsed = end - start
+        if not isfinite(elapsed) or elapsed < 0:
+            raise ValueError("Invalid clock interval")
+    except (TypeError, OverflowError) as exc:
+        raise ValueError("Invalid clock interval") from exc
+    return elapsed
 
 
 def depth_consistency(rows):
@@ -105,7 +120,7 @@ def profile(manifest, factory, *, devices, depths, offsets, repeats, warmup,
     for device in order:
         start = clock()
         draft = factory(device)
-        load_seconds = clock() - start
+        load_seconds = _elapsed_seconds(start, clock())
         # Run devices sequentially, avoiding intentionally concurrent loads.
         rows = []
         indices = list(range(len(cases)))
@@ -117,7 +132,7 @@ def profile(manifest, factory, *, devices, depths, offsets, repeats, warmup,
             def invoke():
                 start = clock()
                 tokens = draft.propose(prefix, depth, remaining)
-                elapsed = clock() - start
+                elapsed = _elapsed_seconds(start, clock())
                 if (type(tokens) is not tuple or not 1 <= len(tokens) <= k
                         or any(type(t) is not int or not 0 <= t < manifest.vocab_size
                                for t in tokens)
@@ -137,6 +152,9 @@ def profile(manifest, factory, *, devices, depths, offsets, repeats, warmup,
                 if tokens != first:
                     raise RuntimeError("Non-deterministic greedy proposal")
                 samples.append(elapsed)
+            warm_median = statistics.median(samples)
+            if not isfinite(warm_median):
+                raise ValueError("Unrepresentable warm median")
             accepted = 0
             for proposed, expected in zip(first, case.continuation[offset:]):
                 if proposed != expected:
@@ -146,7 +164,7 @@ def profile(manifest, factory, *, devices, depths, offsets, repeats, warmup,
                          "depth": depth, "effective_depth": k, "remaining": remaining,
                          "proposal": list(first), "accepted_prefix_tokens": accepted,
                          "first_call_seconds": first_seconds, "sample_seconds": samples,
-                         "median_seconds": statistics.median(samples)})
+                         "median_seconds": warm_median})
         results[device] = {"pipeline_load_seconds": load_seconds, "rows": rows,
                            "depth_consistency": depth_consistency(rows)}
         del draft

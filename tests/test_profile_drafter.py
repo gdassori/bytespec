@@ -218,6 +218,34 @@ class DraftProfileTests(unittest.TestCase):
                 if mode == "mutation":
                     self.assertIn("Export changed", report["error"])
 
+    def test_invalid_clock_rejected_at_each_phase(self):
+        # One request: load, first call, warmup, and two repeated calls.
+        config = dict(devices=("CPU",), depths=(1,), offsets=(0,))
+        for phase in range(5):
+            for bad_end in (float("nan"), float("inf"), -1, True, None):
+                ticks = list(range(10))
+                ticks[2 * phase + 1] = bad_end
+                with self.subTest(phase=phase, bad_end=bad_end):
+                    with self.assertRaisesRegex(ValueError, "clock"):
+                        self.run_profile(**config, clock=iter(ticks).__next__)
+
+    def test_invalid_clock_start_and_overflowing_interval(self):
+        for start, end in ((False, 1), (float("nan"), 1), (-1e308, 1e308)):
+            with self.subTest(start=start, end=end), self.assertRaisesRegex(ValueError, "clock"):
+                self.run_profile(clock=iter((start, end)).__next__)
+
+    def test_zero_and_negative_origin_clocks_are_valid(self):
+        config = dict(devices=("CPU",), depths=(1,), offsets=(0,))
+        report = self.run_profile(**config, clock=lambda: -10.0)
+        self.assertEqual(report["results"]["CPU"]["pipeline_load_seconds"], 0)
+        self.assertEqual(report["results"]["CPU"]["rows"][0]["median_seconds"], 0)
+
+    def test_unrepresentable_warm_median_fails(self):
+        ticks = [0, 1, 2, 3, 4, 5, 0, 1e308, 0, 1e308]
+        with self.assertRaisesRegex(ValueError, "warm median"):
+            self.run_profile(devices=("CPU",), depths=(1,), offsets=(0,),
+                             clock=iter(ticks).__next__)
+
     def test_factory_failure_propagates(self):
         def fail(device):
             raise RuntimeError("Unavailable device")
