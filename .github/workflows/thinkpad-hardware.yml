@@ -46,6 +46,12 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
 
+      - name: Set up the user-space Python installer
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: '0.13.9'
+          enable-cache: false
+
       - name: Run guarded probes and matched contention experiments
         shell: bash
         env:
@@ -54,8 +60,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
-          python="$(command -v python3.12 || command -v python3)"
-          "$python" -I benchmarks/thinkpad_session.py "$SESSION_DIR"
+          python3 -I benchmarks/thinkpad_session.py "$SESSION_DIR"
 
       - name: Preserve this attempt's raw evidence and diagnostics
         if: always() && env.SESSION_DIR != ''
