@@ -10,12 +10,21 @@ is busy or the laptop is asleep. An offline runner cannot record a session.
 ## Host and boundaries
 
 Use the dedicated `thinkpad-255h` runner as the unprivileged `bytespec` user
-with render access to the Intel GPU and NPU, Git, Python with venv support
-(prefer 3.12), and outbound access to GitHub and PyPI. Match all labels in
+with render access to the Intel GPU and NPU, Git, Python 3 and outbound
+access to GitHub, Astral and PyPI. Match all labels in
 the workflow. No administrator access, PAT, SSH, or job secrets are needed.
 The job checks the account and groups, checks out without persisted credentials
 and creates a temporary environment with pinned binary packages matching the
-[baseline](thinkpad-2026-12-29.md). pip may retain its download cache.
+[baseline](thinkpad-2026-12-29.md). The system Python
+supervises the session.
+Pinned uv provisions CPython 3.12.15 under the runner account and can retain
+its managed interpreter and wheel cache. Each job gets a fresh virtual environment.
+No system Python packages are installed.
+
+Check `device_access` in session.json even on deferred runs. A true
+`render_on_login` with a false `render_in_process` indicates that the running
+process needs a fresh login after a group change. Only the owner can correct
+host permissions. Do not grant the runner sudo or make device nodes world-writable.
 
 Runner labels route jobs. They do not isolate a personal laptop from arbitrary
 workflows. Keep the repository private, restrict write access to trusted people,
@@ -26,7 +35,9 @@ workflows. Keep PRs on hosted runners. To pause a foreground runner, stop
 ## Evidence and recovery
 
 - Start on confirmed AC with the hottest reported CPU package/core sensor
-  below 70 °C. Unknown readings defer the session. During benchmark commands
+  below 80 °C. A warm start gets up to six 10-second cooling intervals before
+  deferral. Recheck after dependency setup and before each experiment.
+  Unknown readings defer the session. During benchmark commands
   the supervisor polls at roughly two-second intervals, stops on loss of AC,
   missing temperature or 95 °C and above, and caps each command at 150 seconds.
   These are experimental guardrails. Firmware retains control of thermal safety.
