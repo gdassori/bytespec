@@ -17,7 +17,6 @@ cd "$src"
 sha256sum include/llama.h ggml/include/ggml.h ggml/src/ggml-cpu/ggml-cpu.c
 python3 -Es "$here/instrument.py" "$src"
 cp "$here/driver.cpp" bytespec_driver.cpp
-grep -nE "mmap|mlock|LLAMA_MODEL_(PARAMS|FLAGS)|shard|split" include/llama.h | head -50
 c++ -std=c++17 -Iinclude -Iggml/include -fsyntax-only bytespec_driver.cpp
 cat >> CMakeLists.txt <<'CMAKE'
 
@@ -42,3 +41,4 @@ if "$root/bytespec-profile"; then
 else
     [[ "$?" == 2 ]]
 fi
+"$root/bytespec-profile" --check-u27

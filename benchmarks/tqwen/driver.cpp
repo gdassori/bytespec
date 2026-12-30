@@ -21,6 +21,7 @@ struct bs_event {
     const char *op, *format, *weight;
     unsigned active, slots;
 };
+int bs_u27_test();
 void bs_reset(int);
 int bs_finish();
 const bs_event *bs_event_at(int);
@@ -141,6 +142,13 @@ static void run(llama_model *model, const std::vector<llama_token> &prompt, bool
 }
 
 int main(int argc, char **argv) try {
+    if (argc == 2 && !std::strcmp(argv[1], "--check-u27")) {
+        llama_backend_init();
+        int result = bs_u27_test();
+        llama_backend_free();
+        std::cerr << "U27_1 test exit code " << result << std::endl;
+        return result;
+    }
     if (argc != 3) return 2;
     llama_backend_init();
     auto options = llama_model_default_params();
