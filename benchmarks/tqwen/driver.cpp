@@ -145,8 +145,6 @@ int main(int argc, char **argv) try {
     llama_backend_init();
     auto options = llama_model_default_params();
     options.n_gpu_layers = 0;
-    options.use_mmap = true;
-    options.use_mlock = false;
     const char *paths[] = {argv[1], argv[2]};
     const auto start = Clock::now();
     auto *model = llama_model_load_from_splits(paths, 2, options);
