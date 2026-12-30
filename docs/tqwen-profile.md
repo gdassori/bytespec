@@ -14,11 +14,6 @@ cache can retain these files alongside Maple up to 44 GiB with a 4 GiB reserve.
    Both workflows restrict the device to private master. The explicit push
    markers are `[stage-tqwen]` and `[profile-tqwen]` respectively, restricted
    to changes to the corresponding workflow or supervisor. Neither is scheduled.
-   During commissioning only, a successful completion of the exact staging
-   run 52718215280 on master 7d17f0a triggers the profile. Do not also
-   dispatch manually. The job uses its own master checkout and hosted build.
-   No upstream artifacts or executable content are consumed. Remove the
-   one-off dependency after commissioning.
    The same dedicated account, single hardware group, AC power, admission
    below 80 °C and stop at 95 °C apply. Keep security mitigations enabled.
 3. Check the master SHA, runner name, build and measurement job outcomes,
