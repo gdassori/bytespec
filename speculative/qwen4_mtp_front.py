@@ -42,10 +42,9 @@ class FrontWeights:
         return hc, d, rank
 
 
-def build_front(weights):
+def front_nodes(weights):
     """Compose Q8_0 projections, lane RMS, SiLU gating and raw injection."""
     import numpy as np
-    import openvino as ov
     from openvino import opset13 as ops
 
     hc, d, rank = weights.geometry()
@@ -76,7 +75,13 @@ def build_front(weights):
     outputs = [ingress, mixed, injection]
     for node, name in zip(outputs, ("ingress", "hc_mixed", "hc_inject")):
         node.output(0).get_tensor().set_names({name})
-    return ov.Model(outputs, [token, hidden], "qwen4_mtp_front")
+    return [token, hidden], outputs
+
+
+def build_front(weights):
+    import openvino as ov
+    parameters, outputs = front_nodes(weights)
+    return ov.Model(outputs, parameters, "qwen4_mtp_front")
 
 
 def dense_reference(weights, token, hidden):
