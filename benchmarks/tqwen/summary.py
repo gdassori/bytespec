@@ -101,3 +101,48 @@ def summarize(raw):
                 by_time=[dict(group=k, total_ns=v, mean_ms=v / count / 1e6, percent=100 * v / timed,
                               pass_ms=[p[k] / len(reference) / 1e6 for p in rankings])
                          for k, v in totals.most_common()])
+
+
+
+def compare_u27(raw):
+    """Validate one warm-up and two ABBA groups, sharing one stock reference."""
+    passes = raw["passes"]
+    if not isinstance(passes, list) or len(passes) != 9:
+        raise ValueError("Incomplete U27 comparison")
+    stock = summarize(dict(raw, passes=[passes[i] for i in (0, 1, 5, 8, 4)]))
+    cached = summarize(dict(raw, passes=[passes[i] for i in (0, 2, 6, 7, 3)]))
+    rows = number(passes[0]["stock_rows"], 1)
+    state = None
+    for i, sample in enumerate(passes):
+        on = i in (2, 3, 6, 7)
+        hits, misses = number(sample["cached_rows"]), number(sample["stock_rows"])
+        if (sample["cached"] is not on or bool(hits) != on or hits + misses != rows
+                or number(sample["positions"]) != raw["prompt_tokens"] + len(sample["tokens"])):
+            raise ValueError("Unexpected U27 order, coverage or logits count")
+        counters = tuple(number(sample[k]) for k in ("matrices", "cache_bytes", "setup_ns"))
+        if i == 2:
+            state = counters
+            if not all(state) or state[1] > 3 * 1024**3:
+                raise ValueError("Invalid U27 allocation")
+        if counters != (state or (0, 0, 0)) or (on and hits != passes[2]["cached_rows"]):
+            raise ValueError("Inconsistent U27 cache")
+
+    for result, indices in ((stock, (5, 8)), (cached, (6, 7))):
+        times = Counter()
+        for i in indices:
+            for token in passes[i]["tokens"]:
+                before = times.total()
+                for op, fmt, name, ns, *_ in token["ops"]:
+                    if op == "MUL_MAT" and fmt.upper() == "U27_1":
+                        times[name] += ns
+                if times.total() == before:
+                    raise ValueError("Missing U27 matrix time")
+        count = result["measured_tokens_per_mode"]
+        result["u27_mean_ms"] = times.total() / count / 1e6
+        result["u27_by_name_ms"] = {k: v / count / 1e6 for k, v in times.most_common()}
+    if stock["u27_by_name_ms"].keys() != cached["u27_by_name_ms"].keys():
+        raise ValueError("Different U27 projections")
+    return dict(stock=stock, cached=cached, speedup=stock["mean_plain_ms"] / cached["mean_plain_ms"],
+                pair_speedups=[stock["pass_ns"][i] / cached["pass_ns"][i] for i in (1, 4)],
+                matrices=state[0], cache_bytes=state[1], setup_ns=state[2],
+                cached_rows=passes[2]["cached_rows"], total_rows=rows)

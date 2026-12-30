@@ -21,6 +21,10 @@ struct bs_event {
     const char *op, *format, *weight;
     unsigned active, slots;
 };
+int bs_u27_test();
+void bs_u27_mode(int);
+void bs_u27_stats(uint64_t *);
+void bs_u27_release();
 void bs_reset(int);
 int bs_finish();
 const bs_event *bs_event_at(int);
@@ -82,7 +86,24 @@ static void write_events(int count) {
     std::cout << "]";
 }
 
-static llama_token step(llama_context *ctx, llama_token input, int vocab, bool trace, bool output) {
+// Compare full logits after the timed region, including every prompt position.
+struct Replay {
+    std::vector<std::vector<float>> reference;
+    size_t position = 0;
+    bool recording = true;
+
+    void check(const float *logits, size_t size) {
+        if (recording) {
+            reference.emplace_back(logits, logits + size);
+        } else if (position >= reference.size() || reference[position].size() != size ||
+                   std::memcmp(logits, reference[position].data(), size * sizeof(float))) {
+            throw std::runtime_error("Logits mismatch at position " + std::to_string(position));
+        }
+        ++position;
+    }
+};
+
+static llama_token step(Replay *replay, llama_context *ctx, llama_token input, int vocab, bool trace, bool output) {
     auto batch = llama_batch_get_one(&input, 1);
     const auto bytes = disk_reads();
     auto before = usage();
@@ -98,6 +119,7 @@ static llama_token step(llama_context *ctx, llama_token input, int vocab, bool t
     const auto greedy = elapsed(select);
     auto after = usage();
     const auto reads = disk_reads() - bytes;
+    if (replay) replay->check(logits, vocab);
     if (output) {
         uint64_t fingerprint = 14695981039346656037ULL;
         for (int i = 0; i < vocab; ++i) {
@@ -117,7 +139,10 @@ static llama_token step(llama_context *ctx, llama_token input, int vocab, bool t
     return token;
 }
 
-static void run(llama_model *model, const std::vector<llama_token> &prompt, bool trace) {
+static void run(llama_model *model, const std::vector<llama_token> &prompt, bool trace,
+                Replay *replay, bool cached) {
+    bs_u27_mode(cached);
+    if (replay) replay->position = 0;
     auto params = llama_context_default_params();
     params.n_ctx = 512;
     params.n_batch = 32;
@@ -129,19 +154,39 @@ static void run(llama_model *model, const std::vector<llama_token> &prompt, bool
     const int n = llama_vocab_n_tokens(vocab);
     const auto begin = Clock::now();
     llama_token token = 0;
-    for (auto input : prompt) token = step(ctx, input, n, false, false);
+    for (auto input : prompt) token = step(replay, ctx, input, n, false, false);
     std::cout << "{\"prefill_ns\":" << elapsed(begin) << ",\"trace\":" << (trace ? "true" : "false")
               << ",\"tokens\":[";
     for (int i = 0; i < 16 && !llama_vocab_is_eog(vocab, token); ++i) {
         if (i) std::cout << ",";
-        token = step(ctx, token, n, trace, true);
+        token = step(replay, ctx, token, n, trace, true);
     }
-    std::cout << "]}" << std::flush;
+    std::cout << "]";
+    if (replay) {
+        if (replay->position != replay->reference.size()) throw std::runtime_error("Short replay");
+        uint64_t counters[5]{};
+        bs_u27_stats(counters);
+        std::cout << ",\"cached\":" << (cached ? "true" : "false")
+                  << ",\"positions\":" << replay->position
+                  << ",\"matrices\":" << counters[0] << ",\"cache_bytes\":" << counters[1]
+                  << ",\"setup_ns\":" << counters[2] << ",\"cached_rows\":" << counters[3]
+                  << ",\"stock_rows\":" << counters[4];
+        replay->recording = false;
+    }
+    std::cout << "}" << std::flush;
     llama_free(ctx);
 }
 
 int main(int argc, char **argv) try {
-    if (argc != 3) return 2;
+    if (argc == 2 && !std::strcmp(argv[1], "--check-u27")) {
+        llama_backend_init();
+        int result = bs_u27_test();
+        llama_backend_free();
+        std::cerr << "U27_1 test exit code " << result << std::endl;
+        return result;
+    }
+    const bool compare = argc == 4 && !std::strcmp(argv[3], "--compare-u27");
+    if (argc != 3 && !compare) return 2;
     llama_backend_init();
     auto options = llama_model_default_params();
     options.n_gpu_layers = 0;
@@ -165,13 +210,16 @@ int main(int argc, char **argv) try {
     prompt.resize(len);
     std::cout << "{\"load_ns\":" << load << ",\"mapped_shards\":2,\"prompt_tokens\":" << len
               << ",\"passes\":[";
-    // A separate warm-up sequence, then two matched pairs in opposite orders.
-    for (int i = 0; i < 5; ++i) {
+    // Compare plain ABBA first, then traced ABBA. Both start after one stock warm-up.
+    Replay replay;
+    for (int i = 0; i < (compare ? 9 : 5); ++i) {
         if (i) std::cout << ",";
         std::this_thread::sleep_for(std::chrono::seconds(8));
-        run(model, prompt, i == 2 || i == 3);
+        const bool cached = compare && (i == 2 || i == 3 || i == 6 || i == 7);
+        run(model, prompt, compare ? i >= 5 : i == 2 || i == 3, compare ? &replay : nullptr, cached);
     }
     std::cout << "]}" << std::endl;
+    bs_u27_release();
     llama_model_free(model);
     llama_backend_free();
     return 0;

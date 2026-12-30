@@ -1,4 +1,5 @@
 """Schema, accounting, affinity and cache controls for T-Qwen4 CPU profiling."""
+from copy import deepcopy
 from hashlib import sha256
 import json
 import os
@@ -137,3 +138,86 @@ class ProfileTests(unittest.TestCase):
             result = json.loads((out / "profile.json").read_bytes())
             self.assertEqual(result["status"], "ok")
             self.assertEqual(result["summary"], summary.summarize(result["raw"]))
+
+
+
+def comparison():
+    raw = profile()
+    passes = raw["passes"]
+    raw["passes"] = [deepcopy(passes[i]) for i in (0, 1, 1, 1, 1, 2, 2, 2, 2)]
+    for i, sample in enumerate(raw["passes"]):
+        on = i in (2, 3, 6, 7)
+        sample.update(cached=on, matrices=int(i >= 2), positions=15,
+                      cache_bytes=128 if i >= 2 else 0, setup_ns=100 if i >= 2 else 0,
+                      cached_rows=75 if on else 0, stock_rows=25 if on else 100)
+        if on:
+            for t in sample["tokens"]:
+                if sample["trace"]:
+                    t["ops"][2][3] = 5
+                else:
+                    t["decode_ns"] = 40
+    return raw
+
+
+class ComparisonTests(unittest.TestCase):
+    def test_separate_plain_and_traced_abba(self):
+        raw = comparison()
+        raw["passes"][4]["tokens"][0]["decode_ns"] += 500
+        result = summary.compare_u27(raw)
+        self.assertEqual(result["pair_speedups"], [2, 3])
+        self.assertEqual(result["speedup"], 2.5)
+        self.assertEqual(result["cached"]["u27_mean_ms"], 5e-6)
+        self.assertEqual(result["cached"]["u27_by_name_ms"], {"output.weight": 5e-6})
+        self.assertEqual((result["total_rows"], result["cached_rows"]), (100, 75))
+        compact = s.evidence(dict(conditions=[dict(ac_online=True, cpu_max_c=60)],
+                                  summary=result, raw=raw))
+        self.assertEqual(compact["passes"][2]["wall_ns"], [50]*10)
+        self.assertEqual(compact["passes"][6]["u27_ns"], [5]*10)
+        self.assertEqual(compact["comparison"]["speedup"], 2.5)
+
+    def test_reject_unmatched_runs_and_broken_cache(self):
+        for i, changes in ((0, dict(cached=True)), (1, dict(cache_bytes=128)),
+                           (2, dict(cached_rows=0, stock_rows=100)), (2, dict(setup_ns=0)),
+                           (3, dict(cache_bytes=4*1024**3)), (4, dict(matrices=0)),
+                           (5, dict(stock_rows=101)), (6, dict(positions=14)),
+                           (7, dict(cached_rows=90, stock_rows=10)), (8, dict(trace=False))):
+            raw = comparison()
+            raw["passes"][i].update(changes)
+            with self.subTest(i=i, changes=changes), self.assertRaises(ValueError):
+                summary.compare_u27(raw)
+        for case in ("short", "logits", "missing", "name", "oversize"):
+            raw = comparison()
+            sample = raw["passes"][6]["tokens"][0]
+            if case == "short":
+                raw["passes"].pop()
+            if case == "logits":
+                sample["logit_id"] = "2"
+            if case == "missing":
+                sample["ops"].pop()
+            if case == "name":
+                sample["ops"][2][2] = "unexpected"
+            if case == "oversize":
+                for p in raw["passes"][2:]:
+                    p["cache_bytes"] = 4 * 1024**3
+            with self.subTest(case=case), self.assertRaises(ValueError):
+                summary.compare_u27(raw)
+
+    def test_require_headroom_and_opt_in(self):
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, TQWEN_COMPARE_U27="1"), \
+                patch.object(s, "preflight"), patch.object(s, "time"), \
+                patch.object(s, "link_cached", return_value=["core", "table"]), \
+                patch.object(s, "available_kib", return_value=17*1024**2) as mem, \
+                patch.object(s.runner, "guarded", return_value=json.dumps(comparison())) as launch:
+            work = Path(folder)
+            binary = work / "driver"
+            binary.write_bytes(b"fixture")
+            digest = sha256(binary.read_bytes()).hexdigest()
+            with self.assertRaises(s.hw.Deferred):
+                s.run({}, work, binary, digest)
+            launch.assert_not_called()
+            mem.return_value = 18 * 1024**2
+            report = {}
+            s.run(report, work, binary, digest)
+            self.assertEqual(launch.call_args.args[1], [str(binary), "core", "table", "--compare-u27"])
+            self.assertEqual(report["type"], "tqwen_cpu_u27_abba")
+            self.assertEqual(report["summary"]["speedup"], 2)

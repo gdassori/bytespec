@@ -66,3 +66,33 @@ before assigning a kernel priority. Report missing formats or unclassified
 work explicitly.
 
 Run offline checks with `python3 -m unittest discover -s tests -p 'test_tqwen*.py'`.
+
+## Opt-in U27_1 comparison
+
+Select `compare_u27` on a manual profile, or include both `[profile-tqwen]`
+and `[u27-ab]` on an eligible reviewed master push. The original five-pass
+measurement remains the default. The comparison requires at least 18 GiB
+available before launch. It uses the same verified weights, one process,
+one E-core, a fresh context per pass and the same admission and stop rules.
+
+The hosted build checks the pinned x86 source digest and runs a native
+differential test. The driver can retain a decoded copy of contiguous 2D
+U27_1 weight matrices. It reuses the release's unpacker, stores signed
+codes in one byte each, and preserves the scale and reduction order.
+The single-worker table is private to one immutable model lifetime.
+It is populated lazily during the first cached prefill. Count its allocation
+and setup separately. A 3 GiB allocation cap, unsupported layout or failed
+allocation leaves the affected work on the original dot path. Check
+`cached_rows` against `total_rows` for actual coverage across each whole pass.
+The cache remains resident but disabled in subsequent stock passes.
+
+After one stock warm-up, run stock, cached, cached, stock without tracing,
+then repeat the same sequence with tracing. Check every full float logits
+vector against warm-up after timing, including prompt positions. Abort on
+any mismatch. The raw report includes step fingerprints and counts, never
+the vectors. Recompute `benchmarks.tqwen.summary.compare_u27(report["raw"])`.
+Use summed plain decode and selection time for the speed ratio. Check both
+pair ratios and report setup, memory, page faults and trace perturbation.
+Traced U27_1 times cover entire matrix operations and exclude cache binding.
+This is a short, repeated prompt comparison, with no guarantee for cold
+pages, other prompts, long contexts or more threads.

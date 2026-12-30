@@ -66,15 +66,49 @@ def run(report, work, binary, expected):
     report["phase"] = "profile"
     time.sleep(15)
     report["mem_available_kib"] = available_kib()
-    if report["mem_available_kib"] < 14 * 1024**2:
+    compare = os.environ.get("TQWEN_COMPARE_U27") == "1"
+    if report["mem_available_kib"] < (18 if compare else 14) * 1024**2:
         raise hw.Deferred("Need headroom for the core weights, context and file-backed pages")
     env = {"LC_ALL": "C", "PATH": os.defpath, "OMP_NUM_THREADS": "1", "HOME": str(work)}
-    data = runner.guarded(report, [str(binary), *paths], work, 600, env)
+    command = [str(binary), *paths]
+    if compare:
+        report.update(type="tqwen_cpu_u27_abba")
+        command.append("--compare-u27")
+    data = runner.guarded(report, command, work, 600, env)
     if len(data) > 16 * 1024**2:
         raise ValueError("Unexpectedly large trace")
     report["raw"] = json.loads(data)
-    report["summary"] = summary.summarize(report["raw"])
+    analyze = summary.compare_u27 if compare else summary.summarize
+    report["summary"] = analyze(report["raw"])
     report["mem_after_kib"] = available_kib()
+
+
+def evidence(report):
+    """Keep per-token wall and U27 timings visible alongside the full artifact."""
+    result = report["summary"]
+    compact = {k: v for k, v in report.items() if k not in ("conditions", "raw", "summary")}
+    conditions = report["conditions"]
+    compact.update(checks=len(conditions), ac=all(c["ac_online"] is True for c in conditions),
+                   power=sorted({str(c.get("power_profile")) for c in conditions}),
+                   first_c=conditions[0]["cpu_max_c"], peak_c=max(c["cpu_max_c"] for c in conditions),
+                   load_ns=report["raw"]["load_ns"], prompt_tokens=report["raw"]["prompt_tokens"])
+    compact["comparison"] = {k: v for k, v in result.items() if k not in ("stock", "cached")}
+    for key in ("stock", "cached"):
+        mode = result[key]
+        compact[key] = {k: mode[k] for k in ("plain_tokens_s", "mean_plain_ms", "u27_mean_ms",
+                                            "u27_by_name_ms", "trace_over_plain")}
+        compact[key]["top_ms"] = {row["group"]: row["mean_ms"] for row in mode["by_time"][:8]}
+    compact["passes"] = []
+    for p in report["raw"]["passes"]:
+        data = {k: p[k] for k in ("cached", "trace", "positions", "prefill_ns")}
+        tokens = p["tokens"]
+        data.update({k: sum(t[k] for t in tokens) for k in ("read_bytes", "majflt", "minflt")})
+        data["wall_ns"] = [t["decode_ns"] + t["greedy_ns"] for t in tokens]
+        if p["trace"]:
+            data["u27_ns"] = [sum(ns for op, fmt, _, ns, *_ in t["ops"]
+                                  if op == "MUL_MAT" and fmt.upper() == "U27_1") for t in tokens]
+        compact["passes"].append(data)
+    return compact
 
 
 def session(out, binary, expected):
@@ -98,7 +132,14 @@ def session(out, binary, expected):
     report["ended_utc"] = hw.now()
     with (out / "profile.json").open("x") as f:
         json.dump(report, f, allow_nan=False)
-    print("TQWEN_PROFILE", report["status"], report["phase"], report.get("summary", report.get("error")))
+    print("TQWEN_PROFILE", report["status"], report["phase"], report.get("reason", report.get("error")))
+    if report["status"] != "ok":
+        print("Last driver diagnostic", repr(report.get("bench_stderr_tail", "")[-600:]))
+    elif report["type"] == "tqwen_cpu_u27_abba":
+        print("Profile SHA256", sha256((out / "profile.json").read_bytes()).hexdigest())
+        print("U27_EVIDENCE", json.dumps(evidence(report), separators=(",", ":")))
+    else:
+        print(report["summary"])
     return int(report["status"] != "ok")
 
 
