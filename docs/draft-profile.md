@@ -124,3 +124,14 @@ Both describe full-prefix host wall time for the proposal, including short
 outputs. Prefix lengths can vary within a group. These are descriptive
 statistics on the selected offsets, without any automatic policy changes.
 Use separate calibration and evaluation traces when fitting a controller.
+
+When both devices are requested, the offline summary also reports matched
+CPU/NPU comparisons grouped by workload, effective depth, and requested
+depth. Both the median of per-request CPU/NPU warm-time ratios and the ratio
+of summed per-request warm medians use only identical-proposal requests with
+positive, finite, representable ratios. The summed ratio weights longer
+requests by their duration; it is not the median ratio or a sum of all raw
+samples. Empty or unrepresentable reductions are null. Divergence and
+missing-ratio counts remain visible in each group. Clipped requested depths
+are not pooled. These descriptive host timing diagnostics do not establish
+NPU execution, end-to-end speedup, or independent-session uncertainty.

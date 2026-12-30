@@ -1,7 +1,7 @@
 """Summarize matched draft profiles against their exact offline trace manifest."""
 from collections import defaultdict
 from hashlib import sha256
-from math import isfinite
+from math import fsum, isfinite
 from pathlib import Path
 from statistics import median
 import argparse
@@ -107,7 +107,33 @@ def _summarize_device(manifest, rows, expected, repeats):
     return summaries
 
 
-def _paired_devices(results):
+def _pair_stats(pairs):
+    """Use exactly the same eligible request pairs for both timing reductions."""
+    usable = [p for p in pairs if p["cpu_over_npu_warm_ratio"] is not None]
+    ratios = [p["cpu_over_npu_warm_ratio"] for p in usable]
+    matches = sum(p["token_parity"] for p in pairs)
+    summed_ratio = None
+    if usable:
+        # Shared scaling keeps the sum finite even for very large durations.
+        scale = max(max(p["cpu_warm_seconds"], p["npu_warm_seconds"]) for p in usable)
+        cpu = fsum(p["cpu_warm_seconds"] / scale for p in usable)
+        npu = fsum(p["npu_warm_seconds"] / scale for p in usable)
+        if cpu > 0 and npu > 0:
+            candidate = cpu / npu
+            if isfinite(candidate) and candidate > 0:
+                summed_ratio = candidate
+    return {"matched_requests": len(pairs), "identical_proposals": matches,
+            "divergent_proposals": len(pairs) - matches,
+            "usable_timing_pairs": len(ratios),
+            "identical_proposals_without_ratio": matches - len(ratios),
+            "median_cpu_over_npu_warm_ratio": _median_nonnegative(ratios) if ratios else None,
+            "summed_cpu_over_npu_warm_ratio": summed_ratio,
+            "npu_faster_pairs": sum(r > 1 for r in ratios),
+            "cpu_faster_pairs": sum(r < 1 for r in ratios),
+            "equal_timing_pairs": sum(r == 1 for r in ratios)}
+
+
+def _paired_devices(results, manifest):
     """Compare validated rows by request identity, never by list order.
 
     Timing ratios are CPU/NPU warm host medians for identical proposals only.
@@ -122,6 +148,7 @@ def _paired_devices(results):
     cpu = index(results["CPU"]["rows"])
     npu = index(results["NPU"]["rows"])
     pairs = []
+    workloads = {case.id: case.workload for case in manifest.cases}
     for key in sorted(cpu):
         a, b = cpu[key], npu[key]
         parity = a["proposal"] == b["proposal"]
@@ -131,24 +158,21 @@ def _paired_devices(results):
             if isfinite(candidate) and candidate > 0:
                 ratio = candidate
         pairs.append({"case": key[0], "offset": key[1], "depth": key[2],
-                      "effective_depth": a["effective_depth"], "token_parity": parity,
+                      "effective_depth": a["effective_depth"], "workload": workloads[key[0]],
+                      "token_parity": parity,
                       "cpu_warm_seconds": a["median_seconds"],
                       "npu_warm_seconds": b["median_seconds"],
                       "cpu_over_npu_warm_ratio": ratio})
-    ratios = sorted(p["cpu_over_npu_warm_ratio"] for p in pairs
-                    if p["cpu_over_npu_warm_ratio"] is not None)
-    center = _median_nonnegative(ratios) if ratios else None
-    matches = sum(p["token_parity"] for p in pairs)
+    grouped = defaultdict(list)
+    for pair in pairs:
+        grouped[pair["workload"], pair["effective_depth"], pair["depth"]].append(pair)
+    groups = [
+        {"workload": workload, "effective_depth": effective, "requested_depth": requested,
+         **_pair_stats(rows)}
+        for (workload, effective, requested), rows in sorted(grouped.items())
+    ]
     return {"timing_scope": "requested CPU/NPU host warm medians; identical proposals only",
-            "matched_requests": len(pairs), "identical_proposals": matches,
-            "divergent_proposals": len(pairs) - matches,
-            "usable_timing_pairs": len(ratios),
-            "identical_proposals_without_ratio": matches - len(ratios),
-            "median_cpu_over_npu_warm_ratio": center,
-            "npu_faster_pairs": sum(r > 1 for r in ratios),
-            "cpu_faster_pairs": sum(r < 1 for r in ratios),
-            "equal_timing_pairs": sum(r == 1 for r in ratios),
-            "pairs": pairs}
+            **_pair_stats(pairs), "groups": groups, "pairs": pairs}
 
 
 def summarize(raw: bytes, manifest) -> dict:
@@ -182,7 +206,7 @@ def summarize(raw: bytes, manifest) -> dict:
         summaries = {d: _summarize_device(manifest, results[d]["rows"], expected, repeats)
                      for d in devices}
         consistency = {d: depth_consistency(results[d]["rows"]) for d in devices}
-        paired = _paired_devices(results)
+        paired = _paired_devices(results, manifest)
     except (KeyError, TypeError, AttributeError, OverflowError) as exc:
         raise ValueError("Malformed draft profile") from exc
 

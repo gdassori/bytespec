@@ -152,6 +152,51 @@ class DraftSummaryTests(unittest.TestCase):
         self.assertTrue(all(p["cpu_over_npu_warm_ratio"] is None
                             for p in pairs["pairs"] if not p["token_parity"]))
 
+    def test_paired_timing_groups_preserve_workloads_and_clipped_depths(self):
+        cpu = self.report["results"]["CPU"]["rows"]
+        npu = self.report["results"]["NPU"]["rows"]
+        for a, b in zip(cpu, npu, strict=True):
+            if a["offset"] == 0 and a["depth"] == 3 and a["case"] in ("0", "1"):
+                b.update(proposal=a["proposal"],
+                         accepted_prefix_tokens=a["accepted_prefix_tokens"])
+                left, right = (1, 1) if a["case"] == "0" else (100, 25)
+            elif a["case"] == "2" and a["offset"] == 0 and a["depth"] == 8:
+                b.update(proposal=a["proposal"],
+                         accepted_prefix_tokens=a["accepted_prefix_tokens"])
+                left, right = 2, 0
+            else:
+                left, right = 99, 1
+            for row, seconds in ((a, left), (b, right)):
+                row.update(median_seconds=seconds, sample_seconds=[seconds] * 3)
+        npu.reverse()
+        paired = self.summary()["paired_devices"]
+        groups = {(g["workload"], g["effective_depth"], g["requested_depth"]): g
+                  for g in paired["groups"]}
+        self.assertEqual(len(groups), 8)
+        code = groups["code", 3, 3]
+        self.assertEqual(code["identical_proposals"], 2)
+        self.assertEqual(code["median_cpu_over_npu_warm_ratio"], 2.5)
+        self.assertAlmostEqual(code["summed_cpu_over_npu_warm_ratio"], 101 / 26)
+        self.assertEqual(groups["code", 3, 8]["identical_proposals"], 0)
+        self.assertEqual(groups["math", 3, 8]["identical_proposals_without_ratio"], 1)
+        self.assertIsNone(groups["math", 3, 8]["summed_cpu_over_npu_warm_ratio"])
+        for key in ("matched_requests", "identical_proposals", "usable_timing_pairs"):
+            self.assertEqual(sum(g[key] for g in groups.values()), paired[key])
+        self.assertAlmostEqual(paired["summed_cpu_over_npu_warm_ratio"], 101 / 26)
+
+    def test_paired_summed_ratio_avoids_overflow(self):
+        for a, b in zip(self.report["results"]["CPU"]["rows"],
+                        self.report["results"]["NPU"]["rows"], strict=True):
+            b.update(proposal=a["proposal"],
+                     accepted_prefix_tokens=a["accepted_prefix_tokens"])
+            for row in (a, b):
+                row.update(median_seconds=1e308, sample_seconds=[1e308] * 3)
+        paired = self.summary()["paired_devices"]
+        self.assertEqual(paired["summed_cpu_over_npu_warm_ratio"], 1)
+        self.assertTrue(all(g["summed_cpu_over_npu_warm_ratio"] == 1
+                            for g in paired["groups"]))
+        json.dumps(paired, allow_nan=False)
+
     def test_paired_devices_without_parity_or_second_device(self):
         pairs = self.summary()["paired_devices"]
         self.assertEqual(pairs["identical_proposals"], 0)
