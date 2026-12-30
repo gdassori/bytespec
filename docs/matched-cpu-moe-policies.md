@@ -19,6 +19,11 @@ Report individual cases, not only averages or favorable cases.
 
 Expert bytes are actual selected-route logical cold-pass expert-weight counts
 for completed decode passes, including rejected proposals and corrections.
+`union_expert_bytes` sums the expert unions of separate passes. The report
+also includes `verification_passes` and `ideal_pooled_expert_bytes`: the latter
+sums the hypothetical union across passes *within each verification block*,
+not across blocks. This diagnostic is never used for adaptive calibration or
+modeled seconds. Neither quantity establishes physical memory traffic.
 Prompt prefill is excluded. Modeled draft bytes, other bytes, stage rates
 and fixed latency are explicit illustrative assumptions in the priors. Draft
 cost is charged for all proposed tokens, including rejected tokens. Modeled
