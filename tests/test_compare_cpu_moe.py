@@ -3,10 +3,9 @@ import importlib.util
 import unittest
 from unittest.mock import patch
 
+from speculative.compare_cpu_moe import BUDGET, DEPTHS, EOS, EVALUATION_SEEDS, compare_case
 from speculative.exploration import ExplorationController
 from speculative.moe_attention_cpu import MoEAttentionCache
-
-from speculative.compare_cpu_moe import BUDGET, DEPTHS, EOS, EVALUATION_SEEDS, compare_case
 
 
 @unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch is optional")
@@ -91,10 +90,12 @@ class MatchedMoETests(unittest.TestCase):
                 observations.append(expected)
                 return observe(controller, **kwargs)
 
-            with patch.object(MoEAttentionCache, "verify_with_traffic",
-                              autospec=True, side_effect=record_verify), \\
-                    patch.object(ExplorationController, "observe",
-                                 autospec=True, side_effect=record_observe):
+            with (
+                patch.object(MoEAttentionCache, "verify_with_traffic",
+                             autospec=True, side_effect=record_verify),
+                patch.object(ExplorationController, "observe",
+                             autospec=True, side_effect=record_observe),
+            ):
                 case = compare_case(seed, correlated=False)
             self.assertEqual(len(traces), len(case["results"]))
             for row, blocks in zip(case["results"], traces.values()):
