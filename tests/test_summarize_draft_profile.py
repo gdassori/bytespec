@@ -119,6 +119,67 @@ class DraftSummaryTests(unittest.TestCase):
             with self.subTest(key=key, value=value), self.assertRaises(ValueError):
                 self.summary(report)
 
+    def test_paired_devices_recompute_by_request_not_producer_order(self):
+        report = self.report
+        cpu = report["results"]["CPU"]["rows"]
+        npu = report["results"]["NPU"]["rows"]
+        # Three matched outputs, one with an unusable zero timing. All
+        # remaining requests deliberately diverge despite positive timings.
+        for i, (a, b) in enumerate(zip(cpu, npu, strict=True)):
+            self.assertEqual((a["case"], a["offset"], a["depth"]),
+                             (b["case"], b["offset"], b["depth"]))
+            for row, seconds in ((a, 4), (b, 2)):
+                row.update(median_seconds=seconds, sample_seconds=[seconds] * 3)
+            if i < 3:
+                b.update(proposal=a["proposal"],
+                         accepted_prefix_tokens=a["accepted_prefix_tokens"])
+            if i == 1:
+                a.update(median_seconds=1, sample_seconds=[1] * 3)
+            if i == 2:
+                b.update(median_seconds=0, sample_seconds=[0] * 3)
+        npu.reverse()
+        report["comparisons"] = []  # Derived producer data is not trusted.
+        pairs = self.summary()["paired_devices"]
+        self.assertEqual(pairs["matched_requests"], len(cpu))
+        self.assertEqual(pairs["identical_proposals"], 3)
+        self.assertEqual(pairs["divergent_proposals"], len(cpu) - 3)
+        self.assertEqual(pairs["usable_timing_pairs"], 2)
+        self.assertEqual(pairs["identical_proposals_without_ratio"], 1)
+        self.assertEqual(pairs["median_cpu_over_npu_warm_ratio"], 1.25)
+        self.assertEqual(pairs["npu_faster_pairs"], 1)
+        self.assertEqual(pairs["cpu_faster_pairs"], 1)
+        self.assertEqual(pairs["equal_timing_pairs"], 0)
+        self.assertTrue(all(p["cpu_over_npu_warm_ratio"] is None
+                            for p in pairs["pairs"] if not p["token_parity"]))
+
+    def test_paired_devices_without_parity_or_second_device(self):
+        pairs = self.summary()["paired_devices"]
+        self.assertEqual(pairs["identical_proposals"], 0)
+        self.assertEqual(pairs["usable_timing_pairs"], 0)
+        self.assertIsNone(pairs["median_cpu_over_npu_warm_ratio"])
+        del self.report["results"]["NPU"]
+        self.report["config"]["devices"] = ["CPU"]
+        self.assertIsNone(self.summary()["paired_devices"])
+
+    def test_paired_devices_finite_ratios_and_stable_median(self):
+        cpu = self.report["results"]["CPU"]["rows"]
+        npu = self.report["results"]["NPU"]["rows"]
+        for i, (a, b) in enumerate(zip(cpu, npu, strict=True)):
+            b.update(proposal=a["proposal"],
+                     accepted_prefix_tokens=a["accepted_prefix_tokens"])
+            left, right = ((1e308, 1) if i < 2 else
+                           (1e308, 1e-300) if i % 2 else (1e-300, 1e308))
+            for row, seconds in ((a, left), (b, right)):
+                row.update(median_seconds=seconds, sample_seconds=[seconds] * 3)
+        # Also ensure the pre-existing grouped timing summaries serialize
+        # without overflow when averaging two large finite row medians.
+        summary = self.summary()
+        json.dumps(summary, allow_nan=False)
+        paired = summary["paired_devices"]
+        self.assertEqual(paired["usable_timing_pairs"], 2)
+        self.assertEqual(paired["median_cpu_over_npu_warm_ratio"], 1e308)
+        self.assertEqual(paired["identical_proposals_without_ratio"], len(cpu) - 2)
+
     def test_cli_binds_source_and_preserves_existing_output(self):
         with tempfile.TemporaryDirectory() as tmp:
             trace, source, output = (Path(tmp) / p for p in ("trace", "profile", "summary"))
