@@ -24,7 +24,7 @@ void text(Buffer& b,std::string_view s) {
 void require(bool good,const char* message) {
     if(!good) throw std::runtime_error(message);
 }
-Buffer fixture(bool mtp_only,bool bad) {
+Buffer fixture(bool mtp_only,bool bad,bool signed_arrays,bool negative,unsigned fault) {
     Buffer fields;
     std::uint64_t count=0;
     auto name=[&](std::string_view suffix,unsigned kind) {
@@ -33,32 +33,33 @@ Buffer fixture(bool mtp_only,bool bad) {
     auto u32=[&](std::string_view k,unsigned v) {name(k,4);integer(fields,v,4);};
     auto f32=[&](std::string_view k,float v){name(k,6);integer(fields,std::bit_cast<std::uint32_t>(v),4);};
     auto array=[&](std::string_view k,const std::vector<unsigned>& v,bool boolean=false){
-        name(k,9);integer(fields,boolean?7:4,4);integer(fields,v.size(),8);
+        name(k,9);integer(fields,boolean?7:(signed_arrays?5:4),4);integer(fields,v.size(),8);
         for(auto i:v) integer(fields,i,boolean?1:4);
     };
     ++count;text(fields,"general.architecture");integer(fields,8,4);text(fields,"qwen4exp");
     u32("block_count",41);u32("nextn_predict_layers",1);u32("context_length",1048576);
     u32("embedding_length",2048);u32("attention.head_count",16);u32("attention.head_count_kv",2);
     u32("attention.key_length",256);u32("attention.value_length",256);u32("rope.dimension_count",64);
-    u32("hyper_connection.count",4);u32("hyper_connection.low_rank",256);
+    u32("hyper_connection.count",fault==1?1:4);u32("hyper_connection.low_rank",256);
     u32("expert_count",256);u32("expert_used_count",bad?257:8);
     u32("expert_feed_forward_length",512);u32("expert_shared_feed_forward_length",512);
     u32("attention.indexer.head_count",4);u32("attention.indexer.key_length",128);
-    u32("attention.indexer.top_k",2048);
+    u32("attention.indexer.top_k",fault==4?2047:2048);
     u32("ssm.conv_kernel",4);u32("ssm.state_size",128);u32("ssm.group_count",16);
     u32("ssm.time_step_rank",32);u32("ssm.inner_size",4096);
     f32("attention.layer_norm_rms_epsilon",1e-6F);f32("rope.freq_base",10000000.0F);
-    array("rope.dimension_sections",{11,11,10,0});
+    array("rope.dimension_sections",{11,11,10,negative?0xffffffffU:0U});
     std::vector<unsigned> recurrent(41),ratios(41);
     for(unsigned i=0;i<40;++i) {
         recurrent[i]=i%4!=3;
         ratios[i]=recurrent[i]?0:4;
     }
     ratios[40]=4;
+    if(fault==3) ratios[3]=8;
     array("attention.recurrent_layers",recurrent,true);array("attention.compress_ratios",ratios);
     if(!mtp_only) {
         u32("embedding_length_per_layer_input",128);
-        array("ple.layers",{1});
+        array("ple.layers",{fault==2?3U:1U});
     }
     Buffer raw;
     integer(raw,0x46554747,4);integer(raw,3,4);integer(raw,1,8);integer(raw,count,8);
@@ -70,8 +71,8 @@ Buffer fixture(bool mtp_only,bool bad) {
     return raw;
 }
 
-void test(bool mtp_only,bool bad) {
-    auto raw=fixture(mtp_only,bad);
+void test(bool mtp_only,bool bad,bool signed_arrays=false,bool negative=false,unsigned fault=0) {
+    auto raw=fixture(mtp_only,bad,signed_arrays,negative,fault);
     auto path=(std::filesystem::temp_directory_path()/"bytespec-config-XXXXXX").string();
     int fd=::mkstemp(path.data());
     if(fd<0) throw std::runtime_error("mkstemp failed");
@@ -85,7 +86,7 @@ void test(bool mtp_only,bool bad) {
     bytespec::ModelFile model(path);
     auto metadata=model.metadata_value("qwen4exp.block_count");
     require(metadata.size()==4 && std::to_integer<unsigned>(metadata[0])==41,"raw metadata span");
-    if(bad) {
+    if(bad || negative || fault) {
         try {(void)bytespec::Qwen4Config::read(model);}
         catch(const std::exception&){return;}
         throw std::runtime_error("Expected invalid expert count rejection");
@@ -105,6 +106,6 @@ void test(bool mtp_only,bool bad) {
 }
 
 int main() {
-    try {test(false,false);test(true,false);test(false,true);}
+    try {test(false,false);test(true,false,true);test(false,true);test(false,false,true,true);for(unsigned fault=1;fault<=4;++fault) test(false,false,true,false,fault);}
     catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
 }
