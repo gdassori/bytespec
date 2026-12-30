@@ -15,16 +15,17 @@ The port still requires a new build and physical execution validation.
 
 ## Reproduction
 
-The [workflow](../.github/workflows/tqwen-native.yml) uses a disposable hosted
-builder with explicit 255H-compatible AVX2/AVX-VNNI, BMI2, FMA and F16C flags,
+The [workflow](../.github/workflows/tqwen-native.yml) uses a disposable hosted Ubuntu 26.04 container (matching the historical
+shader compiler distribution) with explicit 255H-compatible AVX2/AVX-VNNI, BMI2, FMA and F16C flags,
 Release, OpenMP and llamafile. This is not a literal `-march=native` build:
 the hosted CPU is not a 255H. CPU-only and Vulkan builds use the same pinned
 source and flags aside from the backend. The original script's `-lm mmap`
 avoids anonymous loading of the large per-layer table.
 
-After review and successful hosted build, use the workflow on private master
-(manual dispatch or reviewed merge containing `[benchmark-tqwen-native]`).
-The hardware job is serialized with existing ThinkPad jobs and requires the
+After review and successful hosted build on public master, approve the exact
+source revision and artifact receipt in the private `gdassori/bytespec-bench`
+controller (GUI-226). The public workflow never dispatches the ThinkPad.
+The private hardware job is serialized with existing ThinkPad jobs and requires the
 dedicated non-root runner, verified binary digests, the two pinned cached
 weights, six available CPUs, Intel Vulkan device, AC, memory headroom, and
 the existing thermal admission and stop rules. No Docker or privilege changes.
