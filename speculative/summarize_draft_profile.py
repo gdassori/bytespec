@@ -1,7 +1,8 @@
 """Summarize matched draft profiles against their exact offline trace manifest."""
 from collections import defaultdict
+from fractions import Fraction
 from hashlib import sha256
-from math import fsum, isfinite
+from math import isfinite
 from pathlib import Path
 from statistics import median
 import argparse
@@ -114,14 +115,16 @@ def _pair_stats(pairs):
     matches = sum(p["token_parity"] for p in pairs)
     summed_ratio = None
     if usable:
-        # Shared scaling keeps the sum finite even for very large durations.
-        scale = max(max(p["cpu_warm_seconds"], p["npu_warm_seconds"]) for p in usable)
-        cpu = fsum(p["cpu_warm_seconds"] / scale for p in usable)
-        npu = fsum(p["npu_warm_seconds"] / scale for p in usable)
-        if cpu > 0 and npu > 0:
-            candidate = cpu / npu
-            if isfinite(candidate) and candidate > 0:
-                summed_ratio = candidate
+        # Exact rational reduction avoids overflow and subnormal rounding
+        # before the final representable floating-point ratio is formed.
+        cpu = sum((Fraction(p["cpu_warm_seconds"]) for p in usable), Fraction())
+        npu = sum((Fraction(p["npu_warm_seconds"]) for p in usable), Fraction())
+        try:
+            candidate = float(cpu / npu)
+        except OverflowError:
+            candidate = None
+        if candidate is not None and isfinite(candidate) and candidate > 0:
+            summed_ratio = candidate
     return {"matched_requests": len(pairs), "identical_proposals": matches,
             "divergent_proposals": len(pairs) - matches,
             "usable_timing_pairs": len(ratios),
