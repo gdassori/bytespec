@@ -109,4 +109,5 @@ jobs:
           python3.12 -m venv "$RUNNER_TEMP/ov-control"
           py="$RUNNER_TEMP/ov-control/bin/python"
           "$py" -m pip install --only-binary=:all: numpy==2.5.5 openvino==2026.5.1 openvino-telemetry==2026.5.1
+          "$py" -m unittest discover -s tests -p openvino_full_prefix_smoke.py -v
           "$py" benchmarks/npu_calls.py --device CPU --output "$RUNNER_TEMP/hosted-cpu.json"
