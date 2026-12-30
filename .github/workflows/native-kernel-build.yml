@@ -3,16 +3,14 @@ on:
   pull_request:
     paths:
       - runtime/**
-      - benchmarks/tqwen/native_kernel_session.py
-      - benchmarks/tqwen/native_kernel_summary.py
+      - benchmarks/native_runtime/**
       - tests/test_native_kernel.py
       - .github/workflows/native-kernel-build.yml
   push:
     branches: [master]
     paths:
       - runtime/**
-      - benchmarks/tqwen/native_kernel_session.py
-      - benchmarks/tqwen/native_kernel_summary.py
+      - benchmarks/native_runtime/**
       - tests/test_native_kernel.py
       - .github/workflows/native-kernel-build.yml
 permissions:
