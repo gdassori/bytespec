@@ -23,6 +23,13 @@ float finite(float value) {
     return value;
 }
 
+float narrow(double value) {
+    constexpr auto max=static_cast<double>(std::numeric_limits<float>::max());
+    if (!std::isfinite(value) || value>max || value<-max)
+        throw std::runtime_error("Matvec result exceeds FP32 range");
+    return static_cast<float>(value);
+}
+
 float half(std::span<const std::byte> data, std::size_t offset) {
     const auto bits = byte(data, offset) | (byte(data,offset+1)<<8);
     const auto exp = (bits>>10)&31;
@@ -284,7 +291,7 @@ void matvec(std::uint32_t type,std::span<const std::byte> packed,
     if (result.empty() || packed.size()%size || packed.size()/size!=result.size())
         throw std::runtime_error("Matrix storage mismatch");
     for (std::size_t i=0;i<result.size();++i)
-        result[i]=finite(static_cast<float>(dot_row(type,packed.subspan(i*size,size),activation)));
+        result[i]=narrow(dot_row(type,packed.subspan(i*size,size),activation));
 }
 
 void matvec_optimized(std::uint32_t type,std::span<const std::byte> packed,
@@ -298,7 +305,7 @@ void matvec_optimized(std::uint32_t type,std::span<const std::byte> packed,
         for (float v:activation) (void)finite(v);
         for (std::size_t i=0;i<result.size();++i) {
             const auto row=packed.subspan(i*size,size);
-            result[i]=finite(static_cast<float>(trit_dot_validated(type,layout,row,activation)));
+            result[i]=narrow(trit_dot_validated(type,layout,row,activation));
         }
         return;
     }
