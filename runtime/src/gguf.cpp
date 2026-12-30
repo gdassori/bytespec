@@ -147,12 +147,14 @@ Directory Directory::parse(std::span<const std::byte> file) {
     const auto nt = r.integer(8);
     const auto nf = r.integer(8);
     if (!nt || nt > max_keys || nf > max_keys) invalid("Invalid GGUF directory counts");
-    Directory result{"", 32, 0, {}};
+    Directory result{"", 32, 0, {}, {}};
+    result.metadata.reserve(static_cast<std::size_t>(nf));
     std::unordered_set<std::string> keys;
     for (std::uint64_t i=0; i<nf; ++i) {
         auto name = identifier(r);
         if (!keys.insert(name).second) invalid("Duplicate GGUF metadata key");
         auto type = static_cast<std::uint32_t>(r.integer(4));
+        const auto value_start=r.position();
         if (name == "general.architecture") {
             if (type != 8) invalid("Invalid architecture metadata type");
             result.architecture = identifier(r);
@@ -164,6 +166,7 @@ Directory Directory::parse(std::span<const std::byte> file) {
         } else {
             r.skip_value(type);
         }
+        result.metadata.push_back({std::move(name),type,value_start,r.position()-value_start});
     }
     if (result.architecture.empty()) invalid("Missing GGUF architecture");
     result.tensors.reserve(static_cast<std::size_t>(nt));
@@ -210,6 +213,15 @@ const Tensor& Directory::at(std::string_view name) const {
     return *it;
 }
 
+const MetadataEntry& Directory::field(std::string_view name) const {
+    const auto it=std::find_if(metadata.begin(),metadata.end(),[name](const MetadataEntry& entry){
+        return entry.name==name;
+    });
+    if (it==metadata.end()) throw std::out_of_range("Unknown GGUF metadata: "+std::string(name));
+    return *it;
+}
+
+
 ModelFile::ModelFile(const std::filesystem::path& path) {
     const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) throw std::system_error(errno, std::generic_category(), "open GGUF");
@@ -246,6 +258,11 @@ ModelFile::~ModelFile() {
 std::span<const std::byte> ModelFile::tensor(std::string_view name) const {
     const auto& t = directory_.at(name);
     return {mapping_+static_cast<std::size_t>(t.offset), static_cast<std::size_t>(t.bytes)};
+}
+
+std::span<const std::byte> ModelFile::metadata_value(std::string_view name) const {
+    const auto& entry=directory_.field(name);
+    return {mapping_+static_cast<std::size_t>(entry.offset),static_cast<std::size_t>(entry.bytes)};
 }
 
 } // namespace bytespec
