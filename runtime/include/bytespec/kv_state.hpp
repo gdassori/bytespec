@@ -26,6 +26,13 @@ public:
         }
     }
 
+    // State belongs to one layer. Avoid implicit copies of potentially large
+    // caches and partially assigned geometry on allocation failure.
+    DenseKvState(const DenseKvState&) = delete;
+    DenseKvState& operator=(const DenseKvState&) = delete;
+    DenseKvState(DenseKvState&&) = delete;
+    DenseKvState& operator=(DenseKvState&&) = delete;
+
     [[nodiscard]] std::size_t size() const noexcept {
         return data_.size() / stride_;
     }
