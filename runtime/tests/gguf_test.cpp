@@ -96,6 +96,7 @@ void test_directory() {
     rejected([&]{ (void)bytespec::Directory::parse(fixture({{{"a",128,std::numeric_limits<std::uint64_t>::max(),66,0},{"b",128,1,68,192}}})); });
     rejected([&]{ (void)bytespec::Directory::parse(fixture({{{"a",128,1,66,std::numeric_limits<std::uint64_t>::max()-31},{"b",128,1,68,192}}})); });
     rejected([&]{ (void)bytespec::Directory::parse(fixture({{{"a",128,1,66,1},{"b",128,1,68,192}}})); });
+    rejected([&]{ (void)bytespec::Directory::parse(fixture({{{"bad\nname",128,1,66,0},{"b",128,1,68,192}}})); });
     const std::array<Entry,2> entries={{{"a",128,1,66,0},{"b",128,1,68,192}}};
     rejected([&]{ (void)bytespec::Directory::parse(fixture(entries,3)); });
     rejected([&]{ (void)bytespec::Directory::parse(fixture(entries,32,true)); });
