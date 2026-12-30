@@ -64,6 +64,36 @@ class RequestAudit(unittest.TestCase):
         self.assertFalse(result["mitigation_cost_measured"])
         self.assertFalse(result["numerics_independently_recomputed"])
 
+    def test_totals_use_the_same_blocks_and_units(self):
+        items = fixture()
+        row = items[2]["results"][1]
+        for block in row["blocks"]:
+            if block["mode"] == "shared_output":
+                block["system_cpu_us"] = 40 + block["round"]
+        result = run(items)["results"]["NPU"]["2048"]
+        shared = result["shared_output"]
+        # The fixture uses 16 calls in each of 8 blocks plus 100 ns per block.
+        wall_ns = 400 * 16 * 36 + 800
+        self.assertEqual(shared["total_block_wall_ns"], wall_ns)
+        self.assertEqual(shared["total_usage"]["system_cpu_us"], 348)
+        self.assertEqual(shared["per_request_usage"]["system_cpu_us"], 348 / 128)
+        self.assertEqual(shared["system_cpu_over_wall"], 348000 / wall_ns)
+        self.assertGreater(shared["system_cpu_over_wall"], 1)
+        self.assertEqual(result["mapping"]["paired_wins"], 0)
+        self.assertEqual(result["mapping"]["total_wall_mapping_over_mode"], 1)
+
+    def test_single_slow_request_can_reverse_aggregate(self):
+        items = fixture()
+        row = items[1]["results"][0]
+        # One stall leaves all within-block medians unchanged.
+        block = next(b for b in row["blocks"] if b["mode"] == "mapping")
+        block["request_ns"][0] += 500000
+        block["block_wall_ns"] += 500000
+        shared = run(items)["results"]["CPU"]["256"]["shared_output"]
+        self.assertEqual(shared["median_ratio"], 0.5)
+        self.assertEqual(shared["paired_wins"], 0)
+        self.assertEqual(shared["total_wall_mapping_over_mode"], 616000 / 231200)
+
     def test_reject_inconsistent_reports(self):
         changes = (
             lambda s, r: s.update(status="deferred"),

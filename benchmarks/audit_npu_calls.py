@@ -122,6 +122,7 @@ def validate_report(report, session, device):
         stored = row["summary"]
         observed = supervisor[str(width)]
         require(set(stored) == set(observed) == set(calls.MODES), "Incomplete mode summaries")
+        mapping_wall_ns = sum(b["block_wall_ns"] for b in blocks if b["mode"] == "mapping")
         for mode, metrics in derived.items():
             previous = stored[mode]
             for key in ("median_request_ns", "median_ratio"):
@@ -136,9 +137,15 @@ def validate_report(report, session, device):
             count = len(group) * calls.CALLS
             metrics["min_ratio"] = min(expected)
             metrics["max_ratio"] = max(expected)
+            metrics["paired_wins"] = sum(ratio > 1 for ratio in expected)
             metrics["median_block_wall_ns"] = median(b["block_wall_ns"] for b in group)
-            metrics["per_request_usage"] = {key: sum(b[key] for b in group) / count
-                                             for key in COUNTERS}
+            wall_ns = sum(b["block_wall_ns"] for b in group)
+            totals = {key: sum(b[key] for b in group) for key in COUNTERS}
+            metrics["total_block_wall_ns"] = wall_ns
+            metrics["total_wall_mapping_over_mode"] = mapping_wall_ns / wall_ns
+            metrics["total_usage"] = totals
+            metrics["per_request_usage"] = {key: value / count for key, value in totals.items()}
+            metrics["system_cpu_over_wall"] = totals["system_cpu_us"] * 1000 / wall_ns
             metrics["max_reported_abs_error"] = max(b["max_abs_error"] for b in group)
         summary[str(width)] = derived
     return summary
