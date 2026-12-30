@@ -29,7 +29,7 @@ def head_offset(header, file_size):
     return base + head.offset
 
 
-def extract(source, target, size, digest, check):
+def verify_model(source, size, digest, check):
     """Verify the complete pinned file and extract from the same open descriptor."""
     model = hashlib.sha256()
     copied = 0
@@ -44,7 +44,11 @@ def extract(source, target, size, digest, check):
     if copied != size or model.hexdigest() != digest:
         raise ValueError("Maple size or digest mismatch")
     source.seek(0)
-    offset = head_offset(source.read(16 * 1024**2), size)
+    return source.read(16 * 1024**2)
+
+
+def extract(source, target, size, digest, check):
+    offset = head_offset(verify_model(source, size, digest, check), size)
     source.seek(offset)
     head = hashlib.sha256()
     left = maple_weights.HEAD_BYTES
