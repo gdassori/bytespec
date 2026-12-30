@@ -1,0 +1,42 @@
+name: ByteSpec native kernel build
+on:
+  pull_request:
+    paths:
+      - runtime/**
+      - benchmarks/tqwen/native_kernel_session.py
+      - benchmarks/tqwen/native_kernel_summary.py
+      - tests/test_native_kernel.py
+      - .github/workflows/native-kernel-build.yml
+  push:
+    branches: [master]
+    paths:
+      - runtime/**
+      - benchmarks/tqwen/native_kernel_session.py
+      - benchmarks/tqwen/native_kernel_summary.py
+      - tests/test_native_kernel.py
+      - .github/workflows/native-kernel-build.yml
+permissions:
+  contents: read
+jobs:
+  build:
+    if: github.repository == 'gdassori/bytespec'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Compile standalone binary (no hardware benchmark)
+        shell: bash
+        run: |
+          set -euo pipefail
+          build="$RUNNER_TEMP/bytespec-native-kernel"
+          CXXFLAGS="-O3 -g0" make -C runtime -j2 BUILD="$build" "$build/bytespec-kernel-bench"
+          sha256sum "$build/bytespec-kernel-bench"
+          ldd "$build/bytespec-kernel-bench"
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: bytespec-native-kernel-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/bytespec-native-kernel/bytespec-kernel-bench
+          if-no-files-found: error
+          retention-days: 3
