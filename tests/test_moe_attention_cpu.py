@@ -2,6 +2,7 @@
 import importlib.util
 import random
 import unittest
+from dataclasses import replace
 from unittest.mock import patch
 
 from speculative.moe_attention_cpu import MoEAttentionCache, TinyMoEAttention
@@ -41,9 +42,10 @@ class MoEAttentionTests(unittest.TestCase):
 
         if not emitted:
             with self.assertRaises(ValueError):
-                trace.modeled_traffic(sizes)
+                trace.modeled_traffic()
             return
-        report = trace.modeled_traffic(sizes, nonexpert_bytes=11, drafter_bytes=7)
+        self.assertEqual(dict(trace.expert_sizes), sizes)
+        report = trace.modeled_traffic(nonexpert_bytes=11, drafter_bytes=7)
         pooled = {e for p in trace.passes for row in p.routes for e in row}
         self.assertEqual(report.cold_pass_expert_bytes, union)
         self.assertEqual(report.pooled.union_expert_bytes,
@@ -95,9 +97,10 @@ class MoEAttentionTests(unittest.TestCase):
         self.assertEqual(trace.result.rejected_index, 1)
         self.assertEqual([len(p.routes) for p in trace.passes], [3, 1])
         self.assert_accounting(trace)
-        wrong_sizes = {e: size * 2 for e, size in self.model.expert_sizes().items()}
+        corrupted = replace(trace, expert_sizes=tuple(
+            (e, size * 2) for e, size in trace.expert_sizes))
         with self.assertRaisesRegex(ValueError, "disagree"):
-            trace.modeled_traffic(wrong_sizes)
+            corrupted.modeled_traffic()
         # Independent full-prefix causal route reconstruction.
         for tokens, p in ((prefix + draft, trace.passes[0]),
                           (prefix + (first, second), trace.passes[1])):
