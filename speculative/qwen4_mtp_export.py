@@ -7,8 +7,10 @@ from array import array
 import hashlib
 from math import prod
 import os
+from pathlib import Path
 import struct
 import sys
+import tempfile
 
 from speculative.qwen4_gguf_header import TYPES, read_directory
 from speculative.qwen4_mtp_inventory import CORE_BYTES, CORE_SHA256, describe_mtp
@@ -158,26 +160,29 @@ def _fingerprint(stream, check):
 
 def export_core(source_path, destination_path, check=lambda: None):
     """Require the exact reviewed checkpoint and create a new file only."""
+    destination = Path(destination_path)
+    if destination.exists() or destination.is_symlink():
+        raise FileExistsError(destination)
     with open(source_path, "rb") as source:
         identity = os.fstat(source.fileno())
         if identity.st_size != CORE_BYTES or _fingerprint(source, check) != CORE_SHA256:
             raise ValueError("Unexpected source checkpoint fingerprint")
         source.seek(0)
         directory = read_directory(source, CORE_BYTES, check)
-        with open(destination_path, "x+b",
-                  opener=lambda path, flags: os.open(path, flags, 0o600)) as target:
-            try:
+        fd, temporary = tempfile.mkstemp(prefix=".qwen4-mtp-", dir=destination.parent)
+        try:
+            with os.fdopen(fd, "w+b") as target:
                 report = _export(source, target, directory, check)
+                report["sha256"] = _fingerprint(target, check)
+                report["core_sha256"] = CORE_SHA256
+                os.fsync(target.fileno())
                 final = os.fstat(source.fileno())
                 if (identity.st_size, identity.st_mtime_ns, identity.st_ctime_ns) != (
                         final.st_size, final.st_mtime_ns, final.st_ctime_ns):
                     raise ValueError("Checkpoint changed during export")
-                report["sha256"] = _fingerprint(target, check)
-                os.fsync(target.fileno())
-                check()
-                report["core_sha256"] = CORE_SHA256
-                return report
-            except BaseException:
-                target.close()
-                os.unlink(destination_path)
-                raise
+            check()
+            # Publish the finished file atomically without replacing any path.
+            os.link(temporary, destination)
+            return report
+        finally:
+            os.unlink(temporary)
