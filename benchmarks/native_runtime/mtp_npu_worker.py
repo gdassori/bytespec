@@ -108,6 +108,15 @@ def compare(ref, actual):
             "passed": relative <= MAX_RELATIVE_L2 and maximum <= MAX_SCALED_ERROR * scale}
 
 
+def checked_output(value, reference):
+    """Check the tensor boundary on every repeat, including byte-identical reshapes."""
+    import numpy as np
+    current = np.asarray(value)
+    if current.dtype != np.float32 or current.shape != reference.shape:
+        raise ValueError("Expected matching FP32 output shape and dtype")
+    return current
+
+
 def save(name, array):
     raw = array.astype("<f4").tobytes()
     with Path(name + ".txt").open("xb") as f:
@@ -145,10 +154,8 @@ def run(path):
             if len(result) != len(OUTPUTS):
                 raise ValueError("Incomplete block-40 output set")
             for k, name in enumerate(OUTPUTS):
-                current = np.asarray(result[k])
+                current = checked_output(result[k], reference[k])
                 key = f"front-{token}-{name}"
-                if current.dtype != np.float32:
-                    raise ValueError("Expected FP32 output boundary")
                 if i == 0:
                     errors[name] = compare(reference[k], current)
                     digests[name] = {"cpu": save(key+"-cpu", reference[k]),

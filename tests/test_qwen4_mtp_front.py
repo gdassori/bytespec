@@ -60,6 +60,15 @@ class FrontTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bad.geometry()
 
+    def test_output_contract_includes_shape_and_precision(self):
+        from benchmarks.native_runtime.mtp_npu_worker import checked_output
+
+        ref = np.ones((16, 256), dtype=np.float32)
+        self.assertIs(checked_output(ref, ref), ref)
+        for bad in (ref.reshape(-1), ref.T, ref.astype(np.float16)):
+            with self.assertRaises(ValueError):
+                checked_output(bad, ref)
+
     def test_error_limits(self):
         ref = np.ones((1, 100))
         self.assertTrue(compare(ref, ref + 0.01)["passed"])
