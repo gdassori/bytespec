@@ -1,9 +1,13 @@
+import hashlib
 from io import BytesIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 import struct
 import unittest
 
 from speculative.qwen4_gguf_header import read_directory
-from speculative.qwen4_mtp_export import _export, _string
+from speculative.qwen4_mtp_export import _export, _string, export_core
 from speculative.qwen4_shared_repack import repack
 
 
@@ -82,6 +86,31 @@ class ExportTests(unittest.TestCase):
         start = out.data_base+output.offset
         self.assertEqual(new[start:start+output.n_bytes], expected)
         self.assertEqual(output.kind, 8)
+
+    def test_exclusive_atomic_export_and_abort(self):
+        raw, _ = fixture()
+        digest = hashlib.sha256(raw).hexdigest()
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, output = root / "core.gguf", root / "draft.gguf"
+            source.write_bytes(raw)
+            with patch("speculative.qwen4_mtp_export.CORE_BYTES", len(raw)), \
+                 patch("speculative.qwen4_mtp_export.CORE_SHA256", digest):
+                def abort():
+                    if any(root.glob(".qwen4-mtp-*")):
+                        raise RuntimeError("guard stop")
+
+                with self.assertRaisesRegex(RuntimeError, "guard stop"):
+                    export_core(source, output, abort)
+                self.assertFalse(output.exists())
+                self.assertFalse(list(root.glob(".qwen4-mtp-*")))
+                report = export_core(source, output)
+                original = output.read_bytes()
+                self.assertEqual(hashlib.sha256(original).hexdigest(), report["sha256"])
+                with self.assertRaises(FileExistsError):
+                    export_core(source, output)
+                self.assertEqual(output.read_bytes(), original)
+                self.assertFalse(list(root.glob(".qwen4-mtp-*")))
 
     def test_reject_non_bijective_and_rotated(self):
         for raw, _ in (fixture(permutation=(2, 2, 1)), fixture(rotated=True)):
