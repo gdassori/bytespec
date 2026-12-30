@@ -1,11 +1,13 @@
 #include "bytespec/gguf.hpp"
 #include "bytespec/quant.hpp"
+#include "bytespec/mtp_ingress.hpp"
 
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <cerrno>
 #include <chrono>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <exception>
@@ -120,6 +122,34 @@ int main(int argc,char** argv) {
                 comma=true;
             }
             std::cout << "]\n";
+            return 0;
+        }
+        if(argc==6 && std::string_view(argv[2])=="--mtp-ingress") {
+            // A real checkpoint projection smoke test, not a target hidden state or token proposal.
+            const std::string_view token_text(argv[3]), mode(argv[4]);
+            std::uint32_t token=0;
+            const auto parsed=std::from_chars(token_text.data(),token_text.data()+token_text.size(),token);
+            if(parsed.ec!=std::errc{} || parsed.ptr!=token_text.data()+token_text.size() ||
+                (mode!="packed" && mode!="dense")) throw std::runtime_error("Invalid MTP probe options");
+            bytespec::ModelFile model(argv[1]);
+            const auto c=bytespec::Qwen4Config::read(model);
+            if(c.embedding>8192 || c.hc>16 || c.vocab<c.hc+1 || token>=c.vocab-c.hc)
+                throw std::runtime_error("Invalid MTP probe geometry");
+            std::vector<float> hidden;
+            for(std::uint32_t lane=0;lane<c.hc;++lane) {
+                const auto row=bytespec::token_embedding(model,c,token+lane+1);
+                hidden.insert(hidden.end(),row.begin(),row.end());
+            }
+            const auto start=std::chrono::steady_clock::now();
+            const auto out=bytespec::mtp_ingress(model,c,token,hidden,mode=="dense");
+            const auto elapsed=std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
+            write_output(argv[5],out);
+            std::cout << "{\"mode\":";
+            json_string(mode);
+            std::cout << ",\"token\":" << token << ",\"hidden_source\":\"adjacent_checkpoint_embeddings_not_target_state\","
+                      << "\"embedding\":" << c.embedding << ",\"hc\":" << c.hc << ",\"layers\":" << c.layers
+                      << ",\"vocab\":" << c.vocab << ",\"mtp_layer\":" << c.layers-1
+                      << ",\"rows\":" << out.size() << ",\"seconds\":" << std::setprecision(17) << elapsed << "}\n";
             return 0;
         }
         if(argc!=5) throw std::runtime_error("Usage: bytespec-kernel-bench CORE.gguf TYPE scalar|avx2 RESULT.bin");
