@@ -1,7 +1,6 @@
 """Run the fixed, paired Maple CPU control on the dedicated ByteSpec runner."""
 from __future__ import annotations
 
-from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -14,7 +13,7 @@ import tarfile
 import tempfile
 import time
 
-from benchmarks import thinkpad_session as hw
+from benchmarks import model_cache, thinkpad_session as hw
 
 RELEASE = "https://github.com/ggml-org/llama.cpp/releases/download/b13810/llama-b13810-bin-ubuntu-x64.tar.gz"
 ARCHIVE_SHA = "b706b790b13ab9320bcfe9e1c6ea9c7d0bd67b9f29d6859cb7fa708b3fa6438d"
@@ -64,24 +63,30 @@ def guarded(report, command, work, timeout, env=None):
 
 
 def verify(report, path, expected):
-    digest = sha256()
-    with path.open("rb") as stream:
-        while chunk := stream.read(4 * 1024**2):
-            digest.update(chunk)
-    if digest.hexdigest() != expected:
+    if model_cache.fingerprint(path, lambda: hw.check(report)) != expected:
         raise ValueError(f"Wrong SHA-256 for {path.name}")
-    hw.check(report)
     report["files"][path.name] = {"bytes": path.stat().st_size, "sha256": expected}
 
 
-def fetch(report, path, url, expected, maximum):
+def fetch(report, path, url, expected, maximum, *, model=False):
     report["phase"] = "fetch-" + path.name
     print(report["phase"], flush=True)
-    guarded(report, ["curl", "-q", "--fail", "--silent", "--location", "--proto", "=https",
-                     "--connect-timeout", "20", "--retry", "2", "--speed-limit", "1024",
-                     "--speed-time", "45", "--max-filesize", str(maximum), "-o", path.name, url],
-            path.parent, 900)
-    verify(report, path, expected)
+
+    def download(target):
+        guarded(report, ["curl", "-q", "--fail", "--silent", "--location", "--proto", "=https",
+                         "--connect-timeout", "20", "--retry", "2", "--speed-limit", "1024",
+                         "--speed-time", "45", "--max-filesize", str(maximum), "-o", target.name, url],
+                target.parent, 900)
+
+    if model:
+        hw.wait_ready(report)
+        outcome = model_cache.materialize(path, expected, maximum, download, lambda: hw.check(report))
+        report["files"][path.name] = {"bytes": path.stat().st_size, "sha256": expected,
+                                      "cache": outcome, "downloaded": outcome != "hit"}
+        print("Model cache", outcome, path.name, flush=True)
+    else:
+        download(path)
+        verify(report, path, expected)
     print("Verified", path.name, path.stat().st_size, flush=True)
 
 
@@ -95,7 +100,7 @@ def prepare(report, work):
     binary, = (work / "runtime").rglob("llama-bench")
     for variant, digest in MODELS.items():
         name = filename(variant)
-        fetch(report, work / name, SOURCE + name, digest, 6_000_000_000)
+        fetch(report, work / name, SOURCE + name, digest, 6_000_000_000, model=True)
     return binary
 
 
@@ -175,7 +180,7 @@ def session(output):
             binary = prepare(report, work)
             measure(report, binary, work)
         report.update(status="ok", phase="complete")
-    except hw.Deferred as exc:
+    except (hw.Deferred, model_cache.CacheUnavailable) as exc:
         report.update(status="deferred", reason=str(exc))
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, tarfile.TarError,
             StopIteration, subprocess.SubprocessError) as exc:
