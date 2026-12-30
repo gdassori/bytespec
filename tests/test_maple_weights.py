@@ -21,6 +21,13 @@ class MapleWeightsTests(unittest.TestCase):
         )
         self.assertEqual(diff, MODEL_BYTES["TQ2_0"] - MODEL_BYTES["TQ1_0"])
 
+    def test_output_head_against_independent_f16_file_deltas(self):
+        # Official F16-head LFS sizes linked in docs/maple.md. No download.
+        f16_files = {"TQ1_0": 5_431_316_000, "TQ2_0": 6_349_082_144}
+        for variant, file_bytes in f16_files.items():
+            delta = file_bytes - MODEL_BYTES[variant]
+            self.assertEqual(delta, 2 * weights.HIDDEN * weights.VOCAB - weights.HEAD_BYTES)
+
     def test_zero_overlap_dense_reuse_and_rejected_work(self):
         for variant, active, attention in (("TQ1_0", 121.5, 50.625), ("TQ2_0", 148.5, 61.875)):
             result = budget(routes(), variant)

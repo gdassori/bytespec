@@ -128,7 +128,11 @@ use 54, 66 and 144 bytes per 256 weights respectively, including metadata.
 
 Counting **all** experts for storage instead reproduces the pinned files'
 917,766,144-byte size difference. Common tensors cancel in the subtraction.
-This consistency check cannot establish the actual loaded layout, repacking,
+Independently, replacing the head alone predicts 447,299,584 extra bytes for
+both [TQ1_0 with F16 head](https://huggingface.co/deepgrove/maple-preview-GGUF/raw/main/maple-preview-TQ1_0-head-F16.gguf)
+and [TQ2_0 with F16 head](https://huggingface.co/deepgrove/maple-preview-GGUF/raw/main/maple-preview-TQ2_0-head-F16.gguf).
+Both differences match the published file sizes without downloading weights.
+These checks cannot establish the actual loaded layout, repacking,
 cache hits, DRAM traffic, latency or quality. The table omits embeddings,
 routers, norms, activations, KV state and all execution overhead.
 
