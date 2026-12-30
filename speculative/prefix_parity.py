@@ -40,8 +40,12 @@ def audit_prefix_parity(
         if type(value) is not int or value < 1:
             raise ValueError("Invalid vocabulary or context limit")
     for value in (atol, rtol):
-        if (type(value) not in (int, float)
-                or not math.isfinite(value) or value < 0):
+        try:
+            valid = (type(value) in (int, float)
+                     and math.isfinite(value) and value >= 0)
+        except OverflowError:
+            valid = False
+        if not valid:
             raise ValueError("Invalid tolerance")
     prompt, candidates = tuple(prompt), tuple(candidates)
     if not prompt or not candidates or len(prompt) + len(candidates) > context_limit:
@@ -55,10 +59,13 @@ def audit_prefix_parity(
     greedy = numeric = True
 
     def snapshot(row):
-        result = tuple(row)
+        try:
+            result = tuple(float(x) for x in row)
+        except (OverflowError, TypeError, ValueError) as exc:
+            raise ValueError("Invalid logit row") from exc
         if len(result) != vocab_size or any(not math.isfinite(x) for x in result):
             raise ValueError("Invalid or non-finite logit row")
-        return tuple(float(x) for x in result)
+        return result
 
     def verify_length(target, length):
         if type(target.length) is not int or target.length != length:
@@ -99,4 +106,13 @@ def audit_prefix_parity(
         target.truncate(len(prefix))
         verify_length(target, len(prefix))
         compare(snapshot(target.next_logits()), fresh(prefix))
+    # Exercise an alternative continuation after rollback, not just cached logits.
+    correction = (candidates[0] + 1) % vocab_size
+    corrected = prompt + (correction,)
+    correction_rows = tuple(snapshot(row) for row in target.append((correction,)))
+    if len(correction_rows) != 1:
+        raise ValueError("Correction append returned the wrong number of rows")
+    verify_length(target, len(corrected))
+    compare(correction_rows[0], fresh(corrected))
+    compare(snapshot(target.next_logits()), correction_rows[0])
     return PrefixParity(checked, worst, greedy, numeric)
