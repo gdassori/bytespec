@@ -6,6 +6,7 @@ import openvino as ov
 
 from speculative.cached_generate import generate_cached
 from speculative.full_prefix_target import from_openvino_compiled
+from speculative.qwen4_mtp_ingress import build_ingress_model, ingress_reference
 
 
 class OpenVINOFullPrefixSmoke(unittest.TestCase):
@@ -67,6 +68,21 @@ class OpenVINOFullPrefixSmoke(unittest.TestCase):
         self.assertEqual(rows[0][9], 1.0)
         target.truncate(2)
         self.assertEqual(target.next_logits()[5], 1.0)
+
+
+class Qwen4MTPIngressSmoke(unittest.TestCase):
+    def test_cpu_matches_reference(self):
+        token = [3., 4.]
+        hidden = [[1., 0.], [0., 2.]]
+        enorm = [2., 3.]
+        hnorm = [[4., 5.], [6., 7.]]
+        projection = [[2., 0., 1., 0.], [0., 3., 0., 1.]]
+        model = build_ingress_model(enorm, hnorm, projection, epsilon=0.5)
+        compiled = ov.Core().compile_model(model, "CPU", {"INFERENCE_PRECISION_HINT": "f32"})
+        result = compiled([np.array([token], np.float32),
+                           np.array(hidden, np.float32)])[0]
+        expected = ingress_reference(token, hidden, enorm, hnorm, projection, epsilon=0.5)
+        np.testing.assert_allclose(result, expected, rtol=1e-5, atol=1e-5)
 
 
 if __name__ == "__main__":
