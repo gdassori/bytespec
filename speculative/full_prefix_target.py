@@ -72,25 +72,43 @@ def from_openvino_compiled(compiled, prompt: Sequence[int], *,
                            vocab_size: int, context_limit: int) -> FullPrefixTarget:
     """Use a dedicated request from a trusted, stateless OpenVINO export.
 
-    Only the narrow one-input (int64 input_ids), one-output (logits) contract
-    is supported. No implicit masking, stateful GenAI/KV, extra inputs, or
-    automatic device selection. The caller owns compilation, device choice,
-    artifact identity, tokenizer identity and causal-model validation.
+    Support unpadded int64 input_ids, optional attention_mask and
+    position_ids, and one logits output. Reject external or hidden KV state,
+    unknown inputs and automatic device selection. The caller owns
+    compilation, device choice, artifact/tokenizer identity and causal-model
+    validation.
     """
-    if len(compiled.inputs) != 1 or len(compiled.outputs) != 1:
-        raise ValueError("Expected one input_ids port and one logits port")
-    input_port, output_port = compiled.inputs[0], compiled.outputs[0]
-    if ("input_ids" not in input_port.get_names()
-            or input_port.get_element_type().get_type_name() != "i64"
-            or "logits" not in output_port.get_names()
+    import numpy as np
+
+    if len(compiled.outputs) != 1:
+        raise ValueError("Expected one logits port")
+    allowed = {"input_ids", "attention_mask", "position_ids"}
+    ports = {}
+    for index, port in enumerate(compiled.inputs):
+        names = allowed.intersection(port.get_names())
+        if len(names) != 1 or port.get_element_type().get_type_name() != "i64":
+            raise ValueError("Expected int64 input_ids and optional attention_mask/position_ids")
+        name = names.pop()
+        if name in ports:
+            raise ValueError("Duplicate recognized input port")
+        ports[name] = index
+    if "input_ids" not in ports:
+        raise ValueError("Expected int64 input_ids")
+    output_port = compiled.outputs[0]
+    if ("logits" not in output_port.get_names()
             or output_port.get_element_type().get_type_name() not in ("f16", "f32", "f64")):
-        raise ValueError("Expected int64 input_ids and f16/f32/f64 logits")
+        raise ValueError("Expected f16/f32/f64 logits")
     request = compiled.create_infer_request()
     if request.query_state():
         raise ValueError("Stateful exports are not supported by the full-prefix control")
 
     def infer(ids):
-        request.infer({0: ids})
+        inputs = {ports["input_ids"]: ids}
+        if "attention_mask" in ports:
+            inputs[ports["attention_mask"]] = np.ones_like(ids)
+        if "position_ids" in ports:
+            inputs[ports["position_ids"]] = np.arange(ids.shape[1], dtype=np.int64)[None, :]
+        request.infer(inputs)
         return request.get_output_tensor(0).data
 
     return FullPrefixTarget(infer, prompt, vocab_size=vocab_size,

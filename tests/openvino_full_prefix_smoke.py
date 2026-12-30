@@ -43,5 +43,31 @@ class OpenVINOFullPrefixSmoke(unittest.TestCase):
         self.assertEqual(target.next_logits()[2], 1.0)
 
 
+    def test_dynamic_mask_and_position_ports(self):
+        ops = ov.opset13
+
+        def parameter(name):
+            result = ops.parameter([1, -1], np.int64, name=name)
+            result.output(0).get_tensor().set_names({name})
+            return result
+
+        ids = parameter("input_ids")
+        mask = parameter("attention_mask")
+        pos = parameter("position_ids")
+        values = ops.add(ops.add(ids, ops.multiply(mask, ops.constant(np.int64(2)))), pos)
+        expanded = ops.unsqueeze(values, ops.constant(np.array([2], dtype=np.int64)))
+        logits = ops.convert(
+            ops.equal(expanded, ops.constant(np.arange(13, dtype=np.int64))), "f32")
+        model = ov.Model([logits], [mask, ids, pos])
+        model.output(0).get_tensor().set_names({"logits"})
+        compiled = ov.Core().compile_model(model, "CPU")
+        target = from_openvino_compiled(compiled, (1, 2), vocab_size=13, context_limit=12)
+        self.assertEqual(target.next_logits()[5], 1.0)
+        rows = target.append((5,))
+        self.assertEqual(rows[0][9], 1.0)
+        target.truncate(2)
+        self.assertEqual(target.next_logits()[5], 1.0)
+
+
 if __name__ == "__main__":
     unittest.main()
