@@ -8,7 +8,6 @@ from pathlib import Path
 import re
 import shutil
 import stat
-import tempfile
 
 CAPACITY = 24 * 1024**3
 RESERVE = 4 * 1024**3
@@ -47,21 +46,23 @@ def locked(root):
         yield
 
 
-def reserve(root, maximum):
+def reserve(root, maximum, partial, scratch):
     entries = []
     for path in root.iterdir():
-        if KEY.fullmatch(path.name):
+        if path != partial and KEY.fullmatch(path.name.removeprefix(".resume-")):
             info = path.lstat()
             if stat.S_ISREG(info.st_mode):
                 entries.append((info.st_mtime_ns, path, info))
     used = sum(info.st_size for _, _, info in entries)
     for _, path, info in sorted(entries):
-        if used + maximum <= CAPACITY:
+        if used + maximum + scratch <= CAPACITY:
             break
         if info.st_nlink == 1:
             path.unlink()
             used -= info.st_size
-    if used + maximum > CAPACITY or shutil.disk_usage(root).free < maximum + RESERVE:
+    retained = partial.stat().st_size if partial.exists() else 0
+    if (used + maximum + scratch > CAPACITY
+            or shutil.disk_usage(root).free < maximum - retained + scratch + RESERVE):
         raise CacheUnavailable("Insufficient space for the model and disk reserve")
 
 
@@ -85,9 +86,10 @@ def link_or_copy(entry, destination, check):
                 raise
 
 
-def materialize(destination, expected, maximum, download, check, *, root=None):
-    """Link a verified model into a fresh job directory. Return the cache outcome."""
-    if not KEY.fullmatch(expected) or not 0 < maximum <= CAPACITY:
+def materialize(destination, expected, maximum, download, check, *, root=None,
+                resume=False, scratch=0):
+    """For resumable downloads maximum is exact and the callback appends to a prefix."""
+    if not KEY.fullmatch(expected) or not 0 < maximum <= CAPACITY or not 0 <= scratch <= CAPACITY - maximum:
         raise ValueError("Invalid model SHA-256 or size bound")
     if root is None:
         root = Path.home() / ".cache" / "bytespec" / "models-v1"
@@ -101,24 +103,39 @@ def materialize(destination, expected, maximum, download, check, *, root=None):
             info = entry.stat()
             if not stat.S_ISREG(info.st_mode):
                 raise CacheUnavailable("Invalid cache entry")
-            if 0 < info.st_size <= maximum and fingerprint(entry, check) == expected:
+            size_ok = info.st_size == maximum if resume else 0 < info.st_size <= maximum
+            if size_ok and fingerprint(entry, check) == expected:
                 outcome = "hit"
                 entry.touch()
             else:
                 outcome = "repaired"
                 entry.unlink()
         if outcome != "hit":
-            reserve(root, maximum)
-            with tempfile.NamedTemporaryFile(dir=root, prefix=".partial-", delete=False) as tmp:
-                stage = Path(tmp.name)
+            stage = root / ((".resume-" if resume else ".partial-") + expected)
+            if stage.is_symlink():
+                raise CacheUnavailable("Invalid staged model")
+            if stage.exists():
+                info = stage.stat()
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise CacheUnavailable("Invalid staged model")
+                if info.st_size > maximum:
+                    stage.unlink()
+            reserve(root, maximum, stage, scratch)
+            stage.touch(mode=0o600)
             try:
-                download(stage)
-                if not 0 < stage.stat().st_size <= maximum or fingerprint(stage, check) != expected:
+                if stage.stat().st_size < maximum:
+                    download(stage)
+                size = stage.stat().st_size
+                if resume and size < maximum:
+                    raise CacheUnavailable("Incomplete model retained for resume")
+                if not 0 < size <= maximum or fingerprint(stage, check) != expected:
+                    stage.unlink()
                     raise ValueError(f"Wrong size or SHA-256 for {destination.name}")
                 stage.chmod(0o400)
                 stage.replace(entry)
             finally:
-                stage.unlink(missing_ok=True)
+                if not resume or (stage.exists() and not 0 < stage.stat().st_size <= maximum):
+                    stage.unlink(missing_ok=True)
         link_or_copy(entry, destination, check)
         check()
     return outcome

@@ -13,7 +13,7 @@ import tarfile
 import tempfile
 import time
 
-from benchmarks import model_cache, thinkpad_session as hw
+from benchmarks import model_cache, model_download, thinkpad_session as hw
 
 RELEASE = "https://github.com/ggml-org/llama.cpp/releases/download/b13810/llama-b13810-bin-ubuntu-x64.tar.gz"
 ARCHIVE_SHA = "b706b790b13ab9320bcfe9e1c6ea9c7d0bd67b9f29d6859cb7fa708b3fa6438d"
@@ -24,6 +24,7 @@ MODELS = {
     "TQ2_0": "221f792cc9760d27a34f449b4229e258fa968a63bd4213993e45d9c0bb477a9e",
 }
 A, B = MODELS
+MODEL_BYTES = {A: 4_984_016_416, B: 5_901_782_560}
 PAIRS = ((A, B), (B, A)) * 2
 THREADS, REPEATS = 4, 2
 TESTS = {"pp512": (512, 0), "tg128": (0, 128)}
@@ -58,6 +59,9 @@ def guarded(report, command, work, timeout, env=None):
     if proc.returncode:
         if env is not None:
             report["bench_stderr_tail"] = errors[-1000:].decode(errors="replace")
+        elif command[0] == "curl":
+            report["http_status_codes"] = [int(code) for code in data.split()[:4]
+                                           if len(code) == 3 and code.isdigit()]
         raise RuntimeError(f"{Path(command[0]).name} exited with {proc.returncode}")
     return data
 
@@ -68,24 +72,34 @@ def verify(report, path, expected):
     report["files"][path.name] = {"bytes": path.stat().st_size, "sha256": expected}
 
 
-def fetch(report, path, url, expected, maximum, *, model=False):
+def fetch(report, path, url, expected, maximum, *, model=False, deadline=None):
     report["phase"] = "fetch-" + path.name
     print(report["phase"], flush=True)
 
-    def download(target):
-        guarded(report, ["curl", "-q", "--fail", "--silent", "--location", "--proto", "=https",
-                         "--connect-timeout", "20", "--retry", "2", "--speed-limit", "1024",
-                         "--speed-time", "45", "--max-filesize", str(maximum), "-o", target.name, url],
-                target.parent, 900)
-
     if model:
         hw.wait_ready(report)
-        outcome = model_cache.materialize(path, expected, maximum, download, lambda: hw.check(report))
+        progress = {}
+        report.setdefault("model_transfers", {})[path.name] = progress
+
+        def download(target):
+            def invoke(command):
+                remaining = 900 if deadline is None else min(900, int(deadline - time.monotonic()))
+                if remaining <= 0:
+                    raise hw.Deferred("Transfer window exhausted, retaining verified files and partials")
+                return guarded(report, command, target.parent, remaining)
+
+            model_download.append_ranges(target, url, maximum, invoke, lambda: hw.check(report), progress)
+
+        outcome = model_cache.materialize(path, expected, maximum, download, lambda: hw.check(report),
+                                          resume=True, scratch=model_download.SCRATCH)
+        if outcome != "hit" and not progress:
+            outcome = "recovered"
         report["files"][path.name] = {"bytes": path.stat().st_size, "sha256": expected,
-                                      "cache": outcome, "downloaded": outcome != "hit"}
+                                      "cache": outcome, "downloaded": bool(progress)}
         print("Model cache", outcome, path.name, flush=True)
     else:
-        download(path)
+        guarded(report, ["curl", "-q", *model_download.curl_options(maximum), "-o", path.name, url],
+                path.parent, 900)
         verify(report, path, expected)
     print("Verified", path.name, path.stat().st_size, flush=True)
 
@@ -98,9 +112,11 @@ def prepare(report, work):
     with tarfile.open(archive, "r:gz") as bundle:
         bundle.extractall(work / "runtime", filter="data")
     binary, = (work / "runtime").rglob("llama-bench")
+    deadline = time.monotonic() + 110 * 60
     for variant, digest in MODELS.items():
         name = filename(variant)
-        fetch(report, work / name, SOURCE + name, digest, 6_000_000_000, model=True)
+        fetch(report, work / name, SOURCE + name, digest, MODEL_BYTES[variant],
+              model=True, deadline=deadline)
     return binary
 
 

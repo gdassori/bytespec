@@ -125,6 +125,7 @@ class ModelCacheTests(unittest.TestCase):
     def test_maple_downloads_weights_once_and_runtime_per_job(self):
         def fake_curl(report, command, cwd, timeout):
             (cwd / command[command.index("-o") + 1]).write_bytes(DATA)
+            return b"206\n"
 
         with patch.object(Path, "home", return_value=self.work), \
                 patch.object(maple.hw, "conditions", return_value={"ac_online": True, "cpu_max_c": 71}), \

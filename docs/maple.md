@@ -59,24 +59,46 @@ for order sensitivity. It cannot establish causation or statistical significance
 ## Persistent model cache
 
 The runner keeps the GGUFs in `~/.cache/bytespec/models-v1/` under the
-unprivileged runner account. Each filename is the full expected SHA-256.
+unprivileged runner account. Verified entries use the full expected SHA-256 as their filename.
 The weights stay on that machine across job cleanup. GitHub receives only the
 report. The executable archive is fetched and verified separately for each job.
 
 - A hit rehashes the entire file locally. A miss or corrupt entry downloads
   into a private staging file. Only a complete digest match is published by
-  atomic rename. Failed transfers leave earlier verified models available.
+  atomic rename. Incomplete files cannot be linked into the benchmark.
 - Sessions link read-only files into the temporary directory under the original
   model names. A separate filesystem uses a local copy. The cache allows one
-  writer at a time and removes interrupted staging files on the next lock.
+  writer at a time. The next lock clears abandoned range scratch files.
 - The 24 GiB limit includes reserved space for the incoming file at its maximum
   size. On a miss, older unused entries are evicted first. Active hard links
   are spared. Downloads defer if the limit or 4 GiB free-space reserve cannot
   be met. The original 15 GiB temporary-volume check still applies.
-- Look under `files[filename]` for `cache` (`hit`, `miss` or `repaired`),
+- Look under `files[filename]` for `cache` (`hit`, `miss`, `repaired` or `recovered`),
   `downloaded`, `bytes` and `sha256`. A hit avoids a model download.
   File size does not measure network traffic or retry overhead. Earlier reports
   omit the cache fields.
 - Future pinned weight loaders can use `benchmarks.model_cache.materialize`
   with a fresh destination, digest, byte limit, bounded download callback and
   power/temperature check. Keep runtime executables out of this cache.
+
+### Resuming an interrupted transfer
+
+The official LFS pointers for [TQ1_0](https://huggingface.co/deepgrove/maple-preview-GGUF/raw/main/maple-preview-TQ1_0-head-Q4_K.gguf)
+and [TQ2_0](https://huggingface.co/deepgrove/maple-preview-GGUF/raw/main/maple-preview-TQ2_0-head-Q4_K.gguf)
+pin 4,984,016,416 and 5,901,782,560 bytes respectively. Each guarded curl
+batch requests at most four 64 MiB ranges over HTTPS. The client checks
+HTTP 206 and each length before appending in byte order. The server must
+support ranges. Reserve up to 256 MiB for scratch files within the cache limit.
+
+A private `.resume-<sha256>` prefix can survive an interrupted job. The next
+attempt starts at its length. Only the complete file with matching SHA-256
+and exact length becomes a cache entry. A digest mismatch discards the staged
+file. A complete staged file verified without a new request is `recovered`.
+For transfers, `model_transfers` records the initial offset and staged byte
+count. Neither field certifies file integrity or bytes on the wire.
+
+The two downloads share a 110-minute window with a 900-second cap per curl
+process. The 145-minute job limit leaves time for verification, cooling,
+benchmarks and artifact collection. All models use the same AC and thermal
+checks. Each benchmark process still has 150 seconds. The shared concurrency
+group can delay an hourly session during the first fill.
