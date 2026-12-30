@@ -31,6 +31,35 @@ class ModelCacheTests(unittest.TestCase):
     def load(self, digest=HASH):
         return cache.materialize(self.job, digest, len(DATA), self.transfer, self.check, root=self.root)
 
+    def test_paced_fingerprint_reads_entire_file_with_unchanged_digest(self):
+        # Exercise a full interval and a nonzero tail without a checkpoint.
+        with self.job.open("wb") as stream:
+            stream.seek(32 * 1024**2)
+            stream.write(DATA)
+        with patch.object(cache.time, "sleep") as sleep:
+            plain = cache.fingerprint(self.job, self.check)
+            sleep.assert_not_called()
+            self.check.assert_called_once_with()
+            self.check.reset_mock()
+            paced = cache.fingerprint(self.job, self.check, paced=True)
+            self.assertEqual(paced, plain)
+            self.assertEqual(self.check.call_count, 4)
+            sleep.assert_called_once_with(0.05)
+            with self.job.open("ab") as stream:
+                stream.write(b"x")
+            self.assertNotEqual(cache.fingerprint(self.job, self.check, paced=True), plain)
+
+    def test_paced_fingerprint_rechecks_around_each_pause(self):
+        with self.job.open("wb") as stream:
+            stream.truncate(32 * 1024**2 + 1)
+        for fail_at in range(4):
+            with self.subTest(fail_at=fail_at), patch.object(cache.time, "sleep") as sleep:
+                check = Mock(side_effect=[None]*fail_at + [maple.hw.Deferred("stopped")])
+                with self.assertRaises(maple.hw.Deferred):
+                    cache.fingerprint(self.job, check, paced=True)
+                self.assertEqual(check.call_count, fail_at + 1)
+                self.assertEqual(sleep.call_count, int(fail_at >= 2))
+
     def test_hit_after_job_cleanup_and_new_digest_miss(self):
         self.assertEqual(self.load(), "miss")
         self.assertTrue(self.job.samefile(self.root / HASH))

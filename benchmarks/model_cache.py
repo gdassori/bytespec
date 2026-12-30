@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import time
 
 CAPACITY = 44 * 1024**3
 RESERVE = 4 * 1024**3
@@ -18,13 +19,20 @@ class CacheUnavailable(Exception):
     """The cache is busy or cannot accommodate this download."""
 
 
-def fingerprint(path, check):
+def fingerprint(path, check, *, paced=False):
+    """Hash every byte. Optionally yield between small bursts outside inference."""
     digest = sha256()
+    interval = (32 if paced else 256) * 1024**2
+    if paced:
+        check()
     with path.open("rb") as stream:
         while chunk := stream.read(4 * 1024**2):
             digest.update(chunk)
-            if stream.tell() % (256 * 1024**2) == 0:
+            if stream.tell() % interval == 0:
                 check()
+                if paced:
+                    time.sleep(0.05)
+                    check()
     check()
     return digest.hexdigest()
 
