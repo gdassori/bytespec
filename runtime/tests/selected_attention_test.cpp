@@ -4,6 +4,7 @@
 #include <cassert>
 #include <cmath>
 #include <limits>
+#include <random>
 #include <stdexcept>
 
 using bytespec::selected_attention;
@@ -38,6 +39,8 @@ int main() {
     const auto kp = std::span<const float>(k).first(4);
     const auto vp = std::span<const float>(v).first(6);
     rejects([&] { selected_attention(q, kp, vp, 3, chosen, 1.0); });
+    const std::array<std::size_t, 4> oversized{0, 1, 2, 3};
+    rejects([&] { selected_attention(q, k, v, 3, oversized, 1.0); });
     const std::array<std::size_t, 2> duplicate{0, 0}, reversed{2, 0};
     rejects([&] { selected_attention(q, k, v, 3, duplicate, 1.0); });
     rejects([&] { selected_attention(q, k, v, 3, reversed, 1.0); });
@@ -62,4 +65,34 @@ int main() {
     const float limit = std::numeric_limits<float>::max();
     const std::array<float, 3> huge{limit, limit, limit};
     assert(selected_attention(q, k, huge, 1, chosen, 1.0).front() == limit);
+
+    // Independent long-double direct exponential control on bounded logits.
+    std::mt19937 rng(1729);
+    std::uniform_real_distribution<float> sample(-2.0F, 2.0F);
+    for (int trial = 0; trial < 200; ++trial) {
+        std::array<float, 3> rq{};
+        std::array<float, 15> rk{};
+        std::array<float, 10> rv{};
+        for (auto& x : rq) x = sample(rng);
+        for (auto& x : rk) x = sample(rng);
+        for (auto& x : rv) x = sample(rng);
+        const std::array<std::size_t, 3> subset{0, 2, 4};
+        std::array<long double, 2> numerator{};
+        long double total = 0.0L;
+        for (const auto i : subset) {
+            long double dot = 0.0L;
+            for (std::size_t j = 0; j < rq.size(); ++j) {
+                dot += static_cast<long double>(rq[j]) * rk[i*rq.size()+j];
+            }
+            const auto weight = std::exp(dot * 0.5L);
+            total += weight;
+            for (std::size_t j = 0; j < numerator.size(); ++j) {
+                numerator[j] += weight * rv[i*numerator.size()+j];
+            }
+        }
+        const auto actual = selected_attention(rq, rk, rv, 2, subset, 0.5);
+        for (std::size_t j = 0; j < actual.size(); ++j) {
+            assert(std::abs(static_cast<long double>(actual[j]) - numerator[j]/total) < 2e-7L);
+        }
+    }
 }
