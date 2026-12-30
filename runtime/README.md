@@ -2,8 +2,8 @@
 
 This directory is the standalone C++20/Linux runtime, not a llama.cpp or GGML
 wrapper. The historical benchmark adapters live outside this runtime. This
-first increment implements read-only mapped tensors and GGUF directory
-inspection, not inference.
+runtime implements read-only mapped tensors, GGUF directory inspection, and
+first-party scalar and AVX2 ternary row operations, not full-model inference.
 
 ```sh
 make -C runtime -j2 test
@@ -12,7 +12,7 @@ runtime/build/bytespec-inspect /path/to/model.gguf
 
 The loader checks bounded GGUF v3 metadata and directory lengths, exact storage
 geometry (including the pinned Qwen4 custom quant layouts), overflow,
-alignment, duplicate names, and non-overlapping tensor ranges. It does not
+alignment, duplicate names, and non-overlapping tensor ranges. The loader does not
 decode tensors, authenticate model files, interpret tokenizer metadata, merge
 GGUF shards or claim support for every listed format. Callers must verify the
 checkpoint fingerprint and keep the underlying regular file immutable while
@@ -20,6 +20,14 @@ mapped. The mapping is read-only, no accelerator APIs are invoked, and model
 payloads are not eagerly read during directory parsing. Tensor spans are valid
 only while their owning ModelFile is alive.
 
-Next: scalar F32/Q8_0 and custom ternary row operations, then independently
-dispatched AVX2/AVX-VNNI kernels, model execution, Vulkan and OpenVINO graph
-integration. The pinned external reference remains an offline oracle only.
+The row APIs in `quant.hpp` implement F32, Q8_0, T3_1/T3_2/T3_3 and
+U27_1/U81_1 scalar decoded-weight operations. The hand-written SysV x86-64
+AVX2 T3 kernel uses packed byte shuffles, sign-selects FP32 activations, and
+reduces in FP64 before scaling each group; no dense weight expansion or
+unverified ISA use. Other architectures and formats retain the scalar path.
+A parallel sum can differ slightly from sequential FP64 accumulation; this
+is not yet full-model logit or token parity. No performance claim is made
+until measuring comparable workloads on the target hardware.
+
+Next: fused ternary expert matvec, AVX-VNNI experiments, native Qwen4 graph/state,
+Vulkan and OpenVINO graph integration. The pinned external reference remains an offline oracle only.
