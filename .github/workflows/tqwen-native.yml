@@ -1,4 +1,4 @@
-name: T-Qwen4 native CPU and Vulkan baseline
+name: T-Qwen4 native CPU and Vulkan build
 on:
   pull_request:
     paths:
@@ -22,84 +22,29 @@ jobs:
   build:
     if: github.repository == 'gdassori/bytespec'
     runs-on: ubuntu-24.04
+    # Match the original Vulkan toolchain's distribution; the 24.04 glslc
+    # lacks GL_EXT_integer_dot_product. This container runs only on hosted CI.
+    container: ubuntu:26.04
     timeout-minutes: 60
-    outputs:
-      artifact: ${{ steps.upload.outputs.artifact-id }}
-      cpu: ${{ steps.build.outputs.cpu }}
-      vulkan: ${{ steps.build.outputs.vulkan }}
     steps:
+      - name: Install build dependencies in the disposable container
+        run: |
+          apt-get update
+          apt-get install -y git ca-certificates python3 cmake ninja-build build-essential glslc libvulkan-dev spirv-headers
+          glslc --version
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           persist-credentials: false
-      - name: Install build-only dependencies on hosted worker
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ninja-build glslc libvulkan-dev spirv-headers
       - name: Test offline result validation and build both variants
-        id: build
         shell: bash
         run: |
           set -euo pipefail
           python3 -m unittest discover -s tests -p test_tqwen_native.py
           bash benchmarks/tqwen/native_runtime.sh "$RUNNER_TEMP/tqwen-native"
-          echo "cpu=$(sha256sum "$RUNNER_TEMP/tqwen-native/bin/llama-bench-cpu" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-          echo "vulkan=$(sha256sum "$RUNNER_TEMP/tqwen-native/bin/llama-bench-vulkan" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-      - id: upload
-        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+          sha256sum "$RUNNER_TEMP/tqwen-native/bin/"*
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:
           name: tqwen-native-build-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/tqwen-native/bin/
           if-no-files-found: error
-          retention-days: 1
-
-  benchmark:
-    needs: build
-    if: >-
-      github.repository == 'gdassori/bytespec' &&
-      github.event.repository.private == true &&
-      github.ref == 'refs/heads/master' &&
-      (github.event_name == 'workflow_dispatch' ||
-       (github.event_name == 'push' && contains(github.event.head_commit.message, '[benchmark-tqwen-native]')))
-    concurrency:
-      group: bytespec-thinkpad-255h
-      cancel-in-progress: false
-    runs-on: [self-hosted, Linux, X64, bytespec, thinkpad, intel-npu, intel-igpu]
-    timeout-minutes: 60
-    steps:
-      - name: Verify dedicated runner before checkout
-        shell: bash
-        run: |
-          set -euo pipefail
-          [[ "$RUNNER_NAME" == thinkpad-255h && "$(id -un)" == bytespec && "$(id -u)" != 0 ]]
-          if id -nG | tr ' ' '\n' | grep -Ex 'sudo|docker|wheel' > /dev/null; then
-            exit 1
-          fi
-          echo "SESSION_DIR=$(mktemp -d "$RUNNER_TEMP/bytespec.XXXXXXXX")" >> "$GITHUB_ENV"
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          artifact-ids: ${{ needs.build.outputs.artifact }}
-          path: ${{ env.SESSION_DIR }}/build
-          merge-multiple: true
-      - name: Run six-thread stock CPU and recovered Vulkan ABBA
-        env:
-          EXPECTED_CPU: ${{ needs.build.outputs.cpu }}
-          EXPECTED_VULKAN: ${{ needs.build.outputs.vulkan }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
-          python3 -Es -m benchmarks.tqwen.native_session "$SESSION_DIR" "$SESSION_DIR/build"
-      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
-        if: always() && env.SESSION_DIR != ''
-        with:
-          name: tqwen-native-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            ${{ env.SESSION_DIR }}/native.json
-            ${{ env.SESSION_DIR }}/*.stdout
-            ${{ env.SESSION_DIR }}/*.stderr
-          if-no-files-found: error
-          retention-days: 60
+          retention-days: 14
