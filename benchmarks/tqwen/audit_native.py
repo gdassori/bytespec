@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 from statistics import median
 
+from benchmarks.thinkpad_session import NATIVE_MAX_C, NATIVE_THERMAL_POLICY
 from benchmarks.tqwen.native_summary import WORKLOADS, validate
 
 MODES = ("cpu", "vulkan", "vulkan", "cpu")
@@ -17,14 +18,19 @@ def audit(report, raw, *, revision, run_id, attempt):
     This is consistency checking, not hardware authentication or numerical parity.
     Raw maps each run index to its JSON rows and stderr text.
     """
-    if (report.get("type") != "tqwen_native_abba" or report.get("schema_version") != 1
+    if (report.get("type") != "tqwen_native_abba" or report.get("schema_version") not in (1, 2)
             or report.get("status") != "ok" or report.get("phase") != "complete"):
         raise ValueError("Expected a complete native session")
     if (not re.fullmatch(r"[0-9a-f]{40}", revision)
             or report.get("git_revision") != revision
             or report.get("run_id") != str(run_id) or report.get("attempt") != str(attempt)):
         raise ValueError("Session provenance mismatch")
-    if (report.get("start_below_c"), report.get("stop_at_c"), report.get("cooldown_seconds")) != (80, 95, 90):
+    legacy = report["schema_version"] == 1
+    policy = report.get("thermal_policy")
+    limits = (report.get("start_below_c"), report.get("stop_at_c"), report.get("cooldown_seconds"))
+    if (not {"start_below_c", "stop_at_c", "cooldown_seconds"} <= report.keys()
+            or legacy and (policy is not None or limits != (80, 95, 90))
+            or not legacy and (policy != NATIVE_THERMAL_POLICY or limits != (None, NATIVE_MAX_C, 90))):
         raise ValueError("Unexpected guard configuration")
     conditions = report.get("conditions")
     if not isinstance(conditions, list) or not conditions:
@@ -33,15 +39,15 @@ def audit(report, raw, *, revision, run_id, attempt):
     for sample in conditions:
         temp = sample.get("cpu_max_c")
         if (sample.get("ac_online") is not True or type(temp) not in (int, float)
-                or not math.isfinite(temp) or not 0 < temp < 95):
+                or not math.isfinite(temp) or not 0 < temp < (95 if legacy else NATIVE_MAX_C)):
             raise ValueError("Invalid AC or thermal observation")
-        if temp < 80:
+        if not legacy or temp < 80:
             ready_phases.add(sample.get("phase"))
     expected_phases = {"preflight", "device-discovery"} | {
         f"benchmark-{index}-{mode}" for index, mode in enumerate(MODES)
     }
     if not expected_phases <= ready_phases:
-        raise ValueError("Missing below-threshold admission observations")
+        raise ValueError("Missing admission observations")
     runs = report.get("runs")
     if not isinstance(runs, list) or len(runs) != len(MODES) or set(raw) != set(range(len(MODES))):
         raise ValueError("Incomplete ABBA series")
@@ -65,6 +71,7 @@ def audit(report, raw, *, revision, run_id, attempt):
     return {"scope": "Reported timings and offload logs only; no independent device execution or logit parity",
             "revision": revision, "run_id": str(run_id), "attempt": str(attempt),
             "pooled_tokens_s": pooled, "paired_vulkan_over_cpu": paired,
+            "thermal_policy": "legacy_80_95" if legacy else policy,
             "max_observed_c": max(sample["cpu_max_c"] for sample in conditions)}
 
 

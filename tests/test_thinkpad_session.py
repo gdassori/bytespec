@@ -67,6 +67,27 @@ class ThinkPadSessionTest(unittest.TestCase):
                     hw.wait_ready(self.report)
 
     @patch("time.sleep")
+    def test_native_policy_records_heat_without_legacy_stop(self, sleep):
+        report = dict(self.report, type="tqwen_native_abba", schema_version=2,
+                      thermal_policy=hw.NATIVE_THERMAL_POLICY)
+        sample = dict(AC, cpu_max_c=100)
+        with patch.object(hw, "conditions", return_value=sample):
+            hw.wait_ready(report)
+            self.assertEqual(hw.check(report), 100)
+        self.assertEqual([s["cpu_max_c"] for s in report["conditions"]], [100, 100])
+        sleep.assert_not_called()
+        for invalid in (dict(sample, ac_online=False), dict(sample, cpu_max_c=None),
+                        dict(sample, cpu_max_c=110)):
+            with patch.object(hw, "conditions", return_value=invalid):
+                with self.assertRaises(hw.Deferred):
+                    hw.check(report)
+        with patch.object(hw, "conditions", return_value=sample):
+            for report in (dict(self.report, thermal_policy=hw.NATIVE_THERMAL_POLICY),
+                           dict(report, schema_version=1)):
+                with self.assertRaises(hw.Deferred):
+                    hw.check(report)
+
+    @patch("time.sleep")
     def test_admit_71_and_just_below_80_without_waiting(self, sleep):
         for temp in (71, 79.999):
             with patch.object(hw, "conditions", return_value=dict(AC, cpu_max_c=temp)):

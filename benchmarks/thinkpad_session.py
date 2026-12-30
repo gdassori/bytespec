@@ -14,6 +14,16 @@ import time
 DEVICES = ("CPU", "GPU", "NPU")
 PACKAGES = ("openvino==2026.5.1", "numpy==2.5.5", "openvino-telemetry==2026.5.1")
 START_C, STOP_C = 80, 95
+NATIVE_THERMAL_POLICY = "native_hardware_managed"
+# Intel 255H product specification, maximum operating temperature.
+NATIVE_MAX_C = 110
+
+
+def native_hardware_managed(report):
+    """Only the versioned native ABBA protocol uses hardware-managed thermals."""
+    return (report.get("type") == "tqwen_native_abba"
+            and report.get("schema_version") == 2
+            and report.get("thermal_policy") == NATIVE_THERMAL_POLICY)
 
 
 class Deferred(Exception):
@@ -78,13 +88,19 @@ def check(report):
     temperature = sample["cpu_max_c"]
     if temperature is None:
         raise Deferred("CPU temperature unavailable")
-    if temperature >= STOP_C:
+    if native_hardware_managed(report):
+        if temperature >= NATIVE_MAX_C:
+            raise Deferred("CPU temperature reached manufacturer maximum")
+    elif temperature >= STOP_C:
         raise Deferred("CPU temperature reached stop threshold")
     return temperature
 
 
 def wait_ready(report):
-    """Allow transient warm starts to cool without relaxing either guard."""
+    """Record admission; other protocols retain temperature-based waiting."""
+    if native_hardware_managed(report):
+        check(report)
+        return
     for attempt in range(7):
         if check(report) < START_C:
             return

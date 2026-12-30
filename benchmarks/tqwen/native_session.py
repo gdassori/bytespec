@@ -19,7 +19,7 @@ COOLDOWN = 90
 
 
 def execute(report, command, work, output, timeout):
-    """Preserve stdout and stderr even on thermal deferral or failure."""
+    """Preserve stdout and stderr even on admission deferral or failure."""
     hw.wait_ready(report)
     env = {"LC_ALL": "C", "PATH": os.defpath, "OMP_NUM_THREADS": "6", "HOME": str(work)}
     start = time.monotonic()
@@ -99,11 +99,12 @@ def measure(report, output, work, binaries):
 
 
 def run(output, build):
-    report = dict(type="tqwen_native_abba", schema_version=1, status="failed", phase="preflight",
+    report = dict(type="tqwen_native_abba", schema_version=2, status="failed", phase="preflight",
                   git_revision=os.environ["GITHUB_SHA"], run_id=os.environ["GITHUB_RUN_ID"],
                   attempt=os.environ["GITHUB_RUN_ATTEMPT"], kernel=platform.release(),
                   runtime_revision=tqwen.REVISION, conditions=[], files={}, runs=[],
-                  started_utc=hw.now(), start_below_c=hw.START_C, stop_at_c=hw.STOP_C,
+                  started_utc=hw.now(), start_below_c=None, stop_at_c=hw.NATIVE_MAX_C,
+                  thermal_policy=hw.NATIVE_THERMAL_POLICY,
                   cooldown_seconds=COOLDOWN)
     try:
         hw.wait_ready(report)
