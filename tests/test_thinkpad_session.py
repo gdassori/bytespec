@@ -127,6 +127,11 @@ class ThinkPadSessionTest(unittest.TestCase):
             device = args[1]
             return dict(requested_device=device, execution_verified=True,
                         validation_passed=True, execution_devices=[device])
+        if script == "npu_calls.py":
+            device = args[1]
+            return dict(git_revision=report["git_revision"], requested_device=device, results=[
+                dict(width=w, execution_devices=[device], blocks=[{}] * 32,
+                     summary={"mapping": {"median_ratio": 1.0}}) for w in (256, 2048)])
         from benchmarks.run_contention import cases
         rows = [dict(case=list(group), status="ok", round=i,
                      workers={d: {"throughput_ratio_to_solo": ratio} for d in group})
@@ -139,10 +144,23 @@ class ThinkPadSessionTest(unittest.TestCase):
             hw.run(self.report, "python", self.root)
         self.assertEqual([call.args[3].name for call in calls.call_args_list],
                          ["probe-CPU.json", "probe-GPU.json", "probe-NPU.json",
-                          "contention-copy.json", "contention-matmul.json"])
+                          "contention-copy.json", "contention-matmul.json",
+                          "calls-CPU.json", "calls-NPU.json"])
         self.assertEqual(sleep.call_count, 2)
         self.assertEqual(self.report["median_triple_ratio_to_solo"],
                          {mode: dict.fromkeys(hw.DEVICES, 0.6) for mode in ("copy", "matmul")})
+
+    def test_request_paths_reject_wrong_device_or_partial_report(self):
+        for bad in ({"execution_devices": ["CPU"]}, {"blocks": []}):
+            def change(*args):
+                result = self.fake_result(*args)
+                if "results" in result and result["requested_device"] == "NPU":
+                    result["results"][0].update(bad)
+                return result
+
+            with patch.object(hw, "invoke", side_effect=change), patch.object(hw, "conditions", return_value=AC), \
+                    patch("time.sleep"), self.assertRaisesRegex(RuntimeError, "request-path"):
+                hw.run(self.report, "python", self.root)
 
     def test_duplicate_case_cannot_replace_missing_pair(self):
         def duplicate(*args):

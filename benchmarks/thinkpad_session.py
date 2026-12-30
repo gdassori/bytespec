@@ -158,6 +158,24 @@ def run(report, python, output):
             for name in DEVICES
         }
 
+    # Sample only after contention so the additional workload cannot preheat the controls.
+    report["request_paths"] = {}
+    for device in ("CPU", "NPU"):
+        report["phase"] = "request-paths-" + device
+        wait_ready(report)
+        result = invoke(report, python, "npu_calls.py", output / f"calls-{device}.json",
+                        "--device", device)
+        if (result["git_revision"] != report["git_revision"] or result["requested_device"] != device
+                or [row["width"] for row in result["results"]] != [256, 2048]
+                or any(len(row["blocks"]) != 32 or not row["execution_devices"]
+                       or any(name.split(".")[0] != device for name in row["execution_devices"])
+                       for row in result["results"])):
+            raise RuntimeError(f"Invalid request-path evidence for {device}")
+        report["request_paths"][device] = {
+            str(row["width"]): {name: item["median_ratio"] for name, item in row["summary"].items()}
+            for row in result["results"]
+        }
+
 
 def session(output):
     report = {

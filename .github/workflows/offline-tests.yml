@@ -102,3 +102,11 @@ jobs:
                       **sample,
                   }, allow_nan=False))
           PY
+      - name: Validate the serial OpenVINO API paths on hosted CPU
+        env:
+          OPENBLAS_NUM_THREADS: '1'
+        run: |
+          python3.12 -m venv "$RUNNER_TEMP/ov-control"
+          py="$RUNNER_TEMP/ov-control/bin/python"
+          "$py" -m pip install --only-binary=:all: numpy==2.5.5 openvino==2026.5.1 openvino-telemetry==2026.5.1
+          "$py" benchmarks/npu_calls.py --device CPU --output "$RUNNER_TEMP/hosted-cpu.json"
