@@ -26,8 +26,10 @@ is archived for seven days.
   and [four E-cores](https://github.com/gdassori/bytespec/actions/runs/52700093606/attempts/2)
   hit the thermal stop. Keep v1 and v2 reports separate from v3.
 - Run four paired rounds AB, BA, AB, BA. Each invocation is a fresh process
-  with two timed repetitions per test. Pause five seconds and require AC and
-  a temperature below 80 C before every command. Poll during commands and
+  with two timed repetitions per test. Idle for 90 seconds before each of
+  the eight invocations, outside the timed work. The session with five-second
+  pauses had a [thermal stop in the second pair](https://github.com/gdassori/bytespec/actions/runs/52701993920).
+  Require AC and a temperature below 80 C before every command. Poll during commands and
   stop on missing AC/temperature or a reading at or above 95 C.
 - Only use a completed job with status `ok`, verified runner, SHA and file
   digests. Recompute with `benchmarks.maple_session.summarize(report["runs"])`.
