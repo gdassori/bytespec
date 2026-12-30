@@ -4,13 +4,13 @@
 #include <stdlib.h>
 #include <string.h>
 
-_Static_assert(sizeof(fork_v32) == 32, "Expected 32 AVX2 lanes");
+_Static_assert(sizeof(fork_v32) == 64, "Expected 32 signed 16-bit lanes");
 _Static_assert(sizeof(block_u27_1) == 80 && QK_U27_1 == 128, "Layout changed");
 
 typedef struct {
     const block_u27_1 *base;
     size_t packed;
-    fork_v32 *codes;
+    __m256i *codes;
     float *scales;
 } bs_matrix;
 
@@ -64,20 +64,21 @@ static void bs_u27_bind(const block_u27_1 *x, size_t size) {
     }
     // Codes and scales occupy two adjacent arrays without per-block padding.
     const size_t nb = size / sizeof(*x);
-    const size_t stride = 4 * sizeof(fork_v32) + sizeof(float);
+    const size_t stride = 4 * sizeof(__m256i) + sizeof(float);
     const uint64_t limit = UINT64_C(3) << 30;
     if (matrix_count == BS_TABLE_SIZE || nb > limit / stride) return;
     const size_t bytes = (nb * stride + 63) & ~(size_t)63;
     if (bytes > limit - allocated) return;
     const uint64_t start = bs_u27_now();
-    fork_v32 *codes = aligned_alloc(64, bytes);
+    __m256i *codes = aligned_alloc(64, bytes);
     if (!codes) return;
     float *scales = (float *)(codes + 4 * nb);
     for (size_t i = 0; i < nb; ++i) {
         scales[i] = GGML_CPU_FP16_TO_FP32(x[i].d);
         for (int c = 0; c < 4; ++c) {
             /* BS_UNPACK */
-            codes[4*i + c] = q;
+            // U27 codes are in [-13, 13]. Restore natural order after lane-local packing.
+            codes[4*i + c] = _mm256_permute4x64_epi64(_mm256_packs_epi16(q.lo, q.hi), 0xd8);
         }
     }
     matrices[matrix_count] = (bs_matrix){x, size, codes, scales};
@@ -107,14 +108,20 @@ void ggml_vec_dot_u27_1_q8_0(int n, float * GGML_RESTRICT s, size_t bs,
         if (off < m->packed && off % sizeof(block_u27_1) == 0 &&
             nb <= (m->packed - off) / sizeof(block_u27_1)) {
             const size_t start = off / sizeof(block_u27_1);
-            const fork_v32 *codes = m->codes + 4 * start;
+            const __m256i *codes = m->codes + 4 * start;
             const float *scales = m->scales + start;
             const block_q8_0 *y = vy;
             fork_acc acc = fork_acc_zero();
             for (size_t i = 0; i < nb; ++i) {
                 fork_acc block = fork_acc_zero();
-                for (int c = 0; c < 4; ++c)
-                    block = fork_v32_dot_acc(codes[4*i+c], &y[4*i+c], block);
+                for (int c = 0; c < 4; ++c) {
+                    const __m256i v = codes[4*i+c];
+                    const fork_v32 q = {
+                        _mm256_cvtepi8_epi16(_mm256_castsi256_si128(v)),
+                        _mm256_cvtepi8_epi16(_mm256_extracti128_si256(v, 1))
+                    };
+                    block = fork_v32_dot_acc(q, &y[4*i+c], block);
+                }
                 acc = fork_acc_fmadd(block, scales[i], acc);
             }
             *s = fork_acc_sum(acc);

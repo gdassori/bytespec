@@ -8,12 +8,13 @@ FUNC = "static void ggml_compute_forward(struct ggml_compute_params * params, st
 CALL = "ggml_compute_forward(&params, node);"
 
 
-def instrument(source, trace):
+def instrument(source, trace, hook=""):
     if source.count(FUNC) != 1 or source.count(CALL) != 1:
         raise ValueError("Unexpected CPU dispatcher")
     wrapper = """do {
+                if (params.nth != 1 || params.ith != 0) abort();
+                """ + hook + """
                 if (bs_enabled) {
-                    if (params.nth != 1 || params.ith != 0) abort();
                     const uint64_t bs_start = bs_clock();
                     ggml_compute_forward(&params, node);
                     bs_record(node, bs_clock() - bs_start);
@@ -58,10 +59,4 @@ if __name__ == "__main__":
     dot.write_text(specialize(original.decode(), (root / "u27.inc").read_text(),
                               (root / "u27_test.inc").read_text()))
     trace += "\nvoid bs_u27_select(const struct ggml_tensor *op);\n"
-    patched = instrument(content.decode(), trace)
-    hook = "if (bs_enabled) {"
-    if patched.count(hook) != 1:
-        raise ValueError("Unexpected trace hook")
-    cpu.write_text(patched.replace(hook, """if (params.nth != 1 || params.ith != 0) abort();
-                bs_u27_select(node);
-                if (bs_enabled) {"""))
+    cpu.write_text(instrument(content.decode(), trace, "bs_u27_select(node);"))
