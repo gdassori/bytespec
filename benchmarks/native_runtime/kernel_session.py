@@ -49,7 +49,7 @@ def identity(path):
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
-def prepare(report):
+def prepare(report, *, paced_hash=False):
     report["cpu"] = tqwen.preflight()
     report["affinity"] = sorted(os.sched_getaffinity(0))
     if len(report["affinity"]) < 6:
@@ -66,7 +66,9 @@ def prepare(report):
     before = identity(core)
     report["phase"] = "hash-core"
     with runner.efficiency_cores(report):
-        if model_cache.fingerprint(core, lambda: hw.check(report)) != CORE_SHA256:
+        if paced_hash:
+            report["hash_profile"] = "sha256-32MiB-50ms"
+        if model_cache.fingerprint(core, lambda: hw.check(report), paced=paced_hash) != CORE_SHA256:
             raise ValueError("Core checkpoint hash mismatch")
     report["benchmark_affinity"] = sorted(os.sched_getaffinity(0))
     if len(report["benchmark_affinity"]) < 6:

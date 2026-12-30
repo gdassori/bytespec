@@ -83,7 +83,7 @@ def session(report, output):
     report["device_access"] = hw.device_access()
     if report["device_access"]["npu"] != "read_write":
         raise hw.Deferred("NPU device unavailable")
-    core, before = prepare(report)
+    core, before = prepare(report, paced_hash=True)
     report["phase"] = "dependencies"
     with tempfile.TemporaryDirectory(dir=output) as tmp:
         python = Path(tmp) / "bin/python"
