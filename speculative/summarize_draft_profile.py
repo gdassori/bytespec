@@ -97,6 +97,53 @@ def _summarize_device(manifest, rows, expected, repeats):
     return summaries
 
 
+
+def _paired_devices(results):
+    """Compare validated rows by request identity, never by list order.
+
+    Timing ratios are CPU/NPU warm host medians for identical proposals only.
+    A zero or unrepresentable ratio supplies no usable timing evidence.
+    """
+    if set(results) != {"CPU", "NPU"}:
+        return None
+
+    def index(rows):
+        return {(r["case"], r["offset"], r["depth"]): r for r in rows}
+
+    cpu = index(results["CPU"]["rows"])
+    npu = index(results["NPU"]["rows"])
+    pairs = []
+    for key in sorted(cpu):
+        a, b = cpu[key], npu[key]
+        parity = a["proposal"] == b["proposal"]
+        ratio = None
+        if parity and a["median_seconds"] > 0 and b["median_seconds"] > 0:
+            candidate = a["median_seconds"] / b["median_seconds"]
+            if isfinite(candidate) and candidate > 0:
+                ratio = candidate
+        pairs.append({"case": key[0], "offset": key[1], "depth": key[2],
+                      "effective_depth": a["effective_depth"], "token_parity": parity,
+                      "cpu_warm_seconds": a["median_seconds"],
+                      "npu_warm_seconds": b["median_seconds"],
+                      "cpu_over_npu_warm_ratio": ratio})
+    ratios = sorted(p["cpu_over_npu_warm_ratio"] for p in pairs
+                    if p["cpu_over_npu_warm_ratio"] is not None)
+    # Avoid overflow when averaging two very large, finite positive ratios.
+    mid = len(ratios) // 2
+    center = (None if not ratios else ratios[mid] if len(ratios) % 2 else
+              ratios[mid - 1] + (ratios[mid] - ratios[mid - 1]) / 2)
+    matches = sum(p["token_parity"] for p in pairs)
+    return {"matched_requests": len(pairs), "identical_proposals": matches,
+            "divergent_proposals": len(pairs) - matches,
+            "usable_timing_pairs": len(ratios),
+            "identical_proposals_without_ratio": matches - len(ratios),
+            "median_cpu_over_npu_warm_ratio": center,
+            "npu_faster_pairs": sum(r > 1 for r in ratios),
+            "cpu_faster_pairs": sum(r < 1 for r in ratios),
+            "equal_timing_pairs": sum(r == 1 for r in ratios),
+            "pairs": pairs}
+
+
 def summarize(raw: bytes, manifest) -> dict:
     """Check the input evidence used here, without loading models or runtimes."""
     report = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object)
@@ -127,6 +174,7 @@ def summarize(raw: bytes, manifest) -> dict:
         expected = _requests(manifest, config)
         summaries = {d: _summarize_device(manifest, results[d]["rows"], expected, repeats)
                      for d in devices}
+        paired = _paired_devices(results)
     except (KeyError, TypeError, AttributeError, OverflowError) as exc:
         raise ValueError("Malformed draft profile") from exc
 
@@ -137,7 +185,7 @@ def summarize(raw: bytes, manifest) -> dict:
         "model_revision": report["model_revision"], "model_revision_verified": False,
         "export_sha256": export, "execution_verified": False,
         "timing_scope": report["timing_scope"],
-        "results": summaries,
+        "results": summaries, "paired_devices": paired,
     }
 
 
