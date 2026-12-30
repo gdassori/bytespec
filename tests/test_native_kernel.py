@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 import unittest
 
-from benchmarks.tqwen.native_kernel_summary import compare_outputs, validate_sample
+from benchmarks.native_runtime.kernel_summary import compare_outputs, validate_sample
 
 
 def text(value):
