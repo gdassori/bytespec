@@ -16,5 +16,9 @@ $(BUILD)/bytespec-inspect: src/gguf.cpp src/inspect.cpp include/bytespec/gguf.hp
 $(BUILD)/gguf-test: src/gguf.cpp tests/gguf_test.cpp include/bytespec/gguf.hpp | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) src/gguf.cpp tests/gguf_test.cpp $(LDFLAGS) -o "$@"
 
-test: all $(BUILD)/gguf-test
+test: all $(BUILD)/gguf-test $(BUILD)/quant-test
 	"$(BUILD)/gguf-test"
+	"$(BUILD)/quant-test"
+
+$(BUILD)/quant-test: src/gguf.cpp src/quant.cpp src/trit_dot_x86_64.S tests/quant_test.cpp include/bytespec/gguf.hpp include/bytespec/quant.hpp | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) src/gguf.cpp src/quant.cpp src/trit_dot_x86_64.S tests/quant_test.cpp $(LDFLAGS) -o "$@"
