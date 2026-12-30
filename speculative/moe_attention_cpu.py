@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Mapping, Sequence
+from typing import Sequence
 
 from speculative.attention_cache_cpu import AttentionCache, TinyAttention
 from speculative.cached import verify_cached_block
@@ -75,6 +75,7 @@ class ExpertPass:
 class RoutedVerification:
     result: VerificationResult
     passes: tuple[ExpertPass, ...]
+    expert_sizes: tuple[tuple[int, int], ...]
 
     @property
     def union_expert_bytes(self) -> int:
@@ -90,17 +91,17 @@ class RoutedVerification:
         emitted = len(self.result.emitted)
         return self.union_expert_bytes / emitted if emitted else None
 
-    def modeled_traffic(self, expert_sizes: Mapping[int, int], *,
+    def modeled_traffic(self, *,
                         nonexpert_bytes: int = 0,
                         drafter_bytes: int = 0) -> VerificationTraffic:
         """Replay the captured passes with explicit block-wide logical costs.
 
-        Supply the same expert sizes used during capture. An empty verification
+        Use the immutable size snapshot from capture. An empty verification
         cannot be normalized per emitted token and is rejected. The pooled
         scenario is hypothetical cross-pass reuse, not measured DRAM traffic.
         """
         report = account_verification_passes(
-            [{0: p.routes} for p in self.passes], {0: expert_sizes},
+            [{0: p.routes} for p in self.passes], {0: dict(self.expert_sizes)},
             emitted_tokens=len(self.result.emitted),
             accepted_draft_tokens=self.result.accepted_draft_tokens,
             nonexpert_bytes=nonexpert_bytes, drafter_bytes=drafter_bytes)
@@ -133,6 +134,7 @@ class MoEAttentionCache(AttentionCache):
                             remaining: int, eos: int) -> RoutedVerification:
         if self._trace is not None:
             raise RuntimeError("Nested route capture is not supported")
+        sizes = tuple(sorted(self._model.expert_sizes().items()))
         trace: list[ExpertPass] = []
         self._trace = trace
         try:
@@ -140,6 +142,6 @@ class MoEAttentionCache(AttentionCache):
                 self, proposed, vocab_size=self._model.vocab_size,
                 context_limit=self._model.context_limit,
                 remaining=remaining, eos=eos)
-            return RoutedVerification(result, tuple(trace))
+            return RoutedVerification(result, tuple(trace), sizes)
         finally:
             self._trace = None
