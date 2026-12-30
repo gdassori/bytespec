@@ -43,7 +43,7 @@ class PrefixParityTests(unittest.TestCase):
     def test_exact_parity(self):
         result = self.audit()
         self.assertTrue(result.passed)
-        self.assertEqual(result.checked_rows, 10)
+        self.assertEqual(result.checked_rows, 30)
         self.assertEqual(result.max_abs_error, 0.0)
 
     def test_future_leak(self):
@@ -83,6 +83,87 @@ class PrefixParityTests(unittest.TestCase):
                     return tuple(tuple(x + 1 for x in row) for row in rows)
                 return rows
         self.assertFalse(self.audit(Stale).passed)
+
+    def test_direct_multi_token_rollback(self):
+        class SingleStepOnly(Target):
+            def truncate(self, length):
+                self.corrupt_rollback = self.length - length > 1
+                super().truncate(length)
+
+        self.assertFalse(self.audit(SingleStepOnly).passed)
+
+    def test_correction_after_nonempty_retained_block(self):
+        class PartialRollback(Target):
+            def append(self, tokens):
+                stale = self.rolled_back and self.length > 2
+                rows = super().append(tokens)
+                if stale:
+                    return tuple(tuple(x + 1 for x in row) for row in rows)
+                return rows
+
+        self.assertFalse(self.audit(PartialRollback).passed)
+
+    def test_each_rollback_gets_a_distinct_continuation(self):
+        traces = []
+
+        class Trace(Target):
+            def truncate(self, length):
+                self.trace = [self.prefix, length]
+                traces.append(self.trace)
+                super().truncate(length)
+
+            def append(self, tokens):
+                if self.rolled_back:
+                    self.trace.append(tokens)
+                return super().append(tokens)
+
+        self.assertTrue(self.audit(Trace).passed)
+        self.assertEqual(len(traces), 3)
+        for retained, (block, length, correction) in enumerate(sorted(traces)):
+            self.assertEqual(block, (1, 2, 3, 4, 1))
+            self.assertEqual(length, 2 + retained)
+            self.assertEqual(len(correction), 1)
+            self.assertNotEqual(correction[0], block[length])
+
+    def test_no_distinct_correction_for_singleton_vocabulary(self):
+        with self.assertRaisesRegex(ValueError, "distinct correction"):
+            audit_prefix_parity(lambda _: self.fail("Invalid vocabulary reached factory"),
+                                (0,), (0,), vocab_size=1, context_limit=2)
+
+    def test_drift_must_be_checked_against_fresh_after_each_append(self):
+        for after_correction in (False, True):
+            class Drift(Target):
+                drift = 0.0
+
+                def append(self, tokens):
+                    rows = super().append(tokens)
+                    if self.rolled_back == after_correction:
+                        self.drift = 0.18
+                        return tuple(tuple(x + 0.09 for x in row) for row in rows)
+                    return rows
+
+                def next_logits(self):
+                    return tuple(x + self.drift for x in super().next_logits())
+
+                def truncate(self, length):
+                    super().truncate(length)
+                    self.drift = 0.0
+
+            with self.subTest(after_correction=after_correction):
+                result = self.audit(Drift, atol=0.1)
+                self.assertTrue(result.greedy_agreement)
+                self.assertFalse(result.numerical_agreement)
+                self.assertAlmostEqual(result.max_abs_error, 0.18)
+
+    def test_logits_read_must_preserve_cache_length(self):
+        class MutatingRead(Target):
+            def next_logits(self):
+                row = super().next_logits()
+                self.prefix += (0,)
+                return row
+
+        with self.assertRaisesRegex(ValueError, "length"):
+            self.audit(MutatingRead)
 
     def test_bad_rows_fail_closed(self):
         class Nonfinite(Target):

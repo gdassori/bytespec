@@ -34,11 +34,15 @@ def audit_prefix_parity(
     The factory must create fresh, exclusively owned targets with the exact
     requested prefix and the same model configuration. No sampling is used.
     Tolerances are symmetric; greedy ties select the lowest token ID.
-    Structural or nonfinite evidence raises instead of returning a pass.
+    Every rejection position gets a separate full append, direct rollback
+    and distinct correction. This diagnostic does quadratic work in the
+    block length. Structural or nonfinite evidence raises instead of passing.
     """
     for value in (vocab_size, context_limit):
         if type(value) is not int or value < 1:
             raise ValueError("Invalid vocabulary or context limit")
+    if vocab_size < 2:
+        raise ValueError("Vocabulary must allow a distinct correction")
     for value in (atol, rtol):
         try:
             valid = (type(value) in (int, float)
@@ -71,10 +75,14 @@ def audit_prefix_parity(
         if type(target.length) is not int or target.length != length:
             raise ValueError("Target length does not match expected prefix")
 
+    def state_at(target, length):
+        verify_length(target, length)
+        state = snapshot(target.next_logits())
+        verify_length(target, length)
+        return state
+
     def fresh(prefix):
-        target = factory(prefix)
-        verify_length(target, len(prefix))
-        return snapshot(target.next_logits())
+        return state_at(factory(prefix), len(prefix))
 
     def compare(observed, expected):
         nonlocal checked, worst, greedy, numeric
@@ -89,30 +97,32 @@ def audit_prefix_parity(
             == max(range(vocab_size), key=expected.__getitem__))
         checked += 1
 
-    target = factory(prompt)
-    verify_length(target, len(prompt))
-    compare(snapshot(target.next_logits()), fresh(prompt))
-    rows = tuple(snapshot(row) for row in target.append(candidates))
-    if len(rows) != len(candidates):
-        raise ValueError("Append returned the wrong number of rows")
-    verify_length(target, len(prompt) + len(candidates))
-    for i, row in enumerate(rows, 1):
-        compare(row, fresh(prompt + candidates[:i]))
-    compare(snapshot(target.next_logits()), rows[-1])
+    def append_and_check(target, tokens, expected):
+        start = target.length
+        rows = tuple(snapshot(row) for row in target.append(tokens))
+        if len(rows) != len(tokens):
+            raise ValueError("Append returned the wrong number of rows")
+        for row, reference in zip(rows, expected):
+            compare(row, reference)
+        state = state_at(target, start + len(tokens))
+        # Tolerances are not transitive. Check both state consistency and
+        # direct agreement with a separately initialized target.
+        compare(state, rows[-1])
+        compare(state, expected[-1])
 
-    # Truncate in descending order to exercise every rejected suffix length.
-    for retained in range(len(candidates) - 1, -1, -1):
+    references = tuple(fresh(prompt + candidates[:i])
+                       for i in range(len(candidates) + 1))
+    for retained, rejected in enumerate(candidates):
+        # Replaying the whole block matters: consecutive one-token truncations
+        # can conceal a broken multi-token KV rollback.
+        target = factory(prompt)
+        compare(state_at(target, len(prompt)), references[0])
+        append_and_check(target, candidates, references[1:])
+
         prefix = prompt + candidates[:retained]
         target.truncate(len(prefix))
-        verify_length(target, len(prefix))
-        compare(snapshot(target.next_logits()), fresh(prefix))
-    # Exercise an alternative continuation after rollback, not just cached logits.
-    correction = (candidates[0] + 1) % vocab_size
-    corrected = prompt + (correction,)
-    correction_rows = tuple(snapshot(row) for row in target.append((correction,)))
-    if len(correction_rows) != 1:
-        raise ValueError("Correction append returned the wrong number of rows")
-    verify_length(target, len(corrected))
-    compare(correction_rows[0], fresh(corrected))
-    compare(snapshot(target.next_logits()), correction_rows[0])
+        compare(state_at(target, len(prefix)), references[retained])
+
+        correction = ((rejected + 1) % vocab_size,)
+        append_and_check(target, correction, (fresh(prefix + correction),))
     return PrefixParity(checked, worst, greedy, numeric)

@@ -136,5 +136,51 @@ class Qwen4TernarySmoke(unittest.TestCase):
                 np.testing.assert_allclose(actual, x @ dense.T, rtol=1e-5, atol=1e-5)
 
 
+class Qwen4Q8ProjectionSmoke(unittest.TestCase):
+    def test_q8_projection_on_hosted_cpu(self):
+        import struct
+        from speculative.qwen4_q8_0 import build_q8_0_matmul
+
+        rows = []
+        expected = []
+        for r in range(5):
+            packed = bytearray()
+            dense = []
+            for g in range(3):
+                scale = [0.25, -0.125, 0.5][(r + g) % 3]
+                values = [((r * 31 + g * 17 + k * 7) % 256) - 128
+                          for k in range(32)]
+                packed.extend(struct.pack("<e32b", scale, *values))
+                dense.extend(scale * v for v in values)
+            rows.append(packed)
+            expected.append(dense)
+        graph = build_q8_0_matmul(np.array(rows, dtype=np.uint8))
+        compiled = ov.Core().compile_model(
+            graph, "CPU", {"INFERENCE_PRECISION_HINT": "f32",
+                           "DYNAMIC_QUANTIZATION_GROUP_SIZE": 0})
+        self.assertEqual(list(compiled.get_property("EXECUTION_DEVICES")), ["CPU"])
+        weights = np.array(expected, dtype=np.float32)
+        for x in (np.zeros((1, 96), np.float32),
+                  np.arange(96, dtype=np.float32)[None, :] / 128,
+                  np.linspace(-1, 1, 96, dtype=np.float32)[None, :]):
+            np.testing.assert_allclose(compiled([x])[0], x @ weights.T,
+                                       rtol=1e-5, atol=1e-4)
+
+
+class Qwen4FrontSmoke(unittest.TestCase):
+    def test_packed_front_cpu(self):
+        from speculative.qwen4_mtp_front import build_front
+        from test_qwen4_mtp_front import fixture
+        weights, token, hidden, oracle = fixture()
+        compiled = ov.Core().compile_model(
+            build_front(weights), "CPU",
+            {"INFERENCE_PRECISION_HINT": "f32", "DYNAMIC_QUANTIZATION_GROUP_SIZE": 0})
+        self.assertEqual(list(compiled.get_property("EXECUTION_DEVICES")), ["CPU"])
+        outputs = compiled([token, hidden])
+        for i, expected in enumerate(oracle):
+            np.testing.assert_allclose(outputs[i], expected, rtol=1e-5, atol=1e-5)
+
+
 if __name__ == "__main__":
     unittest.main()
+
