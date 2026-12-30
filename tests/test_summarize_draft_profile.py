@@ -197,6 +197,20 @@ class DraftSummaryTests(unittest.TestCase):
                             for g in paired["groups"]))
         json.dumps(paired, allow_nan=False)
 
+    def test_paired_summed_ratio_at_finite_float_boundary(self):
+        for a, b in zip(self.report["results"]["CPU"]["rows"],
+                        self.report["results"]["NPU"]["rows"], strict=True):
+            b.update(proposal=a["proposal"],
+                     accepted_prefix_tokens=a["accepted_prefix_tokens"])
+            for row, seconds in ((a, sys.float_info.max), (b, 1.0)):
+                row.update(median_seconds=seconds, sample_seconds=[seconds] * 3)
+        paired = self.summary()["paired_devices"]
+        self.assertEqual(paired["summed_cpu_over_npu_warm_ratio"], sys.float_info.max)
+        self.assertTrue(all(g["summed_cpu_over_npu_warm_ratio"] == sys.float_info.max
+                            for g in paired["groups"]))
+        self.assertTrue(any(g["matched_requests"] == 1 for g in paired["groups"]))
+        json.dumps(paired, allow_nan=False)
+
     def test_paired_devices_without_parity_or_second_device(self):
         pairs = self.summary()["paired_devices"]
         self.assertEqual(pairs["identical_proposals"], 0)
