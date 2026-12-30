@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -107,20 +108,22 @@ class MapleTest(unittest.TestCase):
         binary.write_text(f"#!{sys.executable}\nimport sys\nprint({json.dumps(rows(m.A))!r} "
                           f"if 'TQ1_0' in sys.argv[2] else {json.dumps(rows(m.B))!r})\n")
         binary.chmod(0o700)
-        with patch.object(m.hw, "conditions", return_value=AC), patch("time.sleep") as sleep, \
+        # Popen may sleep while reaping children. Only mock the supervisor's clock.
+        with patch.object(m.hw, "conditions", return_value=AC), patch.object(m, "time", wraps=time) as clock, \
                 patch.object(m, "prepare", return_value=binary), \
                 patch.object(Path, "read_text", side_effect=["model name : Intel 255H", "0-3"]), \
                 patch.object(os, "sched_getaffinity", side_effect=[range(4), [0]]), \
                 patch.object(os, "sched_setaffinity"), \
                 patch.dict(os.environ, GITHUB_SHA="a"*40, GITHUB_RUN_ID="2", GITHUB_RUN_ATTEMPT="1"), \
                 patch("builtins.print"):
+            clock.sleep.return_value = None
             self.assertEqual(m.session(self.work), 0)
         report = json.loads((self.work / "maple.json").read_bytes())
         self.assertEqual(report["status"], "ok")
         self.assertEqual((report["schema_version"], report["affinity"]), (3, [0]))
         self.assertEqual(report["flags"][3], "1")
         self.assertEqual(report["cooldown_seconds"], 90)
-        self.assertEqual([c.args for c in sleep.call_args_list], [(90,)] * 8)
+        self.assertEqual([c.args for c in clock.sleep.call_args_list], [(90,)] * 8)
         self.assertEqual([r["variant"] for r in report["runs"]], [m.A, m.B, m.B, m.A] * 2)
         self.assertEqual(m.summarize(report["runs"]), report["summary"])
 
