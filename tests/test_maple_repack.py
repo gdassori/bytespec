@@ -71,6 +71,42 @@ class RepackTest(unittest.TestCase):
     def defer():
         raise m.hw.Deferred("unplugged")
 
+    def test_paced_preparation_and_guard_boundaries(self):
+        cool = dict(ac_online=True, cpu_max_c=60)
+        warm = dict(cool, cpu_max_c=80)
+
+        def simulate(samples, work):
+            clock = 0
+            pauses = []
+
+            def sleep(seconds):
+                nonlocal clock
+                pauses.append(seconds)
+                clock += seconds
+
+            def stream(source, target, size, monitor):
+                nonlocal clock
+                for dt in work:
+                    clock += dt
+                    monitor()
+                return 32
+
+            with patch.object(m.time, "monotonic", side_effect=lambda: clock), \
+                    patch.object(m.time, "sleep", side_effect=sleep), \
+                    patch.object(m.hw, "conditions", side_effect=samples), \
+                    patch.object(rp, "repack", side_effect=stream):
+                header = m.paced_repack({"conditions": [], "phase": "prepare"}, None, None, 1)
+                self.assertEqual(header, 32)
+            return pauses
+
+        self.assertEqual(simulate([cool, cool], [0.03, 0.02, 0.01]), [0.12])
+        self.assertEqual(simulate([cool, warm, warm, cool, cool], [0.51]), [10, 0.12])
+        for unsafe in (dict(cool, cpu_max_c=95), dict(cool, ac_online=False)):
+            with self.assertRaises(m.hw.Deferred):
+                simulate([cool, unsafe], [0.51])
+        with self.assertRaisesRegex(RuntimeError, "timed out"):
+            simulate([cool, cool], [599.95])
+
     def test_only_matching_output_is_linked(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(Path, "home", return_value=Path(tmp)), \
                 patch.object(m.hw, "conditions", return_value=dict(ac_online=True, cpu_max_c=61)), \

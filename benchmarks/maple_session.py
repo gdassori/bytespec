@@ -72,22 +72,34 @@ def verify(report, path, expected):
     report["files"][path.name] = {"bytes": path.stat().st_size, "sha256": expected}
 
 
-def local_tq2(report, source, target, expected, size, url, invoke, progress):
-    """Build from the already verified TQ1 file, outside the timed experiment."""
+def paced_repack(report, source, target, size):
+    """Break up single-core boost during preparation only. Never pace llama-bench."""
     hw.wait_ready(report)
-    start = last = time.monotonic()
+    start = last = burst = time.monotonic()
 
     def monitor():
-        nonlocal last
+        nonlocal last, burst
         now = time.monotonic()
-        if now - last >= 1:
-            hw.check(report)
-            last = now
-        if now - start > 600:
+        if now - last >= 0.5:
+            if hw.check(report) >= hw.START_C:
+                hw.wait_ready(report)
+            last = time.monotonic()
+        # Yield for 120 ms after about 40 ms of streaming work. The callback
+        # runs between chunks, so the actual duty cycle depends on chunk time.
+        if now - burst >= 0.04:
+            time.sleep(0.12)
+            burst = time.monotonic()
+        if time.monotonic() - start > 600:
             raise RuntimeError("Maple repack timed out")
 
     header = maple_repack.repack(source, target, size, monitor)
     hw.check(report)
+    return header
+
+
+def local_tq2(report, source, target, expected, size, url, invoke, progress):
+    """Build from the already verified TQ1 file, outside the timed experiment."""
+    header = paced_repack(report, source, target, size)
     progress.update(source=source.name, header_bytes=header, network_header=False)
     if model_cache.fingerprint(target, lambda: hw.check(report)) == expected:
         return
