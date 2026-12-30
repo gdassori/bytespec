@@ -31,3 +31,15 @@ until measuring comparable workloads on the target hardware.
 
 Next: fused ternary expert matvec, AVX-VNNI experiments, native Qwen4 graph/state,
 Vulkan and OpenVINO graph integration. The pinned external reference remains an offline oracle only.
+
+## Kernel-only benchmark
+
+The `bytespec-kernel-bench` target runs six-worker scalar or AVX2 matrix-vector
+projections on a bounded contiguous slice of a real GGUF T3 tensor. It warms
+once, repeats five times, and records raw wall timings including worker startup.
+The private controller verifies the exact core and binary, supplies AC/thermal
+guards, and runs scalar/AVX2/AVX2/scalar with numerical output parity. This
+measures logical packed bytes/s and rows/s with a deterministic activation;
+the tensor subset may fit in cache. It is not a full model, an expert routing
+workload, physical DRAM bandwidth or generated token throughput. Do not use
+the synthetic fixture test as hardware evidence.
