@@ -27,6 +27,13 @@ def reject_constant(value):
     raise ValueError(f"Non-finite JSON constant: {value}")
 
 
+def finite_float(value):
+    parsed = float(value)
+    if not math.isfinite(parsed):
+        raise ValueError("JSON float outside finite range")
+    return parsed
+
+
 def require(condition, message):
     if not condition:
         raise ValueError(message)
@@ -94,11 +101,13 @@ def _validate(report):
             and config["cpu_workload"] in ("copy", "matmul"), "Invalid configuration")
     duration_ns = int(seconds * 1e9)
     workloads = report["workloads"]
-    require(set(workloads) == set(devices), "Incomplete workload inventory")
+    require(type(workloads) is dict and set(workloads) == set(devices),
+            "Incomplete workload inventory")
     logical = {}
     for device in devices:
         w = workloads[device]
-        require(w["execution_verified"] is True
+        require(type(w) is dict and w["execution_verified"] is True
+                and type(w["execution_devices"]) is list
                 and verified_execution(device, w["execution_devices"]),
                 f"Unverified workload device: {device}")
         copy = device == "CPU" and config["cpu_workload"] == "copy"
@@ -118,10 +127,13 @@ def _validate(report):
     require(type(observations) is list and len(observations) == len(expected),
             "Incomplete observation grid")
     for row in observations:
+        require(type(row) is dict and type(row["case"]) is list,
+                "Malformed observation case")
         index, group = row["round"], tuple(row["case"])
         require(type(index) is int and (index, group) in expected
                 and (index, group) not in rows, "Duplicate or unexpected observation")
-        require(row["status"] == "ok" and set(row["workers"]) == set(group),
+        require(row["status"] == "ok" and type(row["workers"]) is dict
+                and set(row["workers"]) == set(group),
                 "Failed or incomplete observation")
         equal_metric(row["duration_seconds"], seconds, "measurement duration")
         rates[index, group] = {
@@ -159,7 +171,8 @@ def _validate(report):
 def summarize(raw: bytes) -> dict:
     """Recompute paired metrics; do not authenticate the producer or device."""
     try:
-        report = json.loads(raw, object_pairs_hook=unique_object, parse_constant=reject_constant)
+        report = json.loads(raw, object_pairs_hook=unique_object,
+                            parse_constant=reject_constant, parse_float=finite_float)
         summaries = _validate(report)
         return {
             "schema_version": 1, "type": "offline_contention_summary",
