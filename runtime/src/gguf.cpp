@@ -124,7 +124,10 @@ private:
 
 std::string identifier(Reader& reader) {
     auto value = reader.string(4096);
-    if (value.empty() || value.find('\0') != std::string_view::npos)
+    if (value.empty() || std::any_of(value.begin(), value.end(), [](char c) {
+            const auto byte = static_cast<unsigned char>(c);
+            return byte < 32 || byte == 127;
+        }))
         invalid("Invalid GGUF identifier");
     return std::string(value);
 }
