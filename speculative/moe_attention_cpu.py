@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Sequence
+from typing import Mapping, Sequence
 
 from speculative.attention_cache_cpu import AttentionCache, TinyAttention
 from speculative.cached import verify_cached_block
+from speculative.pass_traffic import VerificationTraffic, account_verification_passes
 from speculative.reference import VerificationResult
 from speculative.route_capture import capture_selected_routes
 from speculative.traffic import LayerTraffic, account_routes
@@ -88,6 +89,24 @@ class RoutedVerification:
     def expert_bytes_per_emitted_token(self) -> float | None:
         emitted = len(self.result.emitted)
         return self.union_expert_bytes / emitted if emitted else None
+
+    def modeled_traffic(self, expert_sizes: Mapping[int, int], *,
+                        nonexpert_bytes: int = 0,
+                        drafter_bytes: int = 0) -> VerificationTraffic:
+        """Replay the captured passes with explicit block-wide logical costs.
+
+        Supply the same expert sizes used during capture. An empty verification
+        cannot be normalized per emitted token and is rejected. The pooled
+        scenario is hypothetical cross-pass reuse, not measured DRAM traffic.
+        """
+        report = account_verification_passes(
+            [{0: p.routes} for p in self.passes], {0: expert_sizes},
+            emitted_tokens=len(self.result.emitted),
+            accepted_draft_tokens=self.result.accepted_draft_tokens,
+            nonexpert_bytes=nonexpert_bytes, drafter_bytes=drafter_bytes)
+        if report.passes != tuple((p.traffic,) for p in self.passes):
+            raise ValueError("Expert sizes disagree with captured pass accounting")
+        return report
 
 
 class MoEAttentionCache(AttentionCache):
