@@ -6,6 +6,8 @@ import openvino as ov
 
 from speculative.cached_generate import generate_cached
 from speculative.full_prefix_target import from_openvino_compiled
+from speculative.qwen4_mtp_hc import (build_mix_model, build_combine_model,
+                                      mix_reference, combine_reference)
 from speculative.qwen4_mtp_ingress import build_ingress_model, ingress_reference
 
 
@@ -83,6 +85,33 @@ class Qwen4MTPIngressSmoke(unittest.TestCase):
                            np.array(hidden, np.float32)])[0]
         expected = ingress_reference(token, hidden, enorm, hnorm, projection, epsilon=0.5)
         np.testing.assert_allclose(result, expected, rtol=1e-5, atol=1e-5)
+
+
+class Qwen4MTPHyperConnectionSmoke(unittest.TestCase):
+    def test_mix_and_scatter_cpu(self):
+        residual = [[2., -1.], [0.25, 3.]]
+        norm = [[1., 2.], [3., 4.]]
+        down = [[1., -2., 0.5, 3.], [0.25, 1., -1., 2.]]
+        up = [[1., 2.], [0.5, 1.], [-2., 1.], [3., -1.]]
+        inject = [[1., 1., 0., 0.], [0., 0., 1., -2.]]
+        core = ov.Core()
+        config = {"INFERENCE_PRECISION_HINT": "f32"}
+        r = np.asarray(residual, np.float32)
+        for weight in (None, inject):
+            expected, raw = mix_reference(residual, norm, down, up,
+                                          epsilon=0.5, inject=weight)
+            graph = build_mix_model(norm, down, up, epsilon=0.5, inject=weight)
+            compiled = core.compile_model(graph, "CPU", config)
+            result = compiled([r])
+            self.assertEqual(len(compiled.outputs), 1 if weight is None else 2)
+            np.testing.assert_allclose(result[0], expected, rtol=1e-5, atol=1e-5)
+            if weight is not None:
+                np.testing.assert_allclose(result[1], raw, rtol=1e-5, atol=1e-5)
+                block = np.asarray([1.2, -0.75], np.float32)
+                scatter = core.compile_model(build_combine_model(hc=2, d=2), "CPU", config)
+                actual = scatter([r, block, result[1]])[0]
+                np.testing.assert_allclose(actual, combine_reference(residual, block, raw),
+                                           rtol=1e-5, atol=1e-5)
 
 
 if __name__ == "__main__":
