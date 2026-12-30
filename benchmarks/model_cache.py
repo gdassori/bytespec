@@ -9,7 +9,7 @@ import re
 import shutil
 import stat
 
-CAPACITY = 24 * 1024**3
+CAPACITY = 44 * 1024**3
 RESERVE = 4 * 1024**3
 KEY = re.compile(r"[0-9a-f]{64}")
 

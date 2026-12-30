@@ -17,20 +17,17 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           persist-credentials: false
-      - name: Check the release file sizes without downloading weights
+      - name: Verify both 9.8 GB and Q8_0 LFS entries without downloading weights
         run: |
-          python3 - <<'PY'
+          python3 - <<'PYCODE'
           import json
           import urllib.request
+          from benchmarks.tqwen.weights import MODEL, sizes
 
-          base = "https://huggingface.co/api/models/TernaryNet/T-Qwen4-35B-A3B-GGUF"
+          base = f"https://huggingface.co/api/models/{MODEL}"
           with urllib.request.urlopen(base + "?blobs=true", timeout=30) as response:
               model = json.load(response)
-          print(model["sha"])
-          for f in model["siblings"]:
-              if "8.9GB-00001" in f["rfilename"] or "engram-IQ4_NL" in f["rfilename"]:
-                  print(f["rfilename"], f.get("size"), f.get("lfs"))
-          PY
-      - name: Build pinned AVX2 runtime without GPU dependencies
-        if: success() || failure()
+          print(model["sha"], sizes(model))
+          PYCODE
+      - name: Build pinned AVX2 profiler without GPU dependencies
         run: bash benchmarks/tqwen/runtime.sh "$RUNNER_TEMP/tqwen"
