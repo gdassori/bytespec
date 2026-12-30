@@ -93,3 +93,34 @@ Do not enable pooled acceptance automatically based on a passing audit.
 Keep the exact export fingerprint, runtime configuration and device
 separate when comparing results. See [pooling ablation](pooling-ablation.md)
 for the synthetic negative control.
+
+## Offline conditional acceptance and cost (GUI-157 / GUI-160)
+
+```bash
+python -m speculative.summarize_draft_profile \
+    --manifest traces/held-out.json --profile results/draft-profile.json \
+    --output results/draft-summary.json
+```
+
+Use a successful v1 profile with a rechecked export and the original manifest
+bytes. The command checks the trace and tokenizer fingerprints, provenance,
+declared export pin (if present), complete request grid per device, budgets,
+proposal validity, accepted prefixes and repeated timing samples. It records
+the profile SHA-256 for lookup of the original runtime and raw evidence.
+Keep both inputs. This offline consistency check cannot authenticate a report,
+rehash the original export or verify model revision or hardware execution.
+
+Each group covers one requested device, workload, effective depth and
+requested depth. Distinct requests clipped to the same effective depth
+remain separate. Each context contributes once regardless of timing repeats.
+At each one-based position, `reached` counts matched prefixes that reached
+an observable comparison, including the first mismatch. `accepted` counts
+matches there. The conditional fraction is null if no comparison was made.
+Neither a discarded suffix nor positions beyond EOS supply further trials.
+
+`median_first_call_seconds` summarizes first calls across contexts.
+`median_warm_seconds` is the median of per-context repeated-call medians.
+Both describe full-prefix host wall time for the proposal, including short
+outputs. Prefix lengths can vary within a group. These are descriptive
+statistics on the selected offsets, without any automatic policy changes.
+Use separate calibration and evaluation traces when fitting a controller.

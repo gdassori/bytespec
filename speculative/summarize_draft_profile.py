@@ -1,0 +1,162 @@
+"""Summarize matched draft profiles against their exact offline trace manifest."""
+from collections import defaultdict
+from hashlib import sha256
+from math import isfinite
+from pathlib import Path
+from statistics import median
+import argparse
+import json
+import re
+
+from speculative.calibration import AcceptanceCalibration
+from speculative.trace_manifest import _unique_object, load_manifest
+
+
+_TIMING_SCOPE = "host wall-clock, full-prefix proposal; no DRAM counters"
+
+
+def _requests(manifest, config):
+    depths, offsets = config["depths"], config["offsets"]
+    for values, minimum in ((depths, 1), (offsets, 0)):
+        if (type(values) is not list or not values
+                or any(type(x) is not int or x < minimum for x in values)
+                or len(set(values)) != len(values)):
+            raise ValueError("Invalid depth or offset grid")
+    expected = {}
+    for case in manifest.cases:
+        for offset in offsets:
+            prefix = len(case.prompt) + offset
+            remaining = min(case.max_new_tokens - offset, manifest.context_limit - prefix)
+            if offset < len(case.continuation) and remaining > 1:
+                for depth in depths:
+                    expected[case.id, offset, depth] = (case, prefix, remaining)
+    if not expected:
+        raise ValueError("No positive draft requests")
+    return expected
+
+
+def _check_row(manifest, row, pending, repeats):
+    offset, depth, k = row["offset"], row["depth"], row["effective_depth"]
+    accepted = row["accepted_prefix_tokens"]
+    if any(type(x) is not int for x in
+           (offset, depth, k, row["prefix_tokens"], row["remaining"], accepted)):
+        raise ValueError("Invalid row counts")
+    request = pending.pop((row["case"], offset, depth), None)
+    if request is None:
+        raise ValueError("Duplicate or unexpected draft request")
+    case, prefix, remaining = request
+    if (row["prefix_tokens"] != prefix or row["remaining"] != remaining
+            or k != min(depth, remaining - 1)):
+        raise ValueError("Inconsistent request budget")
+
+    tokens = row["proposal"]
+    if (type(tokens) is not list or not 1 <= len(tokens) <= k
+            or any(type(t) is not int or not 0 <= t < manifest.vocab_size for t in tokens)
+            or manifest.eos in tokens[:-1] or (len(tokens) < k and tokens[-1] != manifest.eos)):
+        raise ValueError("Invalid draft proposal")
+    truth = case.continuation[offset:offset + len(tokens)]
+    matched = next((i for i, (a, b) in enumerate(zip(tokens, truth)) if a != b), len(truth))
+    if accepted != matched:
+        raise ValueError("Accepted prefix disagrees with manifest")
+
+    samples = row["sample_seconds"]
+    if (type(samples) is not list or len(samples) != repeats
+            or any(type(t) not in (int, float) or not isfinite(t) or t < 0
+                   for t in (row["first_call_seconds"], row["median_seconds"], *samples))
+            or row["median_seconds"] != median(samples)):
+        raise ValueError("Invalid draft timing")
+    return case.workload, len(truth)
+
+
+def _summarize_device(manifest, rows, expected, repeats):
+    pending = expected.copy()
+    groups = defaultdict(list)
+    for row in rows:
+        workload, observed = _check_row(manifest, row, pending, repeats)
+        groups[workload, row["effective_depth"], row["depth"]].append((row, observed))
+    if pending:
+        raise ValueError("Incomplete draft profile")
+
+    summaries = []
+    for (workload, k, depth), group in sorted(groups.items()):
+        calibration = AcceptanceCalibration()
+        for row, observed in group:
+            # Cap at available target evidence before counting the first rejection.
+            calibration.observe(k, observed, row["accepted_prefix_tokens"])
+        positions = [
+            {"position": i, "reached": reached, "accepted": accepted,
+             "acceptance": accepted / reached if reached else None}
+            for i, (reached, accepted) in enumerate(calibration.counts(k), 1)
+        ]
+        summaries.append({
+            "workload": workload, "effective_depth": k, "requested_depth": depth,
+            "contexts": len(group), "conditional_positions": positions,
+            "median_first_call_seconds": median(r["first_call_seconds"] for r, _ in group),
+            "median_warm_seconds": median(r["median_seconds"] for r, _ in group),
+        })
+    return summaries
+
+
+def summarize(raw: bytes, manifest) -> dict:
+    """Check the input evidence used here, without loading models or runtimes."""
+    report = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object)
+    if (type(report) is not dict or type(report.get("schema_version")) is not int
+            or report["schema_version"] != 1 or report.get("type") != "matched_draft_profile"
+            or report.get("status") != "ok" or report.get("export_identity_rechecked") is not True
+            or report.get("execution_verified") is not False
+            or report.get("timing_scope") != _TIMING_SCOPE
+            or report.get("manifest_sha256") != manifest.source_sha256
+            or report.get("tokenizer_sha256") != manifest.tokenizer_sha256
+            or report.get("trace_provenance") != manifest.provenance):
+        raise ValueError("Expected successful profile matching the exact manifest")
+    try:
+        config = report["config"]
+        export = report["export_identity"]["sha256"]
+        if (not re.fullmatch("[0-9a-f]{64}", export)
+                or config.get("expected_export_sha256") not in (None, export)
+                or not isinstance(report["model_revision"], str)
+                or not report["model_revision"].strip()
+                or config["model_revision"] != report["model_revision"]):
+            raise ValueError("Inconsistent export identity")
+        devices, repeats = config["devices"], config["repeats"]
+        results = report["results"]
+        if (type(repeats) is not int or repeats < 1 or type(results) is not dict
+                or type(devices) is not list or not devices or len(devices) != len(results)
+                or any(d not in ("CPU", "NPU") for d in devices) or set(devices) != set(results)):
+            raise ValueError("Invalid devices or repeats")
+        expected = _requests(manifest, config)
+        summaries = {d: _summarize_device(manifest, results[d]["rows"], expected, repeats)
+                     for d in devices}
+    except (KeyError, TypeError, AttributeError, OverflowError) as exc:
+        raise ValueError("Malformed draft profile") from exc
+
+    return {
+        "schema_version": 1, "type": "offline_draft_profile_summary",
+        "profile_sha256": sha256(raw).hexdigest(), "manifest_sha256": manifest.source_sha256,
+        "trace_provenance": manifest.provenance, "tokenizer_sha256": manifest.tokenizer_sha256,
+        "model_revision": report["model_revision"], "model_revision_verified": False,
+        "export_sha256": export, "execution_verified": False,
+        "timing_scope": report["timing_scope"],
+        "results": summaries,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--manifest", type=Path, required=True)
+    parser.add_argument("--profile", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    try:
+        manifest = load_manifest(args.manifest.read_bytes())
+        result = summarize(args.profile.read_bytes(), manifest)
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        with args.output.open("x", encoding="utf-8") as file:
+            json.dump(result, file, indent=2, allow_nan=False)
+            file.write("\n")
+    except (ValueError, OSError) as exc:
+        parser.error(str(exc))
+
+
+if __name__ == "__main__":
+    main()
