@@ -1,6 +1,7 @@
 """Repack the pinned Maple TQ1_0 file locally. Publication requires the TQ2_0 pin."""
 from math import prod
 import struct
+from typing import NamedTuple
 
 # GGML block layouts from ggml-quants.c, llama.cpp b13810. The final two
 # bytes in either format are the original binary16 scale, copied verbatim.
@@ -39,8 +40,16 @@ def blocks(raw):
     return out
 
 
-def directory(header):
-    """Patch a bounded GGUF v3 header and return source offsets of ternary spans."""
+class Tensor(NamedTuple):
+    offset: int
+    kind: int
+    shape: tuple[int, ...]
+    field: int
+    name: bytes
+
+
+def tensor_index(header):
+    """Read a bounded GGUF v3 directory without editing the source bytes."""
     pos = 0
 
     def take(n):
@@ -64,11 +73,12 @@ def directory(header):
     if tensors > 4096 or fields > 4096:
         raise ValueError("Unexpected Maple directory size")
     widths = (1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8)
+    file_types = []
     for _ in range(fields):
         key, kind = string(), integer(4)
         if key == b"general.file_type" and kind == 4:
             if integer(4) == 36:
-                struct.pack_into("<I", header, pos - 4, 37)
+                file_types.append(pos - 4)
             continue
         if key == b"general.alignment":
             if kind != 4 or integer(4) != 32:
@@ -87,22 +97,30 @@ def directory(header):
 
     entries = []
     for _ in range(tensors):
-        string()
+        name = bytes(string())
         dims = integer(4)
         if not 1 <= dims <= 4:
             raise ValueError("Unexpected dimension count")
-        elements = prod(integer(8) for _ in range(dims))
+        shape = tuple(integer(8) for _ in range(dims))
         kind, offset = integer(4), integer(8)
-        entries.append((offset, kind, elements, pos - 12))
+        entries.append(Tensor(offset, kind, shape, pos - 12, name))
 
     base = (pos + 31) // 32 * 32
     take(base - pos)
+    return base, entries, file_types
+
+
+def directory(header):
+    """Patch a bounded GGUF v3 header and return source offsets of ternary spans."""
+    base, entries, file_types = tensor_index(header)
+    for position in file_types:
+        struct.pack_into("<I", header, position, 37)
     spans = []
     delta = 0
-    for offset, kind, elements, field in sorted(entries):
+    for offset, kind, shape, field, _ in sorted(entries):
         struct.pack_into("<Q", header, field + 4, offset + delta)
         if kind == TQ1:
-            count, tail = divmod(elements, BLOCK)
+            count, tail = divmod(prod(shape), BLOCK)
             if tail or not count or count * SRC % 32 or count * DST % 32:
                 raise ValueError("Unexpected Maple block alignment")
             struct.pack_into("<I", header, field, TQ2)
