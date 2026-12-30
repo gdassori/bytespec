@@ -64,6 +64,30 @@ class NativeAuditTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.run_audit(dict(report, conditions=report["conditions"][:-1]), raw)
 
+    def test_native_hardware_managed_policy_is_separate(self):
+        report, raw = fixture()
+        report.update(schema_version=2, thermal_policy="native_hardware_managed",
+                      start_below_c=None, stop_at_c=110)
+        for sample in report["conditions"]:
+            sample["cpu_max_c"] = 100
+        result = self.run_audit(report, raw)
+        self.assertEqual(result["thermal_policy"], "native_hardware_managed")
+        self.assertEqual(result["max_observed_c"], 100)
+        for bad in (dict(thermal_policy="unknown"), dict(stop_at_c=95),
+                    dict(schema_version=1)):
+            with self.assertRaises(ValueError):
+                self.run_audit(dict(report, **bad), raw)
+        no_start = dict(report)
+        del no_start["start_below_c"]
+        with self.assertRaises(ValueError):
+            self.run_audit(no_start, raw)
+        report["conditions"][0]["cpu_max_c"] = 110
+        with self.assertRaises(ValueError):
+            self.run_audit(report, raw)
+        report["conditions"][0].update(cpu_max_c=100, ac_online=False)
+        with self.assertRaises(ValueError):
+            self.run_audit(report, raw)
+
     def test_raw_and_report_mismatch(self):
         report, raw = fixture()
         raw[1][0][0]["samples_ns"][0] += 1
