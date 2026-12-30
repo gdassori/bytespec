@@ -76,7 +76,7 @@ class Qwen4MTPIngressSmoke(unittest.TestCase):
         hidden = [[1., 0.], [0., 2.]]
         enorm = [2., 3.]
         hnorm = [[4., 5.], [6., 7.]]
-        projection = [[1., 0., 1., 0.], [0., 1., 0., 1.]]
+        projection = [[2., 0., 1., 0.], [0., 3., 0., 1.]]
         model = build_ingress_model(enorm, hnorm, projection, epsilon=0.5)
         compiled = ov.Core().compile_model(model, "CPU", {"INFERENCE_PRECISION_HINT": "f32"})
         result = compiled([np.array([token], np.float32),
