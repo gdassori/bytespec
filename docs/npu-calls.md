@@ -60,6 +60,18 @@ not system call counts. Driver work, scheduler activity, memory copies and
 Python overhead are not individually isolated. No residual or counter
 identifies the causal cost of CPU mitigations.
 
+Read the [offline audit](thinkpad-runner.md) in two ways. `paired_wins`
+counts rounds with a strictly faster median request than mapping. Ties do
+not count. `total_wall_mapping_over_mode` divides summed mapping block
+time by summed alternative block time at the same width on the same device.
+This second ratio includes stalls and timed loop overhead. Both ratios
+favor the alternative above one, but they can disagree. Report both when
+choosing a path and check repeatability across independent sessions.
+`system_cpu_over_wall` divides the total system CPU microseconds converted
+to nanoseconds by `total_block_wall_ns` for those same blocks. This is a
+process resource ratio that may exceed one, including when threads run
+concurrently. It cannot be interpreted as a removable fraction of latency.
+
 A 2.6× improvement would require removing about 61.5% of serial elapsed time
 if nothing else changed. This arithmetic is a plausibility check. It cannot
 attribute a speedup to security settings. Confirm any material improvement
