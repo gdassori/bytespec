@@ -33,7 +33,7 @@ CAP = 128 * 1024**2
 def read_directory(stream, file_size, check=lambda: None):
     """Read only metadata; bound sizes, offsets and selected field arrays."""
     limit = min(file_size, CAP)
-    fields, tensors = {}, []
+    fields, tensors, metadata_spans = {}, [], {}
     seen = set()
 
     def take(n, keep=True):
@@ -93,6 +93,7 @@ def read_directory(stream, file_size, check=lambda: None):
     for i in range(nf):
         if i % 64 == 0:
             check()
+        start = stream.tell()
         key = string()
         if key in seen:
             raise ValueError("Duplicate metadata key")
@@ -101,6 +102,7 @@ def read_directory(stream, file_size, check=lambda: None):
         keep = key in ("general.architecture", "general.alignment") or key.startswith(
             ("qwen4exp.", "prism.hadamard."))
         result = value(kind, keep)
+        metadata_spans[key] = (start, stream.tell())
         if keep:
             fields[key] = SimpleNamespace(contents=lambda v=result: v)
     alignment = fields.get("general.alignment", SimpleNamespace(contents=lambda: 32)).contents()
@@ -126,7 +128,7 @@ def read_directory(stream, file_size, check=lambda: None):
         if nbytes > file_size:
             raise ValueError("GGUF tensor exceeds file size")
         tensors.append(SimpleNamespace(name=name, shape=shape, n_bytes=nbytes,
-                                       tensor_type=SimpleNamespace(name=typ), offset=offset))
+                                       tensor_type=SimpleNamespace(name=typ), offset=offset, kind=kind))
         spans.append((offset, offset + nbytes))
     base = (stream.tell() + alignment - 1) // alignment * alignment
     last = 0
@@ -136,4 +138,5 @@ def read_directory(stream, file_size, check=lambda: None):
         last = hi
     check()
     return SimpleNamespace(tensors=tensors, get_field=fields.get,
-                           metadata={k: v.contents() for k, v in fields.items()})
+                           metadata={k: v.contents() for k, v in fields.items()},
+                           metadata_spans=metadata_spans, data_base=base, alignment=alignment)
