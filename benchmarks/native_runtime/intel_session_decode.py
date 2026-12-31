@@ -17,9 +17,10 @@ from benchmarks.native_runtime.decode_session import (
     checkpoint, positive, read_result, valid_token, worker,
 )
 from benchmarks.native_runtime.kernel_session import identity
+from benchmarks.native_runtime.intel_schedule import ORDER, TRACE_STEPS
 from benchmarks.tqwen import native_session, session as tqwen, weights
 
-TRIALS = 3
+BASE_DISPATCHES = 1825
 PCI = Path("/sys/class/drm/renderD128/device")
 RENDER = Path("/dev/dri/renderD128")
 
@@ -38,22 +39,74 @@ def validate_probe(path, report):
             not trial["tensor"] or summary != trial["summary"] or
             type(trial["cpu_max_abs_error"]) not in (float, int) or trial["cpu_max_abs_error"] < 0):
         raise ValueError("Invalid T3_2 projection evidence")
-    report.update(t3_sha256=digest, t3_summary=summary)
+    report.update(t3_sha256=digest, t3_summary=summary, frequency_hz=trial["raw"]["frequency_hz"])
+
+
+def dispatch_counts(routing):
+    fields = {"fused_layers", "removed_hadamards", "removed_dispatches", "skipped_groups"}
+    if (not isinstance(routing, dict) or set(routing) != fields or
+            any(type(v) is not int for v in routing.values())):
+        raise ValueError("Invalid route statistics")
+    layers, removed = routing["fused_layers"], routing["removed_hadamards"]
+    if (not 0 < layers <= 40 or not 0 <= removed <= 3*layers or removed % 3 or
+            routing["removed_dispatches"] != 3*layers+removed or
+            routing["skipped_groups"] != 2*512*8*layers):
+        raise ValueError("Inconsistent expert geometry")
+    return {"split": BASE_DISPATCHES, "fused": BASE_DISPATCHES-routing["removed_dispatches"]}
+
+
+def validate_trace(path, report, control, counts):
+    trace, digest = read_result(path)
+    hz, bits = trace["frequency_hz"], trace["timestamp_bits"]
+    if (not positive(hz) or hz != report["frequency_hz"] or type(bits) is not int or not 16 <= bits <= 64):
+        raise ValueError("Unexpected GPU clock")
+    summary, wall = {}, 0
+    for arm in counts:
+        replay = trace[arm]
+        calls, samples = replay["dispatches"], replay["samples"]
+        if (not isinstance(calls, dict) or not all(map(positive, calls.values())) or
+                sum(calls.values()) != counts[arm] or calls.get("expert_gate_up", 0) < 40 or
+                replay["first_token"] != control["first_token"] or not valid_token(replay["first_token"]) or
+                not isinstance(samples, list) or len(samples) != TRACE_STEPS):
+            raise ValueError("Incomplete GPU replay")
+        for i, sample in enumerate(samples):
+            ticks, duration = sample["ticks"], sample["queue_ns"]
+            if (not valid_token(sample["token"]) or sample["token"] != control["tokens"][i] or
+                    not isinstance(ticks, dict) or set(ticks) != set(calls) or
+                    not all(map(positive, ticks.values())) or not positive(duration) or
+                    duration * hz >= (1 << bits) * 10**9 or (sum(ticks.values())-2)*10**9 > duration*hz):
+                raise ValueError("Invalid GPU replay timing or token")
+            wall += duration
+        summary[arm] = {key: median(s["ticks"][key] for s in samples)*1e9/hz for key in calls}
+    split, fused = trace["split"]["dispatches"].copy(), trace["fused"]["dispatches"].copy()
+    if (split.pop("expert_gate_up")-fused.pop("expert_gate_up") != counts["split"]-counts["fused"]
+            or split != fused):
+        raise ValueError("Unexpected dispatch changes outside routed gate/up")
+    report.update(trace_sha256=digest, median_stage_ns=summary)
+    return wall
 
 
 def validate(path, wall_ns, report):
     result, digest = read_result(path)
-    expected = dict(schema_version=5, seed=248044, target_backend="level_zero", kv="fp32",
+    expected = dict(schema_version=6, seed=248044, target_backend="level_zero", kv="fp32",
                     method="greedy", vendor_id=0x8086, device_id=0x7d51, blocks=40, vocabulary=248320)
-    if (set(result) != set(expected) | {"weight_bytes", "trials", "pack_ns"} or
+    if (set(result) != set(expected) | {"weight_bytes", "trials", "pack_ns", "routing"} or
             any(type(result[k]) is not type(v) or result[k] != v for k, v in expected.items()) or
             not positive(result["weight_bytes"]) or not 7_000_000_000 <= result["weight_bytes"] <= 16*1024**3 or
             not positive(result["pack_ns"]) or not isinstance(result["trials"], list) or
-            len(result["trials"]) != TRIALS):
+            len(result["trials"]) != len(ORDER)):
         raise ValueError("Unexpected Level Zero workload")
     total = result["pack_ns"]
-    rates, queue, fingerprints, hashes = [], [], [], []
+    routing, route_digest = read_result(path.with_name("routing.json"))
+    if json.dumps(routing, sort_keys=True) != json.dumps(result["routing"], sort_keys=True):
+        raise ValueError("Routing record changed")
+    counts = dispatch_counts(routing)
+    rates, queue = {k: [] for k in counts}, {k: [] for k in counts}
+    fingerprints, hashes = [], []
     for i, trial in enumerate(result["trials"]):
+        arm = ORDER[i]
+        if trial["arm"] != arm:
+            raise ValueError("Unexpected trial order")
         copy, checksum = read_result(path.with_name(f"target-{i}.json"))
         hashes.append(checksum)
         if json.dumps(copy, sort_keys=True) != json.dumps(trial, sort_keys=True):
@@ -66,28 +119,34 @@ def validate(path, wall_ns, report):
         steps, waits = trial["step_ns"], trial["queue_ns"]
         elapsed, rate = trial["elapsed_ns"], trial["tok_s"]
         if (type(trial["submissions"]) is not int or trial["submissions"] != EMISSIONS or
-                type(trial["dispatches"]) is not int or trial["dispatches"] != 1825*EMISSIONS or
+                type(trial["dispatches"]) is not int or trial["dispatches"] != counts[arm]*EMISSIONS or
                 any(not isinstance(a, list) or len(a) != EMISSIONS or not all(map(positive, a))
                     for a in (steps, waits)) or any(t > s for t, s in zip(waits, steps)) or
                 not positive(trial["warm_ns"]) or not positive(elapsed) or sum(steps) > elapsed or
                 type(rate) not in (float, int) or not math.isclose(rate, EMISSIONS*1e9/elapsed, rel_tol=1e-10)):
             raise ValueError("Invalid Level Zero execution evidence")
         total += elapsed + trial["warm_ns"]
-        rates.append(rate)
-        queue.extend(waits)
-    if total > wall_ns:
-        raise ValueError("Sequential durations exceed supervisor wall time")
+        rates[arm].append(rate)
+        queue[arm].extend(waits)
     report.update(trial_sha256=hashes, decode_sha256=digest, target_sha256=fingerprints)
     if any(h != CPU_CONTROL_SHA256 for h in fingerprints):
         raise ValueError("Level Zero output differs from CPU control")
+    total += validate_trace(path.with_name("trace.json"), report, result["trials"][0], counts)
+    if total > wall_ns:
+        raise ValueError("Sequential durations exceed supervisor wall time")
+    medians = {k: median(v) for k, v in rates.items()}
+    report.update(routing_sha256=route_digest, routing=routing)
     report["performance"] = dict(cpu_control_run=CPU_CONTROL_RUN, cpu_control_sha256=CPU_CONTROL_SHA256,
-                                 tok_s=rates, median_tok_s=median(rates), median_queue_ns=median(queue),
+                                 tok_s=rates, median_tok_s=medians,
+                                 speedup=medians["fused"]/medians["split"],
+                                 median_queue_ns={k: median(v) for k, v in queue.items()},
                                  reference_run=REFERENCE_RUN, reference_tok_s=REFERENCE_TOK_S,
-                                 beats_reference=median(rates) > REFERENCE_TOK_S)
+                                 beats_reference=medians["fused"] > REFERENCE_TOK_S)
 
 
 def session(report, output, binary_path):
-    files = ["decode.json", "intel-t3.json", *(f"target-{i}.json" for i in range(TRIALS))]
+    files = ["decode.json", "intel-t3.json", "routing.json", "trace.json",
+             *(f"target-{i}.json" for i in range(len(ORDER)))]
     if any(os.path.lexists(output / name) for name in files):
         raise ValueError("Existing decode evidence")
     expected = os.environ["EXPECTED_BINARY"]
@@ -121,7 +180,7 @@ def session(report, output, binary_path):
 
 def run(output, binary_path):
     output = output.absolute()
-    report = dict(type="bytespec_intel_decode", schema_version=5, status="failed",
+    report = dict(type="bytespec_intel_decode", schema_version=6, status="failed",
                   phase="preflight", git_revision=os.environ["GITHUB_SHA"],
                   run_id=os.environ["GITHUB_RUN_ID"], attempt=os.environ["GITHUB_RUN_ATTEMPT"],
                   conditions=[], started_utc=hw.now(), **hw.telemetry_policy(),
