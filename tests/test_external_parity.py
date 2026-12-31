@@ -210,8 +210,22 @@ class StreamingReductionTests(unittest.TestCase):
                 expected = dict(native_top1=max(range(size), key=x.__getitem__),
                                 oracle_top1=max(range(size), key=y.__getitem__),
                                 max_abs=max(errors),
-                                violations=sum(e > t for e, t in zip(errors, limits)))
+                                max_abs_token=max(range(size), key=errors.__getitem__),
+                                violations=sum(e > t for e, t in zip(errors, limits)),
+                                first_violation_token=next((i for i, (e, t) in
+                                    enumerate(zip(errors, limits)) if e > t), None))
                 self.assertEqual(compare_logits(x, y, atol=atol, rtol=rtol), expected)
+
+    def test_diagnostic_ties_and_shape(self):
+        result = compare_logits([0., 2., 2.], [0., 0., 0.], atol=0., rtol=0.)
+        self.assertEqual(result["max_abs_token"], 1)
+        self.assertEqual(result["first_violation_token"], 1)
+        equal = compare_logits([0., 0.], [0., 0.], atol=0., rtol=0.)
+        self.assertEqual(equal["max_abs_token"], 0)
+        self.assertIsNone(equal["first_violation_token"])
+        for x, y in (([], []), ([1.], [1., 2.]), ([1., 2.], [1.])):
+            with self.assertRaisesRegex(ValueError, "Incomplete logit pair"):
+                compare_logits(x, y, atol=0., rtol=0.)
 
     def test_overflow(self):
         for x, y, atol, rtol in (([1e308, 0.], [-1e308, 0.], 0., 0.),

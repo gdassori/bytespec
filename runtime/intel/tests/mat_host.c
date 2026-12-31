@@ -19,10 +19,17 @@ typedef uint16_t half;
 #define get_sub_group_id() (active_lane / 16)
 #define get_group_id(i) group[i]
 #define get_num_groups(i) grid[i]
+typedef uint uint8 __attribute__((vector_size(32)));
+#define BLOCK_WORD(ptr, i) ((ptr)[get_sub_group_local_id() + 16*(i)])
+#define intel_sub_group_block_read8(ptr) ((uint8){ \
+    BLOCK_WORD(ptr, 0), BLOCK_WORD(ptr, 1), BLOCK_WORD(ptr, 2), BLOCK_WORD(ptr, 3), \
+    BLOCK_WORD(ptr, 4), BLOCK_WORD(ptr, 5), BLOCK_WORD(ptr, 6), BLOCK_WORD(ptr, 7)})
 #define barrier(flags) do { if (filling) return; } while (0)
 static uint active_lane, group[3], grid[3], result_index;
 static int filling;
-static float accumulators[8];
+// A compact B3 workgroup can visit two gate/up descriptors, each
+// accumulating one pair per token. Reductions remain separate by rank.
+static float accumulators[12];
 static float vload_half(uint i, const half *x);
 static float as_float(uint bits) {
     float value;
@@ -60,12 +67,14 @@ typedef void (*Projection)(float *, const uint *, const uchar *);
 static void simulate_groups(float *arena, uint *p, const uchar *gate_lo, uint raw,
                             const uchar *gate_hi, const uchar *up_lo, const uchar *up_hi,
                             Projection dense, const uint *members) {
-    grid[0] = 2;
-    grid[1] = (p[3] + 1) / 2;
-    grid[2] = p[7] ? p[7] * p[4] : 1;
-    // Extra X, Y and Z groups exercise the out-of-range guards.
-    for (group[2] = 0; group[2] <= grid[2]; ++group[2])
-        for (group[1] = 0; group[1] <= grid[1]; ++group[1])
+    // Reproduce the fixed compact launch exactly. Other tests add
+    // excess groups to exercise the out-of-range guards.
+    const uint compact = members && p[20] == 1;
+    grid[0] = compact ? p[3] : 2;
+    grid[1] = compact ? 1 : (p[3] + 1) / 2;
+    grid[2] = compact ? 12 : p[7] ? p[7] * p[4] : 1;
+    for (group[2] = 0; group[2] < grid[2] + !compact; ++group[2])
+        for (group[1] = 0; group[1] < grid[1] + !compact; ++group[1])
             for (group[0] = 0; group[0] < grid[0]; ++group[0]) {
                 memset(accumulators, 0, sizeof(accumulators));
                 if (dense == wide66) {
@@ -107,6 +116,22 @@ void simulate_dense3(float *arena, uint *p, const uchar *weights) {
     simulate_groups(arena, p, weights, 0, NULL, NULL, NULL, dense3, NULL);
 }
 
+void simulate_tile3(float *arena, uint *p, const uchar *weights) {
+    // Compact X dimension to exercise tiled Y offsets and excess groups
+    // even in small tests. Each subgroup has a separate reduction.
+    grid[0] = 32;
+    grid[1] = ((p[3]+3)/4 + grid[0]-1) / grid[0];
+    grid[2] = 1;
+    for (group[2] = 0; group[2] <= grid[2]; ++group[2])
+        for (group[1] = 0; group[1] <= grid[1]; ++group[1])
+            for (group[0] = 0; group[0] < grid[0]; ++group[0])
+                for (active_lane = 64; active_lane--;) {
+                    if (get_sub_group_local_id() == 15) memset(accumulators, 0, sizeof(accumulators));
+                    result_index = 0;
+                    tile3(arena, p, weights);
+                }
+}
+
 void simulate_quad(float *arena, uint *p, const uchar *weights) {
     simulate_groups(arena, p, weights, 0, NULL, NULL, NULL, quad, NULL);
 }
@@ -118,6 +143,11 @@ void simulate_gu(float *arena, uint *p, const uchar *gate_lo, const uchar *gate_
 
 void simulate_reuse_down(float *arena, uint *p, const uchar *weights, const uint *members) {
     simulate_groups(arena, p, weights, 0, NULL, NULL, NULL, NULL, members);
+}
+
+uint reuse_stride(uint batch, uint compact, uint groups_z) {
+    grid[2] = groups_z;
+    return bs_reuse_stride(batch, compact);
 }
 
 void simulate_reuse_gu(float *arena, uint *p, const uchar *gate_lo, const uchar *gate_hi,

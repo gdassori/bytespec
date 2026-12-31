@@ -76,7 +76,7 @@ class MtpTests(unittest.TestCase):
         return self.base.step(engine, width, draft, raw, ids, hidden)
 
     def routes(self, engine, record, count):
-        self.assertEqual(self.recordings[-1], mtp.TRACES["delta"])
+        self.assertIn(self.recordings[-1], mtp.TRACES.values())
         self.assertEqual(count, 2560)
         layer = list(range(8))*3 + [0xffffffff]*8
         layer += [(i+1) | ((i+9)<<8) | ((i+17)<<16) for i in range(8)] + [0]*16 + [0xffffffff]*8
@@ -174,20 +174,24 @@ class MtpTests(unittest.TestCase):
                         self.assertEqual((roll["accepted"], roll["serial_steps"]), (0, width-1))
                 self.assertEqual(depth["stats"]["mtp4"], result["mtp"])
                 self.assertEqual(mtp.VARIANTS[3], 24)
-                self.assertEqual(mtp.TRIPLES, {"delta": 24, "dense": 25, "router": 26, "both": 27})
-                self.assertEqual(mtp.TRACES, {"delta": 28, "dense": 29, "router": 30, "both": 31})
+                self.assertEqual(mtp.TRIPLES, {"base": 24, "tile": 25, "compact": 26, "both": 27})
+                self.assertEqual(mtp.TRACES, {"base": 28, "tile": 29, "compact": 30, "both": 31})
                 order = [mtp.TRIPLES[k] for k in (*mtp.TRIPLE_ORDER, *mtp.TRIPLES)]
                 order.extend([24]*len(mtp.MEMORY_ORDER))
                 order.extend(mtp.TRACES.values())
                 self.assertEqual(self.recordings[-len(order):], order)
                 self.assertNotIn(22, self.recordings)
                 triple = result["triple"]
-                self.assertEqual(triple["speedup_vs_delta"]["delta"], 1)
-                self.assertEqual(set(result["memory"]["tok_s"]), {"mtp3", "delta"})
+                self.assertEqual(triple["speedup_vs_base"]["base"], 1)
+                self.assertEqual(set(result["memory"]["tok_s"]), {"mtp3", "base"})
                 self.assertTrue(all(len(v) == 8 for v in result["memory"]["tok_s"].values()))
                 traffic = triple["profiles"]["active_weights"]
                 self.assertEqual(traffic["routes"]["unique"], traffic["blocks"]*40*8)
                 self.assertEqual(traffic["dense_bytes_per_block"], 1_524_453_376)
+                self.assertEqual(triple["profiles"]["expert_workgroups"],
+                                 dict(direct=traffic["blocks"]*40*24*2560,
+                                      compact=traffic["blocks"]*40*12*2560,
+                                      live_rows=traffic["blocks"]*40*8*2560))
                 for arm in mtp.TRIPLES:
                     self.assertEqual(triple["stats"][arm], depth["stats"]["mtp3"])
                     self.assertEqual(len(triple["tok_s"][arm]), 8)
@@ -208,6 +212,31 @@ class MtpTests(unittest.TestCase):
                 committed = 64-depth["stats"]["mtp3"]["serial_steps"]
                 self.assertEqual(self.target.history, [worker.SEED, *self.base.tokens[:committed]])
 
+    def test_prefix_checks_each_list_and_all_hidden_rows(self):
+        mtp.check_prefix(self.target, self.base.reference)
+        self.assertEqual(self.recordings, [*mtp.TRIPLES.values(), *mtp.TRACES.values()])
+        bad = mtp.TRACES["compact"]
+        def corrupt(engine, batch, proposal, raw, ids, hidden, accepted):
+            duration = self.verify(engine, batch, proposal, raw, ids, hidden, accepted)
+            if self.recordings[-1] == bad:
+                hidden[2][29] = 1.0
+            return duration
+
+        self.target.lib.bs_verify4 = corrupt
+        with self.assertRaisesRegex(ValueError, "compact list 30 at position 2"):
+            mtp.check_prefix(self.target, self.base.reference)
+
+    def test_prefix_rejects_changed_winner(self):
+        def corrupt(engine, batch, proposal, raw, ids, hidden, accepted):
+            duration = self.verify(engine, batch, proposal, raw, ids, hidden, accepted)
+            if self.recordings[-1] == mtp.TRIPLES["tile"]:
+                ids[2] += 1
+            return duration
+
+        self.target.lib.bs_verify4 = corrupt
+        with self.assertRaisesRegex(ValueError, "tile list 25 at cursor 0"):
+            mtp.check_prefix(self.target, self.base.reference)
+
     def test_reject_forged_timing_results_or_prefix(self):
         data, report = self.record()
         self.validate(data, report)
@@ -217,21 +246,23 @@ class MtpTests(unittest.TestCase):
         triple = ("depth", "trials", mtp.DEPTH_ORDER.index("mtp3"))
         pair = ("depth", "replays", "mtp2")
         both = ("triple", "trials", mtp.TRIPLE_ORDER.index("both"))
-        delta = ("triple", "replays", "delta")
+        base = ("triple", "replays", "base")
         for path, value in [
-                (("profiles", "router", "samples", 0, "winners", 2), 882),
+                (("profiles", "compact", "samples", 0, "winners", 2), 882),
                 (("profiles", "both", "samples", 0, "cursor"), False),
-                (("profiles", "dense", "samples", 0, "ticks", "expert_groups"), 0),
-                (("profiles", "delta", "start_ns"), 1),
-                (("profiles", "delta", "samples", 0, "routes", 0), 999),
-                (("memory_trials", 0, "arm"), "delta"),
+                (("profiles", "tile", "samples", 0, "ticks", "expert_groups"), 0),
+                (("profiles", "base", "start_ns"), 1),
+                (("profiles", "both", "samples", 0, "route_sha256"), "a"*64),
+                (("profiles", "compact", "samples", 0, "route_sha256"), "f"*64),
+                (("profiles", "base", "samples", 0, "routes", 0), 999),
+                (("memory_trials", 0, "arm"), "base"),
                 (("memory_trials", 0, "blocks", 0, "winners", 2), 777),
                 (("matrix_bytes",), 1),
-                (("profiles", "delta", "dispatches", "other"), 1),
-                (both + ("arm",), "dense"), (both + ("queue_ns", 0), 10**12),
+                (("profiles", "base", "dispatches", "other"), 1),
+                (both + ("arm",), "tile"), (both + ("queue_ns", 0), 10**12),
                 (both + ("blocks", 0, "winners", 2), 111),
                 (both + ("blocks", 0, "proposals", 1), 555),
-                (delta + ("hidden_sha256",), "c"*64), (delta + ("teacher", 53), 888),
+                (base + ("hidden_sha256",), "c"*64), (base + ("teacher", 53), 888),
                 (("depth", "trials", 0, "arm"), "mtp4"),
                 (triple + ("blocks", 0, "proposals"), [1, 2, 3]),
                 (triple + ("blocks", 0, "gather_ns"), 10**12),

@@ -81,8 +81,11 @@ def validate_workload(workload, native, oracle, expected_rows, *, atol, rtol):
 
 def compare_logits(x, y, *, atol, rtol):
     """Reduce a validated pair of full-vocabulary rows in one pass."""
+    require(len(x) == len(y) and len(x) > 0, "Incomplete logit pair")
     top_a = top_b = 0
     max_abs = 0.0
+    max_abs_token = 0
+    first_violation_token = None
     violations = 0
     for index, (u, v) in enumerate(zip(x, y)):
         # Strict greater-than preserves the lowest token ID on ties.
@@ -94,10 +97,16 @@ def compare_logits(x, y, *, atol, rtol):
         limit = atol + rtol * abs(v)
         if not math.isfinite(error) or not math.isfinite(limit):
             raise ValueError("Nonfinite error or tolerance")
-        max_abs = max(max_abs, error)
-        violations += error > limit
+        if error > max_abs:
+            max_abs = error
+            max_abs_token = index
+        if error > limit:
+            if first_violation_token is None:
+                first_violation_token = index
+            violations += 1
     return dict(native_top1=top_a, oracle_top1=top_b,
-                max_abs=max_abs, violations=violations)
+                max_abs=max_abs, max_abs_token=max_abs_token,
+                violations=violations, first_violation_token=first_violation_token)
 
 
 def compare(native, oracle, *, atol, rtol, expected_rows, workload):
