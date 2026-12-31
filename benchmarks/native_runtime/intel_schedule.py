@@ -5,7 +5,10 @@ from benchmarks.native_runtime.intel_route import FUSED_GU
 ORDER = ("control", "optimized", "optimized", "control") * 2
 HALF_ORDER = ("optimized", "half", "half", "optimized")
 TRACE_STEPS = 8
-BASELINE, PAIRED, TUNED, HALF_INPUT, KV16, TRACE_BASELINE, TRACE_TUNED = range(7)
+(BASELINE, PAIRED, TUNED, HALF_INPUT, KV16, RESTORE_SHARED, RESTORE_MIXER, RESTORE_BOTH,
+ TRACE_BASELINE, TRACE_TUNED, TRACE_KV16, TRACE_SHARED, TRACE_MIXER, TRACE_BOTH) = range(14)
+FACTORS = {"current": (KV16, TRACE_KV16), "shared": (RESTORE_SHARED, TRACE_SHARED),
+           "mixer": (RESTORE_MIXER, TRACE_MIXER), "both": (RESTORE_BOTH, TRACE_BOTH)}
 DENSE66, WIDE66 = 90, 91
 
 

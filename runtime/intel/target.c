@@ -13,7 +13,8 @@ enum { ARENA = 64u*1024*1024, FRAME = 3456, HIDDEN = 8192, VOCAB = 248320,
        EMBED = 17, WINNER = 18, CONTROL = 19, MAT_BASE = 20 };
 // Timestamped replays have their own lists. The throughput lists contain
 // no instrumentation. Paired verification stays separate from greedy trials.
-enum { BASELINE, PAIRED, TUNED, HALF_INPUT, KV16, TRACE_BASELINE, TRACE_TUNED, LISTS };
+enum { BASELINE, PAIRED, TUNED, HALF_INPUT, KV16, RESTORE_SHARED, RESTORE_MIXER, RESTORE_BOTH,
+       TRACE_BASELINE, TRACE_TUNED, TRACE_KV16, TRACE_SHARED, TRACE_MIXER, TRACE_BOTH, LISTS };
 extern const unsigned char _binary_target_bin_start[], _binary_target_bin_end[];
 
 typedef struct {
@@ -172,7 +173,8 @@ static ze_kernel_handle_t bind_gate_up(Engine *e, const Command *cmd, U *p) {
 
 U bs_record(Engine *e, U variant, U count, const Command *commands) {
     U batch = variant == PAIRED ? 2 : 1;
-    U tracing = variant == TRACE_BASELINE || variant == TRACE_TUNED;
+    U tracing = variant >= TRACE_BASELINE;
+    U compact = (variant >= KV16 && variant <= RESTORE_BOTH) || variant >= TRACE_KV16;
     U fused = 0;
     if (variant >= LISTS || count < 2 || count > MAX_OP ||
         commands[0].op != EMBED || commands[count-1].op != WINNER ||
@@ -202,7 +204,7 @@ U bs_record(Engine *e, U variant, U count, const Command *commands) {
             if (op == 16) {
                 op = MAT_BASE + m.kind;
             } else {
-                if ((variant != TUNED && variant != TRACE_TUNED && variant != HALF_INPUT && variant != KV16) ||
+                if ((variant != TUNED && variant != TRACE_TUNED && variant != HALF_INPUT && !compact) ||
                     m.kind != 66 || p[7] || m.width % 256 || m.width > 8192 || p[13] > 1 ||
                     (op == WIDE66 && ((m.width != 8192 && m.width != 2048) || m.rows > 512)))
                     fail("Invalid dense specialization");
@@ -221,7 +223,6 @@ U bs_record(Engine *e, U variant, U count, const Command *commands) {
                 (cmd[1].op != DENSE66 && cmd[1].op != WIDE66) || !cmd[1].p[13])
                 fail("Invalid half scratch consumer");
         } else if (op == 11 || op == 12) {
-            const U compact = variant == KV16;
             const U key = op == 11 ? 6 : 2;
             const U dim = op == 11 ? 8 : 5;
             const U stride = (65u * 512u) >> compact;
@@ -427,4 +428,98 @@ void bs_stream(Engine *e, U id, uint64_t *ticks, uint64_t *wall, U *digest) {
     memcpy(digest, out, N*sizeof(U));
     ZE(zeCommandListDestroy(list));
     ZE(zeKernelDestroy(kernel));
+}
+
+// Run only after the last model step. Calibrate a list with the same number
+// of launches and barriers, without a timestamp or a matrix in the loop.
+void bs_launch_control(Engine *e, U count, uint64_t *wall) {
+    if (!count || count > MAX_OP || count != e->dispatches[KV16] || !e->lists[TRACE_BOTH])
+        fail("Invalid launch control");
+    ze_kernel_desc_t kd = {.stype=ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName="dispatch_marker"};
+    ze_kernel_handle_t kernel;
+    ZE(zeKernelCreate(e->module, &kd, &kernel));
+    ZE(zeKernelSetGroupSize(kernel, 1, 1, 1));
+    U *counter = shared(e, sizeof(U));
+    *counter = 0;
+    ZE(zeKernelSetArgumentValue(kernel, 0, sizeof(counter), &counter));
+    ze_command_list_desc_t desc = {.stype=ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC,
+                                   .commandQueueGroupOrdinal=e->ordinal};
+    ze_command_list_handle_t list;
+    ZE(zeCommandListCreate(e->ctx, e->dev, &desc, &list));
+    ze_group_count_t one = {1,1,1};
+    for (U i=0; i<count; ++i) {
+        ZE(zeCommandListAppendBarrier(list, NULL, 0, NULL));
+        ZE(zeCommandListAppendLaunchKernel(list, kernel, &one, NULL, 0, NULL));
+    }
+    ZE(zeCommandListAppendBarrier(list, NULL, 0, NULL));
+    ZE(zeCommandListClose(list));
+    for (U i=0; i<15; ++i) {
+        uint64_t start = now_ns();
+        ZE(zeCommandQueueExecuteCommandLists(e->queue, 1, &list, NULL));
+        if (i>=4) wall[i-4] = now_ns()-start;
+        if (*counter != (i+1)*count) fail("Lost launch dependency");
+    }
+    ZE(zeCommandListDestroy(list));
+    ZE(zeKernelDestroy(kernel));
+    ZE(zeMemFree(e->ctx, counter));
+}
+
+// Vary only the weight working set and projection kernel. Reuse the final
+// layer's real weight pointer or traverse distinct same-shape matrices.
+// Every output is written separately, so repeated rows remain observable.
+// Model state and the recorded lists are no longer needed at this point.
+U bs_workset(Engine *e, U count, const U *ids, U op, const U *order, uint64_t *wall) {
+    if (!e->lists[TRACE_BOTH] || count < 2 || count > 40 || ids[0] >= e->count ||
+        (op != DENSE66 && op != WIDE66)) fail("Invalid workset");
+    Matrix m = e->matrices[ids[0]];
+    if (m.kind != 66 || m.depth != 1 || !m.width || m.width % 256 || m.width > 8192 ||
+        m.rows > 12288 || (op == WIDE66 && m.width != 2048 && m.width != 8192))
+        fail("Invalid workset shape");
+    const U length = count*m.rows;
+    for (U i=0; i<count; ++i) {
+        if (ids[i] >= e->count) fail("Invalid workset index");
+        Matrix a = e->matrices[ids[i]];
+        if (a.kind != 66 || a.depth != 1 || a.width != m.width || a.rows != m.rows ||
+            a.stride != m.stride) fail("Mismatched workset geometry");
+        for (U j=0; j<i; ++j) if (ids[i] == ids[j]) fail("Repeated workset index");
+    }
+    for (U i=0; i<m.width; ++i) e->arena[i] = ((int)(i*37u % 251u)-125) / 128.0f;
+    float *out = e->arena + m.width;
+    for (U i=0; i<4*length; ++i) out[i] = NAN;
+    ze_command_list_desc_t desc = {.stype=ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC,
+                                   .commandQueueGroupOrdinal=e->ordinal};
+    ze_command_list_handle_t lists[4];
+    ze_group_count_t groups = {m.rows,1,1};
+    for (U arm=0; arm<4; ++arm) {
+        ZE(zeCommandListCreate(e->ctx, e->dev, &desc, &lists[arm]));
+        for (U i=0; i<count; ++i) {
+            U *p = e->params + PARAMS*(arm*count+i);
+            U plan[PARAMS] = {0, m.width+arm*length+i*m.rows, m.width, m.rows, 1, 66, m.stride};
+            memcpy(p, plan, sizeof(plan));
+            const U id = ids[(arm & 1) ? count-1 : i];
+            ze_kernel_handle_t k = bind_kernel(e, arm < 2 ? op : MAT_BASE+66, p, e->matrices[id].data);
+            ZE(zeCommandListAppendBarrier(lists[arm], NULL, 0, NULL));
+            ZE(zeCommandListAppendLaunchKernel(lists[arm], k, &groups, NULL, 0, NULL));
+        }
+        ZE(zeCommandListAppendBarrier(lists[arm], NULL, 0, NULL));
+        ZE(zeCommandListClose(lists[arm]));
+    }
+    for (U i=0; i<20; ++i) {
+        U arm = i<4 ? i : order[i-4];
+        if (arm>=4) fail("Invalid workset schedule");
+        uint64_t start = now_ns();
+        ZE(zeCommandQueueExecuteCommandLists(e->queue, 1, &lists[arm], NULL));
+        if (i>=4) wall[i-4] = now_ns()-start;
+    }
+    for (U i=0; i<4*length; ++i) if (!isfinite(out[i])) fail("Invalid workset result");
+    for (U arm=0; arm<4; ++arm) {
+        if (arm & 1) {
+            const float *last = out + arm*length - m.rows;
+            for (U i=0; i<count; ++i)
+                if (memcmp(last, out + arm*length + i*m.rows, m.rows*sizeof(float)))
+                    fail("Inconsistent repeated weights");
+        }
+        ZE(zeCommandListDestroy(lists[arm]));
+    }
+    return memcmp(out, out + 2*length, 2*length*sizeof(float)) == 0;
 }

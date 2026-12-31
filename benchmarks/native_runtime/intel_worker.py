@@ -8,12 +8,12 @@ from pathlib import Path
 from random import Random
 import struct
 import sys
-from time import perf_counter_ns
+from time import perf_counter_ns, sleep
 
-from benchmarks.native_runtime import intel_graph, intel_kv, intel_session
+from benchmarks.native_runtime import intel_factor, intel_graph, intel_imc, intel_kv, intel_session
 from benchmarks.native_runtime.intel_route import FUSED_GU, optimize
 from benchmarks.native_runtime.intel_schedule import (
-    BASELINE, DENSE66, HALF_INPUT, HALF_ORDER, KV16, ORDER, PAIRED, TRACE_BASELINE,
+    BASELINE, DENSE66, FACTORS, HALF_INPUT, HALF_ORDER, KV16, ORDER, PAIRED, TRACE_BASELINE,
     TRACE_STEPS, TRACE_TUNED, TUNED, WIDE66, compact_kv, specialize, stages,
 )
 from benchmarks.native_runtime.decode_worker import COUNT, NO_DRAFT, SEED, VOCAB
@@ -38,6 +38,8 @@ def bind(path):
         (lib.bs_weight, Q, [P, ct.c_int, Q, Q, U, U, U, U]),
         (lib.bs_probe, None, [P, U, ct.c_char_p, P, P, P, P]),
         (lib.bs_stream, None, [P, U, P, P, P]),
+        (lib.bs_launch_control, None, [P, U, P]),
+        (lib.bs_workset, U, [P, U, P, U, P, P]),
         (lib.bs_record, U, [P, U, U, P]),
         (lib.bs_timestamps, None, [P, P, U]),
         (lib.bs_reset, None, [P, P, ct.c_size_t, U]),
@@ -148,15 +150,17 @@ class Target:
         write(output / "intel-t3.json", trial)
         fused, self.routing = optimize(g, 1)
         self.stream_index = indices["output_lo.weight"]
+        self.indices = indices
         tuned, stats = specialize(fused)
         half, self.specialization = specialize(fused, half=True)
         if stats != dict(self.specialization, fp16_inputs=0):
             raise ValueError("Activation trial changed projection schedule")
         self.programs = {}
         self.labels = {BASELINE: stages(fused), TUNED: stages(tuned)}
+        self.compact = compact_kv(tuned)
         for variant, batch, ops in ((BASELINE, 1, fused), (PAIRED, 2, g.programs[1]),
                                     (TUNED, 1, tuned), (HALF_INPUT, 1, half),
-                                    (KV16, 1, compact_kv(tuned))):
+                                    (KV16, 1, self.compact)):
             program = commands(g, batch, self.gather.scale, indices, ops)
             self.programs[variant] = program
             self.record(variant, program)
@@ -187,16 +191,23 @@ class Target:
         address, length = self.graph.arena.buffer_info()
         self.lib.bs_reset(self.engine, address, length, variant)
 
-    def measure(self, arm="fp16", inputs=None):
-        variant = {"control": BASELINE, "optimized": TUNED, "half": HALF_INPUT,
-                   "fp32": TUNED, "fp16": KV16}[arm]
-        if inputs is not None and (arm not in ("fp32", "fp16") or len(inputs) != COUNT):
+    def measure(self, arm="fp16", inputs=None, counter=None):
+        if arm in FACTORS:
+            variant = FACTORS[arm][0]
+            if inputs is None:
+                raise ValueError("Factor trials require fixed inputs")
+        else:
+            variant = {"control": BASELINE, "optimized": TUNED, "half": HALF_INPUT,
+                       "fp32": TUNED, "fp16": KV16}[arm]
+        if inputs is not None and (arm not in ("fp32", "fp16", *FACTORS) or len(inputs) != COUNT):
             raise ValueError("Expected a full KV replay")
         self.reset(variant)
         begin = perf_counter_ns()
         first, _ = self.step(SEED)
         warm_ns = perf_counter_ns() - begin
         token, tokens, steps, queue = first, [], [], []
+        if counter is not None:
+            before_counts = counter.snapshot()
         start = perf_counter_ns()
         for i in range(COUNT):
             before = perf_counter_ns()
@@ -205,6 +216,8 @@ class Target:
             queue.append(elapsed)
             tokens.append(token)
         duration = perf_counter_ns() - start
+        if counter is not None:
+            self.traffic = counter.delta(before_counts, counter.snapshot())
         result = dict(arm=arm, first_token=first, tokens=tokens, warm_ns=warm_ns,
                       start_ns=start, elapsed_ns=duration,
                       step_ns=steps, queue_ns=queue, submissions=len(queue),
@@ -222,7 +235,7 @@ class Target:
                     bytes_read=2**28, warmups=4, ticks=list(ticks), wall_ns=list(wall),
                     checksum_sha256=sha256(digest).hexdigest())
 
-    def trace(self, variant, replay):
+    def trace(self, variant, replay, inputs=None):
         """Profile the same prefix on a separate list with device clock writes."""
         self.record(replay, self.programs[variant])
         self.reset(replay)
@@ -235,16 +248,64 @@ class Target:
         first, _ = self.step(SEED)
         token, samples = first, []
         started = perf_counter_ns()
-        for _ in range(TRACE_STEPS):
-            token, elapsed = self.step(token)
+        for i in range(TRACE_STEPS if inputs is None else len(inputs)):
+            token, elapsed = self.step(token if inputs is None else inputs[i])
             self.lib.bs_timestamps(self.engine, stamps, len(stamps))
             totals = Counter()
-            for i, label in enumerate(labels):
-                totals[label] += (stamps[i+1]-stamps[i]) & mask
+            for j, label in enumerate(labels):
+                totals[label] += (stamps[j+1]-stamps[j]) & mask
             samples.append(dict(token=token, queue_ns=elapsed, ticks=dict(totals),
                                 begin_tick=stamps[0] & mask, end_tick=stamps[-1] & mask))
         return dict(first_token=first, dispatches=dict(Counter(labels)), samples=samples,
                     wall_ns=perf_counter_ns()-started)
+
+    def factors(self, prefix, output):
+        """Use separate lists for the crossed trials and the timestamp replays."""
+        changed = {}
+        for arm, (variant, _) in FACTORS.items():
+            ops, changed[arm] = intel_factor.variant(self.compact, arm)
+            self.labels[variant] = intel_factor.labels(ops)
+            if variant != KV16:
+                program = commands(self.graph, 1, self.gather.scale, self.indices, ops)
+                self.programs[variant] = program
+                self.record(variant, program)
+        trials = [self.measure(arm, prefix) for arm in intel_factor.ORDER]
+        write(output / "factors.json", dict(changed=changed, trials=trials))
+        replays = {arm: self.trace(variant, replay, prefix)
+                   for arm, (variant, replay) in FACTORS.items()}
+        write(output / "stages.json", dict(frequency_hz=self.info[2], timestamp_bits=self.info[4],
+                                            inputs=prefix, replays=replays))
+
+        # No PMU setup, snapshots or timestamp recording in throughput trials.
+        with intel_imc.Counter() as counter:
+            before = counter.snapshot()
+            if before is not None:
+                sleep(1)
+            idle = counter.delta(before, counter.snapshot())
+            sample = self.measure("current", prefix, counter)
+        write(output / "traffic.json", dict(idle=idle, decode=self.traffic, trial=sample))
+
+    def controls(self, output):
+        """Overwrite scratch only after the final decode and timestamped replay."""
+        launches = self.counts[KV16]
+        wall = (Q*11)()
+        self.lib.bs_launch_control(self.engine, launches, wall)
+        order = (U*16)(*(intel_factor.ARMS.index(arm) for arm in intel_factor.ORDER))
+        results = {}
+        for stem, (op, width, rows, count) in intel_factor.WORKSETS.items():
+            ids = []
+            for code, _, _, _, p, name in self.compact:
+                if isinstance(name, str) and name.endswith("." + stem + ".weight"):
+                    if code != op or p[2:4] != [width, rows]:
+                        raise ValueError("Unexpected working set shape")
+                    ids.append(self.indices[name])
+            if len(ids) != count or len(set(ids)) != count:
+                raise ValueError("Missing distinct working set weights")
+            samples = (Q*16)()
+            equal = self.lib.bs_workset(self.engine, count, (U*count)(*ids), op, order, samples)
+            results[stem] = dict(samples_ns=list(samples), equal=bool(equal), indices=ids)
+        write(output / "controls.json", dict(launches=launches, launch_ns=list(wall),
+                                              order=list(order), worksets=results))
 
 
 def run(binary, core_path, table_path, output):
@@ -279,6 +340,8 @@ def run(binary, core_path, table_path, output):
                            control=gpu.trace(BASELINE, TRACE_BASELINE),
                            optimized=gpu.trace(TUNED, TRACE_TUNED))
             write(output / "trace.json", profile)
+            gpu.factors(prefix, output)
+            gpu.controls(output)
             write(output / "stream.json", gpu.stream())
         finally:
             lib.bs_destroy(engine)

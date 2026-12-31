@@ -55,3 +55,9 @@ kernel void stream_read(global const uint4 *src, global uint *checksums) {
     for (uint j=0; j<32; ++j) x ^= src[base+128u*j];
     checksums[get_global_id(0)] = x.s0 ^ x.s1 ^ x.s2 ^ x.s3;
 }
+
+// Synthetic launch control. One observable dependency across each barrier.
+__attribute__((reqd_work_group_size(1, 1, 1)))
+kernel void dispatch_marker(global uint *counter) {
+    counter[0] += 1u;
+}

@@ -99,6 +99,42 @@ The four fixed-prefix trials per implementation run sequentially on the
 same machine. The previous random-input tg64 figure is historical only.
 The Intel library has no link to the reference executable or its runtime.
 
+## Locating FP16 decode costs
+
+The Intel session keeps the original throughput results and adds a nested
+bottleneck receipt. All four alternatives share a single resident model,
+the FP16 caches and FP32 projection inputs. Run four balanced blocks on the
+same seed and 64 fixed inputs. The current arm uses the production schedule.
+The shared arm restores 120 original mat66 shared-expert products, the mixer
+arm restores 81 mat66 channel-mixer up products, and the both arm restores
+all 201. Keep the optimized SSM and mixer down kernels throughout. Every
+trial must match all 65 predictions from the existing fixed FP16 control.
+The four alternatives are diagnostic and do not change the default path.
+
+Each full replay has an independent command list with device timestamps.
+The 64 samples per arm include synchronization and timestamp overhead.
+Do not add medians to infer wall time. For stage shares, divide the sum of
+stage ticks by all device ticks over the same prefix. The queue interval
+includes submission and waiting. Its complement covers host work outside
+that call. The launch control uses 1,585 tiny dependent marker kernels and
+the same barrier count. It measures the cost of a minimal list in isolation.
+Do not subtract this synthetic control from end-to-end timings.
+
+Six separate working-set probes run after decode. Hold the vector, row
+shape, launch count and barriers fixed. Use one real layer repeatedly or
+cycle through distinct layers. Cross both patterns with mat66 and the
+specialized kernel. Each projection has its own output range. Check that
+all results are finite, that the repeated matrix matches its last distinct
+occurrence, and record bitwise equality between implementations. A speed
+difference indicates sensitivity to weight reuse. Cache residency is not
+guaranteed, and these timings are not token rates.
+
+If permitted by Linux, read aggregate data_read and data_write events on
+both free-running IMCs for a one-second idle interval and a separate
+64-step control. They include the entire system. Preserve raw counters and
+their advertised scales. A missing, denied or multiplexed event disables
+the estimate. No change to host permissions or configuration is needed.
+
 ## U27_1 projection experiment
 
 This is a single GPU kernel experiment, not a decoder. The test uses all 207,360
