@@ -124,6 +124,31 @@ padding. Hashes and timestamps stay outside throughput trials. Use the
 sum of stage ticks divided by clock frequency and 64 for seconds per
 position in either replay. A quad sample represents four positions.
 
+## Reuse of routed experts within a four-position block
+
+The separate reuse4.json measurement keeps the same perfect FP16 prefix,
+routing, original slot order, immutable packed weights and argmax. The quad
+control launches the original 1,585 commands. The down, gate_up and both
+arms add a grouping kernel after top-8 selection in each of 40 layers.
+Their timing includes all 1,625 commands per block. A balanced four-block
+order gives each arm four trials, each with the same 64 timed positions.
+Compare whole-trial medians against the interleaved quad control.
+
+Each of 32 slots checks for the same expert in the other positions. The
+first occurrence owns the projection. Its four descriptor bytes hold the
+one-based slot indices in ascending order, with zero padding. SIMD16 lanes
+decode a weight once and accumulate one FP32 result per member, writing
+each output to its original address. This preserves the existing reduction
+order and works with either gate/up quantization tier.
+
+The supervisor compares every prediction and separate hidden and state
+hashes to the serial-checked quad run. Only the fully grouped replay
+copies routing records to the host. Reconstruct every descriptor from
+the recorded IDs and count distinct experts independently within each
+layer and block. The byte counts describe useful packed coefficients
+and scales. They exclude cache effects, activations, descriptors and
+traffic from other parts of the model. They do not measure DRAM bandwidth.
+
 ## Locating FP16 decode costs
 
 The Intel session keeps the original throughput results and adds a nested

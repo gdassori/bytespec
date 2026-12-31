@@ -1,0 +1,123 @@
+"""Compare grouped four-position experts with the ungrouped GPU kernels."""
+import ctypes as ct
+import math
+from pathlib import Path
+import random
+import struct
+import subprocess
+import tempfile
+import unittest
+
+U, F = ct.c_uint32, ct.c_float
+SENTINEL = 1.e6
+
+
+def members_for(selection):
+    words = (U * 32)()
+    for expert in set(selection):
+        slots = [i for i, x in enumerate(selection) if x == expert]
+        words[slots[0]] = sum((slot+1) << (8*i) for i, slot in enumerate(slots))
+    return words
+
+
+class ReuseMatrixTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        root = Path(__file__).resolve().parents[1] / "runtime/intel/tests"
+        folder = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(folder.cleanup)
+        lib = Path(folder.name) / "reuse.so"
+        subprocess.run(["cc", "-std=c11", "-O3", "-Wall", "-Wextra", "-Werror", "-Wno-attributes",
+                        "-Wno-unknown-pragmas", "-fno-strict-aliasing", "-shared", "-fPIC",
+                        str(root / "mat_host.c"), "-lm", "-o", str(lib)], check=True, timeout=30)
+        cls.host = ct.CDLL(str(lib))
+        ptr = ct.c_void_p
+        for fn, args in (
+                (cls.host.pack, [U, U, U, ptr, ptr]),
+                (cls.host.simulate, [ptr, ptr, ptr, U]),
+                (cls.host.simulate_gu, [ptr]*6),
+                (cls.host.simulate_reuse_down, [ptr]*4),
+                (cls.host.simulate_reuse_gu, [ptr]*7)):
+            fn.argtypes, fn.restype = args, None
+
+    def setUp(self):
+        self.rng = random.Random(65256)
+        # Both tiers contain groups of size 1, 2, 3 and 4. Logical expert
+        # 255 occupies the first and last slots, exercising the high byte.
+        order = [0, 1, 2, 3, 4, 5, 6, 7, 3, 8, 1, 9, 10, 11, 4, 0,
+                 10, 4, 2, 11, 12, 1, 0, 13, 9, 8, 14, 6, 5, 3, 1, 0]
+        ids = [(255 + i*47) % 256 for i in range(256)]
+        self.selection = [ids[i] for i in order]
+        self.members = members_for(self.selection)
+        lower = ids[:15:2] + ids[15:199]
+        upper = ids[1:15:2] + ids[199:]
+        down = ids[:15][::-1] + ids[15:]
+        self.gate, self.up, self.out = 26000, 43000, 60000
+        self.arena = (F * (self.out + 32*2048 + 17))()
+        self.arena[:] = [SENTINEL] * len(self.arena)
+        self.arena[:32] = self.selection
+        for offset, table in ((32, lower), (288, upper), (544, down)):
+            self.arena[offset:offset+256] = [-1]*256
+            for i, expert in enumerate(table):
+                self.arena[offset+expert] = i
+        self.arena[800:800+4*2048] = [self.rng.uniform(-1, 1) for _ in range(4*2048)]
+        self.arena[9200:9200+32*512] = [self.rng.uniform(-1, 1) for _ in range(32*512)]
+        self.gu = (U*32)(800, self.gate, 2048, 512, 4, 67, 528, 8, 0, 32, 0, 192, 256,
+                         288, 800, 64, self.up)
+        self.down = (U*32)(9200, self.out, 512, 2048, 4, 64, 200, 8, 0, 544, 1, 256, 256)
+
+    def weights(self, kind, width, planes):
+        # Allocate just the mapped prefix of each stack. Preserve full row
+        # counts and packed strides, including the final row of each plane.
+        rows = (512 if width == 2048 else 2048) * planes
+        blocks = rows * width // 128
+        if kind == 64:
+            raw = bytearray(self.rng.randbytes(blocks*40))
+            for i, scale in enumerate((2**-24, 0.15, -0.25, 0.7)):
+                lo, hi = struct.pack("<e", scale)
+                raw[38+i*40::160] = bytes([lo])*(blocks//4)
+                raw[39+i*40::160] = bytes([hi])*(blocks//4)
+            raw = bytes(raw)
+        else:
+            raw = self.rng.randbytes(blocks//4*108)
+        packed = ct.create_string_buffer(blocks*(50 if kind == 64 else 33))
+        self.host.pack(kind, width, rows, raw, packed)
+        return packed
+
+    def test_full_rows_both_tiers_and_down_bitwise(self):
+        gate_up = [self.weights(kind, 2048, planes) for kind, planes in ((67, 8), (64, 7))*2]
+        down = self.weights(64, 512, 15)
+        expected = type(self.arena).from_buffer_copy(self.arena)
+        self.host.simulate_gu(expected, self.gu, *gate_up)
+        self.host.simulate(expected, self.down, down, 0)
+        self.host.simulate_reuse_gu(self.arena, self.gu, *gate_up, self.members)
+        self.host.simulate_reuse_down(self.arena, self.down, down, self.members)
+        for start, rows in ((self.gate, 512), (self.up, 512), (self.out, 2048)):
+            for slot in range(32):
+                begin = start + slot*rows
+                values = expected[begin:begin+rows]
+                self.assertTrue(all(math.isfinite(v) and v != SENTINEL for v in values))
+        self.assertTrue(bytes(expected) == bytes(self.arena))
+
+    def test_nonleaders_and_bad_member_words_do_not_write(self):
+        # An all-zero table contains only nonleaders. Reject gaps, repeated
+        # tokens, reversed order, wrong leader and out-of-bounds slots too.
+        before = bytes(self.arena)
+        weights = ct.create_string_buffer(15*2048*200)
+        for word in (0, 2, 0x0201, 0x090001, 0x091101, 0x2101):
+            members = (U*32)(word)
+            self.host.simulate_reuse_gu(self.arena, self.gu, weights, weights, weights, weights, members)
+            self.host.simulate_reuse_down(self.arena, self.down, weights, members)
+            self.assertTrue(before == bytes(self.arena))
+
+    def test_wrong_projection_shapes_do_not_write(self):
+        before = bytes(self.arena)
+        buf = ct.create_string_buffer(15*2048*200)
+        for params, fn, weights in ((self.gu, self.host.simulate_reuse_gu, [buf]*4),
+                                    (self.down, self.host.simulate_reuse_down, [buf])):
+            for field in (2, 3, 4, 5, 7, 10, 11, 12):
+                with self.subTest(kind=params[5], field=field):
+                    bad = type(params).from_buffer_copy(params)
+                    bad[field] ^= 1
+                    fn(self.arena, bad, *weights, self.members)
+                    self.assertTrue(before == bytes(self.arena))

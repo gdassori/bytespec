@@ -439,4 +439,128 @@ kernel void route_gu(global float *a, global const uint *p,
         a[p[16] + out] = up;
     }
 }
+
+// Each byte is one plus the original slot. Only the first slot of a
+// group has a nonzero word. At most one slot per token can be present.
+BS_MAT_INLINE uint bs_member_count(uint word, uint leader) {
+    if ((word & 255u) != leader + 1u) return 0;
+    uint previous = leader / 8;
+    #pragma unroll 3
+    for (uint t = 1; t < 4; ++t) {
+        word >>= 8;
+        if (!word) return t;
+        const uint slot = (word & 255u) - 1u;
+        if (slot >= 32 || slot / 8 <= previous) return 0;
+        previous = slot / 8;
+    }
+    return 4;
+}
+
+// The number of members, projection count and quantizer are constant at
+// each inlined call. A lane holds up to four gate/up pairs. Decode each
+// weight once, then interleave independent MADs in original token order.
+BS_MAT_INLINE void bs_reuse_row(global float *a, global const uint *p,
+                                global const uchar *gate, global const uchar *up,
+                                uint row, uint word, uint count, int dual, int pentary) {
+    const uint lane = get_local_id(0), bytes = pentary ? 48 : 32;
+    const uint blocks = dual ? 16 : 4;
+    global const uchar *gs = gate + bytes * blocks;
+    global const uchar *us = up + bytes * blocks;
+    uint src[4], dst[4];
+    bs_gu_pair sums[4] = {{0.0f, 0.0f}};
+    #pragma unroll 4
+    for (uint t = 0; t < count; ++t) {
+        const uint slot = ((word >> (8*t)) & 255u) - 1u;
+        src[t] = p[0] + (dual ? (slot / 8) * 2048 : slot * 512) + lane;
+        dst[t] = slot * (dual ? 512 : 2048) + row;
+    }
+    for (uint b = 0; b < blocks; ++b) {
+        const uint g = bs_gu_codes(gate + bytes*b, lane, pentary);
+        const uint u = dual ? bs_gu_codes(up + bytes*b, lane, pentary) : 0;
+        const float scale = pentary ? bs_half_load(gs + 2*b) : bs_t3_scale(gs[b]);
+        const float up_scale = !dual ? 0.0f : pentary ? bs_half_load(us + 2*b) : bs_t3_scale(us[b]);
+        bs_gu_pair parts[4];
+        #pragma unroll 8
+        for (uint j = 0; j < 8; ++j) {
+            const float wg = bs_gu_weight(g, j, pentary);
+            const float wu = dual ? bs_gu_weight(u, j, pentary) : 0.0f;
+            #pragma unroll 4
+            for (uint t = 0; t < count; ++t) {
+                const float v = a[src[t] + 128*b + 16*j];
+                parts[t].gate = !j ? wg*v : bs_mad16(wg, v, parts[t].gate);
+                if (dual) parts[t].up = !j ? wu*v : bs_mad16(wu, v, parts[t].up);
+            }
+        }
+        #pragma unroll 4
+        for (uint t = 0; t < count; ++t) {
+            sums[t].gate = fma(parts[t].gate, scale, sums[t].gate);
+            if (dual) sums[t].up = fma(parts[t].up, up_scale, sums[t].up);
+        }
+    }
+    #pragma unroll 4
+    for (uint t = 0; t < count; ++t) {
+        const float y = sub_group_reduce_add(sums[t].gate);
+        const float z = dual ? sub_group_reduce_add(sums[t].up) : 0.0f;
+        if (lane == 0) {
+            a[p[1] + dst[t]] = y;
+            if (dual) a[p[16] + dst[t]] = z;
+        }
+    }
+}
+
+BS_MAT_INLINE void bs_reuse_dispatch(global float *a, global const uint *p,
+                                     global const uchar *g, global const uchar *u,
+                                     uint row, uint word, uint count, int dual, int pentary) {
+    if (count == 1) bs_reuse_row(a, p, g, u, row, word, 1, dual, pentary);
+    else if (count == 2) bs_reuse_row(a, p, g, u, row, word, 2, dual, pentary);
+    else if (count == 3) bs_reuse_row(a, p, g, u, row, word, 3, dual, pentary);
+    else bs_reuse_row(a, p, g, u, row, word, 4, dual, pentary);
+}
+
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(16, 1, 1)))
+kernel void reuse_down(global float *a, global const uint *p, global const uchar *w,
+                       global const uint *members) {
+    const uint row = get_group_id(0) + get_num_groups(0) * get_group_id(1);
+    const uint slot = get_group_id(2);
+    if (slot >= 32 || row >= 2048) return;
+    const uint word = members[slot];
+    if (!word || p[2] != 512 || p[3] != 2048 || p[4] != 4 || p[5] != 64 ||
+        p[7] != 8 || p[10] != 1 || p[11] != 256 || p[12] != 256) return;
+    const uint count = bs_member_count(word, slot);
+    if (!count) return;
+    const float id = a[p[8] + slot];
+    if (!(id >= 0.0f && id < 256.0f) || (float)(uint)id != id) return;
+    const float index = a[p[9] + (uint)id];
+    if (!(index >= 0.0f && index < 256.0f) || (float)(uint)index != index) return;
+    global const uchar *base = w + ((uint)index * 2048 + row) * p[6];
+    bs_reuse_dispatch(a, p, base, base, row, word, count, 0, 1);
+}
+
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(16, 1, 1)))
+kernel void reuse_gu(global float *a, global const uint *p,
+                     global const uchar *gate_lo, global const uchar *gate_hi,
+                     global const uchar *up_lo, global const uchar *up_hi,
+                     global const uint *members) {
+    const uint row = get_group_id(0) + get_num_groups(0) * get_group_id(1);
+    const uint slot = get_group_id(2);
+    if (slot >= 32 || row >= 512) return;
+    const uint word = members[slot];
+    if (!word || p[2] != 2048 || p[3] != 512 || p[4] != 4 || p[5] != 67 ||
+        p[7] != 8 || p[10] || p[12] != 256 || !p[11] || p[11] >= 256 || p[15] != 256-p[11]) return;
+    const uint count = bs_member_count(word, slot);
+    if (!count) return;
+    const float id = a[p[8] + slot];
+    if (!(id >= 0.0f && id < 256.0f) || (float)(uint)id != id) return;
+    const float low = a[p[9] + (uint)id];
+    if (low == -1.0f) {
+        const float high = a[p[13] + (uint)id];
+        if (!(high >= 0.0f && high < (float)p[15]) || (float)(uint)high != high) return;
+        const uint offset = ((uint)high * 512 + row) * p[14];
+        bs_reuse_dispatch(a, p, gate_hi + offset, up_hi + offset, row, word, count, 1, 1);
+    } else {
+        if (!(low >= 0.0f && low < (float)p[11]) || (float)(uint)low != low) return;
+        const uint offset = ((uint)low * 512 + row) * p[6];
+        bs_reuse_dispatch(a, p, gate_lo + offset, up_lo + offset, row, word, count, 1, 0);
+    }
+}
 #undef BS_MAT_INLINE
