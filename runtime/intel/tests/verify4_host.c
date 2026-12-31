@@ -5,6 +5,7 @@
 #include "../target.c"
 
 _Static_assert(ARENA == 66u*1024*1024, "Four recurrent state slots must fit");
+_Static_assert(REUSE_TRIPLE == 22 && REUSE_PAIR == 23, "Verification ABI changed");
 
 static Engine engine;
 static float arena[ARENA], hidden[4*HIDDEN+1];
@@ -62,7 +63,7 @@ static void seed(U variant) {
     bs_reset(&engine, initial, 3, variant);
     assert(!engine.verifying && !engine.cursor && arena[2] == 1 && arena[ARENA-1] == 0);
     position = 0;
-    prepare(is_quad(variant) ? KV16 : BASELINE, 1, 1);
+    prepare(variant == PAIRED ? BASELINE : KV16, 1, 1);
     bs_step(&engine, 1, UINT32_MAX, raw, ids, hidden);
     check(1);
 }
@@ -120,6 +121,38 @@ static void invalid_calls(void) {
     #undef VERIFY
 }
 
+static void mixed_rejections(U variant, U width) {
+    seed(variant);
+    U drafts[] = {10, 11, 12};
+    prepare(variant, width, 1);
+    MUST_FAIL(engine.lists[KV16] = NULL; bs_reset(&engine, NULL, 0, variant));
+    for (U wrong=0; wrong<=5; ++wrong) {
+        if (wrong == 1 || wrong == width) continue;
+        MUST_FAIL(bs_verify4(&engine, wrong, drafts, raw, ids, NULL, &accepted));
+    }
+    MUST_FAIL(drafts[width-2] = VOCAB;
+              bs_verify4(&engine, width, drafts, raw, ids, NULL, &accepted));
+    MUST_FAIL(engine.cursor = 66-width; engine.verifying = 1;
+              bs_verify4(&engine, width, drafts, raw, ids, NULL, &accepted));
+    if (width < 4) {
+        MUST_FAIL(bs_step(&engine, 1, UINT32_MAX, raw, ids, hidden));
+        MUST_FAIL(bs_step(&engine, 2, 0, raw, ids, hidden));
+        MUST_FAIL(bs_step(&engine, width, UINT32_MAX, raw, ids, hidden));
+        MUST_FAIL(bs_step(&engine, 4, UINT32_MAX, raw, ids, hidden));
+    }
+
+    // Cycle through every acceptance length, then reject at the last
+    // legal window and finish with single-position KV16 submissions.
+    for (U n=1; position < 65-width; n=n%width+1) {
+        U left = 65-width-position;
+        verify(width, n < left ? n : left);
+    }
+    verify(width, 1);
+    while (position < 65) verify(1, 1);
+    assert(bs_state(&engine, 2, ARENA-2) == arena+2);
+    assert(bs_state(&engine, ARENA-1, 1) == arena+ARENA-1);
+}
+
 int main(void) {
     engine.arena = arena;
     engine.frames = frames;
@@ -128,14 +161,9 @@ int main(void) {
     for (U i=0; i<LISTS; ++i) engine.lists[i] = (ze_command_list_handle_t)(uintptr_t)(i+1);
     invalid_calls();
     const U variants[] = {ORACLE4, REUSE_DOWN, REUSE_GU, REUSE_BOTH};
-    for (U v=0; v<4; ++v) {
-        seed(variants[v]);
-        for (U round=0; round<6; ++round)
-            for (U n=1; n<=4; ++n) verify(4, n);
-        verify(4, 1); // Last legal quartet at position 61, followed by the serial tail.
-        while (position < 65) verify(1, 1);
-        assert(bs_state(&engine, ARENA-1, 1) == arena+ARENA-1);
-    }
+    for (U v=0; v<4; ++v) mixed_rejections(variants[v], 4);
+    mixed_rejections(REUSE_TRIPLE, 3);
+    mixed_rejections(REUSE_PAIR, 2);
     MUST_FAIL(bs_verify4(&engine, 1, NULL, raw, ids, NULL, &accepted));
     MUST_FAIL(bs_state(&engine, ARENA-1, 2));
     MUST_FAIL(bs_state(&engine, 1, 1));
@@ -156,6 +184,6 @@ int main(void) {
         bs_step(&engine, 2, n == 1 ? 0 : 700+position, raw, ids, hidden);
         check(1);
     }
-    puts("Verified four-position acceptance, serial tails, malformed inputs and legacy replays.");
+    puts("Verified 2/3/4-position acceptance, serial tails, malformed inputs and legacy replays.");
     return 0;
 }

@@ -9,51 +9,98 @@ FILE = mtp.FILE
 _TIMED = intel_kv._FIELDS - {"inputs"}
 
 
-def _check_draft(record, expected, teacher, timed):
+def _check_draft(record, expected, teacher, timed, width=4):
     blocks = record["blocks"]
     if not isinstance(blocks, list) or not blocks:
         raise ValueError("Missing MTP proposals")
-    quads = len(blocks)
-    cursor = predict = prime = 0
-    counts = [0] * 4
+    passes = len(blocks)
+    cursor = predict = prime = gather = 0
+    counts = [0] * width
     signature = []
     for i, block in enumerate(blocks):
         ids, drafts = block["winners"], block["proposals"]
         if (set(block) != {"cursor", "proposals", "winners", "committed", "predict_ns",
-                           "prime_ns", "draft_wall_ns", "prime_wall_ns"} or
+                           "prime_ns", "draft_wall_ns", "prime_wall_ns", "gather_ns"} or
+                not positive(block["gather_ns"]) or
                 type(block["cursor"]) is not int or block["cursor"] != cursor or
-                cursor+4 > EMISSIONS or not isinstance(ids, list) or len(ids) != 4 or
-                not isinstance(drafts, list) or len(drafts) != 3 or
+                cursor+width > EMISSIONS or not isinstance(ids, list) or len(ids) != width or
+                not isinstance(drafts, list) or len(drafts) != width-1 or
                 not all(map(valid_token, ids+drafts)) or drafts[0] != teacher[cursor]):
             raise ValueError("Invalid MTP proposals or stale prefix")
-        n = next((j+1 for j in range(3) if ids[j] != drafts[j]), 4)
+        n = next((j+1 for j in range(width-1) if ids[j] != drafts[j]), width)
         if (not positive(block["committed"]) or block["committed"] != n or
                 ids[:n] != expected[cursor+1:cursor+1+n]):
             raise ValueError("Invalid MTP acceptance")
-        for key, count, wall in (("predict_ns", 3, "draft_wall_ns"), ("prime_ns", n-1, "prime_wall_ns")):
+        for key, count, wall in (("predict_ns", width-1, "draft_wall_ns"),
+                                 ("prime_ns", n-1, "prime_wall_ns")):
             durations = block[key]
             if (not isinstance(durations, list) or len(durations) != count or
                     not all(map(positive, durations)) or not positive(block[wall]) or
                     sum(durations) > block[wall]):
                 raise ValueError("Invalid MTP queue timing")
-        total = block["draft_wall_ns"] + block["prime_wall_ns"]
+        total = block["draft_wall_ns"] + block["prime_wall_ns"] + block["gather_ns"]
         if timed and (i >= len(record["step_ns"]) or i >= len(record["queue_ns"]) or
                       total+record["queue_ns"][i] > record["step_ns"][i]):
             raise ValueError("Overlapping MTP and verification intervals")
         predict += block["draft_wall_ns"]
         prime += block["prime_wall_ns"]
+        gather += block["gather_ns"]
         counts[n-1] += 1
         signature.append((cursor, drafts, ids))
         cursor += n
     tail = EMISSIONS-cursor
-    if not 0 <= tail < 4 or predict+prime > record["elapsed_ns"]:
+    if not 0 <= tail < width or predict+prime+gather > record["elapsed_ns"]:
         raise ValueError("Incomplete MTP verification")
-    accepted = cursor-quads
+    accepted = cursor-passes
     if timed and (not positive(record["draft_dispatches"]) or
-                  record["draft_dispatches"] != 3*quads*mtp.FULL + accepted*mtp.PRIME):
+                  record["draft_dispatches"] != (width-1)*passes*mtp.FULL + accepted*mtp.PRIME):
         raise ValueError("Incorrect draft dispatch count")
-    return dict(submissions=quads+tail, proposals=3*quads, accepted=accepted,
-                serial_steps=tail, committed_1_to_4=counts), signature, predict, prime
+    stats = dict(submissions=passes+tail, proposals=(width-1)*passes, accepted=accepted,
+                 serial_steps=tail)
+    stats[f"committed_1_to_{width}"] = counts
+    times = dict(predict_ns=predict, prime_ns=prime, gather_ns=gather)
+    if timed:
+        times["verify_queue_ns"] = sum(record["queue_ns"][:passes])
+    return stats, signature, times
+
+
+def _depth(data, expected, teacher, previous, oracle, quad_signature):
+    trials, replays = data["trials"], data["replays"]
+    if (set(data) != {"trials", "replays"} or not isinstance(trials, list) or
+            len(trials) != len(mtp.DEPTH_ORDER) or set(replays) != set(mtp.WIDTHS)):
+        raise ValueError("Invalid MTP depth design")
+    rates = {arm: [] for arm in mtp.DEPTH_ARMS}
+    times = {arm: [] for arm in mtp.WIDTHS}
+    signatures, stats = {"mtp4": quad_signature}, {}
+    for arm, trial in zip(mtp.DEPTH_ORDER, trials, strict=True):
+        fields = _TIMED if arm == "fp16" else _TIMED | {"blocks", "draft_dispatches"}
+        if set(trial) != fields or trial["arm"] != arm or intel_kv._predictions(trial) != expected:
+            raise ValueError("Invalid depth trial order or greedy output")
+        count, extra = EMISSIONS, 0
+        if arm != "fp16":
+            measured, blocks, costs = _check_draft(trial, expected, teacher, True, mtp.WIDTHS[arm])
+            if blocks != signatures.setdefault(arm, blocks):
+                raise ValueError("MTP rollout changed between trials")
+            stats[arm] = measured
+            times[arm].append(costs)
+            count, extra = measured["submissions"], 40*len(blocks)
+        previous = intel_kv._timing(trial, 1585, previous, submissions=count, extra_dispatches=extra)
+        rates[arm].append(trial["tok_s"])
+    for arm, width in mtp.WIDTHS.items():
+        replay = replays[arm]
+        if (not positive(replay["start_ns"]) or replay["start_ns"] < previous or
+                not positive(replay["elapsed_ns"]) or intel_kv._predictions(replay) != expected or
+                not intel_kv._tokens(replay["teacher"]) or replay["teacher"] != teacher or
+                any(replay[k] != oracle[k] for k in ("hidden_sha256", "state_sha256"))):
+            raise ValueError("MTP depth replay changed state or one-step teacher")
+        measured, blocks, _ = _check_draft(replay, expected, teacher, False, width)
+        if blocks != signatures[arm] or measured != stats[arm]:
+            raise ValueError("MTP depth replay changed proposals")
+        previous = replay["start_ns"] + replay["elapsed_ns"]
+    medians = {arm: median(samples) for arm, samples in rates.items()}
+    return dict(tok_s=rates, median_tok_s=medians, stats=stats, times=times,
+                speedup_vs_serial={arm: rate/medians["fp16"] for arm, rate in medians.items()},
+                speedup_vs_quad={arm: rate/medians["mtp4"] for arm, rate in medians.items()}), previous
 
 
 def validate(output, report):
@@ -71,7 +118,7 @@ def validate(output, report):
     previous = control["forced"]["start_ns"] + control["forced"]["elapsed_ns"] + data["setup_ns"]
     rates = {a: [] for a in mtp.ARMS}
     times = []
-    stats, signature, _, _ = _check_draft(data["mtp"], expected, teacher, False)
+    stats, signature, _ = _check_draft(data["mtp"], expected, teacher, False)
     for arm, trial in zip(mtp.ORDER, data["trials"], strict=True):
         fields = _TIMED if arm == "fp16" else _TIMED | {"blocks"}
         if arm == "mtp":
@@ -81,11 +128,10 @@ def validate(output, report):
             raise ValueError("Invalid trial schedule or changed greedy sequence")
         count, extra = EMISSIONS, 0
         if arm == "mtp":
-            measured, blocks, predict, prime = _check_draft(trial, expected, teacher, True)
+            measured, blocks, costs = _check_draft(trial, expected, teacher, True)
             if measured != stats or blocks != signature:
                 raise ValueError("MTP predictions changed between trials")
-            times.append(dict(predict_ns=predict, prime_ns=prime,
-                              verify_queue_ns=sum(trial["queue_ns"][:len(blocks)])))
+            times.append(costs)
             count, extra = stats["submissions"], 40*len(blocks)
         elif arm != "fp16":
             lookup = intel_lookup._check_blocks(trial["blocks"], expected, False)
@@ -105,10 +151,11 @@ def validate(output, report):
         if arm == "grouped":
             intel_lookup._check_blocks(replay["blocks"], expected, False)
         previous = replay["start_ns"] + replay["elapsed_ns"]
+    depth, previous = _depth(data["depth"], expected, teacher, previous, report["oracle4"], signature)
     if previous > report["worker_start_ns"] + report["worker_wall_ns"]:
         raise ValueError("MTP replay exceeds worker lifetime")
     medians = {arm: median(samples) for arm, samples in rates.items()}
     return dict(method=mtp.METHOD, sha256=digest, tok_s=rates, median_tok_s=medians,
                 speedup={arm: rate/medians["fp16"] for arm, rate in medians.items()},
                 teacher_matches=sum(a == b for a, b in zip(teacher, expected[1:], strict=True)),
-                mtp=stats, times=times)
+                mtp=stats, times=times, depth=depth)

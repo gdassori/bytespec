@@ -90,17 +90,20 @@ kernel void dispatch_marker(global uint *counter) {
     counter[0] += 1u;
 }
 
-// A four-position top-8 has at most four occurrences of any expert.
+// A top-8 block has at most one occurrence of an expert per position.
+// Ignore inactive lanes before touching the narrower selector array.
 // Only its earliest slot owns matrix work. Keep the original slot numbers
 // so each output goes to exactly the location the serial reduction expects.
 __attribute__((reqd_work_group_size(32, 1, 1)))
 kernel void expert_groups(global const float *a, global const uint *p, global uint *record) {
     const uint slot = get_local_id(0);
+    const uint slots = p[2];
+    if ((slots != 16 && slots != 24 && slots != 32) || slot >= slots) return;
     global const float *ids = a + p[0];
     const float id = ids[slot];
     uint members = 0, shift = 0;
     if (id >= 0.0f && id < 256.0f && (float)(uint)id == id) {
-        for (uint i = 0; i < 32; ++i) {
+        for (uint i = 0; i < slots; ++i) {
             if (ids[i] != id) continue;
             if (i < slot || shift == 32) {
                 members = 0;

@@ -1,4 +1,4 @@
-"""Compare quad execution and recovery after rejected drafts to serial steps."""
+"""Compare batched execution and recovery after rejected drafts to serial steps."""
 from array import array
 import ctypes as ct
 import math
@@ -45,7 +45,7 @@ class QuadGraph(unittest.TestCase):
 
     def test_spans_and_frames(self):
         graph = self.graph
-        self.assertEqual(g.BATCHES, (1, 2, 4))
+        self.assertEqual(g.BATCHES, (1, 2, 3, 4))
         self.assertEqual(graph.lookup - graph.hidden, 4 * 256)
         self.assertEqual(graph.winners - graph.lookup, 4 * 128)
         for batch, ops in zip(g.BATCHES, graph.programs, strict=True):
@@ -70,24 +70,27 @@ class QuadGraph(unittest.TestCase):
 
     def test_pack_all_positions(self):
         size = g.CAPACITY * 2 * 256
-        ops = []
-        for layer in range(10):
-            k = 4096 + 2 * size * layer
-            v = k + size
-            ops.append((g.ROTATE, 18, 4, 1, [1, 2, 3, 4, 5, 6, k, v, 256, 16, 2, 64, 7, 8], None))
-            ops.append((g.ATTENTION, 16, 4, 1, [6, 1, k, v, 9, 256, 16, 2], None))
-        compact = compact_kv(ops, batch=4)
-        for old, new in zip(ops, compact, strict=True):
-            self.assertEqual(old[:4], new[:4])
-            i = 7 if old[0] == g.ROTATE else 3
-            p = old[4]
-            self.assertEqual(new[4], [*p[:i], p[i] - size // 2, *p[i+1:], 1])
-        for bad in (True, 0, 1, 2, 3, 4., 8):
-            with self.assertRaises(ValueError):
-                compact_kv(ops, batch=bad)
-        ops[-1] = (g.ATTENTION, 16, 2, 1, *ops[-1][4:])
-        with self.assertRaises(ValueError):
-            compact_kv(ops, batch=4)
+        for batch in g.BATCHES:
+            with self.subTest(batch=batch):
+                ops = []
+                for layer in range(10):
+                    k = 4096 + 2 * size * layer
+                    v = k + size
+                    ops.append((g.ROTATE, 18, batch, 1, [1, 2, 3, 4, 5, 6, k, v, 256, 16, 2, 64, 7, 8], None))
+                    ops.append((g.ATTENTION, 16, batch, 1, [6, 1, k, v, 9, 256, 16, 2], None))
+                compact = compact_kv(ops, batch=batch)
+                for old, new in zip(ops, compact, strict=True):
+                    self.assertEqual(old[:4], new[:4])
+                    i = 7 if old[0] == g.ROTATE else 3
+                    p = old[4]
+                    self.assertEqual(new[4], [*p[:i], p[i] - size // 2, *p[i+1:], 1])
+                other = batch % 4 + 1
+                for bad in (True, 0, other, float(batch), 8):
+                    with self.assertRaises(ValueError):
+                        compact_kv(ops, batch=bad)
+                ops[-1] = (g.ATTENTION, 16, other, 1, *ops[-1][4:])
+                with self.assertRaises(ValueError):
+                    compact_kv(ops, batch=batch)
 
     def test_serial_state_and_outputs(self):
         root = Path(__file__).resolve().parents[1] / "runtime/intel"
@@ -107,13 +110,15 @@ class QuadGraph(unittest.TestCase):
         # Each entry is (submitted, committed). Repeated partial acceptance
         # wraps both rings and includes all four starting recurrent slots.
         partial = [(4, 1), (4, 2), (4, 3), (4, 4), (4, 1), (1, 1), (1, 1), (1, 1)]
-        for pos, packed, schedule in ((1, False, [(4, 4)]), (61, True, [(4, 4)]), (51, True, partial)):
+        mixed = [(3, 1), (3, 2), (3, 3), (2, 1), (3, 1), (4, 2), (3, 2), (2, 2)]
+        for pos, packed, schedule in ((1, False, [(4, 4)]), (61, True, [(4, 4)]), (51, True, partial),
+                                      (1, True, [(3, 3)] * 21 + [(1, 1)]), (51, True, mixed)):
             with self.subTest(pos=pos, packed=packed, schedule=schedule):
                 n = sum(committed for _, committed in schedule)
                 serial = self.replay(run, [(1, 1)] * n, pos, packed)
-                quad = self.replay(run, schedule, pos, packed)
+                batched = self.replay(run, schedule, pos, packed)
                 for key in serial:
-                    self.assertTrue(serial[key] == quad[key], f"Mismatch at {key}")
+                    self.assertTrue(serial[key] == batched[key], f"Mismatch at {key}")
 
     def replay(self, run, schedule, pos, packed):
         # Keep only committed rows identical. Corrupt all rejected inputs so

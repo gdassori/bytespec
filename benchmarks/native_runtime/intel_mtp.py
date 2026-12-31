@@ -1,4 +1,4 @@
-"""Trained Qwen4 block 40 as a private, GPU-only three-token proposer."""
+"""Trained Qwen4 block 40 as a private, GPU-only proposer for one to three tokens."""
 import ctypes as ct
 from hashlib import sha256
 from time import perf_counter_ns
@@ -6,7 +6,7 @@ from time import perf_counter_ns
 from benchmarks.native_runtime import intel_graph, intel_lookup
 from benchmarks.native_runtime.decode_session import valid_token
 from benchmarks.native_runtime.decode_worker import COUNT, NO_DRAFT, SEED
-from benchmarks.native_runtime.intel_schedule import KV16, REUSE_BOTH
+from benchmarks.native_runtime.intel_schedule import KV16, REUSE_BOTH, REUSE_PAIR, REUSE_TRIPLE
 
 U, Q = ct.c_uint32, ct.c_uint64
 HIDDEN = 8192
@@ -36,6 +36,12 @@ FILE = "mtp4.json"
 METHOD = "causal_mtp3_grouped_fp16"
 ARMS = ("fp16", "lookup", "grouped", "mtp")
 ORDER = tuple(ARMS[(i+j) % 4] for i in range(4) for j in (0, 1, 3, 2))
+WIDTHS = {"mtp2": 2, "mtp3": 3, "mtp4": 4}
+VARIANTS = {2: REUSE_PAIR, 3: REUSE_TRIPLE, 4: REUSE_BOTH}
+DEPTH_ARMS = ("fp16", *WIDTHS)
+# Mirror a balanced four-arm crossover to sample each arm early and late.
+_CYCLE = tuple(DEPTH_ARMS[(i+j) % 4] for i in range(4) for j in (0, 1, 3, 2))
+DEPTH_ORDER = _CYCLE + _CYCLE[::-1]
 PACKED_BYTES = 987_115_520
 FULL, PRIME = 41, 12
 
@@ -89,13 +95,15 @@ def _rebuild(draft, inputs, residuals):
     return [draft.step(i, token, residuals[i], out)[0] for i, token in enumerate(inputs)]
 
 
-def decode(target, draft, *, replay=False):
+def decode(target, draft, *, arm="mtp", replay=False):
     """Generate from the seed. Only target winners may extend the committed prefix."""
-    target.reset(REUSE_BOTH)
+    width = 4 if arm == "mtp" else WIDTHS[arm]
+    variant = VARIANTS[width]
+    target.reset(variant)
     draft.reset()
-    ids, committed = (U*4)(), U()
-    history = (HC*4)()
-    tentative = (HC*3)()
+    ids, committed = (U*width)(), U()
+    history = (HC*width)()
+    tentative = (HC*(width-1))()
     begin = perf_counter_ns()
     target.lib.bs_step(target.engine, 1, NO_DRAFT, target.frame(SEED), ids, history)
     first = ids[0]
@@ -110,21 +118,22 @@ def decode(target, draft, *, replay=False):
         before = perf_counter_ns()
         pos = len(emitted)
         proposals, predict_ns, prime_ns = [], [], []
-        if pos + 4 <= COUNT:
+        if pos + width <= COUNT:
             candidate, residual = token, hc
-            for j in range(3):
+            for j in range(width-1):
                 candidate, ns = draft.step(pos+j, candidate, residual, tentative[j])
                 proposals.append(candidate)
                 predict_ns.append(ns)
                 residual = tentative[j]
         after_draft = perf_counter_ns()
         raw = b"".join(target.frame(t) for t in (token, *proposals))
-        proposal_ids = (U*3)(*proposals) if proposals else None
-        width = 1 + len(proposals)
-        ns = target.lib.bs_verify4(target.engine, width, proposal_ids, raw, ids, history,
+        after_gather = perf_counter_ns()
+        proposal_ids = (U*(width-1))(*proposals) if proposals else None
+        batch = 1 + len(proposals)
+        ns = target.lib.bs_verify4(target.engine, batch, proposal_ids, raw, ids, history,
                                    ct.byref(committed))
         n = committed.value
-        if not 1 <= n <= width:
+        if not 1 <= n <= batch:
             raise ValueError("Invalid committed prefix")
         del target.history[pos+1+n:]
         emitted.extend(ids[:n])
@@ -138,7 +147,7 @@ def decode(target, draft, *, replay=False):
         after_prime = perf_counter_ns()
         if proposals:
             blocks.append(dict(cursor=pos, proposals=proposals, winners=list(ids), committed=n,
-                               predict_ns=predict_ns, prime_ns=prime_ns,
+                               predict_ns=predict_ns, prime_ns=prime_ns, gather_ns=after_gather-after_draft,
                                draft_wall_ns=after_draft-before, prime_wall_ns=after_prime-before_prime))
         token, hc = ids[n-1], history[n-1]
         if replay:
@@ -152,10 +161,10 @@ def decode(target, draft, *, replay=False):
     if replay:
         return dict(result, state_sha256=intel_lookup._state(target), hidden_sha256=digest.hexdigest(),
                     teacher=_rebuild(draft, [first, *emitted[:-1]], states))
-    quads = len(blocks)
-    target_calls = target.counts[REUSE_BOTH]*quads + target.counts[KV16]*(len(steps)-quads)
-    draft_calls = 3*FULL*quads + PRIME*sum(len(b["prime_ns"]) for b in blocks)
-    return dict(result, arm="mtp", warm_ns=warm, step_ns=steps, queue_ns=queue,
+    passes = len(blocks)
+    target_calls = target.counts[variant]*passes + target.counts[KV16]*(len(steps)-passes)
+    draft_calls = (width-1)*FULL*passes + PRIME*sum(len(b["prime_ns"]) for b in blocks)
+    return dict(result, arm=arm, warm_ns=warm, step_ns=steps, queue_ns=queue,
                 submissions=len(steps), dispatches=target_calls, draft_dispatches=draft_calls,
                 tok_s=COUNT*1e9/elapsed)
 
@@ -184,8 +193,12 @@ def run(target, core_path, core, command_type):
             trials.append(trial)
         grouped = intel_lookup.decode(target, grouped=True, replay=True)
         mtp = decode(target, draft, replay=True)
+        depth_trials = [target.measure() if arm == "fp16" else decode(target, draft, arm=arm)
+                        for arm in DEPTH_ORDER]
+        replays = {arm: decode(target, draft, arm=arm, replay=True) for arm in WIDTHS}
         return dict(method=METHOD, seed=SEED, backend="level_zero", draft_rows=40960,
                     weight_bytes=resident, full=FULL, prime=PRIME, setup_ns=setup,
-                    trials=trials, grouped=grouped, mtp=mtp)
+                    trials=trials, grouped=grouped, mtp=mtp,
+                    depth=dict(trials=depth_trials, replays=replays))
     finally:
         lib.bs_destroy(engine)

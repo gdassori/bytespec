@@ -1,4 +1,4 @@
-"""Compare grouped four-position experts with the ungrouped GPU kernels."""
+"""Compare grouped experts at each batch size with serial projections."""
 import ctypes as ct
 import math
 from pathlib import Path
@@ -88,16 +88,49 @@ class ReuseMatrixTests(unittest.TestCase):
         gate_up = [self.weights(kind, 2048, planes) for kind, planes in ((67, 8), (64, 7))*2]
         down = self.weights(64, 512, 15)
         expected = type(self.arena).from_buffer_copy(self.arena)
-        self.host.simulate_gu(expected, self.gu, *gate_up)
-        self.host.simulate(expected, self.down, down, 0)
-        self.host.simulate_reuse_gu(self.arena, self.gu, *gate_up, self.members)
-        self.host.simulate_reuse_down(self.arena, self.down, down, self.members)
-        for start, rows in ((self.gate, 512), (self.up, 512), (self.out, 2048)):
-            for slot in range(32):
-                begin = start + slot*rows
-                values = expected[begin:begin+rows]
+        # Build the reference one token at a time. Each prefix must leave
+        # the remaining outputs and the gaps between tensors untouched.
+        for t in range(4):
+            gu = type(self.gu).from_buffer_copy(self.gu)
+            down_p = type(self.down).from_buffer_copy(self.down)
+            gu[0] += t*2048
+            gu[1] += t*8*512
+            gu[16] += t*8*512
+            down_p[0] += t*8*512
+            down_p[1] += t*8*2048
+            gu[4] = down_p[4] = 1
+            gu[8] = down_p[8] = t*8
+            self.host.simulate_gu(expected, gu, *gate_up)
+            self.host.simulate(expected, down_p, down, 0)
+            for start, rows in ((self.gate, 512), (self.up, 512), (self.out, 2048)):
+                values = expected[start+t*8*rows:start+(t+1)*8*rows]
                 self.assertTrue(all(math.isfinite(v) and v != SENTINEL for v in values))
-        self.assertTrue(bytes(expected) == bytes(self.arena))
+            if t == 0:
+                continue
+            batch = t+1
+            with self.subTest(batch=batch):
+                result = type(self.arena).from_buffer_copy(self.arena)
+                self.gu[4] = self.down[4] = batch
+                members = members_for(self.selection[:8*batch])
+                self.host.simulate_reuse_gu(result, self.gu, *gate_up, members)
+                self.host.simulate_reuse_down(result, self.down, down, members)
+                self.assertTrue(bytes(expected) == bytes(result))
+
+    def test_stale_member_beyond_short_batch_rejects_whole_group(self):
+        before = bytes(self.arena)
+        weights = ct.create_string_buffer(15*2048*200)
+        for batch in (2, 3):
+            self.gu[4] = self.down[4] = batch
+            # A formerly valid group of four must not write a partial
+            # result. The extra Z group also carries a stale leader.
+            slots = 8*batch
+            for word in (self.members[0], 1 | ((slots+1) << 8)):
+                with self.subTest(batch=batch, word=word):
+                    members = (U*32)(word)
+                    members[slots] = slots+1
+                    self.host.simulate_reuse_gu(self.arena, self.gu, *([weights]*4), members)
+                    self.host.simulate_reuse_down(self.arena, self.down, weights, members)
+                    self.assertTrue(before == bytes(self.arena))
 
     def test_nonleaders_and_bad_member_words_do_not_write(self):
         # An all-zero table contains only nonleaders. Reject gaps, repeated
@@ -115,9 +148,10 @@ class ReuseMatrixTests(unittest.TestCase):
         buf = ct.create_string_buffer(15*2048*200)
         for params, fn, weights in ((self.gu, self.host.simulate_reuse_gu, [buf]*4),
                                     (self.down, self.host.simulate_reuse_down, [buf])):
-            for field in (2, 3, 4, 5, 7, 10, 11, 12):
-                with self.subTest(kind=params[5], field=field):
+            invalid = [(field, params[field] ^ 1) for field in (2, 3, 4, 5, 7, 10, 11, 12)]
+            for field, value in invalid + [(4, 0), (4, 1)]:
+                with self.subTest(kind=params[5], field=field, value=value):
                     bad = type(params).from_buffer_copy(params)
-                    bad[field] ^= 1
+                    bad[field] = value
                     fn(self.arena, bad, *weights, self.members)
                     self.assertTrue(before == bytes(self.arena))

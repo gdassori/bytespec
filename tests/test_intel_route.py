@@ -8,7 +8,7 @@ from benchmarks.native_runtime import intel_graph as ig
 from benchmarks.native_runtime.intel_route import optimize
 
 
-def fixture(rotated=True, batches=(1, 2)):
+def fixture(rotated=True, batches=ig.BATCHES):
     """One split FFN with interleaved experts, distinct maps and recycled scratch."""
     arena = array("f", [0, 0])
     signs = len(arena)
@@ -116,7 +116,7 @@ class RouteTests(unittest.TestCase):
                 self.assert_control(graph)
 
     def test_scratch_alias_and_invalid_geometry(self):
-        for index in (1, 2):
+        for index in ig.BATCHES:
             with self.subTest(batch=index):
                 graph = fixture()
                 ops = graph.programs[index - 1]
@@ -144,6 +144,6 @@ class RouteTests(unittest.TestCase):
         self.assertEqual(result[-8:], ops[:8])
         self.assertEqual(stats["fused_layers"], 1)
         self.assertEqual(stats["removed_dispatches"], 6)
-        for bad in (False, 0, 3):
+        for bad in (False, 0, 3., 5):
             with self.assertRaises(ValueError):
                 optimize(graph, bad)

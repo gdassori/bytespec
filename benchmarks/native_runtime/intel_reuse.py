@@ -37,13 +37,16 @@ def _transform(ops, src, dst, width, rows):
     _disjoint((src, rows * width), (dst, rows * width))
 
 
-def _routes(ops):
+def _routes(ops, batch=4):
     """Check selector, gate/up, activation, down and reduction dependencies."""
+    if type(batch) is not int or batch not in (2, 3, 4):
+        raise ValueError("Expert reuse requires two to four positions")
+    slots = 8 * batch
     routes, fused, downs, reductions = [], [], [], []
     for i, (op, x, y, z, p, name) in enumerate(ops):
         if (not isinstance(p, list) or not all(_uint(n) for n in (op, x, y, z, *p))
                 or not min(x, y, z) or (op > g.MAT and op != FUSED_GU)):
-            raise ValueError("Invalid quad command")
+            raise ValueError("Invalid expert reuse command")
         if op == g.ROUTE:
             routes.append(i)
         elif op == FUSED_GU:
@@ -51,8 +54,8 @@ def _routes(ops):
         elif op == g.REDUCE:
             reductions.append(i)
         elif op == g.MAT:
-            if len(p) != 11 or p[4] != 4 or not isinstance(name, str):
-                raise ValueError("Invalid quad projection")
+            if len(p) != 11 or p[4] != batch or not isinstance(name, str):
+                raise ValueError("Invalid expert reuse projection")
             if p[7] or name.endswith(".ffn_down_exps.weight"):
                 downs.append(i)
     if any(len(indices) != LAYERS for indices in (routes, fused, downs, reductions)):
@@ -67,21 +70,21 @@ def _routes(ops):
             raise ValueError("Unexpected expert execution order")
         router, route, gu, act, down, reduce = (ops[n] for n in (i-1, i, j, j+1, k, end))
         r, q, f, a, d, out = (cmd[4] for cmd in (router, route, gu, act, down, reduce))
-        if (route[1:4] != (1, 4, 1) or route[5] is not None or len(q) != 6 or q[3:5] != [256, 8]
+        if (route[1:4] != (1, batch, 1) or route[5] is not None or len(q) != 6 or q[3:5] != [256, 8]
                 or router[:4] != (g.MAT, 256, 1, 1) or router[5] != prefix + "gate_inp.weight"
-                or r[1:5] != [q[0], 2048, 256, 4] or (r[5], r[6]) not in ((1, 4096), (0, 8192))
+                or r[1:5] != [q[0], 2048, 256, batch] or (r[5], r[6]) not in ((1, 4096), (0, 8192))
                 or any(r[7:])):
             raise ValueError("Invalid router projection or selection")
         selector, mass = q[1:3]
-        if (gu[1:4] != (512, 1, SLOTS) or gu[5] != names or len(f) != 17
-                or f[2:9] != [2048, 512, 4, 67, 432, 8, selector] or f[10] != 0
+        if (gu[1:4] != (512, 1, slots) or gu[5] != names or len(f) != 17
+                or f[2:9] != [2048, 512, batch, 67, 432, 8, selector] or f[10] != 0
                 or not 0 < f[11] < EXPERTS or f[12] != EXPERTS or f[14:16] != [640, EXPERTS-f[11]]
-                or act[:4] != (g.SWIGLU, 4, SLOTS, 1) or act[5] is not None or len(a) != 5
+                or act[:4] != (g.SWIGLU, 4, slots, 1) or act[5] is not None or len(a) != 5
                 or a[:2] != [f[1], f[16]] or a[3:] != [512, 512]):
             raise ValueError("Invalid fused expert or activation")
-        if (down[1:4] != (2048, 1, SLOTS) or down[5] != prefix + "down_exps.weight"
-                or d[2:9] != [512, 2048, 4, 64, 160, 8, selector] or d[10] != 1
-                or reduce[1:4] != (16, 4, 1) or reduce[5] is not None or len(out) != 7
+        if (down[1:4] != (2048, 1, slots) or down[5] != prefix + "down_exps.weight"
+                or d[2:9] != [512, 2048, batch, 64, 160, 8, selector] or d[10] != 1
+                or reduce[1:4] != (16, batch, 1) or reduce[5] is not None or len(out) != 7
                 or out[:2] != [d[1], mass] or out[5:] != [2048, 8]):
             raise ValueError("Invalid routed down projection or reduction")
 
@@ -90,21 +93,21 @@ def _routes(ops):
             if not ops[i-2][4]:
                 raise ValueError("Missing router input transform")
             source = ops[i-2][4][0]
-            _transform(ops[i-2:i-1], source, r[0], 2048, 4)
-        _transform(ops[i+1:j], source, f[0], 2048, 4)
-        _transform(ops[j+2:k], a[2], d[0], 512, SLOTS)
+            _transform(ops[i-2:i-1], source, r[0], 2048, batch)
+        _transform(ops[i+1:j], source, f[0], 2048, batch)
+        _transform(ops[j+2:k], a[2], d[0], 512, slots)
         # Projection scratch may be reused by a subsequent projection.
-        live = ((selector, SLOTS), (mass, SLOTS), (f[9], EXPERTS), (f[13], EXPERTS), (d[9], EXPERTS))
-        _disjoint(*live, (q[0], 4*256), (source, 4*2048))
-        _disjoint(*live, (f[0], 4*2048), (f[1], SLOTS*512), (f[16], SLOTS*512), (a[2], SLOTS*512))
-        _disjoint(*live, (d[0], SLOTS*512), (d[1], SLOTS*2048))
+        live = ((selector, slots), (mass, slots), (f[9], EXPERTS), (f[13], EXPERTS), (d[9], EXPERTS))
+        _disjoint(*live, (q[0], batch*256), (source, batch*2048))
+        _disjoint(*live, (f[0], batch*2048), (f[1], slots*512), (f[16], slots*512), (a[2], slots*512))
+        _disjoint(*live, (d[0], slots*512), (d[1], slots*2048))
         yield i, f
 
 
-def grouped(ops):
-    """Return an independent quad recording with one grouping pass per layer."""
-    inserts = {i: (GROUP, 1, 1, 1, [f[8], layer], None)
-               for layer, (i, f) in enumerate(_routes(ops))}
+def grouped(ops, batch=4):
+    """Return an independent recording with one grouping pass per layer."""
+    inserts = {i: (GROUP, 1, 1, 1, [f[8], layer, 8*batch], None)
+               for layer, (i, f) in enumerate(_routes(ops, batch))}
     result = []
     for i, (op, x, y, z, p, name) in enumerate(ops):
         result.append((op, x, y, z, p.copy(), name))
@@ -113,13 +116,13 @@ def grouped(ops):
     return result
 
 
-def labels(ops):
+def labels(ops, batch=4):
     """Include the two I/O launches and all forty new grouping launches."""
     original = [cmd for cmd in ops if cmd[0] != GROUP]
     if (any(not all(_uint(n) for n in (*cmd[:4], *cmd[4])) for cmd in ops if cmd[0] == GROUP)
-            or grouped(original) != ops):
+            or grouped(original, batch) != ops):
         raise ValueError("Misplaced or invalid grouping dispatch")
-    result = intel_factor.labels(original, batch=4)
+    result = intel_factor.labels(original, batch=batch)
     for i, cmd in enumerate(ops):
         if cmd[0] == GROUP:
             result.insert(i + 1, "expert_groups")

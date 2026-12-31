@@ -10,7 +10,8 @@ typedef uint32_t U;
 enum { ARENA = 66u*1024*1024, FRAME = 3456, HIDDEN = 8192, VOCAB = 248320,
        MAX_MAT = 1024, MAX_OP = 4096, PARAMS = 32, ROUTE_GU = 89,
        DENSE66 = 90, WIDE66 = 91, QUAD_MAT = 92, GROUP = 93,
-       GROUP_DOWN = 94, GROUP_GU = 95, MTP_PAIR = 96, KERNELS = MTP_PAIR,
+       GROUP_DOWN = 94, GROUP_GU = 95, MTP_PAIR = 96,
+       TRIPLE_MAT = 97, KERNELS = TRIPLE_MAT,
        LAYERS = 40, ROUTE_WORDS = 64*LAYERS,
        EMBED = 17, WINNER = 18, CONTROL = 19, MAT_BASE = 20 };
 // Timestamped replays have their own lists. The throughput lists contain
@@ -18,12 +19,20 @@ enum { ARENA = 66u*1024*1024, FRAME = 3456, HIDDEN = 8192, VOCAB = 248320,
 enum { BASELINE, PAIRED, TUNED, HALF_INPUT, KV16, RESTORE_SHARED, RESTORE_MIXER, RESTORE_BOTH,
        TRACE_BASELINE, TRACE_TUNED, TRACE_KV16, TRACE_SHARED, TRACE_MIXER, TRACE_BOTH,
        ORACLE4, TRACE_ORACLE4, REUSE_DOWN, REUSE_GU, REUSE_BOTH,
-       TRACE_DOWN, TRACE_GU, TRACE_REUSE, LISTS,
+       TRACE_DOWN, TRACE_GU, TRACE_REUSE, REUSE_TRIPLE, REUSE_PAIR, LISTS,
        MTP_FULL = LISTS, MTP_PRIME, ALL_LISTS };
 enum { MTP_PREFIX = 12, MTP_COMMANDS = 41, MTP_ROW = 1280, MTP_ROWS = 40960 };
 
 static int is_quad(U variant) {
-    return variant >= ORACLE4 && variant < LISTS;
+    return variant >= ORACLE4 && variant <= TRACE_REUSE;
+}
+
+// Grouped KV16 pairs are distinct from the original FP32 PAIRED control.
+static U verification_width(U variant) {
+    if (is_quad(variant)) return 4;
+    if (variant == REUSE_TRIPLE) return 3;
+    if (variant == REUSE_PAIR) return 2;
+    return 0;
 }
 
 static int is_trace(U variant) {
@@ -152,6 +161,7 @@ static ze_kernel_handle_t get_kernel(Engine *e, U op) {
         else if (op == DENSE66) strcpy(name, "dense66");
         else if (op == WIDE66) strcpy(name, "wide66");
         else if (op == QUAD_MAT) strcpy(name, "quad");
+        else if (op == TRIPLE_MAT) strcpy(name, "triple");
         else if (op == GROUP) strcpy(name, "expert_groups");
         else if (op == GROUP_DOWN) strcpy(name, "reuse_down");
         else if (op == GROUP_GU) strcpy(name, "reuse_gu");
@@ -293,7 +303,8 @@ static void check_mtp(const Engine *e, const Command *c, U count) {
 
 static U record_list(Engine *e, U variant, U count, const Command *commands) {
     const int mtp = variant >= LISTS;
-    U batch = is_quad(variant) ? 4 : variant == PAIRED ? 2 : 1;
+    const U width = verification_width(variant);
+    const U batch = width ? width : variant == PAIRED ? 2 : 1;
     U tracing = is_trace(variant);
     U compact = !mtp && ((variant >= KV16 && variant <= RESTORE_BOTH) || variant >= TRACE_KV16);
     const int reuse = !mtp && variant >= REUSE_DOWN;
@@ -316,8 +327,8 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
         if (mtp && op == MTP_PAIR) {
             data = e->frames;
         } else if (op == GROUP) {
-            if (!reuse || !i || cmd[-1].op != 5 || cmd[-1].y != 4 || cmd[-1].p[3] != 256 ||
-                cmd[-1].p[4] != 8 || cmd[-1].p[1] != p[0] || p[0] > ARENA-32 ||
+            if (!reuse || !i || cmd[-1].op != 5 || cmd[-1].y != batch || cmd[-1].p[3] != 256 ||
+                cmd[-1].p[4] != 8 || cmd[-1].p[1] != p[0] || p[2] != 8*batch || p[0] > ARENA-p[2] ||
                 cmd->x != 1 || cmd->y != 1 || cmd->z != 1 || p[1] != grouped ||
                 grouped >= LAYERS || grouped != projected || grouped != fused)
                 fail("Invalid route grouping");
@@ -326,7 +337,7 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
             members = record + 32;
             selection = p[0];
         } else if (op == ROUTE_GU) {
-            if (batch == 2) fail("Unexpected paired fusion");
+            if (variant == PAIRED) fail("Unexpected paired fusion");
             if (reuse && (grouped != fused+1 || p[8] != selection || p[2] != 2048 || p[3] != 512))
                 fail("Missing gate/up route group");
             kernel = bind_gate_up(e, cmd, p, batch, gu ? members : NULL);
@@ -338,12 +349,13 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
             if (m.width != p[2] || m.rows != p[3] || p[4] != positions || m.kind != p[5] ||
                 (p[7] != 0 && p[7] != 8) || cmd->z != (p[7] ? p[7]*batch : 1) ||
                 (!p[7] && m.depth != 1)) fail("Invalid projection binding");
-            if (batch == 4) {
+            if (width) {
                 if (op != 16 || p[13] || cmd->x != m.rows || cmd->y != 1 ||
                     (p[7] ? (m.kind != 64 || p[10] != 1 || m.depth != 256)
                           : (m.kind != 0 && m.kind != 1 && m.kind != 66 && m.kind != 68)))
                     fail("Unsupported oracle projection");
-                op = p[7] ? MAT_BASE + m.kind : QUAD_MAT;
+                op = p[7] || batch == 2 ? MAT_BASE + m.kind :
+                     batch == 3 ? TRIPLE_MAT : QUAD_MAT;
                 if (reuse && p[7]) {
                     if (grouped != projected+1 || grouped != fused || p[8] != selection ||
                         m.width != 512 || m.rows != 2048)
@@ -441,7 +453,7 @@ static void reset_state(Engine *e, const float *initial, size_t n, U variant) {
 void bs_reset(Engine *e, const float *initial, size_t n, U variant) {
     if (!e || (n && !initial) || n > ARENA || variant >= LISTS || !e->lists[variant] ||
         (variant == PAIRED && !e->lists[BASELINE]) ||
-        (is_quad(variant) && !e->lists[KV16])) fail("Invalid initial state");
+        (verification_width(variant) && !e->lists[KV16])) fail("Invalid initial state");
     reset_state(e, initial, n, variant);
 }
 
@@ -464,7 +476,7 @@ static U winner_id(const float *winner) {
 }
 
 static uint64_t predict(Engine *e, U batch, const unsigned char *raw, U *ids) {
-    U selected = is_quad(e->chosen) && batch == 1 ? KV16 :
+    U selected = verification_width(e->chosen) && batch == 1 ? KV16 :
                  e->chosen == PAIRED && batch == 1 ? BASELINE : e->chosen;
     if (!raw || !ids || selected >= LISTS || !e->lists[selected]) fail("Invalid decode request");
     memcpy(e->frames, raw, batch*FRAME);
@@ -510,8 +522,10 @@ uint64_t bs_mtp_step(Engine *e, U position, U prime, const unsigned char *token_
 }
 
 uint64_t bs_step(Engine *e, U batch, U draft, const unsigned char *raw, U *ids, float *hidden) {
-    // Perfect-draft replay accepts only complete quartets after the seed.
+    // Perfect-draft replay accepts complete quartets after the seed. Shorter
+    // verification lists can only advance through bs_verify4 after seeding.
     if (!e || e->verifying || (batch != 1 && batch != 2 && batch != 4) || e->cursor > 65-batch ||
+        (e->cursor && (e->chosen == REUSE_TRIPLE || e->chosen == REUSE_PAIR)) ||
         (is_quad(e->chosen) ? batch != (e->cursor ? 4u : 1u) : batch == 4) ||
         (batch == 2 && e->chosen != PAIRED) || (!e->cursor && batch != 1) ||
         (batch == 2 ? draft >= VOCAB : draft != UINT32_MAX)) fail("Invalid decode cursor");
@@ -521,11 +535,12 @@ uint64_t bs_step(Engine *e, U batch, U draft, const unsigned char *raw, U *ids, 
 }
 
 // Seed once with bs_step(1). The first input is always known. Commit only
-// the matching prefix of the three proposals, but report every prediction.
+// the matching prefix of up to three proposals, but report every prediction.
 uint64_t bs_verify4(Engine *e, U batch, const U *drafts, const unsigned char *raw,
                     U *ids, float *hidden, U *accepted) {
-    if (!e || !is_quad(e->chosen) || is_trace(e->chosen) || !e->cursor ||
-        (!e->verifying && e->cursor != 1) || (batch != 1 && batch != 4) ||
+    const U width = e ? verification_width(e->chosen) : 0;
+    if (!width || is_trace(e->chosen) || !e->cursor ||
+        (!e->verifying && e->cursor != 1) || (batch != 1 && batch != width) ||
         e->cursor > 65-batch || (batch == 1 ? drafts != NULL : drafts == NULL) ||
         !accepted) fail("Invalid verification request");
     U proposals[3];
@@ -545,7 +560,8 @@ uint64_t bs_verify4(Engine *e, U batch, const U *drafts, const unsigned char *ra
 // Read only completed, synchronous validation replays. The worker hashes
 // the logical state spans while the engine is alive and before any reset.
 const float *bs_state(Engine *e, U offset, U count) {
-    if (!e || (e->chosen != TRACE_KV16 && !(is_quad(e->chosen) && (is_trace(e->chosen) || e->verifying))) ||
+    if (!e || (e->chosen != TRACE_KV16 &&
+               !(verification_width(e->chosen) && (is_trace(e->chosen) || e->verifying))) ||
         e->cursor != 65 ||
         !count || count > ARENA || offset < 2 || offset > ARENA-count)
         fail("Invalid oracle state range");
