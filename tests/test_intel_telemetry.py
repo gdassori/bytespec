@@ -27,6 +27,13 @@ class TelemetryTests(unittest.TestCase):
         (self.drm / name).symlink_to(node)
         return node
 
+    def test_render_driver(self):
+        driver = self.pci / "driver"
+        for name in ("i915", "xe", "unknown"):
+            driver.symlink_to(self.sys / "bus/pci/drivers" / name)
+            self.assertEqual(telemetry.summary(self.sys)["driver"], None if name == "unknown" else name)
+            driver.unlink()
+
     def test_match_pci_and_prefer_render_gt(self):
         other = self.link("card0", self.pci.parent / "0000:00:03.0")
         (other / "gt_act_freq_mhz").write_text("2000")
@@ -41,7 +48,7 @@ class TelemetryTests(unittest.TestCase):
             (directory / "rps_cur_freq_mhz").write_text(f"{requested}\n")
         (self.proc / "meminfo").write_text("MemFree: 64 kB\nMemAvailable:    23456789 kB\n")
         self.assertEqual(telemetry.summary(self.sys), dict(
-            render="renderD128", card="card3", uncore_imc=None,
+            render="renderD128", driver=None, card="card3", uncore_imc=None,
             gt_actual_source="class/drm/card3/gt/gt0/rps_act_freq_mhz",
             gt_requested_source="class/drm/card3/gt/gt0/rps_cur_freq_mhz"))
         with patch.object(telemetry.time, "monotonic_ns", return_value=123):

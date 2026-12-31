@@ -1,5 +1,6 @@
 """Gather packed token and PLE rows for the Intel GPU, without expanding the table."""
 import math
+import os
 import struct
 
 from benchmarks.native_runtime.intel_graph import CAPACITY
@@ -17,6 +18,22 @@ def _read(stream, offset, size):
     if len(raw) != size:
         raise ValueError("Truncated token or PLE row")
     return raw
+
+
+def _destination(dest, size):
+    try:
+        view = memoryview(dest)
+    except TypeError as error:
+        raise ValueError("Expected a writable byte buffer") from error
+    if (view.readonly or not view.c_contiguous or view.ndim != 1 or
+            view.itemsize != 1 or view.nbytes != size):
+        raise ValueError("Invalid packed row destination")
+    return view.cast("B")
+
+
+def _read_into(stream, offset, dest):
+    if os.preadv(stream.fileno(), [dest], offset) != dest.nbytes:
+        raise ValueError("Truncated token or PLE row")
 
 
 def _table(stream):
@@ -91,19 +108,26 @@ class Gather:
             if not math.isfinite(self.scale) or self.scale <= 0:
                 raise ValueError("Invalid PLE scale")
 
-    def token_row(self, token):
-        """Read one original token embedding without constructing PLE rows."""
+    def _token_position(self, token):
         if type(token) is not int or not 0 <= token < self.vocab:
             raise ValueError("Invalid embedding token")
-        return _read(self.core, self.token_offset + token * self.token_stride, self.token_stride)
+        return self.token_offset + token * self.token_stride
 
-    def rows(self, history_tokens):
-        """Pack U27_1 followed by all Q8_0 heads for the final token, in age order."""
+    def token_row(self, token):
+        """Read one original token embedding without constructing PLE rows."""
+        return _read(self.core, self._token_position(token), self.token_stride)
+
+    def token_row_into(self, token, dest):
+        """Fill the exact draft embedding buffer without moving the file cursor."""
+        _read_into(self.core, self._token_position(token), _destination(dest, self.token_stride))
+
+    def _positions(self, history_tokens):
+        """Yield the token row followed by all PLE heads in age order."""
         if (not 1 <= len(history_tokens) <= CAPACITY
                 or any(type(t) is not int or not 0 <= t < self.vocab for t in history_tokens)):
             raise ValueError("Invalid token history")
         token = history_tokens[-1]
-        data = [self.token_row(token)]
+        yield self.core, self._token_position(token), self.token_stride
         # Match the checkpoint's unsigned 64-bit products and EOS cutoff.
         key = (token * self.multipliers[0]) & MASK64
         cut = False
@@ -113,5 +137,17 @@ class Gather:
             key ^= (previous * self.multipliers[age]) & MASK64
             for h in range((age - 1) * self.per_order, age * self.per_order):
                 row = self.offsets[h] + key % self.sizes[h]
-                data.append(_read(self.table, self.ple_offset + row * self.ple_stride, self.ple_stride))
-        return b"".join(data)
+                yield self.table, self.ple_offset + row * self.ple_stride, self.ple_stride
+
+    def rows(self, history_tokens):
+        """Pack U27_1 followed by all Q8_0 heads for the final token, in age order."""
+        return b"".join(_read(*entry) for entry in self._positions(history_tokens))
+
+    def rows_into(self, history_tokens, dest):
+        """Fill a single shared GPU frame with positional reads, without staging."""
+        size = self.token_stride + len(self.offsets) * self.ple_stride
+        view = _destination(dest, size)
+        cursor = 0
+        for stream, offset, length in self._positions(history_tokens):
+            _read_into(stream, offset, view[cursor:cursor+length])
+            cursor += length

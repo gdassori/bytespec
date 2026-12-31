@@ -230,20 +230,42 @@ these costs remain in the 64-token wall clock.
 
 ### Three-position verification costs
 
-Keep two MTP proposals and the same 1,625-dispatch target graph. Compare
-the original three-position list, a register-based recurrent reduction,
-parallel projection across the input dimension, and both changes together.
-Each arm has eight timed continuations followed by a separate correctness
-replay. The supervisor compares every proposal and every winner against
-the earlier three-position study, including those past the accepted prefix.
+All three-position MTP arms now use delta16. It maps each 128-element
+recurrent state row to 16 lanes with eight register values each, preserving
+the original reduction tree and all four rollback slots. The slower
+wide3 experiment has been removed. The single-token wide66 is unchanged.
 
-The delta16 kernel maps 128 state elements onto 16 lanes with eight
-register values each. It preserves the original tree of additions across
-the columns and the four rollback slots. The wide3 kernel splits one
-U27_1 row among eight SIMD16 subgroups, preserving the order of block
-scaling and the final lane reduction. It only handles matrices with 2,048
-or 8,192 input columns and at most 512 output rows. All other operations
-use the original three-position kernels.
+Compare delta16 alone with two independent substitutions and their
+combination. dense3 interleaves two U27_1 blocks in six SIMD16 MAD chains
+while applying scales in the original order. router3 specializes the
+2,048-column FP32 and FP16 router projections. Each full target pass has
+1,625 dispatches. Of these, 30 run delta16, 415 are eligible for dense3
+and 80 for router3.
+
+Each arm has eight timed continuations with two MTP proposals, followed
+by a separate correctness replay. Compare every proposed token, winner
+and accepted prefix with the depth study, including the discarded suffix.
+After all timing and state checks, replay the same real proposal blocks
+on four separately recorded lists with device timestamps. Report stage
+times for full blocks only. The throughput trials include draft generation,
+cache repair and any serial tail, with no timestamp writes.
+
+The projection study fills each packed input directly in the existing
+Level Zero shared allocation with positional file reads. The worker
+borrows views only between synchronous submissions. It writes one
+1,280-byte embedding for the draft engine and up to three 3,456-byte
+token and PLE frames for the target. This eliminates input staging in
+Python and the final frame copy. Residual transfers, file reads and
+driver synchronization still cost time. No DRM command buffers are
+constructed by the application. A separate ABBA comparison runs the
+same delta16 list with buffered inputs (mtp3) and shared inputs (delta).
+
+The delta16 profile records selected expert IDs and membership words
+for all 40 layers. The supervisor reconstructs groups and counts packed
+matrix bytes once per unique expert per layer plus the resident dense
+matrices. This estimate excludes activation traffic, cache effects and
+the drafter. Only hardware counters can establish actual DRAM traffic.
+The render node driver comes from its PCI driver symlink when available.
 
 ## Locating FP16 decode costs
 

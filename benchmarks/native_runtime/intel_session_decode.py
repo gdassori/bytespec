@@ -292,7 +292,7 @@ def session(report, output, binary_path):
     report["oracle4"] = intel_oracle.validate(output, report, replay_stats)
     report["reuse4"] = intel_reuse_session.validate(output, report, replay_stats)
     report["lookup4"] = intel_lookup.validate(output, report)
-    report["mtp4"] = intel_mtp_session.validate(output, report)
+    report["mtp4"] = intel_mtp_session.validate(output, report, replay_stats)
     hw.check(report)
 
 

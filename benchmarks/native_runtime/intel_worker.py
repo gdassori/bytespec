@@ -25,7 +25,7 @@ from benchmarks.native_runtime.intel_gather import Gather
 from speculative.qwen4_shared_repack import _slot
 
 U, Q, P = ct.c_uint32, ct.c_uint64, ct.c_void_p
-FRAME = 3456
+FRAME = intel_mtp.FRAME
 ROWS = 4096
 WIDTH = 2048
 
@@ -47,11 +47,12 @@ def bind(path):
         (lib.bs_record, U, [P, U, U, P]),
         (lib.bs_timestamps, None, [P, P, U]),
         (lib.bs_reset, None, [P, P, ct.c_size_t, U]),
-        (lib.bs_step, Q, [P, U, U, ct.c_char_p, P, P]),
-        (lib.bs_verify4, Q, [P, U, P, ct.c_char_p, P, P, P]),
+        (lib.bs_frames, P, [P, U]),
+        (lib.bs_step, Q, [P, U, U, P, P, P]),
+        (lib.bs_verify4, Q, [P, U, P, P, P, P, P]),
         (lib.bs_mtp_record, U, [P, U, U, P]),
         (lib.bs_mtp_reset, None, [P, P, ct.c_size_t]),
-        (lib.bs_mtp_step, Q, [P, U, U, ct.c_char_p, P, P, P]),
+        (lib.bs_mtp_step, Q, [P, U, U, P, P, P, P]),
         (lib.bs_state, P, [P, U, U]),
         (lib.bs_routes, None, [P, P, U]),
         (lib.bs_destroy, None, [P]),
@@ -372,7 +373,8 @@ class Target:
 
     def record_widths(self):
         """Record only the candidate positions used by each shorter MTP rollout."""
-        for batch, variants in ((2, (REUSE_PAIR,)), (3, intel_mtp.TRIPLES.values())):
+        triples = (*intel_mtp.TRIPLES.values(), *intel_mtp.TRACES.values())
+        for batch, variants in ((2, (REUSE_PAIR,)), (3, triples)):
             ops, routing = optimize(self.graph, batch)
             expected = dict(self.routing, skipped_groups=batch*self.routing["skipped_groups"])
             grouped = intel_reuse.grouped(compact_kv(ops, batch=batch), batch=batch)
@@ -382,6 +384,8 @@ class Target:
             program = commands(self.graph, batch, self.gather.scale, self.indices, grouped)
             for variant in variants:
                 self.record(variant, program)
+                if variant in intel_mtp.TRACES.values():
+                    self.labels[variant] = labels
                 if self.counts[variant] != 1625:
                     raise ValueError("Invalid short verification dispatch count")
 
