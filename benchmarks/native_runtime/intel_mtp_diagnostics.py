@@ -43,7 +43,7 @@ def _signature(record, tokens, teacher, width):
 
 
 def summarize(data, section, arm):
-    """Return aggregate counts and measured draft-device times, without token IDs."""
+    """Return aggregate counts and measured synchronous draft queue times, without token IDs."""
     width, arms = ARMS[section]
     if arm not in arms or data["method"] != "causal_mtp3_grouped_fp16":
         raise ValueError("Unsupported MTP experiment")
