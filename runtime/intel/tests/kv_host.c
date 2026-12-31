@@ -1,4 +1,4 @@
-// Linux-only CPU execution of the attention kernels. Cooperatively switch
+// Linux-only CPU execution of the Intel kernels. Cooperatively switch
 // between 128 lanes at each workgroup barrier, with one shared scratch array.
 #include <assert.h>
 #include <math.h>
@@ -61,10 +61,8 @@ static void run_lane(void) {
     setcontext(lanes + ++lane);
 }
 
-void execute(uint op, uint count, uint batch, float *a, const uint *p) {
-    static void (*const stateful[])(float *, const uint *) = {op8, op9, op10, op11, op12, op13, op14};
-    assert(op >= 8 && op <= 14);
-    entry = stateful[op-8];
+static void run_groups(void (*fn)(float *, const uint *), uint count, uint batch, float *a, const uint *p) {
+    entry = fn;
     arena = a;
     params = p;
     groups = count;
@@ -84,4 +82,10 @@ void execute(uint op, uint count, uint batch, float *a, const uint *p) {
             assert(finished == 128);
         }
     }
+}
+
+void execute(uint op, uint count, uint batch, float *a, const uint *p) {
+    static void (*const stateful[])(float *, const uint *) = {op8, op9, op10, op11, op12, op13, op14};
+    assert(op >= 8 && op <= 14);
+    run_groups(stateful[op-8], count, batch, a, p);
 }

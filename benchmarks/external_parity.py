@@ -79,6 +79,27 @@ def validate_workload(workload, native, oracle, expected_rows, *, atol, rtol):
                 "Unexpected workload forced sequence")
 
 
+def compare_logits(x, y, *, atol, rtol):
+    """Reduce a validated pair of full-vocabulary rows in one pass."""
+    top_a = top_b = 0
+    max_abs = 0.0
+    violations = 0
+    for index, (u, v) in enumerate(zip(x, y)):
+        # Strict greater-than preserves the lowest token ID on ties.
+        if u > x[top_a]:
+            top_a = index
+        if v > y[top_b]:
+            top_b = index
+        error = abs(u - v)
+        limit = atol + rtol * abs(v)
+        if not math.isfinite(error) or not math.isfinite(limit):
+            raise ValueError("Nonfinite error or tolerance")
+        max_abs = max(max_abs, error)
+        violations += error > limit
+    return dict(native_top1=top_a, oracle_top1=top_b,
+                max_abs=max_abs, violations=violations)
+
+
 def compare(native, oracle, *, atol, rtol, expected_rows, workload):
     require(all(type(v) in (int, float) and math.isfinite(v) and v >= 0
                 for v in (atol, rtol)), "Invalid tolerances")
@@ -96,14 +117,7 @@ def compare(native, oracle, *, atol, rtol, expected_rows, workload):
     for a, b in zip(native["rows"], oracle["rows"]):
         require(a["forced_next"] == b["forced_next"], "Divergent teacher-forced prefix")
         x, y = a["logits"], b["logits"]
-        # Python max preserves the first index on ties (lowest token ID).
-        top_a = max(range(len(x)), key=x.__getitem__)
-        top_b = max(range(len(y)), key=y.__getitem__)
-        errors = [abs(u-v) for u, v in zip(x, y)]
-        limits = [atol + rtol * abs(v) for v in y]
-        require(all(map(math.isfinite, errors + limits)), "Nonfinite error or tolerance")
-        results.append(dict(position=a["position"], native_top1=top_a, oracle_top1=top_b,
-                            max_abs=max(errors), violations=sum(e > t for e, t in zip(errors, limits))))
+        results.append(dict(position=a["position"], **compare_logits(x, y, atol=atol, rtol=rtol)))
     return dict(status="pass" if all(r["native_top1"] == r["oracle_top1"] and not r["violations"]
                                      for r in results) else "fail",
                 scope="teacher-forced full logits; not free-running generation",

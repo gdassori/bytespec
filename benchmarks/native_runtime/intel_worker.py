@@ -11,12 +11,12 @@ import sys
 from time import perf_counter_ns, sleep
 
 from benchmarks.native_runtime import (
-    intel_factor, intel_graph, intel_imc, intel_kv, intel_lookup, intel_oracle, intel_reuse,
+    intel_factor, intel_graph, intel_imc, intel_kv, intel_lookup, intel_mtp, intel_oracle, intel_reuse,
     intel_reuse_session, intel_session,
 )
 from benchmarks.native_runtime.intel_route import FUSED_GU, optimize
 from benchmarks.native_runtime.intel_schedule import (
-    BASELINE, DENSE66, FACTORS, HALF_INPUT, HALF_ORDER, KV16, ORACLE4, ORDER, PAIRED,
+    BASELINE, DENSE66, FACTORS, HALF_INPUT, HALF_ORDER, KV16, ORACLE4, ORDER, PAIRED, REUSE_PAIR, REUSE_TRIPLE,
     TRACE_BASELINE, TRACE_KV16, TRACE_ORACLE4, TRACE_REUSE, TRACE_STEPS, TRACE_TUNED, TUNED,
     VERIFY_LISTS, WIDE66, compact_kv, specialize, stages,
 )
@@ -49,6 +49,9 @@ def bind(path):
         (lib.bs_reset, None, [P, P, ct.c_size_t, U]),
         (lib.bs_step, Q, [P, U, U, ct.c_char_p, P, P]),
         (lib.bs_verify4, Q, [P, U, P, ct.c_char_p, P, P, P]),
+        (lib.bs_mtp_record, U, [P, U, U, P]),
+        (lib.bs_mtp_reset, None, [P, P, ct.c_size_t]),
+        (lib.bs_mtp_step, Q, [P, U, U, ct.c_char_p, P, P, P]),
         (lib.bs_state, P, [P, U, U]),
         (lib.bs_routes, None, [P, P, U]),
         (lib.bs_destroy, None, [P]),
@@ -367,6 +370,19 @@ class Target:
                                                state_spans=self.graph.state_spans, replays=replays))
         return ops
 
+    def record_widths(self):
+        """Record only the candidate positions used by each shorter MTP rollout."""
+        for batch, variant in ((2, REUSE_PAIR), (3, REUSE_TRIPLE)):
+            ops, routing = optimize(self.graph, batch)
+            expected = dict(self.routing, skipped_groups=batch*self.routing["skipped_groups"])
+            grouped = intel_reuse.grouped(compact_kv(ops, batch=batch), batch=batch)
+            labels = intel_reuse.labels(grouped, batch=batch)
+            if routing != expected or [k for k in labels if k != "expert_groups"] != self.labels[KV16]:
+                raise ValueError("Changed short verification schedule")
+            self.record(variant, commands(self.graph, batch, self.gather.scale, self.indices, grouped))
+            if self.counts[variant] != 1625:
+                raise ValueError("Invalid short verification dispatch count")
+
     def reuse(self, ops, greedy, output):
         """Cross gate/up and down reuse on the same four-position graph."""
         grouped = intel_reuse.grouped(ops)
@@ -449,6 +465,8 @@ def run(binary, core_path, table_path, output):
             quad = gpu.oracle(greedy[0], output)
             gpu.reuse(quad, greedy[0], output)
             write(output / intel_lookup.FILE, intel_lookup.run(gpu, greedy[0]))
+            gpu.record_widths()
+            write(output / intel_mtp.FILE, intel_mtp.run(gpu, core_path, core, Command))
             gpu.controls(output)
             write(output / "stream.json", gpu.stream())
         finally:

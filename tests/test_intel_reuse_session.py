@@ -30,8 +30,8 @@ typedef unsigned int uint;
 #define get_local_id(axis) lane
 static uint lane;
 """ + source[source.index("kernel void expert_groups("):] + """
-void test(float *a, uint *out) {
-    const uint p[] = {3, 0};
+void test(float *a, uint *out, uint slots) {
+    const uint p[] = {3, 0, slots};
     for (lane=0; lane<32; ++lane) expert_groups(a, p, out);
 }
 """)
@@ -39,8 +39,13 @@ void test(float *a, uint *out) {
             subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-fPIC",
                             "-shared", str(path / "groups.c"), "-o", str(lib)], check=True, timeout=30)
             run = ct.CDLL(str(lib)).test
-            run.argtypes, run.restype = [ct.c_void_p, ct.c_void_p], None
+            run.argtypes, run.restype = [ct.c_void_p, ct.c_void_p, ct.c_uint32], None
             rng = random.Random(165)
+            sentinel = 0xffffffff
+            for slots in (0, 8, 25, 40):
+                out = (ct.c_uint32*65)(*[sentinel]*65)
+                run(None, out, slots)
+                self.assertEqual(list(out), [sentinel]*65)
             blocks = []
             for block in range(16):
                 records = []
@@ -48,10 +53,16 @@ void test(float *a, uint *out) {
                     pool = (8, 12, 32, 256)[(block+layer) % 4]
                     ids = sum((rng.sample(range(pool), 8) for _ in range(4)), [])
                     src = (ct.c_float*35)(0, 0, 0, *ids)
-                    out = (ct.c_uint32*65)(*[0xffffffff]*65)
-                    run(src, out)
-                    self.assertEqual(list(out[:32]), ids)
-                    self.assertEqual(out[64], 0xffffffff)
+                    for slots in (16, 24, 32):
+                        out = (ct.c_uint32*65)(*[sentinel]*65)
+                        run(src, out, slots)
+                        expected = [sentinel]*65
+                        expected[:slots] = ids[:slots]
+                        expected[32:32+slots] = [0]*slots
+                        for expert in set(ids[:slots]):
+                            members = [i for i, e in enumerate(ids[:slots]) if e == expert]
+                            expected[32+members[0]] = sum((i+1) << (8*j) for j, i in enumerate(members))
+                        self.assertEqual(list(out), expected)
                     records.extend(out[:64])
                 blocks.append(records)
             stats = reuse.summarize(blocks, [[64, 67]*128 for _ in range(40)])

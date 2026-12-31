@@ -7,7 +7,7 @@ from time import perf_counter_ns
 from benchmarks.native_runtime import intel_kv, intel_reuse_session
 from benchmarks.native_runtime.decode_session import positive, read_result, valid_token
 from benchmarks.native_runtime.decode_worker import COUNT, SEED, VOCAB
-from benchmarks.native_runtime.intel_schedule import ORACLE4
+from benchmarks.native_runtime.intel_schedule import ORACLE4, REUSE_BOTH
 
 FILE = "lookup4.json"
 METHOD = "greedy_suffix_2_8_fp16"
@@ -45,10 +45,11 @@ def _state(target):
     return result.hexdigest()
 
 
-def decode(target, *, inject=None, replay=False):
+def decode(target, *, inject=None, replay=False, grouped=False):
     if inject is not None and not replay:
         raise ValueError("Forced rejection is restricted to the correctness replay")
-    target.reset(ORACLE4)
+    variant = REUSE_BOTH if grouped else ORACLE4
+    target.reset(variant)
     ids, committed = (_U * 4)(), _U()
     hidden = (ct.c_float * (4 * _HIDDEN))() if replay else None
     digest = sha256()
@@ -88,9 +89,10 @@ def decode(target, *, inject=None, replay=False):
     if replay:
         return dict(result, start_ns=start, elapsed_ns=elapsed, hidden_sha256=digest.hexdigest(),
                     state_sha256=_state(target))
-    return dict(result, arm="lookup", warm_ns=warm, start_ns=start, elapsed_ns=elapsed,
+    extra = block * (target.counts[variant] - target.counts[ORACLE4])
+    return dict(result, arm="grouped" if grouped else "lookup", warm_ns=warm, start_ns=start, elapsed_ns=elapsed,
                 step_ns=steps, queue_ns=queue, submissions=len(steps),
-                dispatches=len(steps)*target.counts[ORACLE4], tok_s=COUNT*1e9/elapsed)
+                dispatches=len(steps)*target.counts[ORACLE4]+extra, tok_s=COUNT*1e9/elapsed)
 
 
 def run(target, greedy):

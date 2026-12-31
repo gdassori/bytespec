@@ -126,13 +126,18 @@ jobs:
             -ffunction-sections -fdata-sections -Wl,--gc-sections "$root/tests/verify4_host.c" \
             -lm -o verify4_host
           ./verify4_host
+          cc -std=c11 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror -fopenmp \
+            -ffunction-sections -fdata-sections -Wl,--gc-sections "$root/tests/mtp_host.c" \
+            -lm -o mtp_host
+          PYTHONPATH="$GITHUB_WORKSPACE:$GITHUB_WORKSPACE/tests" python3 -B -c \
+            'from test_intel_mtp_graph import fixture; from test_intel_mtp import host_fixture; host_fixture(fixture())' | ./mtp_host
           cat "$root/mat.cl" "$root/ops.cl" "$root/io.cl" > target.cl
           ocloc compile -file target.cl -device 12.74.4 -64 --format zebin -exclude_ir \
             -options '-cl-std=CL2.0' -o target.bin
           ocloc validate -file target.bin
           python3 "$root/check_target.py" target.bin
           ocloc disasm -file target.bin -dump disassembly
-          for kernel in mat67 control67 route_gu dense66 wide66 quad reuse_down reuse_gu; do
+          for kernel in mat8 mat67 control67 route_gu dense66 wide66 triple quad reuse_down reuse_gu; do
             asm="disassembly/.text.$kernel.asm"
             test -s "$asm"
             awk -v kernel="$kernel" '

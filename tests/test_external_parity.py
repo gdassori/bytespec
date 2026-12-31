@@ -1,12 +1,13 @@
 import copy
 import hashlib
 import json
+import random
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
-from benchmarks.external_parity import compare
+from benchmarks.external_parity import compare, compare_logits
 
 
 def trace(engine):
@@ -169,6 +170,28 @@ class ParityTests(unittest.TestCase):
         for value in (float("inf"), -1, True):
             with self.assertRaises(ValueError):
                 self.compare(atol=value)
+
+
+class StreamingReductionTests(unittest.TestCase):
+    def test_reference(self):
+        rng = random.Random(229)
+        for size in (3, 32, 151936):
+            x = [rng.randrange(-32, 33) / 8 for _ in range(size)]
+            y = [v + rng.randrange(-2, 3) / 8 for v in x]
+            for atol, rtol in ((0., 0.), (.125, .01), (.25, .02)):
+                errors = [abs(u-v) for u, v in zip(x, y)]
+                limits = [atol+rtol*abs(v) for v in y]
+                expected = dict(native_top1=max(range(size), key=x.__getitem__),
+                                oracle_top1=max(range(size), key=y.__getitem__),
+                                max_abs=max(errors),
+                                violations=sum(e > t for e, t in zip(errors, limits)))
+                self.assertEqual(compare_logits(x, y, atol=atol, rtol=rtol), expected)
+
+    def test_overflow(self):
+        for x, y, atol, rtol in (([1e308, 0.], [-1e308, 0.], 0., 0.),
+                                 ([1e308, 0.], [1e308, 0.], 0., 2.)):
+            with self.assertRaisesRegex(ValueError, "Nonfinite error or tolerance"):
+                compare_logits(x, y, atol=atol, rtol=rtol)
 
 
 if __name__ == "__main__":

@@ -175,6 +175,59 @@ against serial KV16. One repeats causal lookup. A second uses the reference
 to force commits of one, two, three and four in rotation. Its inputs and
 times are never used for the throughput comparison.
 
+## Native MTP drafting on the same iGPU
+
+The mtp4.json study keeps four balanced arms resident on one Intel GPU.
+Compare serial KV16, causal lookup with the original quad, identical lookup
+with both expert projections grouped, and three trained MTP proposals with
+the grouped verifier. Every trial processes one untimed seed and measures
+64 committed greedy outputs. The benchmark leaves the default path intact.
+
+A second Level Zero engine runs the checkpoint's unrotated block 40 with
+its own FP32 cache. It packs 987,115,520 bytes of matrices including a
+private copy of the high vocabulary tier. The target keeps all 248,320
+rows. Only the proposer restricts scoring to the 40,960 high physical
+rows, using the inverse permutation and logical IDs for tie-breaking.
+Dense attention covers the entire bounded prefix. The 41-command draft
+list pairs the U27 token with four residual lanes, normalizes both inputs,
+and applies the Q8 projection twice with two lanes per invocation. The
+remaining mix, attention, top-eight experts and head use the same native
+operators as the target. mat8 uses SIMD16 vISA multiply-adds.
+
+For each block, start with the true previous target residual. Each of the
+next two calls uses its predecessor's draft residual. Check the three
+proposals in a single four-position target pass. Preserve the first draft
+KV row. For each accepted successor, replace its tentative row using the
+corresponding verified predecessor's residual. This needs only the first
+12 commands, through the key and value writes. Mask discarded rows and
+resume at the committed cursor. The last one to three positions, if any,
+use serial KV16. Proposal, queue, host gather, residual transfer, cache
+repair and fallback all contribute to end-to-end wall time.
+
+The supervisor reconstructs acceptance and dispatch counts, verifies every
+greedy token, compares committed hidden and state hashes on separate
+replays and checks the first proposal of every block against a clean
+64-step MTP replay driven exclusively by verified residuals. That replay
+measures one-step agreement on the same continuation. It supplies no
+inputs to the timed decoder. Report it separately from the fraction of
+all three proposals accepted. Setup and correctness replays are untimed.
+
+### Measuring the number of proposals
+
+The depth study in the same receipt compares serial FP16 KV with one,
+two and three proposals (mtp2, mtp3 and mtp4 respectively). The suffix
+counts verifier positions, including the current token. All four arms
+share the resident engines. Run a four-arm balanced crossover and its
+reverse for eight complete trials per arm. Reset the relevant caches
+before the seed of each trial. Replay each width separately and require
+the same greedy tokens, hidden vectors, state and clean teacher results.
+
+The pair uses existing matrix kernels with FP16 KV. The triple decodes
+a shared weight tile for exactly three positions in SIMD16 vISA. The
+three widths group exactly 16, 24 and 32 expert slots per layer. Measure host frame gathering separately from
+proposal generation, target queue time and draft cache repair. All of
+these costs remain in the 64-token wall clock.
+
 ## Locating FP16 decode costs
 
 The Intel session keeps the original throughput results and adds a nested

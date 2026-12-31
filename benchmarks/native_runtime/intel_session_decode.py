@@ -13,7 +13,7 @@ import time
 
 from benchmarks import thinkpad_session as hw
 from benchmarks.native_runtime import (
-    intel_bottleneck, intel_kv, intel_lookup, intel_oracle, intel_reuse_session, intel_telemetry,
+    intel_bottleneck, intel_kv, intel_lookup, intel_mtp_session, intel_oracle, intel_reuse_session, intel_telemetry,
 )
 from benchmarks.native_runtime.decode_session import (
     CPU_CONTROL_RUN, CPU_CONTROL_SHA256, EMISSIONS, REFERENCE_RUN, REFERENCE_TOK_S,
@@ -251,7 +251,7 @@ def validate_kv(output, report):
 
 
 def session(report, output, binary_path):
-    files = [intel_lookup.FILE, intel_reuse_session.FILE, intel_oracle.FILE, *intel_bottleneck.FILES, "kv.json", "kv-greedy.json", "decode.json",
+    files = [intel_mtp_session.FILE, intel_lookup.FILE, intel_reuse_session.FILE, intel_oracle.FILE, *intel_bottleneck.FILES, "kv.json", "kv-greedy.json", "decode.json",
              "intel-t3.json", "routing.json", "trace.json", "stream.json",
              *(f"target-{i}.json" for i in range(len(ORDER + HALF_ORDER)))]
     if any(os.path.lexists(output / name) for name in files):
@@ -292,6 +292,7 @@ def session(report, output, binary_path):
     report["oracle4"] = intel_oracle.validate(output, report, replay_stats)
     report["reuse4"] = intel_reuse_session.validate(output, report, replay_stats)
     report["lookup4"] = intel_lookup.validate(output, report)
+    report["mtp4"] = intel_mtp_session.validate(output, report)
     hw.check(report)
 
 

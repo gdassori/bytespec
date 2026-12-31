@@ -1,4 +1,4 @@
-"""Record single, paired and four-position Qwen4 command lists for Intel.
+"""Record Intel Qwen4 command lists for one to four positions.
 
 All offsets in the programs are FP32 element indices in one arena.
 The low end holds persistent state and constants shared between recordings.
@@ -20,7 +20,7 @@ from speculative.qwen4_shared_repack import repack
 ARENA_FLOATS = 66 * 1024 * 1024
 CAPACITY = 65
 TILES = 256
-BATCHES = (1, 2, 4)
+BATCHES = (1, 2, 3, 4)
 (NORMALIZE, LOW_RANK, MIX, SCATTER, HADAMARD, ROUTE, SWIGLU, REDUCE,
  CONVOLVE, DELTA, GATE, ROTATE, ATTENTION, PLE_GATE, PLE_ADD, ARGMAX, MAT) = range(17)
 

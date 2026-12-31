@@ -354,8 +354,8 @@ BS_OP op14(global float *a, global const uint *p) {
     a[p[0] + BS_TOKEN * n + i] += a[p[1] + BS_TOKEN * n + i] + v * bs_sigmoid(v);
 }
 
-// Scan both tiers in logical ID order. Any nonfinite score invalidates its
-// entire tile, including the case where it would not otherwise win.
+// Scan in logical ID order. Only the draft head sets p[6] to omit the
+// low physical tier. A nonfinite score invalidates the whole selected tile.
 BS_OP op15(global float *a, global const uint *p) {
     local float s[256];
     uint count = p[4], hi = p[5], tiles = (uint)get_num_groups(0);
@@ -363,6 +363,7 @@ BS_OP op15(global float *a, global const uint *p) {
     uint id = 0xffffffffu;
     for (uint i = BS_INDEX; i < count; i += tiles * 128) {
         uint row = (uint)a[p[2] + i];
+        if (p[6] == 1u && row >= hi) continue;
         float score = row < hi ? a[p[0] + BS_TOKEN * hi + row]
                                : a[p[1] + BS_TOKEN * (count - hi) + row - hi];
         if (!isfinite(score)) { value = INFINITY; break; }
