@@ -42,4 +42,8 @@ inline SplitVocabularyBinding bind_split_vocabulary(const ModelFile& model,
             model.tensor(hi.name), model.tensor(lo.name), model.tensor(perm.name)};
 }
 
+// A temporary mapping would invalidate the returned spans immediately.
+SplitVocabularyBinding bind_split_vocabulary(const ModelFile&&, std::uint32_t,
+                                             std::uint32_t) = delete;
+
 } // namespace bytespec
