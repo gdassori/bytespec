@@ -40,6 +40,7 @@ class MtpTests(unittest.TestCase):
         self.target = target = self.base.target
         target.counts.update(dict.fromkeys(mtp.VARIANTS.values(), 1625))
         target.counts.update(dict.fromkeys(mtp.TRIPLES.values(), 1625))
+        target.counts.update(dict.fromkeys(mtp.QUADS.values(), 1625))
         target.info = [0, 0, 10**9, 32, 36]
         target.labels = {k: ["expert_gate_up"]*40 + ["expert_groups"]*40 + ["other"]*1545
                          for k in mtp.TRACES.values()}
@@ -176,7 +177,16 @@ class MtpTests(unittest.TestCase):
                 self.assertEqual(mtp.VARIANTS[3], 24)
                 self.assertEqual(mtp.TRIPLES, {"base": 24, "tile": 25, "compact": 26, "both": 27})
                 self.assertEqual(mtp.TRACES, {"base": 28, "tile": 29, "compact": 30, "both": 31})
-                order = [mtp.TRIPLES[k] for k in (*mtp.TRIPLE_ORDER, *mtp.TRIPLES)]
+                self.assertEqual(mtp.QUADS, {"op9": 18, "delta16": 32})
+                self.assertEqual(mtp.QUAD_ORDER, ("op9", "delta16", "delta16", "op9")*4)
+                quad = result["delta4"]
+                self.assertEqual(quad["speedup_vs_op9"]["op9"], 1)
+                for arm in mtp.QUADS:
+                    self.assertEqual(quad["stats"][arm], depth["stats"]["mtp4"])
+                    self.assertEqual(len(quad["tok_s"][arm]), 8)
+                    self.assertEqual(len(quad["times"][arm]), 8)
+                order = [mtp.QUADS[k] for k in (*mtp.QUAD_ORDER, *mtp.QUADS)]
+                order.extend(mtp.TRIPLES[k] for k in (*mtp.TRIPLE_ORDER, *mtp.TRIPLES))
                 order.extend([24]*len(mtp.MEMORY_ORDER))
                 order.extend(mtp.TRACES.values())
                 self.assertEqual(self.recordings[-len(order):], order)
@@ -248,6 +258,13 @@ class MtpTests(unittest.TestCase):
         both = ("triple", "trials", mtp.TRIPLE_ORDER.index("both"))
         base = ("triple", "replays", "base")
         for path, value in [
+                (("delta4", "trials", 0, "arm"), "delta16"),
+                (("delta4", "trials", 1, "queue_ns", 0), 10**12),
+                (("delta4", "trials", 1, "blocks", 0, "winners", 3), 777),
+                (("delta4", "trials", 1, "blocks", 0, "proposals", 2), 555),
+                (("delta4", "replays", "op9", "hidden_sha256"), "a"*64),
+                (("delta4", "replays", "delta16", "state_sha256"), "c"*64),
+                (("delta4", "replays", "delta16", "teacher", 63), 555),
                 (("profiles", "compact", "samples", 0, "winners", 2), 882),
                 (("profiles", "both", "samples", 0, "cursor"), False),
                 (("profiles", "tile", "samples", 0, "ticks", "expert_groups"), 0),

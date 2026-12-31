@@ -234,7 +234,7 @@ BS_OP op9(global float *a, global const uint *p) {
     }
 }
 
-// Fixed-width B3 delta. Each lane owns the same column in eight stripes.
+// B3/B4 delta. Each lane owns the same column in eight stripes.
 // Preserve op9's 128-element reduction tree. Its products round before
 // the shared-memory reduction, so keep them separate from the first adds.
 #ifdef __OPENCL_C_VERSION__
@@ -261,14 +261,16 @@ static inline float bs_delta_dot(const float *state, const float *x) {
 __attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(16, 1, 1)))
 kernel void delta16(global float *a, global const uint *p) {
     const uint d = p[8], groups = p[9], inner = p[10] * d, channel = BS_GROUP;
-    if (d != 128 || groups != 16 || p[10] != 32 || p[11] != 3 || channel >= inner) return;
+    const uint steps = p[11], stride = p[3];
+    if (d != 128 || groups != 16 || p[10] != 32 || (steps != 3 && steps != 4) ||
+        (stride != 32 && stride != 64) || channel >= inner || BS_TOKEN || get_group_id(2)) return;
     const uint head = channel / d, group = head % groups;
     const uint previous = (uint)a[1], row = p[6] + channel * d + BS_LANE;
     float state[8];
     for (uint i = 0; i < 8; ++i)
         state[i] = a[row + previous * inner * d + 16*i];
-    for (uint step = 0; step < 3; ++step) {
-        const uint control = step * p[3] + head;
+    for (uint step = 0; step < steps; ++step) {
+        const uint control = step * stride + head;
         const float alpha = a[p[2] + control] + a[p[4] + head];
         const float dt = fmax(alpha, 0.0f) + log(1.0f + exp(-fabs(alpha)));
         const float decay = exp(a[p[5] + head] * dt);
@@ -286,6 +288,8 @@ kernel void delta16(global float *a, global const uint *p) {
         for (uint i = 0; i < 8; ++i) state[i] += residual * key[i];
         const float value = bs_delta_dot(state, query) * rsqrt((float)d);
         if (BS_LANE == 0) a[p[7] + step * inner + channel] = value;
+        // The fourth step replaces the initial snapshot. At least one
+        // step commits, so only the four new snapshots can be resumed.
         const uint next = (previous + step + 1u) % 4u;
         for (uint i = 0; i < 8; ++i)
             a[row + next * inner * d + 16*i] = state[i];
