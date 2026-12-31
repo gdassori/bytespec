@@ -47,6 +47,11 @@ public:
         }
     }
 
+    SplitVocabularyHead(const SplitVocabularyHead&) = delete;
+    SplitVocabularyHead& operator=(const SplitVocabularyHead&) = delete;
+    SplitVocabularyHead(SplitVocabularyHead&&) = delete;
+    SplitVocabularyHead& operator=(SplitVocabularyHead&&) = delete;
+
     // Traverse physical rows for locality without materializing dense weights.
     // The evaluator receives the actual GGML type and one exact packed row.
     template<class RowDot>
