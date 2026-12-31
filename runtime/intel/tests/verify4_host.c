@@ -6,9 +6,9 @@
 
 _Static_assert(ARENA == 66u*1024*1024, "Four recurrent state slots must fit");
 _Static_assert(REUSE_TRIPLE == 22 && REUSE_PAIR == 23, "Verification ABI changed");
-_Static_assert(TRIPLE_BASE == 24 && TRIPLE_TILE == 25 && TRIPLE_COMPACT == 26 &&
+_Static_assert(TRIPLE_BASE == 24 && TRIPLE_TILE == 25 && TRIPLE_EXTENDED == 26 &&
                TRIPLE_BOTH == 27, "Triple ABI changed");
-_Static_assert(TRACE_BASE3 == 28 && TRACE_TILE == 29 && TRACE_COMPACT == 30 &&
+_Static_assert(TRACE_BASE3 == 28 && TRACE_TILE == 29 && TRACE_EXTENDED == 30 &&
                TRACE_TRIPLE_BOTH == 31, "Triple trace ABI changed");
 _Static_assert(QUAD_DELTA == 32 && LISTS == 33 && MTP_FULL == LISTS &&
                MTP_PRIME == LISTS+1 && ALL_LISTS == LISTS+2, "Quad and draft lists overlap");
@@ -148,11 +148,21 @@ static void projection_geometry(void) {
         U op = (m.width == 256 || m.width == 2048) ? TILE3 : DENSE3;
         assert(triple_projection(TRIPLE_BASE, m, p) == DENSE3);
         assert(triple_projection(TRIPLE_TILE, m, p) == op);
-        assert(triple_projection(TRIPLE_COMPACT, m, p) == DENSE3);
+        assert(triple_projection(TRIPLE_EXTENDED, m, p) == op);
         assert(triple_projection(TRIPLE_BOTH, m, p) == op);
-        m.rows--;
+        for (U rows=2047; rows<=2049; ++rows) {
+            m.rows = rows;
+            const U extended = rows == 2048 && (m.width == 512 || m.width == 2048 || m.width == 4096)
+                               ? TILE3 : DENSE3;
+            assert(triple_projection(TRIPLE_BASE, m, p) == DENSE3);
+            assert(triple_projection(TRIPLE_TILE, m, p) == DENSE3);
+            assert(triple_projection(TRIPLE_BOTH, m, p) == DENSE3);
+            assert(triple_projection(TRIPLE_EXTENDED, m, p) == extended);
+        }
+        m.rows = 8191;
         assert(triple_projection(TRIPLE_BOTH, m, p) == DENSE3);
-        m.rows++;
+        assert(triple_projection(TRIPLE_EXTENDED, m, p) == DENSE3);
+        m.rows = 8192;
     }
     MUST_FAIL(m.stride--; triple_projection(TRIPLE_TILE, m, p));
     MUST_FAIL(p[1]++; triple_projection(TRIPLE_TILE, m, p));
@@ -165,11 +175,11 @@ static void projection_geometry(void) {
         m.rows = m.kind ? 256 : 1;
         assert(triple_projection(TRIPLE_BASE, m, p) == ROUTER3);
         assert(triple_projection(TRIPLE_TILE, m, p) == ROUTER3);
-        assert(triple_projection(TRIPLE_COMPACT, m, p) == ROUTER3);
+        assert(triple_projection(TRIPLE_EXTENDED, m, p) == ROUTER3);
         assert(triple_projection(TRIPLE_BOTH, m, p) == ROUTER3);
-        MUST_FAIL(p[10] = 1; triple_projection(TRIPLE_COMPACT, m, p));
-        MUST_FAIL(m.rows++; triple_projection(TRIPLE_COMPACT, m, p));
-        MUST_FAIL(m.width--; triple_projection(TRIPLE_COMPACT, m, p));
+        MUST_FAIL(p[10] = 1; triple_projection(TRIPLE_EXTENDED, m, p));
+        MUST_FAIL(m.rows++; triple_projection(TRIPLE_EXTENDED, m, p));
+        MUST_FAIL(m.width--; triple_projection(TRIPLE_EXTENDED, m, p));
         MUST_FAIL(p[0] = ARENA-1; triple_projection(TRIPLE_BOTH, m, p));
         MUST_FAIL(p[1] = 1; triple_projection(TRIPLE_BOTH, m, p));
     }
@@ -180,14 +190,17 @@ static void projection_geometry(void) {
 }
 
 static void grid_geometry(void) {
-    const U rows[] = {8192, 8193, 12288, 131072, 131073, 207360, VOCAB};
+    const U rows[] = {2048, 8192, 8193, 12288, 131072, 131073, 207360, VOCAB};
     for (U i = 0; i < sizeof(rows)/sizeof(*rows); ++i) {
         ze_group_count_t grid = tile_grid(rows[i]);
         U covered = 4*grid.groupCountX*grid.groupCountY;
         assert(grid.groupCountX <= 32768 && grid.groupCountY <= 2 && grid.groupCountZ == 1);
         assert(covered >= rows[i] && covered < rows[i]+8);
+        if (rows[i] == 2048) assert(grid.groupCountX == 512 && grid.groupCountY == 1);
         if (rows[i] == 207360) assert(covered == rows[i]);
     }
+    MUST_FAIL(tile_grid(2047));
+    MUST_FAIL(tile_grid(2049));
     MUST_FAIL(tile_grid(8191));
     MUST_FAIL(tile_grid(VOCAB+1));
     for (U rows = 512; rows <= 2048; rows *= 4) {

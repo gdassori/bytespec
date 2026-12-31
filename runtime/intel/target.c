@@ -20,8 +20,8 @@ enum { BASELINE, PAIRED, TUNED, HALF_INPUT, KV16, RESTORE_SHARED, RESTORE_MIXER,
        TRACE_BASELINE, TRACE_TUNED, TRACE_KV16, TRACE_SHARED, TRACE_MIXER, TRACE_BOTH,
        ORACLE4, TRACE_ORACLE4, REUSE_DOWN, REUSE_GU, REUSE_BOTH,
        TRACE_DOWN, TRACE_GU, TRACE_REUSE, REUSE_TRIPLE, REUSE_PAIR,
-       TRIPLE_BASE, TRIPLE_TILE, TRIPLE_COMPACT, TRIPLE_BOTH,
-       TRACE_BASE3, TRACE_TILE, TRACE_COMPACT, TRACE_TRIPLE_BOTH, QUAD_DELTA, LISTS,
+       TRIPLE_BASE, TRIPLE_TILE, TRIPLE_EXTENDED, TRIPLE_BOTH,
+       TRACE_BASE3, TRACE_TILE, TRACE_EXTENDED, TRACE_TRIPLE_BOTH, QUAD_DELTA, LISTS,
        MTP_FULL = LISTS, MTP_PRIME, ALL_LISTS };
 enum { MTP_PREFIX = 12, MTP_COMMANDS = 41, MTP_ROW = 1280, MTP_ROWS = 40960 };
 
@@ -67,7 +67,7 @@ typedef struct {
     ze_kernel_handle_t kernels[KERNELS+1];
     Matrix matrices[MAX_MAT];
     U count, ordinal, hidden, winners, cursor, chosen, last_target, verifying, dispatches[ALL_LISTS];
-    U mtp_perm;
+    U mtp_perm, mtp_scores;
     Command mtp_prefix[MTP_PREFIX];
     uint64_t *timestamps;
     U *params, *routes;
@@ -340,9 +340,10 @@ static U triple_projection(U mode, Matrix m, const U *p) {
     if (m.kind == 66) {
         if (m.width != 256 && m.width != 512 && m.width != 2048 &&
             m.width != 4096 && m.width != 8192) fail("Invalid dense3 input width");
-        const int tile = (mode == TRIPLE_TILE || mode == TRIPLE_BOTH) &&
-                         (m.width == 256 || m.width == 2048) && m.rows >= 8192;
-        op = tile ? TILE3 : DENSE3;
+        const int large = (m.width == 256 || m.width == 2048) && m.rows >= 8192;
+        const int medium = m.rows == 2048 && (m.width == 512 || m.width == 2048 || m.width == 4096);
+        const int tiled = mode == TRIPLE_TILE || mode == TRIPLE_BOTH || mode == TRIPLE_EXTENDED;
+        op = (tiled && large) || (mode == TRIPLE_EXTENDED && medium) ? TILE3 : DENSE3;
     } else if (m.kind == 0 || m.kind == 1) {
         if (m.width != 2048 || m.rows != (m.kind ? 256u : 1u)) fail("Invalid router3 shape");
         op = ROUTER3;
@@ -357,7 +358,7 @@ static U triple_projection(U mode, Matrix m, const U *p) {
 // A tiled group owns four consecutive rows. Keep the vocabulary grid
 // below the per-axis limit without rounding it up to two full 32K strips.
 static ze_group_count_t tile_grid(U rows) {
-    if (rows < 8192 || rows > VOCAB) fail("Invalid tile3 grid");
+    if ((rows != 2048 && rows < 8192) || rows > VOCAB) fail("Invalid tile3 grid");
     const U groups = (rows+3)/4;
     const U y = groups > 32768 ? 2 : 1;
     return (ze_group_count_t){(groups+y-1)/y, y, 1};
@@ -385,8 +386,11 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
     const U mode = is_triple_trace(variant) ? TRIPLE_BASE + (variant-TRACE_BASE3) : variant;
     const int specialized = mode >= TRIPLE_BASE && mode <= TRIPLE_BOTH;
     const U delta_width = delta16_width(variant);
-    const int tiled = mode == TRIPLE_TILE || mode == TRIPLE_BOTH;
-    const int folded = mode == TRIPLE_COMPACT || mode == TRIPLE_BOTH;
+    // Extended keeps the original 123 large products and adds 40 output
+    // projections, 40 shared expert down projections and one PLE value.
+    const U expected_tiles = mode == TRIPLE_EXTENDED ? 204u :
+                             (mode == TRIPLE_TILE || mode == TRIPLE_BOTH) ? 123u : 0u;
+    const int folded = mode == TRIPLE_EXTENDED || mode == TRIPLE_BOTH;
     U delta_count = 0, dense_count = 0, tile_count = 0, routers[2] = {0};
     U fused = 0, grouped = 0, projected = 0, selection = 0;
     U *members = NULL;
@@ -510,7 +514,7 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
     }
     if (reuse && projected != LAYERS) fail("Incomplete grouped expert schedule");
     if (delta_width && delta_count != 30) fail("Incomplete SIMD16 recurrence schedule");
-    if (specialized && (dense_count != 415 || tile_count != (tiled ? 123u : 0u) ||
+    if (specialized && (dense_count != 415 || tile_count != expected_tiles ||
                         routers[0] != LAYERS || routers[1] != LAYERS))
         fail("Incomplete triple specialization");
     ZE(zeCommandListAppendBarrier(list, NULL, 0, NULL));
@@ -538,14 +542,17 @@ U bs_mtp_record(Engine *e, U prime, U count, const Command *commands) {
     } else {
         memcpy(e->mtp_prefix, commands, sizeof(e->mtp_prefix));
     }
-    if (!prime) e->mtp_perm = commands[count-2].p[2];
+    if (!prime) {
+        e->mtp_perm = commands[count-2].p[2];
+        e->mtp_scores = commands[count-2].p[0];
+    }
     record_list(e, MTP_FULL+prime, count, commands);
     return count;
 }
 
 static void reset_state(Engine *e, const float *initial, size_t n, U variant) {
     e->chosen = variant;
-    e->last_target = LISTS;
+    e->last_target = ALL_LISTS;
     if (n) memcpy(e->arena, initial, n*sizeof(float));
     memset(e->arena+n, 0, (ARENA-n)*sizeof(float));
     e->cursor = 0;
@@ -627,6 +634,7 @@ uint64_t bs_mtp_step(Engine *e, U position, U prime, const unsigned char *token_
     e->arena[0] = (float)position;
     e->cursor = position;
     uint64_t elapsed = submit(e, MTP_FULL+prime);
+    e->last_target = MTP_FULL+prime;
     if (prime) {
         ++e->cursor;
     } else {
@@ -637,6 +645,48 @@ uint64_t bs_mtp_step(Engine *e, U position, U prime, const unsigned char *token_
         commit(e, 1, out);
     }
     return elapsed;
+}
+
+static U mtp_physical_row(float value) {
+    if (!(value >= 0 && value < VOCAB) || (float)(U)value != value)
+        fail("Invalid MTP vocabulary row");
+    return (U)value;
+}
+
+// Untimed replay only. Inspect the completed full step before the next
+// submission reuses its scratch. Zero means the target was never scored.
+U bs_mtp_rank(Engine *e, U position, U proposal, U target) {
+    if (!e || !e->arena || e->chosen != MTP_FULL || e->last_target != MTP_FULL ||
+        !e->lists[MTP_FULL] || position >= 64 || e->cursor != position+1 ||
+        e->arena[0] != (float)position || proposal >= VOCAB || target >= VOCAB ||
+        !span(e->mtp_perm, VOCAB) || !span(e->mtp_scores, MTP_ROWS) || !span(e->winners, 2))
+        fail("Invalid MTP rank request");
+    const float *perm = e->arena+e->mtp_perm, *scores = e->arena+e->mtp_scores;
+    const float *winner = e->arena+e->winners;
+    const U row = mtp_physical_row(perm[target]);
+    const float threshold = row < MTP_ROWS ? scores[row] : -INFINITY;
+    U seen[(VOCAB+31)/32] = {0};
+    U rank = 1, best = VOCAB;
+    float high = -INFINITY;
+    // Logical ID order gives the same tie break as op15 and winner.
+    // Validate the entire permutation even on a shortlist miss.
+    for (U i=0; i<VOCAB; ++i) {
+        U physical = mtp_physical_row(perm[i]);
+        U bit = 1u << (physical%32);
+        if (seen[physical/32] & bit) fail("Duplicate MTP vocabulary row");
+        seen[physical/32] |= bit;
+        if (physical >= MTP_ROWS) continue;
+        float score = scores[physical];
+        if (!isfinite(score)) fail("Nonfinite MTP score");
+        if (score > high) {
+            high = score;
+            best = i;
+        }
+        if (score > threshold || (score == threshold && i < target)) ++rank;
+    }
+    if (best != proposal || winner_id(winner) != best || winner[0] != high)
+        fail("MTP rank disagrees with proposal");
+    return row < MTP_ROWS ? rank : 0;
 }
 
 uint64_t bs_step(Engine *e, U batch, U draft, const unsigned char *raw, U *ids, float *hidden) {

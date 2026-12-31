@@ -152,7 +152,7 @@ def _profiles(output, report, data, previous, replay_stats):
     weights = intel_reuse.active_weights(routes, base["tiers"], len(blocks), data["matrix_bytes"])
     if weights["dense_bytes_per_block"] != 1_524_453_376:
         raise ValueError("Unexpected dense matrix footprint")
-    for arm in ("tile", "compact", "both"):
+    for arm in ("tile", "extended", "both"):
         for sample, reference in zip(traces[arm]["samples"], routes, strict=True):
             if sample.get("route_sha256") != _route_digest(reference, arm != "tile"):
                 raise ValueError(f"Changed expert routes for {arm} at cursor {sample['cursor']}")
@@ -184,13 +184,60 @@ def _memory(trials, expected, teacher, previous, signature):
                 shared_vs_buffered=medians["base"]/medians["mtp3"]), previous
 
 
+def _rank_summary(ranking, replays, previous):
+    """Count only reachable proposals, including the first mismatch of each block."""
+    widths = {"mtp3": 3, "mtp4": 4}
+    if (not isinstance(ranking, dict) or set(ranking) != {"start_ns", "elapsed_ns", "rows"} or
+            not positive(ranking["start_ns"]) or ranking["start_ns"] < previous or
+            not positive(ranking["elapsed_ns"]) or not isinstance(ranking["rows"], dict) or
+            set(ranking["rows"]) != set(widths)):
+        raise ValueError("Invalid untimed MTP rank replay")
+    known = set(replays["mtp4"]["teacher"])
+    for arm in widths:
+        for block in replays[arm]["blocks"]:
+            known.update(block["proposals"])
+    membership = dict.fromkeys(known, True)
+    shared, result = {}, {}
+    for arm, width in widths.items():
+        rows, blocks = ranking["rows"][arm], replays[arm]["blocks"]
+        if not isinstance(rows, list) or len(rows) != len(blocks):
+            raise ValueError("Missing rank replay blocks")
+        counts = [dict(eligible=0, top1=0, top2=0, top4=0, top8=0, outside=0)
+                  for _ in range(width-1)]
+        for row, block in zip(rows, blocks, strict=True):
+            pos = block["cursor"]
+            if (not isinstance(row, dict) or set(row) != {"cursor", "ranks"} or
+                    type(row["cursor"]) is not int or row["cursor"] != pos or
+                    not isinstance(row["ranks"], list) or
+                    len(row["ranks"]) != min(block["committed"], width-1)):
+                raise ValueError("Unreachable or missing MTP proposal rank")
+            for j, rank in enumerate(row["ranks"]):
+                winner, proposal = block["winners"][j], block["proposals"][j]
+                if (type(rank) is not int or not 0 <= rank <= mtp.DRAFT_ROWS or
+                        (rank == 1) != (winner == proposal) or
+                        membership.setdefault(winner, rank > 0) != (rank > 0)):
+                    raise ValueError("Inconsistent MTP shortlist rank")
+                # At matching cursors the draft caches were repaired from the
+                # same committed prefix, regardless of target batch width.
+                entry = proposal, winner, rank
+                if shared.setdefault((pos, j), entry) != entry:
+                    raise ValueError("MTP rank changed across matching prefixes")
+                count = counts[j]
+                count["eligible"] += 1
+                count["outside"] += rank == 0
+                for k in (1, 2, 4, 8):
+                    count[f"top{k}"] += 0 < rank <= k
+        result[arm] = counts
+    return result, ranking["start_ns"] + ranking["elapsed_ns"]
+
+
 def validate(output, report, replay_stats):
     data, digest = read_result(output / FILE)
     control, checksum = read_result(output / intel_lookup.FILE)
     if (checksum != report["lookup4"]["sha256"] or data["method"] != mtp.METHOD or
             type(data["seed"]) is not int or data["seed"] != SEED or data["backend"] != "level_zero" or
             not positive(data["setup_ns"]) or any(not positive(data[k]) or data[k] != v for k, v in
-                (("weight_bytes", mtp.PACKED_BYTES), ("draft_rows", 40960), ("full", mtp.FULL),
+                (("weight_bytes", mtp.PACKED_BYTES), ("draft_rows", mtp.DRAFT_ROWS), ("full", mtp.FULL),
                  ("prime", mtp.PRIME))) or not isinstance(data["trials"], list) or
             len(data["trials"]) != len(mtp.ORDER) or not intel_kv._tokens(data["mtp"]["teacher"])):
         raise ValueError("Invalid MTP method, geometry or control")
@@ -243,13 +290,15 @@ def validate(output, report, replay_stats):
     triple, previous, _ = _crossover(
         data["triple"], expected, teacher, previous, report["oracle4"], order=mtp.TRIPLE_ORDER,
         widths=dict.fromkeys(mtp.TRIPLES, 3), signatures=dict.fromkeys(mtp.TRIPLES, signatures["mtp3"]),
-        controls={"base": "base"})
+        controls={"base": "base", "both": "both"})
     memory, previous = _memory(data["memory_trials"], expected, teacher, previous, signatures["mtp3"])
     triple["profiles"], previous = _profiles(output, report, data, previous, replay_stats)
+    ranks, previous = _rank_summary(data.get("ranking"), data["depth"]["replays"], previous)
     if previous > report["worker_start_ns"] + report["worker_wall_ns"]:
         raise ValueError("MTP replay exceeds worker lifetime")
     medians = {arm: median(samples) for arm, samples in rates.items()}
     return dict(method=mtp.METHOD, sha256=digest, tok_s=rates, median_tok_s=medians,
                 speedup={arm: rate/medians["fp16"] for arm, rate in medians.items()},
                 teacher_matches=sum(a == b for a, b in zip(teacher, expected[1:], strict=True)),
-                mtp=stats, times=times, depth=depth, delta4=delta4, triple=triple, memory=memory)
+                mtp=stats, times=times, depth=depth, delta4=delta4, triple=triple, memory=memory,
+                proposal_ranks=ranks)
