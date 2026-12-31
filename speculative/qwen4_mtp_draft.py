@@ -39,23 +39,22 @@ class _Endpoint:
         return outputs
 
 
-def _expert_inputs(weights, selected):
-    """Bound staging to the routed subset. Preserve the signed codes and scales."""
+def _expert_planes(weights):
+    """Split immutable Q8_0 blocks once. Keep int8 codes and FP16 scales."""
     for tensor in (weights.gate, weights.up, weights.down):
-        rows = tensor.shape[1]
-        chunk = tensor[selected]
-        codes, scales = decode_q8_0(chunk.reshape(len(selected)*rows, -1))
-        yield codes.reshape(len(selected), rows, -1, 32)
-        yield scales.reshape(len(selected), rows, -1, 1)
+        count, rows, stride = tensor.shape
+        codes, scales = decode_q8_0(tensor.reshape(count * rows, stride))
+        yield codes.reshape(count, rows, -1, 32)
+        yield scales.reshape(count, rows, -1, 1)
 
 
 class MtpDraft:
     """Single-sequence MTP session. Position zero consumes the first token/HC pair."""
 
-    def __init__(self, path, device="NPU"):
-        self._initialize(load_draft(path), device)
+    def __init__(self, path, device="NPU", *, high_tier_only=False):
+        self._initialize(load_draft(path), device, high_tier_only=high_tier_only)
 
-    def _initialize(self, weights, device):
+    def _initialize(self, weights, device, *, high_tier_only=False):
         import numpy as np
         import openvino as ov
         from speculative.qwen4_mtp_graph import build_attention, build_experts
@@ -69,8 +68,17 @@ class MtpDraft:
         self.version = ov.__version__
         self.attention = _Endpoint(core, build_attention(weights), device)
         self.experts = _Endpoint(core, build_experts(weights), device)
+        # ~816 MiB on the pinned core, prepared outside the timed decode loop.
+        # Only the routed rows are gathered and sent to the device per proposal.
+        self.planes = tuple(_expert_planes(weights.routed))
+        self.vocabulary = "high-tier-only" if high_tier_only else "full"
+        # Preserve logical ID order for ties. Physical rows are permuted, so a
+        # high-tier shortlist is not the first N token IDs. Only drafts use it.
+        rows = len(weights.hi) if high_tier_only else len(weights.inverse)
+        self.tokens = np.flatnonzero(weights.inverse < rows)
+        self.row_ids = weights.inverse[self.tokens]
         self.head = [_Endpoint(core, build_q8_0_matmul(rows), device)
-                     for rows in weights.vocabulary()]
+                     for rows in weights.vocabulary(high_tier_only=high_tier_only)]
         _, groups, dim = weights.qkv.geometry(len(weights.front.enorm))
         self.keys = np.zeros((groups, CACHE_LIMIT - 1, dim), np.float32)
         self.values = np.zeros_like(self.keys)
@@ -82,6 +90,8 @@ class MtpDraft:
         graphs = [self.attention, self.experts, *self.head]
         return {"requested_device": self.device, "device_name": self.device_name,
                 "openvino_version": self.version, "cache_limit": CACHE_LIMIT,
+                "vocabulary": self.vocabulary, "vocab_rows": len(self.tokens),
+                "expert_plane_bytes": sum(p.nbytes for p in self.planes),
                 "execution_devices": sorted({d for g in graphs for d in g.devices}),
                 "attention_compile_ns": self.attention.compile_ns,
                 "experts_compile_ns": self.experts.compile_ns,
@@ -128,12 +138,12 @@ class MtpDraft:
             selected = np.argsort(-router[0], kind="stable")[:w.selected]
             scores = np.ascontiguousarray(router[:, selected])
             final, mixed = self.experts([residual, x, inject, shared, scores,
-                                         *_expert_inputs(w.routed, selected)])
+                                         *(plane[selected] for plane in self.planes)])
             after_experts = perf_counter_ns()
             physical = np.concatenate([graph([mixed])[0][0] for graph in self.head])
-            if len(physical) != len(w.inverse):
+            if len(physical) != len(self.tokens):
                 raise ValueError("Incomplete split vocabulary")
-            proposal = int(np.argmax(physical[w.inverse]))
+            proposal = int(self.tokens[np.argmax(physical[self.row_ids])])
             result = proposal, final
             sample.update(experts_ns=after_experts - after_attn,
                           vocab_ns=perf_counter_ns() - after_experts, proposal=proposal)

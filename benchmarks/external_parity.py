@@ -48,7 +48,33 @@ def validate(trace):
                 "Nonfinite or invalid logit")
 
 
-def compare(native, oracle, *, atol, rtol, expected_rows):
+def validate_workload(workload, native, oracle, expected_rows):
+    """Bind both traces to an independently selected model and token sequence."""
+    require(isinstance(workload, dict), "Expected workload object")
+    require(type(workload.get("schema_version")) is int and workload["schema_version"] == 1,
+            "Unsupported workload schema")
+    for key in ("core_sha256", "ple_sha256", "tokenizer_sha256"):
+        require(digest(workload.get(key), 64), f"Invalid workload {key}")
+        require(workload[key] == native[key] == oracle[key], f"Unexpected workload {key}")
+    for key, trace in (("native_revision", native), ("oracle_revision", oracle)):
+        require(digest(workload.get(key), 40), f"Invalid workload {key}")
+        require(workload[key] == trace["revision"], f"Unexpected workload {key}")
+    size = workload.get("vocab_size")
+    require(type(size) is int and size == native["vocab_size"] == oracle["vocab_size"],
+            "Unexpected workload vocabulary size")
+    for key in ("seed", "forced_next"):
+        tokens = workload.get(key)
+        require(isinstance(tokens, list) and tokens and
+                all(type(t) is int and 0 <= t < size for t in tokens),
+                f"Invalid workload {key}")
+    require(workload["seed"] == native["seed"] == oracle["seed"], "Unexpected workload seed")
+    require(len(workload["forced_next"]) == expected_rows, "Unexpected workload length")
+    for trace in (native, oracle):
+        require(workload["forced_next"] == [row["forced_next"] for row in trace["rows"]],
+                "Unexpected workload forced sequence")
+
+
+def compare(native, oracle, *, atol, rtol, expected_rows, workload):
     require(all(type(v) in (int, float) and math.isfinite(v) and v >= 0
                 for v in (atol, rtol)), "Invalid tolerances")
     validate(native)
@@ -60,6 +86,7 @@ def compare(native, oracle, *, atol, rtol, expected_rows):
     require(type(expected_rows) is int and expected_rows > 0 and
             len(native["rows"]) == len(oracle["rows"]) == expected_rows,
             "Incomplete position coverage")
+    validate_workload(workload, native, oracle, expected_rows)
     results = []
     for a, b in zip(native["rows"], oracle["rows"]):
         require(a["forced_next"] == b["forced_next"], "Divergent teacher-forced prefix")
@@ -94,6 +121,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("native")
     parser.add_argument("oracle")
+    parser.add_argument("--workload", required=True, help="Independently pinned workload JSON")
     parser.add_argument("--atol", type=float, required=True)
     parser.add_argument("--rtol", type=float, required=True)
     parser.add_argument("--expected-rows", type=int, required=True)
@@ -101,8 +129,10 @@ def main():
     try:
         native, a = load(args.native)
         oracle, b = load(args.oracle)
-        report = compare(native, oracle, atol=args.atol, rtol=args.rtol, expected_rows=args.expected_rows)
-        report.update(native_trace_sha256=a, oracle_trace_sha256=b)
+        workload, w = load(args.workload)
+        report = compare(native, oracle, atol=args.atol, rtol=args.rtol,
+                         expected_rows=args.expected_rows, workload=workload)
+        report.update(native_trace_sha256=a, oracle_trace_sha256=b, workload_sha256=w)
         print(json.dumps(report, allow_nan=False, sort_keys=True))
         return int(report["status"] != "pass")
     except (ValueError, TypeError, OverflowError, OSError) as exc:

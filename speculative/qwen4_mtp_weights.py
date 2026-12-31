@@ -53,12 +53,13 @@ class DraftWeights:
         codes, scales = decode_q8_0(np.frombuffer(raw, np.uint8).reshape(1, -1))
         return (codes * scales.astype(np.float32)[..., None]).reshape(1, -1)
 
-    def vocabulary(self, chunk_rows=8192):
+    def vocabulary(self, chunk_rows=8192, *, high_tier_only=False):
         """Yield Q8_0 constants in physical row order, one bounded graph at a time."""
         import numpy as np
         width = len(self.front.enorm)
         batch = 65536 // (width // 128)  # source block cap in repack()
-        for tensor, kind in ((self.hi, 68), (self.lo, 66)):
+        shards = ((self.hi, 68),) if high_tier_only else ((self.hi, 68), (self.lo, 66))
+        for tensor, kind in shards:
             for start in range(0, len(tensor), chunk_rows):
                 rows = tensor[start:start + chunk_rows]
                 packed = np.empty((len(rows), width // 32 * 34), np.uint8)

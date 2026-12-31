@@ -50,7 +50,7 @@ def _fixture():
                         ternary(vocab-6, 80), rng.permutation(vocab), 1e7, (11, 11, 10, 0), 1.25)
 
 
-def _reference(w, token, hidden, cache):
+def _reference(w, token, hidden, cache, *, high_tier_only=False):
     """Dense NumPy control using only live cache entries and separate expert matvecs."""
     def dense(tensor):
         blocks = np.frombuffer(tensor.tobytes(), dtype=[("s", "<f2"), ("q", "i1", (32,))])
@@ -98,10 +98,29 @@ def _reference(w, token, hidden, cache):
     residual += 2 * sigmoid(inject[:, None]) * (routed * w.expert_scale + shared)
     head, _ = mix(residual, w.head)
     logits = np.concatenate([dense(shard) @ head for shard in w.vocabulary(chunk_rows=3)])
+    if high_tier_only:
+        logits[len(w.hi):] = -np.inf
     return int(np.argmax(logits[w.inverse])), residual
 
 
 class Qwen4MtpDraftSmoke(unittest.TestCase):
+    def test_permuted_high_tier_draft(self):
+        w = _fixture()
+        draft = MtpDraft.__new__(MtpDraft)
+        draft._initialize(w, "CPU", high_tier_only=True)
+        self.assertEqual(draft.details()["vocabulary"], "high-tier-only")
+        self.assertEqual(draft.details()["vocab_rows"], len(w.hi))
+        plane_bytes = sum(t.nbytes for t in (w.routed.gate, w.routed.up, w.routed.down))
+        self.assertEqual(draft.details()["expert_plane_bytes"], plane_bytes)
+        hidden = np.random.default_rng(27).standard_normal(w.front.hnorm.shape).astype(np.float32)
+        cache = []
+        for position, token in enumerate((7, 9, 5)):
+            expected, state = _reference(w, token, hidden, cache, high_tier_only=True)
+            actual, hidden = draft.step(token, hidden, position)
+            self.assertEqual(actual, expected)
+            self.assertLess(w.inverse[actual], len(w.hi))
+            np.testing.assert_allclose(hidden, state, atol=2e-5, rtol=2e-5)
+
     def test_cpu_graph_and_rollback(self):
         w = _fixture()
         draft = MtpDraft.__new__(MtpDraft)

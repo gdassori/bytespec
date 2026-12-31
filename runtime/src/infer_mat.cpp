@@ -1,5 +1,6 @@
 #include "bytespec/infer_mat.hpp"
 #include "bytespec/quant.hpp"
+#include "bytespec/profile.hpp"
 
 #include <algorithm>
 #include <array>
@@ -118,26 +119,37 @@ const ProjectionBasis& ModelFile::basis() const {
     return *basis_;
 }
 
-// Apply the signed, block-normalized Sylvester transform in activation space.
-std::vector<float> transform_input(const ModelFile& m,const std::string& name,std::span<const float> x) {
+TransformPlan projection_transform(const ModelFile& m,const std::string& name,std::size_t width) {
     const auto& basis=m.basis();
     const auto entry=basis.blocks.find(name);
-    std::vector<float> v(x.begin(),x.end());
-    if(entry==basis.blocks.end()) return v;
-    const auto b=entry->second;
-    if(!x.size() || x.size()%b) throw std::runtime_error("Invalid Hadamard width for "+name);
+    if(entry==basis.blocks.end()) return {};
+    TransformPlan plan;
+    plan.block=entry->second;
+    if(!width || width%plan.block) throw std::runtime_error("Invalid Hadamard width for "+name);
     if(basis.heads && name.ends_with(".ssm_out.weight")) {
-        if(x.size()%basis.heads) throw std::runtime_error("Invalid GDN head width");
-        const auto d=x.size()/basis.heads;
-        for(std::size_t i=0;i<basis.heads;++i) {
-            const auto dest=(i%basis.groups)*(basis.heads/basis.groups)+i/basis.groups;
+        if(width%basis.heads) throw std::runtime_error("Invalid GDN head width");
+        plan.groups=static_cast<std::uint32_t>(basis.groups);
+        plan.heads=static_cast<std::uint32_t>(basis.heads);
+    }
+    if(!basis.signs.empty()) plan.signs=basis.signs.at(width);
+    return plan;
+}
+
+// Apply the signed, block-normalized Sylvester transform in activation space.
+std::vector<float> transform_input(const ModelFile& m,const std::string& name,std::span<const float> x) {
+    const auto plan=projection_transform(m,name,x.size());
+    std::vector<float> v(x.begin(),x.end());
+    const auto b=plan.block;
+    if(!b) return v;
+    if(plan.heads) {
+        const auto d=x.size()/plan.heads;
+        for(std::size_t i=0;i<plan.heads;++i) {
+            const auto dest=(i%plan.groups)*(plan.heads/plan.groups)+i/plan.groups;
             std::copy_n(x.data()+i*d,d,v.data()+dest*d);
         }
     }
-    if(!basis.signs.empty()) {
-        const auto& signs=basis.signs.at(v.size());
-        for(std::size_t i=0;i<v.size();++i) v[i]*=signs[i];
-    }
+    if(!plan.signs.empty())
+        for(std::size_t i=0;i<v.size();++i) v[i]*=plan.signs[i];
     for(std::size_t step=1;step<b;step*=2)
         for(std::size_t start=0;start<v.size();start+=2*step)
             for(std::size_t j=start;j<start+step;++j) {
@@ -150,28 +162,66 @@ std::vector<float> transform_input(const ModelFile& m,const std::string& name,st
     return v;
 }
 
-void parallel_matvec(std::uint32_t type,std::span<const std::byte> data,
-                     std::span<const float> x,std::span<float> y) {
-    if(y.empty() || data.size()%y.size()) throw std::runtime_error("Invalid projection rows");
+namespace {
+template<bool Pair>
+void dispatch(std::uint32_t type, std::span<const std::byte> data,
+              std::span<const float> x, std::span<float> y,
+              std::span<const float> x1={}, std::span<float> y1={}) {
+    if(y.empty() || data.size()%y.size() || (Pair && (x.size()!=x1.size() || y.size()!=y1.size())))
+        throw std::runtime_error("Invalid projection rows");
+    auto& stats=decode_profile.matrices.at(type);
+    ProfileScope scope(stats.ns);
+    ++stats.calls;
+    if constexpr(Pair) ++stats.pairs;
+    // A scalar pair traverses the matrix twice, even for one logical call.
+    stats.packed_bytes+=data.size()*(Pair && !fused_pair_available(type) ? 2u : 1u);
+    const auto stride=data.size()/y.size();
+    const auto evaluate=[&](std::size_t begin,std::size_t end) {
+        if(begin==end) return;
+        const auto bytes=data.subspan(begin*stride,(end-begin)*stride);
+        auto out=y.subspan(begin,end-begin);
+        if constexpr(Pair) matvec_pair_optimized(type,bytes,x,x1,out,y1.subspan(begin,end-begin));
+        else matvec_optimized(type,bytes,x,out);
+    };
 #ifdef _OPENMP
     if(data.size()>=65536) {
-        const auto stride=data.size()/y.size();
         std::array<std::exception_ptr,6> errors{};
 #pragma omp parallel num_threads(6)
         {
             const auto i=static_cast<std::size_t>(omp_get_thread_num());
             const auto n=static_cast<std::size_t>(omp_get_num_threads());
-            const auto begin=y.size()*i/n, end=y.size()*(i+1)/n;
             try {
                 if(n!=6) throw std::runtime_error("Need six projection workers");
-                if(end>begin) matvec_optimized(type,data.subspan(begin*stride,(end-begin)*stride),x,y.subspan(begin,end-begin));
+                evaluate(y.size()*i/n,y.size()*(i+1)/n);
             } catch (...) {errors[i]=std::current_exception();}
         }
         for(const auto& e:errors) if(e) std::rethrow_exception(e);
         return;
     }
 #endif
-    matvec_optimized(type,data,x,y);
+    evaluate(0,y.size());
+}
+
+const Tensor& projection_tensor(const ModelFile& m,const std::string& name,std::size_t width,
+                                std::size_t rows,std::size_t expert,std::size_t count) {
+    const auto& t=m.directory().at(name);
+    const auto& s=t.shape;
+    if(!rows || !width || expert>=count || s.size()>3 || s.at(0)!=width ||
+       (s.size()>1?s[1]:1)!=rows || (s.size()>2?s[2]:1)!=count)
+        throw std::runtime_error("Mismatched projection "+name);
+    return t;
+}
+}
+
+void parallel_matvec(std::uint32_t type,std::span<const std::byte> data,
+                     std::span<const float> x,std::span<float> y) {
+    dispatch<false>(type,data,x,y);
+}
+
+void parallel_pair(std::uint32_t type,std::span<const std::byte> data,
+                   std::span<const float> x,std::span<const float> x1,
+                   std::span<float> y,std::span<float> y1) {
+    dispatch<true>(type,data,x,y,x1,y1);
 }
 
 std::vector<float> read_vector(const ModelFile& m,const std::string& name,std::size_t count) {
@@ -185,11 +235,7 @@ std::vector<float> read_vector(const ModelFile& m,const std::string& name,std::s
 
 std::vector<float> project_expert(const ModelFile& m,const std::string& name,std::span<const float> x,
                                    std::size_t rows,std::size_t expert,std::size_t count) {
-    const auto& t=m.directory().at(name);
-    const auto& s=t.shape;
-    if(!rows || x.empty() || expert>=count || s.size()>3 || s.at(0)!=x.size() ||
-       (s.size()>1?s[1]:1)!=rows || (s.size()>2?s[2]:1)!=count)
-        throw std::runtime_error("Mismatched projection "+name);
+    const auto& t=projection_tensor(m,name,x.size(),rows,expert,count);
     std::vector<float> y(rows);
     const auto bytes=t.bytes/count;
     parallel_matvec(t.layout.id,m.tensor(name).subspan(expert*bytes,bytes),transform_input(m,name,x),y);
@@ -198,5 +244,22 @@ std::vector<float> project_expert(const ModelFile& m,const std::string& name,std
 
 std::vector<float> project(const ModelFile& m,const std::string& name,std::span<const float> x,std::size_t rows) {
     return project_expert(m,name,x,rows,0,1);
+}
+
+ProjectionPair project_expert_pairwise(const ModelFile& m,const std::string& name,
+                                       std::span<const float> x,std::span<const float> z,
+                                       std::size_t rows,std::size_t expert,std::size_t count) {
+    if(x.size()!=z.size()) throw std::runtime_error("Mismatched batch widths");
+    const auto& t=projection_tensor(m,name,x.size(),rows,expert,count);
+    ProjectionPair y{std::vector<float>(rows),std::vector<float>(rows)};
+    const auto bytes=t.bytes/count;
+    parallel_pair(t.layout.id,m.tensor(name).subspan(expert*bytes,bytes),
+                  transform_input(m,name,x),transform_input(m,name,z),y[0],y[1]);
+    return y;
+}
+
+ProjectionPair project_pairwise(const ModelFile& m,const std::string& name,
+                                std::span<const float> x,std::span<const float> z,std::size_t rows) {
+    return project_expert_pairwise(m,name,x,z,rows,0,1);
 }
 }

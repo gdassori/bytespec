@@ -14,11 +14,13 @@
 #include <ranges>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace bytespec {
 namespace {
 
 using Floats = std::vector<float>;
+using Input = std::span<const float>;
 using Shape = std::vector<std::uint64_t>;
 
 bool has(const ModelFile& model, const std::string& name) {
@@ -54,11 +56,7 @@ double route_scale(const ModelFile& model) {
     return 1;
 }
 
-struct Slot {
-    bool high;
-    std::size_t local;
-    std::size_t count;
-};
+using Slot = ExpertSlot;
 
 // Tiered checkpoints partition global IDs independently for gate/up and down.
 // Exactly one map owns each ID. The other map has the skipped-slot sentinel -1.
@@ -185,59 +183,167 @@ Floats gather(const ModelFile& model, const ModelFile& table, const Qwen4Config&
     return embedding;
 }
 
-} // namespace
-
-std::vector<float> target_ffn(const ModelFile& model, const Qwen4Config& c,
-                              std::uint32_t layer, std::span<const float> mixed) {
-    if (model.directory().architecture != "qwen4exp" || c.embedding > 65536 ||
-        c.expert_width > 65536 || c.shared_width > 65536 ||
-        layer >= c.layers || mixed.size() != c.embedding || !c.embedding || !c.expert_width ||
-        !c.shared_width || !c.active_experts || c.experts > 65536 || c.active_experts > c.experts)
-        throw std::invalid_argument("Invalid FFN geometry");
-    const auto prefix = "blk." + std::to_string(layer) + ".ffn_";
-    const auto logits = project(model, prefix + "gate_inp.weight", mixed, c.experts);
+std::vector<SelectedExpert> route(Input logits, std::size_t active, double weight_scale) {
     const double max_logit = *std::max_element(logits.begin(), logits.end());
     Floats exp_logits;
-    exp_logits.reserve(c.experts);
+    exp_logits.reserve(logits.size());
     for (float logit : logits) exp_logits.push_back(checked(std::exp(logit - max_logit)));
     // Normalizing only the selected mass cancels the full softmax denominator.
-    const auto selected = select_experts(logits, exp_logits, c.active_experts);
+    auto selected = select_experts(logits, exp_logits, active);
     double mass = 0;
     for (auto item : selected) mass += item.weight;
-    const double scale = route_scale(model) / mass;
+    const double scale = weight_scale / mass;
+    for (auto& item : selected) item.weight = checked(item.weight * scale);
+    return selected;
+}
+
+struct Experts {
+    const ModelFile& model;
+    const std::string& prefix;
+    const Qwen4Config& config;
+    bool fused;
+    std::vector<Slot> gu, down;
+
+    template<std::size_t N>
+    std::array<Floats, N> evaluate(std::size_t id, const std::array<Input, N>& mixed) const {
+        const auto expert = [&](const char* part, const Slot& slot, const std::array<Input, N>& x,
+                                std::size_t rows) -> std::array<Floats, N> {
+            const auto name = prefix + part + (slot.high ? "_exps_hi.weight" : "_exps.weight");
+            if constexpr (N == 1)
+                return {project_expert(model, name, x[0], rows, slot.local, slot.count)};
+            else
+                return project_expert_pairwise(model, name, x[0], x[1], rows, slot.local, slot.count);
+        };
+        const std::size_t width = config.expert_width;
+        std::array<Floats, N> activation;
+        if (fused) {
+            const auto both = expert("gate_up", gu[id], mixed, 2*width);
+            for (std::size_t i = 0; i < N; ++i)
+                activation[i] = swiglu(Input(both[i]).first(width), Input(both[i]).last(width));
+        } else {
+            const auto gate = expert("gate", gu[id], mixed, width);
+            const auto up = expert("up", gu[id], mixed, width);
+            for (std::size_t i = 0; i < N; ++i) activation[i] = swiglu(gate[i], up[i]);
+        }
+        std::array<Input, N> inputs;
+        for (std::size_t i = 0; i < N; ++i) inputs[i] = activation[i];
+        return expert("down", down[id], inputs, config.embedding);
+    }
+};
+
+template<std::size_t N>
+std::array<Floats, N> ffn(const ModelFile& model, const Qwen4Config& c,
+                          std::uint32_t layer, const std::array<Input, N>& mixed) {
+    if (model.directory().architecture != "qwen4exp" || c.embedding > 65536 ||
+        c.expert_width > 65536 || c.shared_width > 65536 ||
+        layer >= c.layers || !c.embedding || !c.expert_width || !c.shared_width ||
+        !c.active_experts || c.experts > 65536 || c.active_experts > c.experts)
+        throw std::invalid_argument("Invalid FFN geometry");
+    for (auto x : mixed)
+        if (x.size() != c.embedding) throw std::invalid_argument("Invalid FFN geometry");
+
+    const auto prefix = "blk." + std::to_string(layer) + ".ffn_";
+    const auto dense = [&](const char* part, const std::array<Input, N>& x,
+                           std::size_t rows) -> std::array<Floats, N> {
+        const auto name = prefix + part + ".weight";
+        if constexpr (N == 1) return {project(model, name, x[0], rows)};
+        else return project_pairwise(model, name, x[0], x[1], rows);
+    };
+    const auto logits = dense("gate_inp", mixed, c.experts);
+    const auto scale = route_scale(model);
+    std::array<std::vector<SelectedExpert>, N> routes;
+    for (std::size_t i = 0; i < N; ++i) routes[i] = route(logits[i], c.active_experts, scale);
     const bool fused = has(model, prefix + "gate_up_exps.weight");
     if (fused && (has(model, prefix + "gate_exps.weight") || has(model, prefix + "up_exps.weight") ||
                   has(model, prefix + "gate_exps_hi.weight")))
         throw std::runtime_error("Ambiguous expert gate/up weights");
-    const auto gu = bind_slots(model, prefix, false, c.experts);
-    const auto down = bind_slots(model, prefix, true, c.experts);
-    const std::size_t width = c.expert_width;
-    const auto expert = [&](const std::string& part, const Slot& slot,
-                            std::span<const float> x, std::size_t rows) {
-        const auto name = prefix + part + (slot.high ? "_exps_hi.weight" : "_exps.weight");
-        return project_expert(model, name, x, rows, slot.local, slot.count);
-    };
-    Floats weights, outputs;
-    for (auto item : selected) {
-        const auto& slot = gu[item.id];
-        Floats activation;
-        if (fused) {
-            const auto pair = expert("gate_up", slot, mixed, 2*width);
-            activation = swiglu(std::span(pair).first(width), std::span(pair).last(width));
-        } else {
-            activation = swiglu(expert("gate", slot, mixed, width), expert("up", slot, mixed, width));
+    const Experts experts{model, prefix, c, fused, bind_slots(model, prefix, false, c.experts),
+                          bind_slots(model, prefix, true, c.experts)};
+
+    // Match global IDs before resolving their independent gate/up and down tiers.
+    // Keep common results in rank order for each token's compensated reduction.
+    std::array<std::vector<Floats>, N> common;
+    if constexpr (N == 2) {
+        std::vector<std::size_t> second_rank(c.experts, c.active_experts);
+        for (std::size_t j = 0; j < c.active_experts; ++j) second_rank[routes[1][j].id] = j;
+        for (auto& token : common) token.resize(c.active_experts);
+        for (std::size_t j = 0; j < c.active_experts; ++j) {
+            const auto id = routes[0][j].id;
+            const auto k = second_rank[id];
+            if (k == c.active_experts) continue;
+            auto pair = experts.evaluate(id, mixed);
+            common[0][j] = std::move(pair[0]);
+            common[1][k] = std::move(pair[1]);
         }
-        const auto output = expert("down", down[item.id], activation, c.embedding);
-        weights.push_back(checked(item.weight * scale));
-        outputs.insert(outputs.end(), output.begin(), output.end());
     }
-    const auto gate = project(model, prefix + "gate_shexp.weight", mixed, c.shared_width);
-    const auto up = project(model, prefix + "up_shexp.weight", mixed, c.shared_width);
-    const auto shared = project(model, prefix + "down_shexp.weight", swiglu(gate, up), c.embedding);
-    const auto score = project(model, prefix + "gate_inp_shexp.weight", mixed, 1);
-    weights.push_back(checked(detail::stable_sigmoid(score.front())));
-    outputs.insert(outputs.end(), shared.begin(), shared.end());
-    return reduce_expert_outputs(weights, outputs, c.embedding);
+
+    const auto gate = dense("gate_shexp", mixed, c.shared_width);
+    const auto up = dense("up_shexp", mixed, c.shared_width);
+    std::array<Floats, N> activation;
+    std::array<Input, N> inputs;
+    for (std::size_t i = 0; i < N; ++i) {
+        activation[i] = swiglu(gate[i], up[i]);
+        inputs[i] = activation[i];
+    }
+    const auto shared = dense("down_shexp", inputs, c.embedding);
+    const auto score = dense("gate_inp_shexp", mixed, 1);
+
+    std::array<Floats, N> result;
+    for (std::size_t i = 0; i < N; ++i) {
+        Floats weights, outputs;
+        weights.reserve(c.active_experts + 1);
+        outputs.reserve((std::size_t{c.active_experts} + 1) * c.embedding);
+        for (std::size_t j = 0; j < c.active_experts; ++j) {
+            const auto item = routes[i][j];
+            Floats output;
+            if constexpr (N == 2) output = std::move(common[i][j]);
+            if (output.empty()) {
+                auto single = experts.evaluate<1>(item.id, {mixed[i]});
+                output = std::move(single[0]);
+            }
+            weights.push_back(item.weight);
+            outputs.insert(outputs.end(), output.begin(), output.end());
+        }
+        weights.push_back(checked(detail::stable_sigmoid(score[i].front())));
+        outputs.insert(outputs.end(), shared[i].begin(), shared[i].end());
+        result[i] = reduce_expert_outputs(weights, outputs, c.embedding);
+    }
+    return result;
+}
+
+} // namespace
+
+std::vector<ExpertSlot> expert_slots(const ModelFile& model, const std::string& prefix,
+                                     bool down, std::size_t count) {
+    return bind_slots(model, prefix, down, count);
+}
+
+float expert_scale(const ModelFile& model) {
+    return static_cast<float>(route_scale(model));
+}
+
+PleGeometry ple_geometry(const ModelFile& model) {
+    PleGeometry shape{scalar(model,"ngram_size"),scalar(model,"conv_kernel")};
+    if (shape.order < 2 || shape.order > 8 || !shape.kernel || shape.kernel > 1024)
+        throw std::runtime_error("Invalid PLE convolution parameters");
+    return shape;
+}
+
+std::vector<float> ple_embedding(const ModelFile& model, const ModelFile& table,
+                                 const Qwen4Config& c, std::span<const std::uint32_t> tokens) {
+    if (tokens.empty() || tokens.back() >= c.vocab) throw std::invalid_argument("Invalid PLE token");
+    return gather(model,table,c,tokens,ple_geometry(model).order);
+}
+
+std::vector<float> target_ffn(const ModelFile& model, const Qwen4Config& c,
+                              std::uint32_t layer, Input mixed) {
+    auto result = ffn<1>(model, c, layer, {mixed});
+    return std::move(result[0]);
+}
+
+std::array<Floats, 2> target_ffn_pair(const ModelFile& model, const Qwen4Config& c,
+                                     std::uint32_t layer, Input x0, Input x1) {
+    return ffn<2>(model, c, layer, {x0, x1});
 }
 
 std::vector<float> target_ple(const ModelFile& model, const ModelFile& table,
@@ -253,10 +359,7 @@ std::vector<float> target_ple(const ModelFile& model, const ModelFile& table,
         c.ple_layers.size() != 1 || layer != c.ple_layers.front() || hidden.size() != channels ||
         tokens.empty() || tokens.back() >= c.vocab)
         throw std::invalid_argument("Invalid PLE layer or token");
-    const std::size_t order = scalar(model, "ngram_size");
-    const std::size_t kernel = scalar(model, "conv_kernel");
-    if (order < 2 || order > 8 || kernel == 0 || kernel > 1024)
-        throw std::runtime_error("Invalid PLE convolution parameters");
+    const auto [order, kernel] = ple_geometry(model);
     const std::size_t capacity = (kernel - 1)*order;
     const auto history = std::span<const float>(state.history);
     const auto stored = history.size()/channels;

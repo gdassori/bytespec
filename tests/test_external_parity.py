@@ -1,22 +1,35 @@
 import copy
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
 import unittest
 from benchmarks.external_parity import compare
 
 
 def trace(engine):
-    return dict(schema_version=1, engine=engine, revision="a"*40,
+    return dict(schema_version=1, engine=engine, revision=("a" if engine == "bytespec" else "e")*40,
                 core_sha256="b"*64, ple_sha256="c"*64, tokenizer_sha256="d"*64,
                 vocab_size=3, seed=[1, 0], rows=[
                     dict(position=1, forced_next=2, logits=[0., 1., 2.]),
                     dict(position=2, forced_next=1, logits=[2., 2., -1.])])
 
 
+def workload():
+    return dict(schema_version=1, native_revision="a"*40, oracle_revision="e"*40,
+                core_sha256="b"*64, ple_sha256="c"*64, tokenizer_sha256="d"*64,
+                vocab_size=3, seed=[1, 0], forced_next=[2, 1])
+
+
 class ParityTests(unittest.TestCase):
     def setUp(self):
         self.a, self.b = trace("bytespec"), trace("external-oracle")
+        self.workload = workload()
 
     def compare(self, atol=0., rtol=0.):
-        return compare(self.a, self.b, atol=atol, rtol=rtol, expected_rows=2)
+        return compare(self.a, self.b, atol=atol, rtol=rtol, expected_rows=2, workload=self.workload)
 
     def test_exact_and_tie(self):
         result = self.compare()
@@ -68,6 +81,56 @@ class ParityTests(unittest.TestCase):
                 self.b["rows"][0][field] = value
                 with self.assertRaises(ValueError):
                     self.compare()
+
+    def test_common_mode_wrong_workload(self):
+        for key, value in [("seed", [0, 1]), ("core_sha256", "f"*64),
+                           ("ple_sha256", "f"*64), ("tokenizer_sha256", "f"*64)]:
+            with self.subTest(key=key):
+                self.setUp()
+                self.a[key] = self.b[key] = value
+                with self.assertRaises(ValueError):
+                    self.compare()
+        self.setUp()
+        self.a["rows"][0]["forced_next"] = self.b["rows"][0]["forced_next"] = 0
+        with self.assertRaises(ValueError):
+            self.compare()
+
+    def test_wrong_revisions(self):
+        for role in ("a", "b"):
+            with self.subTest(role=role):
+                self.setUp()
+                getattr(self, role)["revision"] = "f"*40
+                with self.assertRaises(ValueError):
+                    self.compare()
+
+    def test_invalid_workload(self):
+        for key, value in [("schema_version", True), ("vocab_size", 3.0),
+                           ("seed", [True, 0]), ("forced_next", [2]),
+                           ("forced_next", [2, True]), ("native_revision", None)]:
+            with self.subTest(key=key):
+                self.workload = workload()
+                self.workload[key] = value
+                with self.assertRaises(ValueError):
+                    self.compare()
+
+    def test_cli_binds_raw_workload_digest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            paths = [Path(directory) / name for name in ("native", "oracle", "workload")]
+            for path, obj in zip(paths, (self.a, self.b, self.workload)):
+                path.write_text(json.dumps(obj), encoding="utf-8")
+            command = [sys.executable, "-m", "benchmarks.external_parity", str(paths[0]),
+                       str(paths[1]), "--atol", "0", "--rtol", "0", "--expected-rows", "2"]
+            missing = subprocess.run(command, capture_output=True, text=True, check=False)
+            self.assertEqual(missing.returncode, 2)
+            command += ["--workload", str(paths[2])]
+            complete = subprocess.run(command, capture_output=True, text=True, check=True)
+            report = json.loads(complete.stdout)
+            self.assertEqual(report["status"], "pass")
+            self.assertEqual(report["workload_sha256"], hashlib.sha256(paths[2].read_bytes()).hexdigest())
+            self.workload["forced_next"] = [0, 1]
+            paths[2].write_text(json.dumps(self.workload), encoding="utf-8")
+            invalid = subprocess.run(command, capture_output=True, text=True, check=False)
+            self.assertEqual(invalid.returncode, 2)
 
     def test_bad_tolerance(self):
         for value in (float("inf"), -1, True):

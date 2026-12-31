@@ -1,0 +1,117 @@
+name: Intel U27 native build
+on:
+  pull_request:
+    paths:
+      - runtime/intel/**
+      - benchmarks/native_runtime/intel*.py
+      - tests/test_intel*.py
+      - .github/workflows/intel-u27.yml
+  push:
+    branches: [master]
+    paths:
+      - runtime/intel/**
+      - benchmarks/native_runtime/intel*.py
+      - tests/test_intel*.py
+      - .github/workflows/intel-u27.yml
+permissions:
+  contents: read
+jobs:
+  build:
+    if: github.repository == 'gdassori/bytespec'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install the Intel offline compiler and Level Zero headers
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/intel-packages"
+          cd "$RUNNER_TEMP/intel-packages"
+          # Matched Intel releases for Ubuntu 24.04, pinned by package digest.
+          neo=https://github.com/intel/compute-runtime/releases/download/26.05.37020.3
+          igc=https://github.com/intel/intel-graphics-compiler/releases/download/v2.28.4
+          packages=()
+          fetch_package() {
+            local url="$1" name="$2" digest="$3"
+            curl --fail --silent --show-error --location --retry 3 --proto '=https' \
+              "$url/$name" --output "$name"
+            printf '%s  %s\n' "$digest" "$name" | sha256sum --strict --check -
+            packages+=("./$name")
+          }
+          fetch_package "$neo" intel-ocloc_26.05.37020.3-0_amd64.deb 542c204962fe704cbac3a4cc0c0c32c140b91799c349e92123912744e271d78b
+          fetch_package "$neo" libigdgmm12_22.9.0_amd64.deb 9d712f71c18baee076de9961dda71e8089291e1bd0deb5d649ab5ba5de114f97
+          fetch_package "$igc" intel-igc-core-2_2.28.4+20760_amd64.deb 3eea502b74ca57d6050e259838a91f5384805b5bb73c9fcecc055c6f8d32389f
+          fetch_package "$igc" intel-igc-opencl-2_2.28.4+20760_amd64.deb 9fae8175c95def354534e6d322dd1b2661eb92dec96916f50ee1f5d31c7a4f65
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libze-dev "${packages[@]}"
+      - name: Compile and inspect native Arrow Lake GPU kernels
+        shell: bash
+        run: |
+          set -euo pipefail
+          build="$RUNNER_TEMP/intel-u27"
+          mkdir "$build"
+          cd "$build"
+          # PCI revision 3 is ARL-H B0. A PCI ID alone can silently select A0.
+          ocloc compile -file "$GITHUB_WORKSPACE/runtime/intel/u27.cl" \
+            -device 12.74.4 -64 --format zebin -exclude_ir \
+            -options '-cl-std=CL2.0' -o u27.bin
+          ocloc validate -file u27.bin
+          # The IntelGT productConfig note must identify the hardware IP,
+          # independent of whether the offline compiler accepted the flags.
+          python3 - <<'PY'
+          import struct
+          from pathlib import Path
+          module = Path("u27.bin").read_bytes()
+          note = struct.pack("<III8s", 8, 4, 6, b"IntelGT")
+          if module.count(note) != 1:
+              raise SystemExit("Expected a unique IntelGT product configuration")
+          ip, = struct.unpack_from("<I", module, module.index(note) + len(note))
+          print(f"IntelGT product configuration {ip:#010x}")
+          if ip != 0x03128004:
+              raise SystemExit("Expected ARL-H B0, IP 12.74.4")
+          PY
+          readelf -W -S u27.bin | tee sections.txt
+          for kernel in control visa; do
+            grep -F " .text.$kernel " sections.txt
+          done
+          if grep -F ' .spv ' sections.txt; then
+            echo 'Unexpected intermediate representation in the native module' >&2
+            exit 1
+          fi
+          if ocloc disasm -file u27.bin -dump disassembly; then
+            for kernel in control visa; do
+              asm="disassembly/.text.$kernel.asm"
+              if [[ -s "$asm" ]]; then
+                awk -v kernel="$kernel" '
+                  /(^|[[:space:]])mad([.[:space:]]|$)/ { count++; if (count <= 3) print }
+                  END { printf "%s: %d native MAD instructions\n", kernel, count }
+                ' "$asm"
+              else
+                echo "::warning::No IGA disassembly for $kernel"
+              fi
+            done
+          else
+            echo '::warning::IGA disassembly unavailable'
+          fi
+      - name: Embed the GPU module in the C launcher
+        shell: bash
+        run: |
+          set -euo pipefail
+          build="$RUNNER_TEMP/intel-u27"
+          cd "$build"
+          ld -r -b binary u27.bin -o u27.o
+          objcopy --rename-section .data=.rodata,alloc,load,readonly,data,contents u27.o
+          cc -std=c11 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror -Wl,-z,noexecstack \
+            "$GITHUB_WORKSPACE/runtime/intel/launch.c" u27.o -lze_loader -lm \
+            -o "$build/bytespec-intel-u27"
+          ldd "$build/bytespec-intel-u27"
+          sha256sum "$build/bytespec-intel-u27"
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: bytespec-intel-u27-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/intel-u27/bytespec-intel-u27
+          if-no-files-found: error
+          retention-days: 3

@@ -1,5 +1,8 @@
 #include "bytespec/gguf.hpp"
 #include "bytespec/decoder.hpp"
+#ifdef BYTESPEC_VULKAN
+#include "bytespec/vulkan.hpp"
+#endif
 #include "bytespec/quant.hpp"
 #include "bytespec/mtp_ingress.hpp"
 
@@ -112,8 +115,14 @@ double measure(unsigned type,std::span<const std::byte> raw,std::span<const floa
 
 int main(int argc,char** argv) {
     try {
-        if(argc==4 && std::string_view(argv[2])=="--decode") {
-            bytespec::decode_stream(argv[1],argv[3],std::cin,std::cout);
+#ifdef BYTESPEC_VULKAN
+        if(argc==4 && std::string_view(argv[2])=="--vulkan-verify") {
+            bytespec::vk::verify(argv[1],argv[3],std::cin,std::cout);
+            return 0;
+        }
+#endif
+        if(argc==4 && (std::string_view(argv[2])=="--decode" || std::string_view(argv[2])=="--verify")) {
+            bytespec::decode_stream(argv[1],argv[3],std::cin,std::cout,std::string_view(argv[2])=="--verify");
             return 0;
         }
         if(argc==3 && std::string_view(argv[2])=="--list") {
