@@ -125,14 +125,28 @@ class ParityTests(unittest.TestCase):
             missing = subprocess.run(command, capture_output=True, text=True, check=False)
             self.assertEqual(missing.returncode, 2)
             command += ["--workload", str(paths[2])]
+            unpinned = subprocess.run(command, capture_output=True, text=True, check=False)
+            self.assertEqual(unpinned.returncode, 2)
+            command += ["--workload-sha256", hashlib.sha256(paths[2].read_bytes()).hexdigest()]
             complete = subprocess.run(command, capture_output=True, text=True, check=True)
             report = json.loads(complete.stdout)
             self.assertEqual(report["status"], "pass")
             self.assertEqual(report["workload_sha256"], hashlib.sha256(paths[2].read_bytes()).hexdigest())
+            # Even a semantically equivalent reserialization changes the raw receipt.
+            paths[2].write_text(json.dumps(self.workload, indent=2), encoding="utf-8")
+            altered = subprocess.run(command, capture_output=True, text=True, check=False)
+            self.assertEqual(altered.returncode, 2)
+            self.assertIn("Workload digest mismatch", altered.stderr)
             self.workload["forced_next"] = [0, 1]
             paths[2].write_text(json.dumps(self.workload), encoding="utf-8")
             invalid = subprocess.run(command, capture_output=True, text=True, check=False)
             self.assertEqual(invalid.returncode, 2)
+            self.assertIn("Workload digest mismatch", invalid.stderr)
+            # A matching digest does not replace semantic workload validation.
+            command[-1] = hashlib.sha256(paths[2].read_bytes()).hexdigest()
+            invalid = subprocess.run(command, capture_output=True, text=True, check=False)
+            self.assertEqual(invalid.returncode, 2)
+            self.assertIn("Unexpected workload forced sequence", invalid.stderr)
 
     def test_workload_tolerances_cannot_be_relaxed(self):
         self.a["rows"][0]["logits"][0] = -1.

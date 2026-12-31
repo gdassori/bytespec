@@ -22,7 +22,7 @@ typedef uint16_t half;
 #define barrier(flags) do { if (filling) return; } while (0)
 static uint active_lane, group[3], grid[3], result_index;
 static int filling;
-static float accumulators[4];
+static float accumulators[8];
 static float vload_half(uint i, const half *x);
 static float as_float(uint bits) {
     float value;
@@ -59,7 +59,7 @@ typedef void (*Projection)(float *, const uint *, const uchar *);
 
 static void simulate_groups(float *arena, uint *p, const uchar *gate_lo, uint raw,
                             const uchar *gate_hi, const uchar *up_lo, const uchar *up_hi,
-                            Projection dense) {
+                            Projection dense, const uint *members) {
     grid[0] = 2;
     grid[1] = (p[3] + 1) / 2;
     grid[2] = p[7] ? p[7] * p[4] : 1;
@@ -78,7 +78,9 @@ static void simulate_groups(float *arena, uint *p, const uchar *gate_lo, uint ra
                 // Lane zero consumes the result, so execute it last.
                 for (active_lane = 16; active_lane--;) {
                     result_index = 0;
-                    if (dense) dense(arena, p, gate_lo);
+                    if (members && up_lo) reuse_gu(arena, p, gate_lo, gate_hi, up_lo, up_hi, members);
+                    else if (members) reuse_down(arena, p, gate_lo, members);
+                    else if (dense) dense(arena, p, gate_lo);
                     else if (up_lo) route_gu(arena, p, gate_lo, gate_hi, up_lo, up_hi);
                     else bs_project(arena, p, gate_lo, p[5], raw);
                 }
@@ -86,18 +88,27 @@ static void simulate_groups(float *arena, uint *p, const uchar *gate_lo, uint ra
 }
 
 void simulate(float *arena, uint *p, const uchar *weights, uint raw) {
-    simulate_groups(arena, p, weights, raw, NULL, NULL, NULL, NULL);
+    simulate_groups(arena, p, weights, raw, NULL, NULL, NULL, NULL, NULL);
 }
 
 void simulate_u27(float *arena, uint *p, const uchar *weights, uint wide) {
-    simulate_groups(arena, p, weights, 0, NULL, NULL, NULL, wide ? wide66 : dense66);
+    simulate_groups(arena, p, weights, 0, NULL, NULL, NULL, wide ? wide66 : dense66, NULL);
 }
 
 void simulate_quad(float *arena, uint *p, const uchar *weights) {
-    simulate_groups(arena, p, weights, 0, NULL, NULL, NULL, quad);
+    simulate_groups(arena, p, weights, 0, NULL, NULL, NULL, quad, NULL);
 }
 
 void simulate_gu(float *arena, uint *p, const uchar *gate_lo, const uchar *gate_hi,
                  const uchar *up_lo, const uchar *up_hi) {
-    simulate_groups(arena, p, gate_lo, 0, gate_hi, up_lo, up_hi, NULL);
+    simulate_groups(arena, p, gate_lo, 0, gate_hi, up_lo, up_hi, NULL, NULL);
+}
+
+void simulate_reuse_down(float *arena, uint *p, const uchar *weights, const uint *members) {
+    simulate_groups(arena, p, weights, 0, NULL, NULL, NULL, NULL, members);
+}
+
+void simulate_reuse_gu(float *arena, uint *p, const uchar *gate_lo, const uchar *gate_hi,
+                       const uchar *up_lo, const uchar *up_hi, const uint *members) {
+    simulate_groups(arena, p, gate_lo, 0, gate_hi, up_lo, up_hi, NULL, members);
 }

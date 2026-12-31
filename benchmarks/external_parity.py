@@ -127,6 +127,8 @@ def main():
     parser.add_argument("native")
     parser.add_argument("oracle")
     parser.add_argument("--workload", required=True, help="Independently pinned workload JSON, including atol and rtol")
+    parser.add_argument("--workload-sha256", required=True,
+                        help="Expected raw workload digest from an independent receipt")
     parser.add_argument("--atol", type=float, required=True)
     parser.add_argument("--rtol", type=float, required=True)
     parser.add_argument("--expected-rows", type=int, required=True)
@@ -135,6 +137,8 @@ def main():
         native, a = load(args.native)
         oracle, b = load(args.oracle)
         workload, w = load(args.workload)
+        require(digest(args.workload_sha256, 64), "Invalid expected workload digest")
+        require(w == args.workload_sha256, "Workload digest mismatch")
         report = compare(native, oracle, atol=args.atol, rtol=args.rtol,
                          expected_rows=args.expected_rows, workload=workload)
         report.update(native_trace_sha256=a, oracle_trace_sha256=b, workload_sha256=w)

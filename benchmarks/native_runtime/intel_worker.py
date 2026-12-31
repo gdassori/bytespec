@@ -10,12 +10,15 @@ import struct
 import sys
 from time import perf_counter_ns, sleep
 
-from benchmarks.native_runtime import intel_factor, intel_graph, intel_imc, intel_kv, intel_oracle, intel_session
+from benchmarks.native_runtime import (
+    intel_factor, intel_graph, intel_imc, intel_kv, intel_lookup, intel_oracle, intel_reuse,
+    intel_reuse_session, intel_session,
+)
 from benchmarks.native_runtime.intel_route import FUSED_GU, optimize
 from benchmarks.native_runtime.intel_schedule import (
     BASELINE, DENSE66, FACTORS, HALF_INPUT, HALF_ORDER, KV16, ORACLE4, ORDER, PAIRED,
-    TRACE_BASELINE, TRACE_ORACLE4,
-    TRACE_KV16, TRACE_STEPS, TRACE_TUNED, TUNED, WIDE66, compact_kv, specialize, stages,
+    TRACE_BASELINE, TRACE_KV16, TRACE_ORACLE4, TRACE_REUSE, TRACE_STEPS, TRACE_TUNED, TUNED,
+    VERIFY_LISTS, WIDE66, compact_kv, specialize, stages,
 )
 from benchmarks.native_runtime.decode_worker import COUNT, NO_DRAFT, SEED, VOCAB
 from benchmarks.native_runtime.intel_gather import Gather
@@ -45,7 +48,9 @@ def bind(path):
         (lib.bs_timestamps, None, [P, P, U]),
         (lib.bs_reset, None, [P, P, ct.c_size_t, U]),
         (lib.bs_step, Q, [P, U, U, ct.c_char_p, P, P]),
+        (lib.bs_verify4, Q, [P, U, P, ct.c_char_p, P, P, P]),
         (lib.bs_state, P, [P, U, U]),
+        (lib.bs_routes, None, [P, P, U]),
         (lib.bs_destroy, None, [P]),
     ):
         func.restype, func.argtypes = result, args
@@ -291,15 +296,18 @@ class Target:
             sample = self.measure("current", prefix, counter)
         write(output / "traffic.json", dict(idle=idle, decode=self.traffic, trial=sample))
 
-    def oracle_trial(self, arm, inputs, trace=False):
+    def oracle_trial(self, arm, inputs, trace=False, routes=None):
         """Use the serial greedy prefix as a perfect, zero-cost proposer."""
-        width = intel_oracle.WIDTHS[arm]
-        lists = (ORACLE4, TRACE_ORACLE4) if width == 4 else (KV16, TRACE_KV16)
-        variant = lists[1] if trace else lists[0]
+        width = 1 if arm == "serial" else 4
+        variant = VERIFY_LISTS[arm][int(trace)]
+        if routes is not None:
+            if variant != TRACE_REUSE:
+                raise ValueError("Route capture is restricted to the grouped replay")
+            record = (U*intel_reuse.WORDS)()
         self.reset(variant)
         ids = (U*width)()
         if trace:
-            labels = self.labels[KV16]
+            labels = self.labels[KV16 if arm in intel_oracle.WIDTHS else variant]
             stamps = (Q * (len(labels)+1))()
             mask = (1 << self.info[4])-1
             samples, hidden_hash = [], sha256()
@@ -325,6 +333,9 @@ class Target:
                     ticks[label] += (stamps[j+1]-stamps[j]) & mask
                 samples.append(dict(token=ids[-1], queue_ns=duration, ticks=dict(ticks),
                                     begin_tick=stamps[0] & mask, end_tick=stamps[-1] & mask))
+                if routes is not None:
+                    self.lib.bs_routes(self.engine, record, len(record))
+                    routes.append(list(record))
         elapsed = perf_counter_ns()-start
         if trace:
             state = sha256()
@@ -354,6 +365,29 @@ class Target:
         replays = {arm: self.oracle_trial(arm, inputs, trace=True) for arm in intel_oracle.WIDTHS}
         write(output / intel_oracle.FILE, dict(method=intel_oracle.METHOD, seed=SEED, trials=trials,
                                                state_spans=self.graph.state_spans, replays=replays))
+        return ops
+
+    def reuse(self, ops, greedy, output):
+        """Cross gate/up and down reuse on the same four-position graph."""
+        grouped = intel_reuse.grouped(ops)
+        labels = intel_reuse.labels(grouped)
+        if [k for k in labels if k != "expert_groups"] != self.labels[KV16]:
+            raise ValueError("Grouped schedule changed the underlying operator order")
+        program = commands(self.graph, 4, self.gather.scale, self.indices, grouped)
+        for arm in intel_reuse_session.GROUPED:
+            timed, replay = VERIFY_LISTS[arm]
+            self.record(timed, program)
+            self.labels[replay] = labels
+        inputs = [greedy["first_token"], *greedy["tokens"][:-1]]
+        trials = [self.oracle_trial(arm, inputs) for arm in intel_reuse_session.ORDER]
+        routes, replays = [], {}
+        for arm in intel_reuse_session.ARMS:
+            if arm != "quad":
+                self.record(VERIFY_LISTS[arm][1], program)
+            replays[arm] = self.oracle_trial(arm, inputs, trace=True,
+                                             routes=routes if arm == "both" else None)
+        write(output / intel_reuse_session.FILE, dict(method=intel_oracle.METHOD, seed=SEED,
+              trials=trials, replays=replays, routes=routes, tiers=intel_reuse.tiers(self.graph, ops)))
 
     def controls(self, output):
         """Overwrite scratch only after the final decode and timestamped replay."""
@@ -412,7 +446,9 @@ def run(binary, core_path, table_path, output):
                            optimized=gpu.trace(TUNED, TRACE_TUNED))
             write(output / "trace.json", profile)
             gpu.factors(prefix, output)
-            gpu.oracle(greedy[0], output)
+            quad = gpu.oracle(greedy[0], output)
+            gpu.reuse(quad, greedy[0], output)
+            write(output / intel_lookup.FILE, intel_lookup.run(gpu, greedy[0]))
             gpu.controls(output)
             write(output / "stream.json", gpu.stream())
         finally:
