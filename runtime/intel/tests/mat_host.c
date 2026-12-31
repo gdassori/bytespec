@@ -99,6 +99,10 @@ void simulate_u27(float *arena, uint *p, const uchar *weights, uint wide) {
     simulate_groups(arena, p, weights, 0, NULL, NULL, NULL, wide ? wide66 : dense66, NULL);
 }
 
+void simulate_triple(float *arena, uint *p, const uchar *weights) {
+    simulate_groups(arena, p, weights, 0, NULL, NULL, NULL, triple, NULL);
+}
+
 void simulate_quad(float *arena, uint *p, const uchar *weights) {
     simulate_groups(arena, p, weights, 0, NULL, NULL, NULL, quad, NULL);
 }

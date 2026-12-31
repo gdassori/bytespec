@@ -36,7 +36,7 @@ class MtpTests(unittest.TestCase):
         self.base.setUp()
         self.addCleanup(self.base.doCleanups)
         self.target = target = self.base.target
-        target.counts[mtp.REUSE_BOTH] = 1625
+        target.counts.update(dict.fromkeys(mtp.VARIANTS.values(), 1625))
         target.info = [0]*5
         target.gather.token_row = lambda token: struct.pack("<I", token).ljust(1280, b"\0")
         lib = target.lib
@@ -94,6 +94,20 @@ class MtpTests(unittest.TestCase):
             with self.subTest(mode=mode):
                 data, report = self.record()
                 result = self.validate(data, report)
+                depth = result["depth"]
+                self.assertEqual(set(depth["tok_s"]), set(mtp.DEPTH_ARMS))
+                self.assertTrue(all(len(rates) == 8 for rates in depth["tok_s"].values()))
+                for arm, width in mtp.WIDTHS.items():
+                    roll = depth["stats"][arm]
+                    self.assertEqual(roll["accepted"]+roll["submissions"], 64)
+                    self.assertEqual(roll["proposals"], (width-1)*(roll["submissions"]-roll["serial_steps"]))
+                    self.assertEqual(len(depth["times"][arm]), 8)
+                    if mode == "all":
+                        self.assertEqual(roll["serial_steps"], 64 % width)
+                        self.assertEqual(roll[f"committed_1_to_{width}"], [0]*(width-1)+[64//width])
+                    if mode == "none":
+                        self.assertEqual((roll["accepted"], roll["serial_steps"]), (0, width-1))
+                self.assertEqual(depth["stats"]["mtp4"], result["mtp"])
                 stats = result["mtp"]
                 self.assertEqual(stats["accepted"]+stats["submissions"], 64)
                 self.assertEqual(len(result["times"]), 4)
@@ -112,7 +126,16 @@ class MtpTests(unittest.TestCase):
         first = mtp.ORDER.index("mtp")
         trial = ("trials", first)
         block = trial + ("blocks", 0)
+        triple = ("depth", "trials", mtp.DEPTH_ORDER.index("mtp3"))
+        pair = ("depth", "replays", "mtp2")
         for path, value in [
+                (("depth", "trials", 0, "arm"), "mtp4"),
+                (triple + ("blocks", 0, "proposals"), [1, 2, 3]),
+                (triple + ("blocks", 0, "gather_ns"), 10**12),
+                (triple + ("blocks", 0, "gather_ns"), True),
+                (triple + ("draft_dispatches",), 0), (triple + ("start_ns",), 1),
+                (pair + ("state_sha256",), "b"*64), (pair + ("teacher", 63), 777),
+                (pair + ("blocks", 0, "winners", 1), 666),
                 (("weight_bytes",), 1), (("backend",), "cpu"), (("full",), 17),
                 (("seed",), True), (("draft_rows",), 248320), (("setup_ns",), 10**16),
                 (("mtp", "teacher", 0), 9), (("mtp", "blocks", 0, "proposals", 1), 1005),

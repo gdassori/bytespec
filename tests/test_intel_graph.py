@@ -16,8 +16,9 @@ def trace(programs):
     """Serialize dispatches in recording order with first-use matrix IDs."""
     digest = sha256()
     ids = {}
-    for index in (2, 1, 0):
-        for op, x, y, z, params, name in programs[index]:
+    # Keep the reference recorder's program IDs for the original three widths.
+    for index, batch in ((2, 4), (1, 2), (0, 1)):
+        for op, x, y, z, params, name in programs[graph.BATCHES.index(batch)]:
             weight = ids.setdefault(name, len(ids) + 1) if name else 0
             line = " ".join(map(str, (index, op, x, y, z, weight, *params)))
             digest.update((line + "\n").encode("ascii"))
@@ -52,7 +53,7 @@ class GraphTests(unittest.TestCase):
                 self.assertEqual((plan.hidden, plan.lookup, plan.winners), (2, 1026, 1538))
                 self.assertEqual(trace(plan.programs), dispatches)
                 self.assertEqual(sha256(plan.arena).hexdigest(), constants)
-                for batch, program in zip((1, 2, 4), plan.programs, strict=True):
+                for batch, program in zip(graph.BATCHES, plan.programs, strict=True):
                     self.assertEqual(len(program), count)
                     self.assertEqual(program[-1][:4], (graph.ARGMAX, 256, batch, 1))
                     self.assertEqual([cmd[-1] for cmd in program[-3:-1]], ["output_hi.weight", "output_lo.weight"])
@@ -62,6 +63,16 @@ class GraphTests(unittest.TestCase):
                             self.assertEqual(args[4], batch)
                             self.assertEqual(args[5], plan.tensors[name].kind)
                             self.assertFalse(name.startswith("blk.2."))
+
+                # The reference has no three-position recording. With fixed
+                # state and linear scratch, its dispatch geometry and offsets
+                # must be midway between the two- and four-position traces.
+                for pair, triple, quad in zip(*plan.programs[1:], strict=True):
+                    self.assertEqual((pair[0], pair[5]), (triple[0], triple[5]))
+                    self.assertEqual((quad[0], quad[5]), (triple[0], triple[5]))
+                    fields = [(*op[1:4], *op[4]) for op in (pair, triple, quad)]
+                    for lo, mid, hi in zip(*fields, strict=True):
+                        self.assertEqual(2 * mid, lo + hi)
 
     def test_invalid_state_or_permutation(self):
         with patch.object(graph, "ARENA_FLOATS", 29000), self.assertRaisesRegex(ValueError, "arena"):

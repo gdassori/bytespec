@@ -1,4 +1,4 @@
-"""Four-position projections must match four independent serial calls."""
+"""Batched projections must match independent serial calls."""
 import ctypes as ct
 import math
 from pathlib import Path
@@ -27,6 +27,7 @@ class QuadTests(unittest.TestCase):
                 (cls.host.packed_bytes, [U, U], ct.c_size_t),
                 (cls.host.pack, [U, U, U, ptr, ptr], None),
                 (cls.host.simulate, [ptr, ptr, ptr, U], None),
+                (cls.host.simulate_triple, [ptr, ptr, ptr], None),
                 (cls.host.simulate_quad, [ptr, ptr, ptr], None),
                 (cls.host.simulate_gu, [ptr]*6, None)):
             fn.argtypes, fn.restype = args, result
@@ -56,20 +57,26 @@ class QuadTests(unittest.TestCase):
         rows, x = 5, 11
         for kind, width in ((0, 7), (0, 2048), (1, 35), (1, 2048), (66, 256), (66, 512),
                             (66, 2048), (66, 4096), (66, 8192), (68, 384), (68, 2048)):
-            with self.subTest(kind=kind, width=width):
-                y = x + 4*width + 9
-                serial = (F * (y + 4*rows + 16))()
-                serial[x:x+4*width] = [self.rng.uniform(-1, 1) for _ in range(4*width)]
-                serial[y:] = [1.e6] * (len(serial)-y)
-                result = type(serial).from_buffer_copy(serial)
-                buf = self.packed(kind, width, rows)
-                p = (U*32)(x, y, width, rows, 4, kind, self.host.packed_bytes(kind, width),
-                           0, 0, 0, 0, 1, 256)
-                self.host.simulate_quad(result, p, buf)
-                for t in range(4):
-                    p[0], p[1], p[4] = x + t*width, y + t*rows, 1
-                    self.host.simulate(serial, p, buf, 0)
-                self.check_output(serial, result, y, 4*rows)
+            buf = self.packed(kind, width, rows)
+            for batch in (2, 3, 4):
+                with self.subTest(kind=kind, width=width, batch=batch):
+                    y = x + batch*width + 9
+                    serial = (F * (y + batch*rows + 16))()
+                    serial[x:x+batch*width] = [self.rng.uniform(-1, 1) for _ in range(batch*width)]
+                    serial[y:] = [1.e6] * (len(serial)-y)
+                    result = type(serial).from_buffer_copy(serial)
+                    p = (U*32)(x, y, width, rows, batch, kind, self.host.packed_bytes(kind, width),
+                               0, 0, 0, 0, 1, 256)
+                    if batch == 2:
+                        self.host.simulate(result, p, buf, 0)
+                    elif batch == 3:
+                        self.host.simulate_triple(result, p, buf)
+                    else:
+                        self.host.simulate_quad(result, p, buf)
+                    for t in range(batch):
+                        p[0], p[1], p[4] = x + t*width, y + t*rows, 1
+                        self.host.simulate(serial, p, buf, 0)
+                    self.check_output(serial, result, y, batch*rows)
 
     def test_all_32_routed_slots(self):
         rows, width, experts, k = 3, 2048, 11, 8
@@ -107,11 +114,14 @@ class QuadTests(unittest.TestCase):
         for offset in (gate, up, out):
             self.check_output(serial, result, offset, 32*rows)
 
-    def test_quad_guards(self):
-        for field, value in ((2, 127), (4, 1), (4, 2), (4, 3), (5, 64), (5, 67), (7, 8), (13, 1)):
-            p = (U*32)(0, 1024, 256, 1, 4, 66, 164, 0, 0, 0, 0, 1, 256)
-            p[field] = value
-            arena = (F*1028)()
-            arena[1024:] = [1.e6]*4
-            self.host.simulate_quad(arena, p, bytes(164))
-            self.assertEqual(arena[1024:], [1.e6]*4)
+    def test_triple_and_quad_guards(self):
+        for batch, simulate in ((3, self.host.simulate_triple), (4, self.host.simulate_quad)):
+            for field, value in ((2, 0), (2, 127), (4, 1), (4, 2), (4, 4 if batch == 3 else 3),
+                                 (5, 64), (5, 67), (7, 8), (13, 1)):
+                with self.subTest(batch=batch, field=field, value=value):
+                    p = (U*32)(0, 1024, 256, 1, batch, 66, 164, 0, 0, 0, 0, 1, 256)
+                    p[field] = value
+                    arena = (F*1028)()
+                    arena[1024:] = [1.e6]*4
+                    simulate(arena, p, bytes(164))
+                    self.assertEqual(arena[1024:], [1.e6]*4)

@@ -1,4 +1,4 @@
-"""Cross-check expert reuse accounting and the quad routing schedule."""
+"""Cross-check expert reuse accounting and the batched routing schedules."""
 from array import array
 from copy import deepcopy
 import json
@@ -9,7 +9,8 @@ from benchmarks.native_runtime import intel_factor, intel_graph as g, intel_reus
 from benchmarks.native_runtime.intel_route import FUSED_GU
 
 
-def fixture():
+def fixture(batch=4):
+    slots = 8 * batch
     arena = array("f", [0, 0])
     for parity in (0, 1):
         arena.extend(i // 2 if i % 2 == parity else -1 for i in range(256))
@@ -24,19 +25,19 @@ def fixture():
         selection = 10000 + layer * 32
         x = 40000 if layer % 2 else 20000
         y = 110000 if layer % 2 else 90000
-        ops.append((g.MAT, 256, 1, 1, [20000, 12000, 2048, 256, 4, 1, 4096, 0, 0, 0, 0],
+        ops.append((g.MAT, 256, 1, 1, [20000, 12000, 2048, 256, batch, 1, 4096, 0, 0, 0, 0],
                     prefix + "gate_inp.weight"))
-        ops.append((g.ROUTE, 1, 4, 1, [12000, selection, 14000, 256, 8, 1065353216], None))
+        ops.append((g.ROUTE, 1, batch, 1, [12000, selection, 14000, 256, 8, 1065353216], None))
         if layer % 2:
-            ops.append((g.HADAMARD, 4, 4, 1, [20000, x, 2048, 512, 0, 0, 0], None))
-        ops.append((FUSED_GU, 512, 1, 32, [x, 50000, 2048, 512, 4, 67, 432, 8, selection,
-                                             2, 0, 128, 256, 258, 640, 128, 70000], names))
-        ops.append((g.SWIGLU, 4, 32, 1, [50000, 70000, 90000, 512, 512], None))
+            ops.append((g.HADAMARD, 4, batch, 1, [20000, x, 2048, 512, 0, 0, 0], None))
+        ops.append((FUSED_GU, 512, 1, slots, [x, 50000, 2048, 512, batch, 67, 432, 8, selection,
+                                                2, 0, 128, 256, 258, 640, 128, 70000], names))
+        ops.append((g.SWIGLU, 4, slots, 1, [50000, 70000, 90000, 512, 512], None))
         if layer % 2:
-            ops.append((g.HADAMARD, 1, 32, 1, [90000, y, 512, 512, 0, 0, 0], None))
-        ops.append((g.MAT, 2048, 1, 32, [y, 130000, 512, 2048, 4, 64, 160, 8, selection, 514, 1],
+            ops.append((g.HADAMARD, 1, slots, 1, [90000, y, 512, 512, 0, 0, 0], None))
+        ops.append((g.MAT, 2048, 1, slots, [y, 130000, 512, 2048, batch, 64, 160, 8, selection, 514, 1],
                     prefix + "down_exps.weight"))
-        ops.append((g.REDUCE, 16, 4, 1, [130000, 14000, 210000, 220000, 230000, 2048, 8], None))
+        ops.append((g.REDUCE, 16, batch, 1, [130000, 14000, 210000, 220000, 230000, 2048, 8], None))
     return SimpleNamespace(arena=arena), ops
 
 
@@ -47,7 +48,7 @@ class RoutingTests(unittest.TestCase):
         grouped = reuse.grouped(ops)
         self.assertEqual([cmd for cmd in grouped if cmd[0] != 93], ops)
         self.assertEqual([cmd for cmd in grouped if cmd[0] == 93],
-                         [(93, 1, 1, 1, [10000 + i * 32, i], None) for i in range(40)])
+                         [(93, 1, 1, 1, [10000 + i * 32, i, 32], None) for i in range(40)])
         labels = reuse.labels(grouped)
         self.assertEqual([label for label in labels if label != "expert_groups"], intel_factor.labels(ops, 4))
         self.assertEqual(labels.count("expert_groups"), 40)
@@ -57,6 +58,27 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(reuse.tiers(graph, ops), [[67, 64]*128]*40)
         grouped[0][4][0] += 1
         self.assertEqual(ops, original)
+
+    def test_narrow_groups_validate_active_slots(self):
+        for batch in (2, 3):
+            with self.subTest(batch=batch):
+                _, ops = fixture(batch)
+                grouped = reuse.grouped(ops, batch=batch)
+                self.assertEqual([cmd[4] for cmd in grouped if cmd[0] == reuse.GROUP],
+                                 [[10000 + layer * 32, layer, 8 * batch] for layer in range(40)])
+                labels = reuse.labels(grouped, batch=batch)
+                self.assertEqual(labels.count("expert_groups"), 40)
+                self.assertEqual(labels.count("expert_swiglu"), 40)
+                with self.assertRaises(ValueError):
+                    reuse.grouped(ops)
+                with self.assertRaises(ValueError):
+                    reuse.labels(grouped)
+                grouped[2][4][2] = 32
+                with self.assertRaises(ValueError):
+                    reuse.labels(grouped, batch=batch)
+        for batch in (True, 1, 3., 5):
+            with self.subTest(batch=batch), self.assertRaises(ValueError):
+                reuse.grouped(ops, batch=batch)
 
     def test_reject_wrong_layer_geometry_and_dependencies(self):
         _, ops = fixture()

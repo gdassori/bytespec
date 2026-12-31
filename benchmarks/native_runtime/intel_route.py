@@ -122,7 +122,7 @@ def _fuse(graph, batch, route, transforms, mats, activation):
 def optimize(graph, batch):
     """Return a separate command list. Unmatched layers keep the control path."""
     if type(batch) is not int or batch not in BATCHES:
-        raise ValueError("Expected a single, paired or four-position Intel program")
+        raise ValueError("Expected an Intel program for one to four positions")
     program = graph.programs[BATCHES.index(batch)]
     result = []
     stats = dict(fused_layers=0, skipped_groups=0, removed_hadamards=0, removed_dispatches=0)
