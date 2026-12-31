@@ -92,7 +92,7 @@ _PROJECTIONS = {
 }
 
 
-def labels(ops):
+def labels(ops, batch=1):
     """One label per timed dispatch, independent of projection implementation."""
     result = ["embed"]
     for op, _, y, _, _, name in ops:
@@ -100,7 +100,7 @@ def labels(ops):
             stem = name.removesuffix(".weight").rsplit(".", 1)[-1]
             stage = _PROJECTIONS.get(stem)
         elif op == g.SWIGLU:
-            stage = {1: "shared_swiglu", 8: "expert_swiglu"}.get(y)
+            stage = {batch: "shared_swiglu", 8*batch: "expert_swiglu"}.get(y)
         else:
             stage = _OPERATIONS.get(op)
         if stage is None:

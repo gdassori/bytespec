@@ -11,7 +11,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from benchmarks.native_runtime import intel_oracle as oracle, intel_worker as worker
+from test_intel_route import fixture
+from benchmarks.native_runtime import intel_factor, intel_graph as g, intel_oracle as oracle, intel_worker as worker
 from benchmarks.native_runtime.decode_session import read_result
 from benchmarks.native_runtime.intel_session_decode import replay_stats
 
@@ -91,6 +92,38 @@ class OracleTests(unittest.TestCase):
     def validate(self, data):
         (self.root / oracle.FILE).write_text(json.dumps(data))
         return oracle.validate(self.root, self.report, replay_stats)
+
+    def test_oracle_records_real_four_position_route_and_activation_labels(self):
+        graph = fixture(batches=g.BATCHES)
+        graph.hidden, graph.lookup, graph.winners = 2, 32770, 40962
+        graph.state_spans = ()
+        for batch, program in zip(g.BATCHES, graph.programs, strict=True):
+            program.append((g.SWIGLU, 4, batch, 1, [1, 2, 3, 512, 512], None))
+            program *= 40
+            for layer in range(10):
+                k = 50000 + 2*layer*65*512
+                v = k + 65*512
+                program.append((g.ROTATE, 18, batch, 1, [1, 2, 3, 4, 5, 6, k, v, 256, 16, 2, 64, 7, 8], None))
+                program.append((g.ATTENTION, 16, batch, 1, [6, 1, k, v, 9, 256, 16, 2], None))
+            program.append((g.ARGMAX, 256, batch, 1, [], None))
+        target = self.target
+        target.graph = graph
+        target.gather.scale = 0.25
+        target.indices = {name: i for i, (*_, name) in enumerate(graph.programs[0]) if name}
+        serial, target.routing = worker.optimize(graph, 1)
+        target.labels[worker.KV16] = intel_factor.labels(serial)
+        recorded = []
+
+        def record(engine, variant, length, commands):
+            recorded.append(variant)
+            self.assertEqual(length, len(serial)+2)
+            self.assertEqual([op.y for op in commands if op.op == g.SWIGLU], [32, 4]*40)
+            return 40
+
+        self.lib.bs_record = record
+        with patch.object(target, "oracle_trial", return_value={}):
+            target.oracle(self.ref, self.root)
+        self.assertEqual(recorded, [worker.ORACLE4, worker.TRACE_ORACLE4])
 
     def test_equal_work_with_four_times_fewer_submissions(self):
         data = self.simulate()

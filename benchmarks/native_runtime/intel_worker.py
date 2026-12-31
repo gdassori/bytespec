@@ -344,7 +344,7 @@ class Target:
         ops, routing = optimize(self.graph, 4)
         ops = compact_kv(ops, batch=4)
         expected = dict(self.routing, skipped_groups=4*self.routing["skipped_groups"])
-        if routing != expected or intel_factor.labels(ops) != self.labels[KV16]:
+        if routing != expected or intel_factor.labels(ops, batch=4) != self.labels[KV16]:
             raise ValueError("Changed four-position operation sequence")
         program = commands(self.graph, 4, self.gather.scale, self.indices, ops)
         self.record(ORACLE4, program)
