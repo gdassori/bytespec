@@ -66,6 +66,7 @@ class MtpTests(unittest.TestCase):
         lib.bs_mtp_rank = self.rank
         lib.bs_mtp_record = lambda engine, prime, count, cmds: count
         lib.bs_weight = lambda *_: mtp.PACKED_BYTES
+        lib.bs_signed_bytes = lambda engine: 1_407_471_616 if engine == target.engine else 0
         self.reset()
         self.mode = "mixed"
 
@@ -206,8 +207,9 @@ class MtpTests(unittest.TestCase):
                         self.assertEqual((roll["accepted"], roll["serial_steps"]), (0, width-1))
                 self.assertEqual(depth["stats"]["mtp4"], result["mtp"])
                 self.assertEqual(mtp.VARIANTS[3], 24)
-                self.assertEqual(mtp.TRIPLES, {"base": 24, "tile": 25, "extended": 26, "both": 27})
-                self.assertEqual(mtp.TRACES, {"base": 28, "tile": 29, "extended": 30, "both": 31})
+                self.assertEqual(mtp.TRIPLES, {"base": 24, "tile": 25, "signed": 26, "both": 27})
+                self.assertEqual(mtp.TRACES, {"base": 28, "tile": 29, "signed": 30, "both": 31})
+                self.assertEqual(result["triple"]["profiles"]["signed_bytes"], 1_407_471_616)
                 self.assertEqual(mtp.QUADS, {"op9": 18, "delta16": 32})
                 self.assertEqual(mtp.QUAD_ORDER, ("op9", "delta16", "delta16", "op9")*4)
                 quad = result["delta4"]
@@ -234,8 +236,8 @@ class MtpTests(unittest.TestCase):
                     self.assertNotEqual(comparison["stats"]["both"], comparison["stats"]["corrected"])
                 triple = result["triple"]
                 self.assertEqual(triple["speedup_vs_base"]["base"], 1)
-                self.assertEqual(triple["speedup_vs_both"]["extended"],
-                                 triple["median_tok_s"]["extended"]/triple["median_tok_s"]["both"])
+                self.assertEqual(triple["speedup_vs_both"]["signed"],
+                                 triple["median_tok_s"]["signed"]/triple["median_tok_s"]["both"])
                 for arm, width in (("mtp3", 3), ("mtp4", 4)):
                     ranks = result["proposal_ranks"][arm]
                     self.assertEqual(len(ranks), width-1)
@@ -281,7 +283,7 @@ class MtpTests(unittest.TestCase):
     def test_prefix_checks_each_list_and_all_hidden_rows(self):
         mtp.check_prefix(self.target, self.base.reference)
         self.assertEqual(self.recordings, [*mtp.TRIPLES.values(), *mtp.TRACES.values()])
-        bad = mtp.TRACES["extended"]
+        bad = mtp.TRACES["signed"]
         def corrupt(engine, batch, proposal, raw, ids, hidden, accepted):
             duration = self.verify(engine, batch, proposal, raw, ids, hidden, accepted)
             if self.recordings[-1] == bad:
@@ -289,8 +291,13 @@ class MtpTests(unittest.TestCase):
             return duration
 
         self.target.lib.bs_verify4 = corrupt
-        with self.assertRaisesRegex(ValueError, "extended list 30 at position 2"):
+        with self.assertRaisesRegex(ValueError, "signed list 30 at position 2"):
             mtp.check_prefix(self.target, self.base.reference)
+
+    def test_signed_storage_required(self):
+        self.target.lib.bs_signed_bytes = lambda _: 0
+        with self.assertRaisesRegex(ValueError, "Unexpected signed U27 allocation"):
+            self.record()
 
     def test_prefix_rejects_changed_winner(self):
         def corrupt(engine, batch, proposal, raw, ids, hidden, accepted):
@@ -335,16 +342,19 @@ class MtpTests(unittest.TestCase):
                 (("delta4", "replays", "op9", "hidden_sha256"), "a"*64),
                 (("delta4", "replays", "delta16", "state_sha256"), "c"*64),
                 (("delta4", "replays", "delta16", "teacher", 63), 555),
-                (("profiles", "extended", "samples", 0, "winners", 2), 882),
+                (("profiles", "signed", "samples", 0, "winners", 2), 882),
                 (("profiles", "both", "samples", 0, "cursor"), False),
                 (("profiles", "tile", "samples", 0, "ticks", "expert_groups"), 0),
                 (("profiles", "base", "start_ns"), 1),
                 (("profiles", "both", "samples", 0, "route_sha256"), "a"*64),
-                (("profiles", "extended", "samples", 0, "route_sha256"), "f"*64),
+                (("profiles", "signed", "samples", 0, "route_sha256"), "f"*64),
                 (("profiles", "base", "samples", 0, "routes", 0), 999),
                 (("memory_trials", 0, "arm"), "base"),
                 (("memory_trials", 0, "blocks", 0, "winners", 2), 777),
                 (("matrix_bytes",), 1),
+                (("signed_bytes",), 0),
+                (("signed_bytes",), mtp.SIGNED_BYTES*2),
+                (("signed_bytes",), float(mtp.SIGNED_BYTES)),
                 (("profiles", "base", "dispatches", "other"), 1),
                 (both + ("arm",), "tile"), (both + ("queue_ns", 0), 10**12),
                 (both + ("blocks", 0, "winners", 2), 111),

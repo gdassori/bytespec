@@ -38,8 +38,8 @@ def fixture():
 
 
 class DiagnosticsTests(unittest.TestCase):
-    def test_extended_and_archived_compact_have_the_same_contract(self):
-        for arm in ("extended", "compact"):
+    def test_signed_and_archived_layouts_have_the_same_contract(self):
+        for arm in ("signed", "extended", "compact"):
             with self.subTest(arm=arm):
                 data = fixture()
                 triple = data["triple"]

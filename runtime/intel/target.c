@@ -11,7 +11,9 @@ enum { ARENA = 66u*1024*1024, FRAME = 3456, HIDDEN = 8192, VOCAB = 248320,
        MAX_MAT = 1024, MAX_OP = 4096, PARAMS = 32, ROUTE_GU = 89,
        DENSE66 = 90, WIDE66 = 91, QUAD_MAT = 92, GROUP = 93,
        GROUP_DOWN = 94, GROUP_GU = 95, MTP_PAIR = 96,
-       TRIPLE_MAT = 97, DELTA16 = 98, DENSE3 = 99, ROUTER3 = 100, TILE3 = 101, KERNELS = TILE3,
+       TRIPLE_MAT = 97, DELTA16 = 98, DENSE3 = 99, ROUTER3 = 100, TILE3 = 101,
+       DENSE3_SIGNED = 102, TILE3_SIGNED = 103, KERNELS = TILE3_SIGNED,
+       SIGNED_LIMIT = 1536u*1024*1024,
        LAYERS = 40, ROUTE_WORDS = 64*LAYERS,
        EMBED = 17, WINNER = 18, CONTROL = 19, MAT_BASE = 20 };
 // Timestamped replays have their own lists. The throughput lists contain
@@ -20,8 +22,8 @@ enum { BASELINE, PAIRED, TUNED, HALF_INPUT, KV16, RESTORE_SHARED, RESTORE_MIXER,
        TRACE_BASELINE, TRACE_TUNED, TRACE_KV16, TRACE_SHARED, TRACE_MIXER, TRACE_BOTH,
        ORACLE4, TRACE_ORACLE4, REUSE_DOWN, REUSE_GU, REUSE_BOTH,
        TRACE_DOWN, TRACE_GU, TRACE_REUSE, REUSE_TRIPLE, REUSE_PAIR,
-       TRIPLE_BASE, TRIPLE_TILE, TRIPLE_EXTENDED, TRIPLE_BOTH,
-       TRACE_BASE3, TRACE_TILE, TRACE_EXTENDED, TRACE_TRIPLE_BOTH, QUAD_DELTA, LISTS,
+       TRIPLE_BASE, TRIPLE_TILE, TRIPLE_SIGNED, TRIPLE_BOTH,
+       TRACE_BASE3, TRACE_TILE, TRACE_SIGNED, TRACE_TRIPLE_BOTH, QUAD_DELTA, LISTS,
        MTP_FULL = LISTS, MTP_PRIME, ALL_LISTS };
 enum { MTP_PREFIX = 12, MTP_COMMANDS = 41, MTP_ROW = 1280, MTP_ROWS = 40960,
        MTP_HC_BYTES = HIDDEN*sizeof(float), MTP_FRAME_BYTES = MTP_ROW+3*MTP_HC_BYTES };
@@ -69,6 +71,7 @@ typedef struct {
     ze_command_list_handle_t lists[ALL_LISTS];
     ze_kernel_handle_t kernels[KERNELS+1];
     Matrix matrices[MAX_MAT];
+    void *signed_weights[MAX_MAT];
     U count, ordinal, hidden, winners, cursor, chosen, last_target, verifying, dispatches[ALL_LISTS];
     U mtp_perm, mtp_scores, mtp_updates, mtp_last_update;
     Command mtp_prefix[MTP_PREFIX];
@@ -76,7 +79,7 @@ typedef struct {
     U *params, *routes;
     unsigned char *frames;
     float *arena;
-    uint64_t resident;
+    uint64_t resident, signed_bytes;
 } Engine;
 
 static void *shared(Engine *e, size_t bytes) {
@@ -176,6 +179,8 @@ static ze_kernel_handle_t get_kernel(Engine *e, U op) {
         else if (op == DENSE3) strcpy(name, "dense3");
         else if (op == ROUTER3) strcpy(name, "router3");
         else if (op == TILE3) strcpy(name, "tile3");
+        else if (op == DENSE3_SIGNED) strcpy(name, "dense3_signed");
+        else if (op == TILE3_SIGNED) strcpy(name, "tile3_signed");
         else if (op == GROUP) strcpy(name, "expert_groups");
         else if (op == GROUP_DOWN) strcpy(name, "reuse_down");
         else if (op == GROUP_GU) strcpy(name, "reuse_gu");
@@ -184,7 +189,7 @@ static ze_kernel_handle_t get_kernel(Engine *e, U op) {
         else snprintf(name, sizeof(name), "op%u", op);
         ze_kernel_desc_t desc = {.stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName=name};
         ZE(zeKernelCreate(e->module, &desc, &e->kernels[op]));
-        U size = op == WINNER ? 1 : (op == GROUP || op == TILE3) ? 32 :
+        U size = op == WINNER ? 1 : (op == GROUP || op == TILE3 || op == TILE3_SIGNED) ? 32 :
                  op == WIDE66 || op == MTP_PAIR || op < CONTROL ? 128 : 16;
         ZE(zeKernelSetGroupSize(e->kernels[op], size, 1, 1));
         ZE(zeKernelSetArgumentValue(e->kernels[op], 0, sizeof(e->arena), &e->arena));
@@ -344,9 +349,8 @@ static U triple_projection(U mode, Matrix m, const U *p) {
         if (m.width != 256 && m.width != 512 && m.width != 2048 &&
             m.width != 4096 && m.width != 8192) fail("Invalid dense3 input width");
         const int large = (m.width == 256 || m.width == 2048) && m.rows >= 8192;
-        const int medium = m.rows == 2048 && (m.width == 512 || m.width == 2048 || m.width == 4096);
-        const int tiled = mode == TRIPLE_TILE || mode == TRIPLE_BOTH || mode == TRIPLE_EXTENDED;
-        op = (tiled && large) || (mode == TRIPLE_EXTENDED && medium) ? TILE3 : DENSE3;
+        if (mode == TRIPLE_SIGNED) op = large ? TILE3_SIGNED : DENSE3_SIGNED;
+        else op = large && (mode == TRIPLE_TILE || mode == TRIPLE_BOTH) ? TILE3 : DENSE3;
     } else if (m.kind == 0 || m.kind == 1) {
         if (m.width != 2048 || m.rows != (m.kind ? 256u : 1u)) fail("Invalid router3 shape");
         op = ROUTER3;
@@ -358,10 +362,44 @@ static U triple_projection(U mode, Matrix m, const U *p) {
     return op;
 }
 
+// The paired control must retain its original weights. Build one copy
+// per referenced U27 matrix, shared by the timed and timestamped lists.
+static void cache_signed(Engine *e, const Command *cmd) {
+    const U id = cmd->weight;
+    const U *p = cmd->p;
+    if (id >= e->count || id >= MAX_MAT) fail("Missing signed U27 matrix");
+    const Matrix m = e->matrices[id];
+    if (cmd->op != 16 || !m.data || m.kind != 66 || m.depth != 1 ||
+        cmd->x != m.rows || cmd->y != 1 || cmd->z != 1 ||
+        p[2] != m.width || p[3] != m.rows || p[4] != 3 || p[5] != 66 || p[7] || p[13])
+        fail("Invalid signed U27 geometry");
+    (void)triple_projection(TRIPLE_SIGNED, m, p);
+    if (e->signed_weights[id]) return;
+    if (!m.stride || m.rows > SIGNED_LIMIT/m.stride) fail("Oversized signed U27 tensor");
+    const size_t bytes = (size_t)m.rows*m.stride;
+    if (e->signed_bytes > SIGNED_LIMIT-bytes) fail("Signed U27 storage budget exceeded");
+    const unsigned char *src = m.data;
+    unsigned char *dst = shared(e, bytes);
+    int valid = 1;
+    #pragma omp parallel for num_threads(4) schedule(static) if (bytes >= 262144) reduction(&:valid)
+    for (size_t i = 0; i < m.rows; i += 64) {
+        const size_t n = m.rows-i < 64 ? m.rows-i : 64;
+        valid &= bs_signed_u27_rows(src+i*m.stride, dst+i*m.stride, m.width, n);
+    }
+    if (!valid) fail("Invalid packed U27 digit");
+    e->signed_weights[id] = dst;
+    e->signed_bytes += bytes;
+}
+
+uint64_t bs_signed_bytes(Engine *e) {
+    if (!e || e->signed_bytes > SIGNED_LIMIT) fail("Invalid signed U27 byte count");
+    return e->signed_bytes;
+}
+
 // A tiled group owns four consecutive rows. Keep the vocabulary grid
 // below the per-axis limit without rounding it up to two full 32K strips.
 static ze_group_count_t tile_grid(U rows) {
-    if ((rows != 2048 && rows < 8192) || rows > VOCAB) fail("Invalid tile3 grid");
+    if (rows < 8192 || rows > VOCAB) fail("Invalid tile3 grid");
     const U groups = (rows+3)/4;
     const U y = groups > 32768 ? 2 : 1;
     return (ze_group_count_t){(groups+y-1)/y, y, 1};
@@ -389,11 +427,8 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
     const U mode = is_triple_trace(variant) ? TRIPLE_BASE + (variant-TRACE_BASE3) : variant;
     const int specialized = mode >= TRIPLE_BASE && mode <= TRIPLE_BOTH;
     const U delta_width = delta16_width(variant);
-    // Extended keeps the original 123 large products and adds 40 output
-    // projections, 40 shared expert down projections and one PLE value.
-    const U expected_tiles = mode == TRIPLE_EXTENDED ? 204u :
-                             (mode == TRIPLE_TILE || mode == TRIPLE_BOTH) ? 123u : 0u;
-    const int folded = mode == TRIPLE_EXTENDED || mode == TRIPLE_BOTH;
+    const int folded = mode == TRIPLE_SIGNED || mode == TRIPLE_BOTH;
+    const U expected_tiles = (mode == TRIPLE_TILE || folded) ? 123u : 0u;
     U delta_count = 0, dense_count = 0, tile_count = 0, routers[2] = {0};
     U fused = 0, grouped = 0, projected = 0, selection = 0;
     U *members = NULL;
@@ -452,8 +487,8 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
                      batch == 3 ? TRIPLE_MAT : QUAD_MAT;
                 if (op == TRIPLE_MAT && specialized) {
                     op = triple_projection(mode, m, p);
-                    if (op == DENSE3 || op == TILE3) dense_count++;
-                    if (op == TILE3) tile_count++;
+                    if (m.kind == 66) dense_count++;
+                    if (op == TILE3 || op == TILE3_SIGNED) tile_count++;
                     if (op == ROUTER3) routers[m.kind]++;
                 }
                 if (reuse && p[7]) {
@@ -477,13 +512,14 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
                               !cmd[-1].p[7] || cmd[-1].p[1] != p[0] || cmd[-1].p[2] != m.width))
                     fail("Missing half input producer");
             }
-            data = m.data;
+            data = op == DENSE3_SIGNED || op == TILE3_SIGNED ? e->signed_weights[cmd->weight] : m.data;
+            if (!data) fail("Missing projection data");
             p[6] = m.stride;
             p[11] = m.depth;
             p[12] = 256;
             groups.groupCountX = m.rows < 32768 ? m.rows : 32768;
             groups.groupCountY = (m.rows + groups.groupCountX-1) / groups.groupCountX;
-            if (op == TILE3) groups = tile_grid(m.rows);
+            if (op == TILE3 || op == TILE3_SIGNED) groups = tile_grid(m.rows);
         } else if (op == 4 && p[7]) {
             if (variant != HALF_INPUT || p[7] != 1 || i+1 >= count ||
                 (cmd[1].op != DENSE66 && cmd[1].op != WIDE66) || !cmd[1].p[13])
@@ -532,6 +568,10 @@ U bs_record(Engine *e, U variant, U count, const Command *commands) {
     if (!e || !commands || variant >= LISTS || count < 2 || count > MAX_OP ||
         commands[0].op != EMBED || commands[count-1].op != WINNER ||
         e->lists[variant] || e->lists[MTP_FULL] || e->lists[MTP_PRIME]) fail("Invalid graph");
+    if (variant == TRIPLE_SIGNED || variant == TRACE_SIGNED) {
+        for (U i=0; i<count; ++i)
+            if (commands[i].op == 16 && commands[i].p[5] == 66) cache_signed(e, commands+i);
+    }
     return record_list(e, variant, count, commands);
 }
 
@@ -791,7 +831,10 @@ void bs_destroy(Engine *e) {
     for (U i=0; i<ALL_LISTS; i++) if (e->lists[i]) ZE(zeCommandListDestroy(e->lists[i]));
     ZE(zeCommandQueueDestroy(e->queue));
     for (U i=0; i<=KERNELS; i++) if (e->kernels[i]) ZE(zeKernelDestroy(e->kernels[i]));
-    for (U i=0; i<e->count; i++) ZE(zeMemFree(e->ctx, e->matrices[i].data));
+    for (U i=0; i<e->count; i++) {
+        if (e->signed_weights[i]) ZE(zeMemFree(e->ctx, e->signed_weights[i]));
+        ZE(zeMemFree(e->ctx, e->matrices[i].data));
+    }
     ZE(zeMemFree(e->ctx, e->arena));
     ZE(zeMemFree(e->ctx, e->frames));
     ZE(zeMemFree(e->ctx, e->params));

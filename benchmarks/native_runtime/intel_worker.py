@@ -40,6 +40,7 @@ def bind(path):
     for func, result, args in (
         (lib.bs_create, P, [U, U, P]),
         (lib.bs_weight, Q, [P, ct.c_int, Q, Q, U, U, U, U]),
+        (lib.bs_signed_bytes, Q, [P]),
         (lib.bs_probe, None, [P, U, ct.c_char_p, P, P, P, P]),
         (lib.bs_stream, None, [P, U, P, P, P]),
         (lib.bs_launch_control, None, [P, U, P]),

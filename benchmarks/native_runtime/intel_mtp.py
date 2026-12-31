@@ -9,8 +9,8 @@ from benchmarks.native_runtime import intel_graph, intel_lookup, intel_reuse
 from benchmarks.native_runtime.decode_session import valid_token
 from benchmarks.native_runtime.decode_worker import COUNT, NO_DRAFT, SEED
 from benchmarks.native_runtime.intel_schedule import (
-    KV16, QUAD_DELTA, REUSE_BOTH, REUSE_PAIR, TRIPLE_BASE, TRIPLE_TILE, TRIPLE_EXTENDED, TRIPLE_BOTH,
-    TRACE_BASE3, TRACE_TILE, TRACE_EXTENDED, TRACE_TRIPLE_BOTH,
+    KV16, QUAD_DELTA, REUSE_BOTH, REUSE_PAIR, TRIPLE_BASE, TRIPLE_TILE, TRIPLE_SIGNED, TRIPLE_BOTH,
+    TRACE_BASE3, TRACE_TILE, TRACE_SIGNED, TRACE_TRIPLE_BOTH,
 )
 
 U, Q = ct.c_uint32, ct.c_uint64
@@ -46,8 +46,8 @@ ORDER = tuple(ARMS[(i+j) % 4] for i in range(4) for j in (0, 1, 3, 2))
 WIDTHS = {"mtp2": 2, "mtp3": 3, "mtp4": 4}
 VARIANTS = {2: REUSE_PAIR, 3: TRIPLE_BASE, 4: REUSE_BOTH}
 DEPTH_ARMS = ("fp16", *WIDTHS)
-TRIPLES = {"base": TRIPLE_BASE, "tile": TRIPLE_TILE, "extended": TRIPLE_EXTENDED, "both": TRIPLE_BOTH}
-TRACES = {"base": TRACE_BASE3, "tile": TRACE_TILE, "extended": TRACE_EXTENDED, "both": TRACE_TRIPLE_BOTH}
+TRIPLES = {"base": TRIPLE_BASE, "tile": TRIPLE_TILE, "signed": TRIPLE_SIGNED, "both": TRIPLE_BOTH}
+TRACES = {"base": TRACE_BASE3, "tile": TRACE_TILE, "signed": TRACE_SIGNED, "both": TRACE_TRIPLE_BOTH}
 QUADS = {"op9": REUSE_BOTH, "delta16": QUAD_DELTA}
 QUAD_ORDER = ("op9", "delta16", "delta16", "op9") * 4
 CORRECTION_ORDER = ("both", "corrected", "corrected", "both") * 4
@@ -66,6 +66,9 @@ TRIPLE_ORDER = _balanced(tuple(TRIPLES))
 MEMORY_ORDER = ("mtp3", "base", "base", "mtp3") * 4
 PACKED_BYTES = 987_115_520
 FULL, PRIME = 41, 12
+# The signed arm duplicates only U27_1 weights. The two routers per layer
+# (FP32, FP16) and the high U81 vocabulary tier use the original buffers.
+SIGNED_BYTES = 1_524_453_376 - 40*2048*(4 + 2*256) - 40_960*16*114
 
 
 def _shared(engine, size):
@@ -343,6 +346,9 @@ def _profile(target, variant, reference):
 def run(target, core_path, core, command_type):
     from benchmarks.native_runtime import intel_mtp_graph
     start = perf_counter_ns()
+    signed_bytes = target.lib.bs_signed_bytes(target.engine)
+    if signed_bytes != SIGNED_BYTES:
+        raise ValueError("Unexpected signed U27 allocation")
     graph = intel_mtp_graph.build(core_path)
     info = (Q*5)()
     lib = target.lib
@@ -382,7 +388,8 @@ def run(target, core_path, core, command_type):
         ranks = {arm: _rank_replay(draft, replays[arm], states) for arm in ("mtp3", "mtp4")}
         ranking = dict(start_ns=begin, elapsed_ns=perf_counter_ns()-begin, rows=ranks)
         return dict(method=METHOD, profiles=profiles, memory_trials=memory_trials, ranking=ranking,
-                    matrix_bytes=target.bytes, seed=SEED, backend="level_zero", draft_rows=DRAFT_ROWS,
+                    matrix_bytes=target.bytes, signed_bytes=signed_bytes,
+                    seed=SEED, backend="level_zero", draft_rows=DRAFT_ROWS,
                     weight_bytes=resident, full=FULL, prime=PRIME, setup_ns=setup,
                     trials=trials, grouped=grouped, mtp=mtp,
                     depth=dict(trials=depth_trials, replays=replays),

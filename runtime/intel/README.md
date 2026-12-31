@@ -309,7 +309,7 @@ order. The shared-input crossover has these arms.
 | --- | --- | --- |
 | base | dense3 | 24 Z groups per row |
 | tile | tile3 on 123 large products | 24 Z groups per row |
-| extended | tile3 on 204 products | 12 Z groups per row |
+| signed | tile3_signed on 123 large products, dense3_signed on 292 others | 12 Z groups per row |
 | both | tile3 on 123 large products | 12 Z groups per row |
 
 The tile3 kernel maps two SIMD16 subgroups to four rows in a 32-lane
@@ -317,14 +317,25 @@ workgroup. Each subgroup applies one load of the three input activations
 to two consecutive rows. It updates six independent MAD chains and keeps
 the original FP32 order of weights, scales and reductions for each row.
 An odd final row uses the dense3 row function. The 123 large products
-have 256 or 2,048 input columns and at least 8,192 output rows. Compare
-`extended` directly with `both` to isolate 81 extra products with 2,048
-output rows. These comprise 40 output projections of width 4,096,
-40 shared expert down projections of width 512 and one PLE value
-projection of width 2,048. Both arms use the same compact expert grids.
-The earlier four-subgroup tile used independent activation loads per row.
-The new mapping halves logical activation requests on complete pairs.
-This does not imply that measured memory traffic will halve.
+have 256 or 2,048 input columns and at least 8,192 output rows. This mapping
+halves logical activation requests on complete pairs. The change in
+physical memory traffic depends on cache behavior.
+
+Compare `signed` directly with `both`. Their routing, grid dimensions
+and accumulation order match. The candidate precomputes centered U27
+digits in the range −13 through 13 and stores eight consecutive signed
+five-bit fields per lane. The first six fit in the low word, the seventh
+spans the word and the high byte, and the eighth occupies the remaining
+five bits. This replaces the separate high-bit lookup and subtraction
+for each digit. Scales and total bytes per projection are unchanged.
+
+For the crossover both encodings remain resident. The extra copy for
+415 matrices occupies 1,407,471,616 bytes, recorded as `signed_bytes`.
+It is built once during command list preparation and shared with the
+timestamped replay. This allocation is separate from the logical bytes
+read by a single verification block. The throughput clock excludes setup
+for every arm. The draft, serial tail, correction study, expert weights
+and router projections keep their original layouts.
 
 The compact variants scan the 24 candidate slots into a dense prefix
 of membership words. The low byte holds the original leader slot.
