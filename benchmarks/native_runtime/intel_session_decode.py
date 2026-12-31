@@ -12,12 +12,13 @@ import sys
 import time
 
 from benchmarks import thinkpad_session as hw
+from benchmarks.native_runtime import intel_telemetry
 from benchmarks.native_runtime.decode_session import (
     CPU_CONTROL_RUN, CPU_CONTROL_SHA256, EMISSIONS, REFERENCE_RUN, REFERENCE_TOK_S,
     checkpoint, positive, read_result, valid_token, worker,
 )
 from benchmarks.native_runtime.kernel_session import identity
-from benchmarks.native_runtime.intel_schedule import ORDER, TRACE_STEPS
+from benchmarks.native_runtime.intel_schedule import ORDER, HALF_ORDER, TRACE_STEPS
 from benchmarks.tqwen import native_session, session as tqwen, weights
 
 BASE_DISPATCHES = 1825
@@ -52,17 +53,19 @@ def dispatch_counts(routing):
             routing["removed_dispatches"] != 3*layers+removed or
             routing["skipped_groups"] != 2*512*8*layers):
         raise ValueError("Inconsistent expert geometry")
-    return {"split": BASE_DISPATCHES, "fused": BASE_DISPATCHES-routing["removed_dispatches"]}
+    return {arm: BASE_DISPATCHES-routing["removed_dispatches"] for arm in ("control", "optimized", "half")}
 
 
 def validate_trace(path, report, control, counts):
     trace, digest = read_result(path)
+    if not isinstance(trace, dict) or set(trace) != {"frequency_hz", "timestamp_bits", "control", "optimized"}:
+        raise ValueError("Unexpected GPU replay arms")
     hz, bits = trace["frequency_hz"], trace["timestamp_bits"]
     if (not positive(hz) or hz != report["frequency_hz"] or type(bits) is not int or not 16 <= bits <= 64):
         raise ValueError("Unexpected GPU clock")
     summary, clocks, wall = {}, {}, 0
     modulus = 1 << bits
-    for arm in counts:
+    for arm in ("control", "optimized"):
         replay = trace[arm]
         calls, samples = replay["dispatches"], replay["samples"]
         if (not isinstance(calls, dict) or not all(map(positive, calls.values())) or
@@ -102,34 +105,76 @@ def validate_trace(path, report, control, counts):
         clocks[arm] = dict(wall_ns=elapsed, queue_ns=queue_ns, device_ticks=gpu_ticks,
                            span_ticks=span, nominal_overruns=excess)
         summary[arm] = {key: median(s["ticks"][key] for s in samples)*1e9/hz for key in calls}
-    split, fused = trace["split"]["dispatches"].copy(), trace["fused"]["dispatches"].copy()
-    if (split.pop("expert_gate_up")-fused.pop("expert_gate_up") != counts["split"]-counts["fused"]
-            or split != fused):
-        raise ValueError("Unexpected dispatch changes outside routed gate/up")
-    report.update(trace_sha256=digest, median_stage_ns=summary, replay_clocks=clocks)
+    if trace["control"]["dispatches"] != trace["optimized"]["dispatches"]:
+        raise ValueError("Unexpected dispatch changes between GPU replays")
+    report.update(trace_sha256=digest, timestamp_bits=bits, median_stage_ns=summary, replay_clocks=clocks)
     return wall
+
+
+def validate_stream(path, report):
+    """Report logical read throughput, without inferring DRAM traffic."""
+    stream, digest = read_result(path)
+    expected = dict(frequency_hz=report["frequency_hz"], timestamp_bits=report["timestamp_bits"],
+                    bytes_read=2**28, warmups=4)
+    if (not isinstance(stream, dict) or set(stream) != set(expected) | {"ticks", "wall_ns", "checksum_sha256"}
+            or any(type(stream[k]) is not int or stream[k] != v for k, v in expected.items())
+            or not isinstance(stream["checksum_sha256"], str)
+            or not re.fullmatch("[0-9a-f]{64}", stream["checksum_sha256"])):
+        raise ValueError("Invalid GPU stream evidence")
+    hz, modulus = stream["frequency_hz"], 1 << stream["timestamp_bits"]
+    ticks, wall = stream["ticks"], stream["wall_ns"]
+    if (any(not isinstance(a, list) or len(a) != 11 or not all(map(positive, a)) for a in (ticks, wall))
+            or any(t >= modulus or ns*hz >= modulus*10**9 for t, ns in zip(ticks, wall))
+            or (sum(ticks)-2)*10**9 > sum(wall)*hz):
+        raise ValueError("Inconsistent GPU stream clock budgets")
+    size = stream["bytes_read"]
+    report["stream_sha256"] = digest
+    report["stream"] = dict(stream, logical_gpu_gb_s=size*hz/(median(ticks)*1e9),
+                            logical_host_gb_s=size/median(wall))
+    return sum(wall)
+
+
+def _comparison(trials, left, right):
+    rates, waits = {}, {}
+    for arm in (left, right):
+        selected = [trial for trial in trials if trial["arm"] == arm]
+        rates[arm] = [trial["tok_s"] for trial in selected]
+        waits[arm] = median(t for trial in selected for t in trial["queue_ns"])
+    medians = {arm: median(values) for arm, values in rates.items()}
+    return dict(tok_s=rates, median_tok_s=medians, median_queue_ns=waits,
+                speedup=medians[right]/medians[left])
 
 
 def validate(path, wall_ns, report):
     result, digest = read_result(path)
-    expected = dict(schema_version=6, seed=248044, target_backend="level_zero", kv="fp32",
+    order = ORDER + HALF_ORDER
+    expected = dict(schema_version=7, seed=248044, target_backend="level_zero", kv="fp32",
                     method="greedy", vendor_id=0x8086, device_id=0x7d51, blocks=40, vocabulary=248320)
-    if (set(result) != set(expected) | {"weight_bytes", "trials", "pack_ns", "routing"} or
+    if (set(result) != set(expected) | {"weight_bytes", "trials", "pack_ns", "routing", "specialization"} or
             any(type(result[k]) is not type(v) or result[k] != v for k, v in expected.items()) or
             not positive(result["weight_bytes"]) or not 7_000_000_000 <= result["weight_bytes"] <= 16*1024**3 or
             not positive(result["pack_ns"]) or not isinstance(result["trials"], list) or
-            len(result["trials"]) != len(ORDER)):
+            len(result["trials"]) != len(order)):
         raise ValueError("Unexpected Level Zero workload")
+    spec = result["specialization"]
+    if (not isinstance(spec, dict) or set(spec) != {"dense66", "wide66", "fp16_inputs"}
+            or not all(map(positive, spec.values()))
+            or (spec["dense66"], spec["wide66"]) != (201, 211) or spec["fp16_inputs"] > 412):
+        raise ValueError("Invalid projection specialization")
     total = result["pack_ns"]
     routing, route_digest = read_result(path.with_name("routing.json"))
     if json.dumps(routing, sort_keys=True) != json.dumps(result["routing"], sort_keys=True):
         raise ValueError("Routing record changed")
     counts = dispatch_counts(routing)
-    rates, queue = {k: [] for k in counts}, {k: [] for k in counts}
+    trials = result["trials"]
     fingerprints, hashes = [], []
-    for i, trial in enumerate(result["trials"]):
-        arm = ORDER[i]
-        if trial["arm"] != arm:
+    previous_end = report.get("worker_start_ns", 0)
+    for i, trial in enumerate(trials):
+        arm = order[i]
+        if (not isinstance(trial, dict)
+                or set(trial) != {"arm", "tokens", "first_token", "step_ns", "queue_ns", "warm_ns",
+                                  "start_ns", "elapsed_ns", "tok_s", "submissions", "dispatches"}
+                or trial["arm"] != arm):
             raise ValueError("Unexpected trial order")
         copy, checksum = read_result(path.with_name(f"target-{i}.json"))
         hashes.append(checksum)
@@ -142,35 +187,50 @@ def validate(path, wall_ns, report):
         fingerprints.append(sha256(struct.pack(f"<{EMISSIONS+1}I", first, *tokens)).hexdigest())
         steps, waits = trial["step_ns"], trial["queue_ns"]
         elapsed, rate = trial["elapsed_ns"], trial["tok_s"]
+        start = trial["start_ns"]
         if (type(trial["submissions"]) is not int or trial["submissions"] != EMISSIONS or
                 type(trial["dispatches"]) is not int or trial["dispatches"] != counts[arm]*EMISSIONS or
                 any(not isinstance(a, list) or len(a) != EMISSIONS or not all(map(positive, a))
                     for a in (steps, waits)) or any(t > s for t, s in zip(waits, steps)) or
+                not positive(start) or start < previous_end or
                 not positive(trial["warm_ns"]) or not positive(elapsed) or sum(steps) > elapsed or
                 type(rate) not in (float, int) or not math.isclose(rate, EMISSIONS*1e9/elapsed, rel_tol=1e-10)):
             raise ValueError("Invalid Level Zero execution evidence")
         total += elapsed + trial["warm_ns"]
-        rates[arm].append(rate)
-        queue[arm].extend(waits)
+        previous_end = start + elapsed
     report.update(trial_sha256=hashes, decode_sha256=digest, target_sha256=fingerprints)
-    if any(h != CPU_CONTROL_SHA256 for h in fingerprints):
+    if any(h != CPU_CONTROL_SHA256 for arm, h in zip(order, fingerprints) if arm != "half"):
         raise ValueError("Level Zero output differs from CPU control")
-    total += validate_trace(path.with_name("trace.json"), report, result["trials"][0], counts)
-    if total > wall_ns:
+    if len({h for arm, h in zip(order, fingerprints) if arm == "half"}) != 1:
+        raise ValueError("FP16 activation output is not repeatable")
+    total += validate_trace(path.with_name("trace.json"), report, trials[0], counts)
+    total += validate_stream(path.with_name("stream.json"), report)
+    if total > wall_ns or previous_end - report.get("worker_start_ns", trials[0]["start_ns"]) > wall_ns:
         raise ValueError("Sequential durations exceed supervisor wall time")
-    medians = {k: median(v) for k, v in rates.items()}
-    report.update(routing_sha256=route_digest, routing=routing)
-    report["performance"] = dict(cpu_control_run=CPU_CONTROL_RUN, cpu_control_sha256=CPU_CONTROL_SHA256,
-                                 tok_s=rates, median_tok_s=medians,
-                                 speedup=medians["fused"]/medians["split"],
-                                 median_queue_ns={k: median(v) for k, v in queue.items()},
-                                 reference_run=REFERENCE_RUN, reference_tok_s=REFERENCE_TOK_S,
-                                 beats_reference=medians["fused"] > REFERENCE_TOK_S)
+
+    # Keep the optimized controls in the second ABBA block separate from
+    # the primary experiment. The hardware may be warmer by this point.
+    primary = _comparison(trials[:len(ORDER)], "control", "optimized")
+    primary.update(cpu_control_run=CPU_CONTROL_RUN, cpu_control_sha256=CPU_CONTROL_SHA256,
+                   reference_run=REFERENCE_RUN, reference_tok_s=REFERENCE_TOK_S,
+                   beats_reference=primary["median_tok_s"]["optimized"] > REFERENCE_TOK_S)
+    activation = _comparison(trials[len(ORDER):], "optimized", "half")
+    half = trials[order.index("half")]
+    control_ids = [trials[0]["first_token"], *trials[0]["tokens"]]
+    half_ids = [half["first_token"], *half["tokens"]]
+    # Index zero is the warm-up prediction, which seeds the timed emissions.
+    mismatch = next((dict(index=i, expected=a, actual=b) for i, (a, b)
+                     in enumerate(zip(control_ids, half_ids)) if a != b), None)
+    activation.update(matches_cpu_control=mismatch is None, first_difference=mismatch)
+    if mismatch is not None:
+        activation["speedup"] = None
+    report.update(routing_sha256=route_digest, routing=routing, specialization=spec,
+                  performance=primary, activation=activation)
 
 
 def session(report, output, binary_path):
-    files = ["decode.json", "intel-t3.json", "routing.json", "trace.json",
-             *(f"target-{i}.json" for i in range(len(ORDER)))]
+    files = ["decode.json", "intel-t3.json", "routing.json", "trace.json", "stream.json",
+             *(f"target-{i}.json" for i in range(len(ORDER + HALF_ORDER)))]
     if any(os.path.lexists(output / name) for name in files):
         raise ValueError("Existing decode evidence")
     expected = os.environ["EXPECTED_BINARY"]
@@ -191,9 +251,14 @@ def session(report, output, binary_path):
     if any(identity(path) != before for path, before in inputs.items()):
         raise ValueError("Decode input changed during setup")
     report["phase"] = "decode"
-    start = time.monotonic_ns()
-    worker(report, Path(sys.executable), binary, core, table, output)
-    report["worker_wall_ns"] = time.monotonic_ns() - start
+    report.update(telemetry=intel_telemetry.summary(), samples=[])
+
+    def observe():
+        report["samples"].append(intel_telemetry.sample())
+
+    report["worker_start_ns"] = time.monotonic_ns()
+    worker(report, Path(sys.executable), binary, core, table, output, observe=observe)
+    report["worker_wall_ns"] = time.monotonic_ns() - report["worker_start_ns"]
     report["phase"] = "verify"
     if any(identity(path) != before for path, before in inputs.items()):
         raise ValueError("Decode input changed during execution")
@@ -204,7 +269,7 @@ def session(report, output, binary_path):
 
 def run(output, binary_path):
     output = output.absolute()
-    report = dict(type="bytespec_intel_decode", schema_version=6, status="failed",
+    report = dict(type="bytespec_intel_decode", schema_version=7, status="failed",
                   phase="preflight", git_revision=os.environ["GITHUB_SHA"],
                   run_id=os.environ["GITHUB_RUN_ID"], attempt=os.environ["GITHUB_RUN_ATTEMPT"],
                   conditions=[], started_utc=hw.now(), **hw.telemetry_policy(),

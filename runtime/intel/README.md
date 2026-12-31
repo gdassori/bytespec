@@ -13,11 +13,31 @@ verification experiments. No drafts are generated or timed.
 The host packs weights once, tracks token history, reads sparse compressed
 inputs and submits the list. The GPU keeps the model, recurrent state and KV
 cache across all steps. The intel-decode workload uses the standard Python
-library. Two ABBA cycles compare the previous split projections with a
-fused gate/up kernel on the same allocations. Each of eight trials resets
+library. Both arms use the fused gate/up graph on the same allocations.
+Two ABBA cycles compare the mat66 control with specialized U27_1 kernels
+for SSM, attention, channel mixers and shared experts. Each of eight trials resets
 state, warms once and emits 64 greedy tokens with FP32 KV. All 65 IDs must
 match the six-thread CPU digest. Report the median of four whole-trial rates
 per arm and the ratio of those medians. Queue time includes synchronization.
+
+The tuned path handles 201 products with dense66, interleaving two independent
+SIMD16 vISA dot products per row. For 211 small-row products wide66 spreads
+each row over eight subgroups. The first subgroup combines the partial dots
+in the original FP32 order after a shared-memory barrier. Each path retains
+1,585 commands per token and the original packed matrices.
+
+A separate ABBA diagnostic compares the tuned path with and without binary16
+storage of private, immediately consumed Hadamard outputs. Only eligible
+projection inputs are rounded. Accumulators, KV and recurrent state remain
+FP32. Require repeatable token sequences and publish a speed ratio only on
+a match with the CPU digest. Equality on this prefix is not a quality study.
+
+The supervisor samples GT clocks and memory availability outside the worker
+and reports which IMC events are advertised. After the replays a streaming
+kernel reads 256 MiB of packed output weights four times for warmup and
+eleven times for measurement. Check all 524,288 output words against the
+CPU after the last launch. Divide input bytes by median device or synchronous
+host duration to report logical GB/s. No physical DRAM counters are sampled.
 
 The optimizer checks that maps, transforms, inputs and live scratch ranges
 allow one shared computation. A SIMD16 group selects one physical tier,

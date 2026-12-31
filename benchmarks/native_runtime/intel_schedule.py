@@ -1,10 +1,39 @@
-"""Classify dispatches in the instrumented replay, outside timed decode."""
+"""Select single-token projection kernels and classify the separate replay."""
 from benchmarks.native_runtime import intel_graph as g
 from benchmarks.native_runtime.intel_route import FUSED_GU
 
-ORDER = ("split", "fused", "fused", "split") * 2
+ORDER = ("control", "optimized", "optimized", "control") * 2
+HALF_ORDER = ("optimized", "half", "half", "optimized")
 TRACE_STEPS = 8
-SPLIT, PAIRED, FUSED, TRACE_SPLIT, TRACE_FUSED = range(5)
+BASELINE, PAIRED, TUNED, HALF_INPUT, TRACE_BASELINE, TRACE_TUNED = range(6)
+DENSE66, WIDE66 = 90, 91
+
+
+def specialize(ops, half=False):
+    """Retain every dispatch and specialize only fixed, unrouted U27_1 products."""
+    result = []
+    stats = dict(dense66=0, wide66=0, fp16_inputs=0)
+    for op, x, y, z, p, name in ops:
+        if (op == g.MAT and len(p) == 11 and p[4:6] == [1, 66] and not any(p[7:]) and
+                p[2] in (256, 512, 2048, 4096, 8192) and (x, y, z) == (p[3], 1, 1) and
+                (name.startswith("output_hc_") or any(key in name for key in
+                 (".hc_", ".attn_", ".ssm_", "_shexp.")))):
+            wide = p[2] in (2048, 8192) and p[3] <= 512
+            op = WIDE66 if wide else DENSE66
+            stats["wide66" if wide else "dense66"] += 1
+            # _project places private PRISM scratch immediately below its
+            # output and releases it after this one matrix consumes it.
+            use_half = False
+            if half and result and result[-1][0] == g.HADAMARD:
+                prev, gx, gy, gz, params, weight = result[-1]
+                if (gy == gz == 1 and len(params) == 7 and params[1:3] == [p[0], p[2]] and
+                        params[3]*gx == p[2] and p[0]+p[2] == p[1]):
+                    result[-1] = (prev, gx, gy, gz, [*params, 1], weight)
+                    use_half = True
+                    stats["fp16_inputs"] += 1
+            p = [*p, 0, 0, int(use_half)]
+        result.append((op, x, y, z, p, name))
+    return result, stats
 
 
 def stages(ops):
@@ -19,7 +48,7 @@ def stages(ops):
         elif op == g.ROUTE:
             stage = "router"
             projecting = True
-        elif op == g.MAT:
+        elif op in (g.MAT, DENSE66, WIDE66):
             if params[7]:
                 stage = "expert_down"
             elif name in ("output_hi.weight", "output_lo.weight"):
@@ -27,13 +56,19 @@ def stages(ops):
             elif "_shexp." in name:
                 stage = "shared_expert"
             elif ".hc_" in name or name.startswith("output_hc_"):
-                stage = "channel_mixer"
+                stage = "channel_mixer_down" if "_down" in name else "channel_mixer_up"
             elif name.endswith(".ffn_gate_inp.weight"):
                 stage = "router"
             elif ".ple_" in name:
                 stage = "ple_projection"
-            elif ".attn_" in name or ".ssm_" in name:
-                stage = "attention_ssm_projection"
+            elif ".attn_qkv_gate." in name:
+                stage = "ssm_qkv"
+            elif ".ssm_beta_alpha." in name:
+                stage = "ssm_beta"
+            elif ".ssm_out." in name:
+                stage = "ssm_out"
+            elif ".attn_" in name:
+                stage = "attention_projection"
             else:
                 stage = "other_projection"
         elif op == g.HADAMARD:

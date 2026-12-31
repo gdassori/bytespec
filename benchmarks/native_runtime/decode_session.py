@@ -83,7 +83,7 @@ def watch_cancellation():
     check()
 
 
-def worker(report, python, binary, core, table, output):
+def worker(report, python, binary, core, table, output, *, observe=None):
     intel = report.get("target_backend") == "level_zero"
     module = "intel_worker" if intel else "decode_worker"
     command = [str(python), "-Es", "-m", f"benchmarks.native_runtime.{module}",
@@ -96,6 +96,7 @@ def worker(report, python, binary, core, table, output):
         env["RUNNER_TRACKING_ID"] = os.environ["RUNNER_TRACKING_ID"]
     hw.wait_ready(report)
     deadline = time.monotonic() + 1200
+    next_observation = 0
     with watch_cancellation() as check_cancelled, (output / "decode-worker.stdout").open("xb") as stdout, \
             (output / "decode-worker.stderr").open("xb") as stderr:
         with subprocess.Popen(command, cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
@@ -104,8 +105,12 @@ def worker(report, python, binary, core, table, output):
                 while proc.poll() is None:
                     check_cancelled()
                     hw.check(report)
-                    if time.monotonic() >= deadline:
+                    now = time.monotonic()
+                    if now >= deadline:
                         raise RuntimeError("Decode worker timed out")
+                    if observe is not None and now >= next_observation:
+                        observe()
+                        next_observation = now + 0.25
                     time.sleep(0.1)
                 check_cancelled()
                 hw.check(report)
