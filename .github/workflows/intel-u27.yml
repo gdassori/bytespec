@@ -132,7 +132,7 @@ jobs:
             asm="disassembly/.text.$kernel.asm"
             test -s "$asm"
             awk -v kernel="$kernel" '
-              /(^|[[:space:]])mad[[:space:]]+\(16\|/ { count++ }
+              /(^|[[:space:]])mad[[:space:]]+\(16\|/ && /:f[[:space:]]/ { count++; if (count <= 2) print }
               END { printf "%s: %d SIMD16 MAD instructions\n", kernel, count; if (!count) exit 1 }
             ' "$asm"
           done

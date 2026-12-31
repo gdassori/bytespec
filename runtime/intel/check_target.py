@@ -14,6 +14,8 @@ def check(path):
     required = {"embed", "winner", "control67", *(f"op{i}" for i in range(16)),
                 *(f"mat{i}" for i in (0, 1, 8, 64, 66, 67, 68))}
     found = {name[6:] for name in sections if name.startswith(".text.")}
+    # IGC emits this empty symbol-table entry for the constant T3 scale table.
+    found.discard("Intel_Symbol_Table_Void_Program")
     if required != found or ".spv" in sections:
         raise ValueError(f"Expected native-only kernels, missing or extra {required ^ found}")
     print(f"IntelGT B0 0x03128004 with {len(found)} native target kernels")
