@@ -34,6 +34,14 @@ The gate/up stage begins after selection and ends before SwiGLU, including
 its input transforms. Replay times help locate costs and are excluded from
 token rates. The single-position lists share the same model allocations.
 
+Keep the raw first and last GPU ticks of each replay step. Stage ticks must
+sum exactly to that device interval, accounting for wrap. Check chronological
+ordering and the host and device budgets over each eight-step replay.
+The nominal GPU clock conversion can exceed one host queue sample. Preserve
+those indices in replay_clocks instead of treating the clocks as identical.
+Reject a replay if cumulative device time exceeds cumulative host queue time
+or if its first-to-last GPU span exceeds the enclosing host interval.
+
 The T3_2 probe compares a direct unpack with a lossless 2-bit layout and
 inline SIMD16 vISA multiply-adds for two positions over 4,096 expert rows.
 It verifies every output bit across arms, checks 128 values against a scalar

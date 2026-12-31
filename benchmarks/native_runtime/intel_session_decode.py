@@ -60,7 +60,8 @@ def validate_trace(path, report, control, counts):
     hz, bits = trace["frequency_hz"], trace["timestamp_bits"]
     if (not positive(hz) or hz != report["frequency_hz"] or type(bits) is not int or not 16 <= bits <= 64):
         raise ValueError("Unexpected GPU clock")
-    summary, wall = {}, 0
+    summary, clocks, wall = {}, {}, 0
+    modulus = 1 << bits
     for arm in counts:
         replay = trace[arm]
         calls, samples = replay["dispatches"], replay["samples"]
@@ -69,20 +70,43 @@ def validate_trace(path, report, control, counts):
                 replay["first_token"] != control["first_token"] or not valid_token(replay["first_token"]) or
                 not isinstance(samples, list) or len(samples) != TRACE_STEPS):
             raise ValueError("Incomplete GPU replay")
+        # Device stamps and host queue calls use different clocks. Require
+        # exact per-step conservation of device ticks, then check both time
+        # budgets across the full replay, including the gaps between steps.
+        elapsed = replay["wall_ns"]
+        if not positive(elapsed) or elapsed*hz >= modulus*10**9:
+            raise ValueError("Ambiguous GPU replay clock span")
+        queue_ns = gpu_ticks = span = 0
+        excess = []
         for i, sample in enumerate(samples):
             ticks, duration = sample["ticks"], sample["queue_ns"]
+            begin, end = sample["begin_tick"], sample["end_tick"]
             if (not valid_token(sample["token"]) or sample["token"] != control["tokens"][i] or
                     not isinstance(ticks, dict) or set(ticks) != set(calls) or
                     not all(map(positive, ticks.values())) or not positive(duration) or
-                    duration * hz >= (1 << bits) * 10**9 or (sum(ticks.values())-2)*10**9 > duration*hz):
+                    any(type(t) is not int or not 0 <= t < modulus for t in (begin, end)) or
+                    sum(ticks.values()) != (end-begin) % modulus):
                 raise ValueError("Invalid GPU replay timing or token")
-            wall += duration
+            active = sum(ticks.values())
+            if i:
+                span += (begin-samples[i-1]["end_tick"]) % modulus
+            span += active
+            gpu_ticks += active
+            queue_ns += duration
+            if active*10**9 > duration*hz:
+                excess.append(i)
+        if (queue_ns > elapsed or span >= modulus or
+                (gpu_ticks-2)*10**9 > queue_ns*hz or (span-2)*10**9 > elapsed*hz):
+            raise ValueError("Inconsistent GPU replay clock budgets")
+        wall += elapsed
+        clocks[arm] = dict(wall_ns=elapsed, queue_ns=queue_ns, device_ticks=gpu_ticks,
+                           span_ticks=span, nominal_overruns=excess)
         summary[arm] = {key: median(s["ticks"][key] for s in samples)*1e9/hz for key in calls}
     split, fused = trace["split"]["dispatches"].copy(), trace["fused"]["dispatches"].copy()
     if (split.pop("expert_gate_up")-fused.pop("expert_gate_up") != counts["split"]-counts["fused"]
             or split != fused):
         raise ValueError("Unexpected dispatch changes outside routed gate/up")
-    report.update(trace_sha256=digest, median_stage_ns=summary)
+    report.update(trace_sha256=digest, median_stage_ns=summary, replay_clocks=clocks)
     return wall
 
 

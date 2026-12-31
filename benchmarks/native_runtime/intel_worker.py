@@ -210,14 +210,17 @@ class Target:
         stamps = (Q * (len(labels)+1))()
         first, _ = self.step(SEED)
         token, samples = first, []
+        started = perf_counter_ns()
         for _ in range(TRACE_STEPS):
             token, elapsed = self.step(token)
             self.lib.bs_timestamps(self.engine, stamps, len(stamps))
             totals = Counter()
             for i, label in enumerate(labels):
                 totals[label] += (stamps[i+1]-stamps[i]) & mask
-            samples.append(dict(token=token, queue_ns=elapsed, ticks=dict(totals)))
-        return dict(first_token=first, dispatches=dict(Counter(labels)), samples=samples)
+            samples.append(dict(token=token, queue_ns=elapsed, ticks=dict(totals),
+                                begin_tick=stamps[0] & mask, end_tick=stamps[-1] & mask))
+        return dict(first_token=first, dispatches=dict(Counter(labels)), samples=samples,
+                    wall_ns=perf_counter_ns()-started)
 
 
 def run(binary, core_path, table_path, output):
