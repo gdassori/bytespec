@@ -140,7 +140,7 @@ QuantLayout quant_layout(std::uint32_t id) {
     return *it;
 }
 
-Directory Directory::parse(std::span<const std::byte> file) {
+Directory Directory::parse(std::span<const std::byte> file, bool table_shard) {
     Reader r(file);
     if (r.integer(4) != 0x46554747 || r.integer(4) != 3)
         invalid("Expected little-endian GGUF v3");
@@ -168,7 +168,7 @@ Directory Directory::parse(std::span<const std::byte> file) {
         }
         result.metadata.push_back({std::move(name),type,value_start,r.position()-value_start});
     }
-    if (result.architecture.empty()) invalid("Missing GGUF architecture");
+    if (result.architecture.empty() && !table_shard) invalid("Missing GGUF architecture");
     result.tensors.reserve(static_cast<std::size_t>(nt));
     std::unordered_set<std::string> names;
     for (std::uint64_t i=0; i<nt; ++i) {
@@ -222,7 +222,7 @@ const MetadataEntry& Directory::field(std::string_view name) const {
 }
 
 
-ModelFile::ModelFile(const std::filesystem::path& path) {
+ModelFile::ModelFile(const std::filesystem::path& path, bool table_shard) {
     const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) throw std::system_error(errno, std::generic_category(), "open GGUF");
     struct stat info{};
@@ -243,7 +243,18 @@ ModelFile::ModelFile(const std::filesystem::path& path) {
     if (p == MAP_FAILED) throw std::system_error(error, std::generic_category(), "mmap GGUF");
     mapping_ = static_cast<const std::byte*>(p);
     try {
-        directory_ = Directory::parse({mapping_, size_});
+        directory_ = Directory::parse({mapping_, size_}, table_shard);
+        if (table_shard && ((!directory_.architecture.empty() && directory_.architecture!="qwen4exp") ||
+            directory_.tensors.size()!=1 || directory_.tensors.front().name!="per_layer_token_embd.weight"))
+            invalid("Expected the isolated Qwen4 PLE table shard");
+        if (table_shard) {
+            for (auto key : {"split.no", "split.count"}) {
+                const auto v=metadata_value(key);
+                const auto expected=std::string_view(key)=="split.no" ? 1 : 2;
+                if(directory_.field(key).type!=2 || v.size()!=2 || std::to_integer<int>(v[0])!=expected ||
+                   v[1]!=std::byte{0}) invalid("Invalid Qwen4 split identity");
+            }
+        }
     } catch (...) {
         ::munmap(p, size_);
         mapping_ = nullptr;

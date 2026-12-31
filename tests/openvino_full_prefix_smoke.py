@@ -4,6 +4,8 @@ import unittest
 import numpy as np
 import openvino as ov
 
+from openvino_mtp_draft_smoke import Qwen4MtpDraftSmoke
+
 from speculative.cached_generate import generate_cached
 from speculative.full_prefix_target import from_openvino_compiled
 from speculative.qwen4_mtp_hc import (build_mix_model, build_combine_model,

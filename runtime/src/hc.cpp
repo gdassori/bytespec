@@ -56,12 +56,16 @@ HcMix mix(const Qwen4Config& c, const HcWeights& w,
 
     const double inv_lanes = 1.0 / static_cast<double>(lanes);
     std::vector<float> down(down_rows), gate(n);
-    matvec_optimized(w.down.type, w.down.data, flat, down);
+    auto project_matrix=[](const HcMatrix& m, std::span<const float> in, std::span<float> out) {
+        if(m.apply) m.apply(in,out);
+        else matvec_optimized(m.type,m.data,in,out);
+    };
+    project_matrix(w.down, flat, down);
     for (std::size_t i = 0; i < rank; ++i) {
         const double low = down[i] * inv_lanes;
         down[i] = narrow(low * sigmoid(low));
     }
-    matvec_optimized(w.up.type, w.up.data, std::span(down).first(rank), gate);
+    project_matrix(w.up, std::span(down).first(rank), gate);
 
     HcMix output;
     output.mixed.resize(d);

@@ -94,7 +94,7 @@ float grid(unsigned code) {
 
 QuantLayout supported(std::uint32_t type) {
     switch(type) {
-    case 0: case 8: case 63: case 66: case 67: case 68: case 69:
+    case 0: case 1: case 30: case 8: case 64: case 63: case 66: case 67: case 68: case 69:
         return quant_layout(type);
     default: throw std::runtime_error("No native scalar kernel for tensor type");
     }
@@ -102,6 +102,8 @@ QuantLayout supported(std::uint32_t type) {
 
 void decode_block(std::uint32_t type, std::span<const std::byte> packed, std::span<float> output) {
     switch(type) {
+    case 1: output[0]=half(packed,0); return;
+    case 30: output[0]=finite(std::bit_cast<float>(std::uint32_t(byte(packed,0)<<16 | byte(packed,1)<<24))); return;
     case 0:
         output[0]=f32(packed);
         return;
@@ -131,6 +133,29 @@ void decode_block(std::uint32_t type, std::span<const std::byte> packed, std::sp
                 const auto offset=s.offset<2?4+2*g+s.offset:12+24*g+s.offset-2;
                 output[128*g+i]=static_cast<float>(trits[s.digit][byte(packed,offset)])*scale;
             }
+        }
+        return;
+    }
+    case 64: {
+        // P5_1 carries two base-five triples and a pair per lane. The scale
+        // follows (rather than precedes) the 38 bytes of packed codes.
+        const auto scale=half(packed,38);
+        std::uint64_t high=0;
+        for(unsigned j=0;j<6;++j) high|=std::uint64_t(byte(packed,32+j))<<(8*j);
+        for(std::size_t lane=0;lane<16;++lane) {
+            const auto i=8*(lane/4)+lane%4;
+            const auto a=byte(packed,i), b=byte(packed,i+4);
+            const auto pair=(a&1u)+2*(b&1u)+4*static_cast<unsigned>((high>>(3*lane))&7);
+            const auto base=32*(lane/4)+lane%4;
+            const auto unpack=[&](unsigned digits, unsigned end, unsigned value) {
+                for(unsigned j=0;j<digits;++j) {
+                    output[base+4*(end-j)]=scale*static_cast<float>(static_cast<int>(value%5)-2);
+                    value/=5;
+                }
+            };
+            unpack(3,2,(a>>1)*125/128);
+            unpack(3,5,(b>>1)*125/128);
+            unpack(2,7,pair*25/32);
         }
         return;
     }

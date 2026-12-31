@@ -1,4 +1,5 @@
 #include "bytespec/gguf.hpp"
+#include "bytespec/decoder.hpp"
 #include "bytespec/quant.hpp"
 #include "bytespec/mtp_ingress.hpp"
 
@@ -111,6 +112,10 @@ double measure(unsigned type,std::span<const std::byte> raw,std::span<const floa
 
 int main(int argc,char** argv) {
     try {
+        if(argc==4 && std::string_view(argv[2])=="--decode") {
+            bytespec::decode_stream(argv[1],argv[3],std::cin,std::cout);
+            return 0;
+        }
         if(argc==3 && std::string_view(argv[2])=="--list") {
             bytespec::ModelFile model(argv[1]);
             std::cout << "[";
