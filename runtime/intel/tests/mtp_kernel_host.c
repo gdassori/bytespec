@@ -13,13 +13,13 @@ static uint as_uint(float x) {
 
 #include "mtp_io_host.inc"
 
-static const uchar *frames;
+static uchar *frames;
 
 static void pair(float *a, const uint *p) {
     mtp_pair(a, p, frames);
 }
 
-void ingress(float *a, const uint *p, const uchar *raw) {
+void ingress(float *a, const uint *p, uchar *raw) {
     frames = raw;
     run_groups(pair, 4, 1, a, p);
 }

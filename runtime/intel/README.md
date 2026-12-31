@@ -229,6 +229,34 @@ three widths group exactly 16, 24 and 32 expert slots per layer. Measure host fr
 proposal generation, target queue time and draft cache repair. All of
 these costs remain in the 64-token wall clock.
 
+### Correcting the second MTP input from prior blocks
+
+The `correction` study uses the same B3 verifier, 123 tiled projections,
+compact experts, shared frames and FP16 target KV in both arms. Four
+ABBA cycles compare the usual `both` drafter with `corrected`. Each
+trial starts from the seed with an empty correction history. Block zero,
+the first proposal of every block and all cache repairs use ordinary MTP.
+
+After verification the first input of the block has always committed.
+Its true residual and the corresponding first draft residual are a
+matched pair even when the first proposal failed. Preserve that pair
+for the next block only. At its second proposal, the GPU normalizes
+each of the previous pair's four 2,048-element lanes, then updates a
+running mean of verified minus predicted residuals. Add that mean to
+the current normalized draft residual and normalize again before the
+original gain. The first update overwrites the entire mean. The shared
+draft allocation reserves three FP32 vectors after the token bytes,
+two for the previous pair and one for the GPU-owned mean.
+
+The timed interval includes saving the previous draft, uploading both
+vectors, correction in the existing ingress kernel and any change in
+the number of full blocks, repairs or tail steps. The corrected arm
+may propose different tokens. Its complete rollout must repeat across
+all eight trials and an independent replay. Require first-block parity,
+the same clean teacher predictions, and exact serial target token,
+hidden and final state agreement. No teacher or future target values
+are inputs to the timed drafter.
+
 ### Draft ranks after timing
 
 After the last timestamped replay, reconstruct the three- and four-position

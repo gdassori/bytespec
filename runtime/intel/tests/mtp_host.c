@@ -8,7 +8,10 @@ static Engine engine;
 static Command commands[MTP_COMMANDS];
 static U params[ALL_LISTS*MAX_OP*PARAMS], recording, dispatch, barriers, position, prime;
 static float arena[ARENA], initial[512*1024], hc[HIDDEN], out[HIDDEN+1];
-static unsigned char token[MTP_ROW], frames[MTP_ROW+1];
+static unsigned char token[MTP_ROW], frames[MTP_FRAME_BYTES+1];
+static float verified[HIDDEN], predicted[HIDDEN];
+static U update;
+static unsigned char bias_marker = 0xff;
 static U id;
 enum { OK, BAD_TOKEN, BAD_SCORE, BAD_HIDDEN, LOW_TIER };
 static int fault;
@@ -103,7 +106,17 @@ ze_result_t zeCommandQueueExecuteCommandLists(ze_command_queue_handle_t queue, U
     assert(!queue && count == 1 && !fence && *lists == engine.lists[MTP_FULL+prime]);
     assert(arena[0] == position && engine.cursor == position);
     assert(!memcmp(hc, arena+engine.hidden, sizeof(hc)));
-    assert(!memcmp(token, frames, MTP_ROW) && frames[MTP_ROW] == 0xff);
+    assert(!memcmp(token, frames, MTP_ROW) && frames[MTP_FRAME_BYTES] == 0xff);
+    assert(arena[1] == (update ? 1.0f/update : 0.0f));
+    unsigned char *bias = frames+MTP_ROW+2*MTP_HC_BYTES;
+    for (U i=0; i<MTP_HC_BYTES; ++i) assert(bias[i] == bias_marker);
+    if (update) {
+        assert(!prime && !memcmp(frames+MTP_ROW, verified, MTP_HC_BYTES));
+        assert(!memcmp(frames+MTP_ROW+MTP_HC_BYTES, predicted, MTP_HC_BYTES));
+        // Simulate a device write. No later host upload may clobber it.
+        bias_marker = (unsigned char)update;
+        memset(bias, bias_marker, MTP_HC_BYTES);
+    }
     if (!prime) {
         float *scores = arena+commands[MTP_COMMANDS-2].p[0];
         memset(scores, 0, MTP_ROWS*sizeof(float));
@@ -132,6 +145,7 @@ ze_result_t zeCommandQueueExecuteCommandLists(ze_command_queue_handle_t queue, U
 } while (0)
 
 static void step(U pos, U warm) {
+    update = 0;
     prime = warm;
     position = pos;
     for (U i=0; i<HIDDEN; ++i) hc[i] = (float)(i+position);
@@ -151,6 +165,78 @@ static void step(U pos, U warm) {
         assert(id == VOCAB-1-position);
         for (U i=0; i<HIDDEN; ++i) assert(out[i] == position*HIDDEN+i);
     }
+}
+
+static void correct(U pos, U nth) {
+    position = pos;
+    prime = 0;
+    update = nth;
+    memcpy(hc, out, sizeof(hc));
+    memset(token, (int)pos, MTP_ROW);
+    unsigned char *input = token;
+    if (pos%2) {
+        input = bs_frames(&engine, MTP_ROW);
+        memcpy(input, token, MTP_ROW);
+    }
+    id = UINT32_MAX;
+    out[0] = out[HIDDEN] = -1;
+    bs_mtp_corrected(&engine, pos, input, hc, &id, out, verified, predicted);
+    assert(engine.cursor == pos+1 && id == VOCAB-1-pos && out[HIDDEN] == -1);
+    for (U i=0; i<HIDDEN; ++i) assert(out[i] == pos*HIDDEN+i);
+    assert(bs_mtp_rank(&engine, pos, id, id) == 1);
+}
+
+static void check_corrections(void) {
+    for (U i=0; i<HIDDEN; ++i) {
+        verified[i] = (float)i + 0.5f;
+        predicted[i] = -(float)i - 1.0f;
+    }
+    MUST_FAIL(correct(0, 1));
+    MUST_FAIL(bs_frames(&engine, MTP_FRAME_BYTES));
+    step(0, 0);
+    MUST_FAIL(correct(1, 1));
+    step(1, 0);
+    step(1, 0); // The first proposal was rejected. Start the next block.
+    memcpy(hc, out, sizeof(hc));
+    #define CORRECT bs_mtp_corrected(&engine, 2, token, hc, &id, out, verified, predicted)
+    MUST_FAIL(bs_mtp_corrected(NULL, 2, token, hc, &id, out, verified, predicted));
+    MUST_FAIL(bs_mtp_corrected(&engine, 2, NULL, hc, &id, out, verified, predicted));
+    MUST_FAIL(bs_mtp_corrected(&engine, 2, token, NULL, &id, out, verified, predicted));
+    MUST_FAIL(bs_mtp_corrected(&engine, 2, token, hc, NULL, out, verified, predicted));
+    MUST_FAIL(bs_mtp_corrected(&engine, 2, token, hc, &id, NULL, verified, predicted));
+    MUST_FAIL(bs_mtp_corrected(&engine, 2, token, hc, &id, out, NULL, predicted));
+    MUST_FAIL(bs_mtp_corrected(&engine, 2, token, hc, &id, out, verified, NULL));
+    MUST_FAIL(engine.chosen = KV16; CORRECT);
+    MUST_FAIL(engine.frames = NULL; CORRECT);
+    MUST_FAIL(engine.arena[0] = 0; CORRECT);
+    MUST_FAIL(hc[HIDDEN-1] += 1; CORRECT);
+    MUST_FAIL(verified[HIDDEN-1] = NAN; CORRECT);
+    MUST_FAIL(predicted[0] = INFINITY; CORRECT);
+    #undef CORRECT
+    MUST_FAIL(correct(3, 1));
+    MUST_FAIL(fault = BAD_HIDDEN; correct(2, 1));
+    correct(2, 1);
+    MUST_FAIL(correct(3, 2));
+    MUST_FAIL(step(1, 0); correct(2, 2));
+    // A one-token commit overwrites the tentative row. A full commit
+    // repairs both rows. Neither changes the accumulated update count.
+    step(2, 0);
+    correct(3, 2);
+    step(3, 1);
+    step(4, 1);
+    MUST_FAIL(correct(5, 3));
+    step(5, 0);
+    correct(6, 3);
+    for (U pos=6; pos<63; ++pos) step(pos, 0);
+    correct(63, 4);
+    step(63, 0);
+    MUST_FAIL(correct(64, 5));
+    bs_mtp_reset(&engine, initial, sizeof(initial)/sizeof(*initial));
+    MUST_FAIL(correct(2, 1));
+    step(0, 0);
+    step(1, 0);
+    step(1, 0);
+    correct(2, 1);
 }
 
 static void check_ranks(void) {
@@ -209,7 +295,7 @@ int main(void) {
     engine.arena = arena;
     engine.params = params;
     engine.frames = frames;
-    frames[MTP_ROW] = 0xff;
+    memset(frames, 0xff, sizeof(frames));
     recording = MTP_FULL;
     #define RECORD bs_mtp_record(&engine, 0, MTP_COMMANDS, commands)
     MUST_FAIL(commands[0].x = 8; RECORD);
@@ -265,6 +351,7 @@ int main(void) {
     assert(bs_mtp_rank(&engine, 63, id, id) == 1);
     bs_mtp_reset(&engine, initial, sizeof(initial)/sizeof(*initial));
     MUST_FAIL(bs_mtp_rank(&engine, 63, id, id));
-    puts("Verified the native MTP graph, high-tier ranks, priming and rollback.");
+    check_corrections();
+    puts("Verified the native MTP graph, high-tier ranks, correction, priming and rollback.");
     return 0;
 }

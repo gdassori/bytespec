@@ -61,6 +61,8 @@ class MtpTests(unittest.TestCase):
         lib.bs_destroy = lambda *_: None
         lib.bs_mtp_reset = self.reset
         lib.bs_mtp_step = self.step
+        lib.bs_mtp_corrected = self.corrected
+        self.anchor_calls = []
         lib.bs_mtp_rank = self.rank
         lib.bs_mtp_record = lambda engine, prime, count, cmds: count
         lib.bs_weight = lambda *_: mtp.PACKED_BYTES
@@ -92,6 +94,7 @@ class MtpTests(unittest.TestCase):
         if not isinstance(raw, bytes):
             self.assertEqual(ct.addressof(raw), ct.addressof(self.buffers[engine]))
             raw = bytes(raw[:batch*worker.FRAME])
+        self.previous_start = self.base.position-1
         duration = self.base.verify(engine, batch, proposal, raw, *args)
         if self.recordings[-1] in mtp.TRACES.values():
             self.assertEqual(batch, 3)
@@ -106,6 +109,7 @@ class MtpTests(unittest.TestCase):
 
     def reset_target(self, engine, address, length, variant):
         self.clock = 0
+        self.previous_start = None
         self.recordings.append(variant)
         self.base.reset()
 
@@ -134,6 +138,20 @@ class MtpTests(unittest.TestCase):
             ct.cast(result, ct.POINTER(mtp.U))[0] = self.last
             ct.memset(ct.addressof(output), 101+pos, ct.sizeof(mtp.HC))
         return 1
+
+    def corrected(self, engine, pos, row, hc, result, output, verified, predicted):
+        self.assertEqual(self.recordings[-1], mtp.TRIPLES["both"])
+        self.assertIsNotNone(self.previous_start)
+        self.assertEqual(pos, self.base.position)
+        self.assertEqual(bytes(verified), bytes([self.previous_start+1])*ct.sizeof(mtp.HC))
+        self.assertEqual(bytes(predicted), bytes([self.previous_start+101])*ct.sizeof(mtp.HC))
+        self.anchor_calls.append((self.previous_start, pos))
+        duration = self.step(engine, pos, 0, row, hc, result, output)
+        # Force a different causal path to exercise variable block counts.
+        if self.mode == "mixed":
+            self.last = self.base.tokens[pos+1]
+            ct.cast(result, ct.POINTER(mtp.U))[0] = self.last
+        return duration
 
     def rank(self, engine, pos, proposal, target):
         self.assertEqual(self.recordings[-1], mtp.TRACES["both"])
@@ -170,6 +188,7 @@ class MtpTests(unittest.TestCase):
         for mode in ("all", "mixed", "none"):
             self.mode = mode
             with self.subTest(mode=mode):
+                self.anchor_calls.clear()
                 data, report = self.record()
                 result = self.validate(data, report)
                 depth = result["depth"]
@@ -199,10 +218,20 @@ class MtpTests(unittest.TestCase):
                     self.assertEqual(len(quad["times"][arm]), 8)
                 order = [mtp.QUADS[k] for k in (*mtp.QUAD_ORDER, *mtp.QUADS)]
                 order.extend(mtp.TRIPLES[k] for k in (*mtp.TRIPLE_ORDER, *mtp.TRIPLES))
+                self.assertEqual(mtp.CORRECTION_ORDER, ("both", "corrected", "corrected", "both")*4)
+                order.extend([27]*(len(mtp.CORRECTION_ORDER)+2))
                 order.extend([24]*len(mtp.MEMORY_ORDER))
                 order.extend(mtp.TRACES.values())
                 self.assertEqual(self.recordings[-len(order):], order)
                 self.assertNotIn(22, self.recordings)
+                comparison = result["correction"]
+                self.assertEqual(comparison["stats"]["both"], depth["stats"]["mtp3"])
+                self.assertEqual(len(comparison["tok_s"]["corrected"]), 8)
+                blocks = data["correction"]["replays"]["corrected"]["blocks"]
+                expected = [(a["cursor"], b["cursor"]+1) for a, b in zip(blocks, blocks[1:])]
+                self.assertEqual(self.anchor_calls, expected*9)
+                if mode == "mixed":
+                    self.assertNotEqual(comparison["stats"]["both"], comparison["stats"]["corrected"])
                 triple = result["triple"]
                 self.assertEqual(triple["speedup_vs_base"]["base"], 1)
                 self.assertEqual(triple["speedup_vs_both"]["extended"],
@@ -285,6 +314,11 @@ class MtpTests(unittest.TestCase):
         both = ("triple", "trials", mtp.TRIPLE_ORDER.index("both"))
         base = ("triple", "replays", "base")
         for path, value in [
+                (("correction", "trials", 1, "arm"), "both"),
+                (("correction", "trials", 1, "blocks", 0, "winners", 2), 987),
+                (("correction", "trials", 0, "queue_ns", 0), 10**12),
+                (("correction", "replays", "corrected", "teacher", 1), 555),
+                (("correction", "replays", "corrected", "state_sha256"), "a"*64),
                 (("ranking", "start_ns"), 1),
                 (("ranking", "elapsed_ns"), 10**15),
                 (("ranking", "rows", "mtp3", 0, "cursor"), False),
