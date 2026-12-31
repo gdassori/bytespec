@@ -115,3 +115,38 @@ jobs:
           path: ${{ runner.temp }}/intel-u27/bytespec-intel-u27
           if-no-files-found: error
           retention-days: 3
+      - name: Compile the full Level Zero target, check B0 and inspect native ternary arithmetic
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$GITHUB_WORKSPACE/runtime/intel"
+          mkdir "$RUNNER_TEMP/intel-target"
+          cd "$RUNNER_TEMP/intel-target"
+          cat "$root/mat.cl" "$root/ops.cl" "$root/io.cl" > target.cl
+          ocloc compile -file target.cl -device 12.74.4 -64 --format zebin -exclude_ir \
+            -options '-cl-std=CL2.0' -o target.bin
+          ocloc validate -file target.bin
+          python3 "$root/check_target.py" target.bin
+          ocloc disasm -file target.bin -dump disassembly
+          for kernel in mat67 control67; do
+            asm="disassembly/.text.$kernel.asm"
+            test -s "$asm"
+            awk -v kernel="$kernel" '
+              /(^|[[:space:]])mad[[:space:]]+\(16\|/ { count++ }
+              END { printf "%s: %d SIMD16 MAD instructions\n", kernel, count; if (!count) exit 1 }
+            ' "$asm"
+          done
+          ld -r -b binary target.bin -o target.o
+          objcopy --rename-section .data=.rodata,alloc,load,readonly,data,contents target.o
+          cc -std=c11 -D_POSIX_C_SOURCE=200809L -O3 -Wall -Wextra -Werror -fPIC -fopenmp \
+            -shared -Wl,-z,noexecstack,-z,defs "$root/target.c" target.o -lze_loader -lm \
+            -o "$PWD/bytespec-intel-target.so"
+          ldd "$PWD/bytespec-intel-target.so"
+          python3 -c 'import ctypes; ctypes.CDLL("./bytespec-intel-target.so")'
+          sha256sum "$PWD/bytespec-intel-target.so"
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: bytespec-intel-target-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/intel-target/bytespec-intel-target.so
+          if-no-files-found: error
+          retention-days: 3
