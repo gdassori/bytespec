@@ -11,7 +11,7 @@ enum { ARENA = 66u*1024*1024, FRAME = 3456, HIDDEN = 8192, VOCAB = 248320,
        MAX_MAT = 1024, MAX_OP = 4096, PARAMS = 32, ROUTE_GU = 89,
        DENSE66 = 90, WIDE66 = 91, QUAD_MAT = 92, GROUP = 93,
        GROUP_DOWN = 94, GROUP_GU = 95, MTP_PAIR = 96,
-       TRIPLE_MAT = 97, DELTA16 = 98, DENSE3 = 99, ROUTER3 = 100, KERNELS = ROUTER3,
+       TRIPLE_MAT = 97, DELTA16 = 98, DENSE3 = 99, ROUTER3 = 100, TILE3 = 101, KERNELS = TILE3,
        LAYERS = 40, ROUTE_WORDS = 64*LAYERS,
        EMBED = 17, WINNER = 18, CONTROL = 19, MAT_BASE = 20 };
 // Timestamped replays have their own lists. The throughput lists contain
@@ -20,8 +20,8 @@ enum { BASELINE, PAIRED, TUNED, HALF_INPUT, KV16, RESTORE_SHARED, RESTORE_MIXER,
        TRACE_BASELINE, TRACE_TUNED, TRACE_KV16, TRACE_SHARED, TRACE_MIXER, TRACE_BOTH,
        ORACLE4, TRACE_ORACLE4, REUSE_DOWN, REUSE_GU, REUSE_BOTH,
        TRACE_DOWN, TRACE_GU, TRACE_REUSE, REUSE_TRIPLE, REUSE_PAIR,
-       TRIPLE_DELTA, TRIPLE_DENSE, TRIPLE_ROUTER, TRIPLE_BOTH,
-       TRACE_DELTA, TRACE_DENSE, TRACE_ROUTER, TRACE_TRIPLE_BOTH, LISTS,
+       TRIPLE_BASE, TRIPLE_TILE, TRIPLE_COMPACT, TRIPLE_BOTH,
+       TRACE_BASE3, TRACE_TILE, TRACE_COMPACT, TRACE_TRIPLE_BOTH, LISTS,
        MTP_FULL = LISTS, MTP_PRIME, ALL_LISTS };
 enum { MTP_PREFIX = 12, MTP_COMMANDS = 41, MTP_ROW = 1280, MTP_ROWS = 40960 };
 
@@ -30,13 +30,13 @@ static int is_quad(U variant) {
 }
 
 static int is_triple_trace(U variant) {
-    return variant >= TRACE_DELTA && variant <= TRACE_TRIPLE_BOTH;
+    return variant >= TRACE_BASE3 && variant <= TRACE_TRIPLE_BOTH;
 }
 
 // Grouped KV16 pairs are distinct from the original FP32 PAIRED control.
 static U verification_width(U variant) {
     if (is_quad(variant)) return 4;
-    if (variant == REUSE_TRIPLE || (variant >= TRIPLE_DELTA && variant <= TRIPLE_BOTH) ||
+    if (variant == REUSE_TRIPLE || (variant >= TRIPLE_BASE && variant <= TRIPLE_BOTH) ||
         is_triple_trace(variant)) return 3;
     if (variant == REUSE_PAIR) return 2;
     return 0;
@@ -172,6 +172,7 @@ static ze_kernel_handle_t get_kernel(Engine *e, U op) {
         else if (op == DELTA16) strcpy(name, "delta16");
         else if (op == DENSE3) strcpy(name, "dense3");
         else if (op == ROUTER3) strcpy(name, "router3");
+        else if (op == TILE3) strcpy(name, "tile3");
         else if (op == GROUP) strcpy(name, "expert_groups");
         else if (op == GROUP_DOWN) strcpy(name, "reuse_down");
         else if (op == GROUP_GU) strcpy(name, "reuse_gu");
@@ -180,7 +181,7 @@ static ze_kernel_handle_t get_kernel(Engine *e, U op) {
         else snprintf(name, sizeof(name), "op%u", op);
         ze_kernel_desc_t desc = {.stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName=name};
         ZE(zeKernelCreate(e->module, &desc, &e->kernels[op]));
-        U size = op == WINNER ? 1 : op == GROUP ? 32 :
+        U size = op == WINNER ? 1 : op == GROUP ? 32 : op == TILE3 ? 64 :
                  op == WIDE66 || op == MTP_PAIR || op < CONTROL ? 128 : 16;
         ZE(zeKernelSetGroupSize(e->kernels[op], size, 1, 1));
         ZE(zeKernelSetArgumentValue(e->kernels[op], 0, sizeof(e->arena), &e->arena));
@@ -327,19 +328,38 @@ static void check_delta16(const Command *cmd) {
 // The U81 high vocabulary tier always uses the original triple kernel.
 static U triple_projection(U mode, Matrix m, const U *p) {
     U op = TRIPLE_MAT;
-    if (m.kind == 66 && (mode == TRIPLE_DENSE || mode == TRIPLE_BOTH)) {
+    if (m.kind == 66) {
         if (m.width != 256 && m.width != 512 && m.width != 2048 &&
             m.width != 4096 && m.width != 8192) fail("Invalid dense3 input width");
-        op = DENSE3;
-    } else if ((m.kind == 0 || m.kind == 1) && (mode == TRIPLE_ROUTER || mode == TRIPLE_BOTH)) {
+        const int tile = (mode == TRIPLE_TILE || mode == TRIPLE_BOTH) &&
+                         (m.width == 256 || m.width == 2048) && m.rows >= 8192;
+        op = tile ? TILE3 : DENSE3;
+    } else if (m.kind == 0 || m.kind == 1) {
         if (m.width != 2048 || m.rows != (m.kind ? 256u : 1u)) fail("Invalid router3 shape");
         op = ROUTER3;
     }
     if (op != TRIPLE_MAT &&
-        (p[10] || !span(p[0], 3*m.width) || !span(p[1], 3*m.rows) ||
+        (p[10] || !m.rows || m.rows > VOCAB || !span(p[0], 3*m.width) || !span(p[1], 3*m.rows) ||
          (p[0] < p[1]+3*m.rows && p[1] < p[0]+3*m.width) ||
          m.stride != packed_row_bytes(m.kind, m.width))) fail("Invalid triple buffers");
     return op;
+}
+
+// A tiled group owns four consecutive rows. Keep the vocabulary grid
+// below the per-axis limit without rounding it up to two full 32K strips.
+static ze_group_count_t tile_grid(U rows) {
+    if (rows < 8192 || rows > VOCAB) fail("Invalid tile3 grid");
+    const U groups = (rows+3)/4;
+    const U y = groups > 32768 ? 2 : 1;
+    return (ze_group_count_t){(groups+y-1)/y, y, 1};
+}
+
+// Each layer owns 32 expert IDs and 32 membership words. In B3, the
+// last eight membership words are free for two device-written grids.
+_Static_assert(sizeof(ze_group_count_t) == 3*sizeof(U), "Unexpected indirect grid ABI");
+static const ze_group_count_t *expert_grid(U *members, U rows) {
+    if (!members || (rows != 512 && rows != 2048)) fail("Invalid expert grid");
+    return (const ze_group_count_t *)(members + (rows == 512 ? 24 : 28));
 }
 
 static U record_list(Engine *e, U variant, U count, const Command *commands) {
@@ -352,9 +372,11 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
     const int gu = reuse && variant != REUSE_DOWN && variant != TRACE_DOWN;
     const int down = reuse && variant != REUSE_GU && variant != TRACE_GU;
     // Traces use the same projection and recurrence bindings as timed lists.
-    const U mode = is_triple_trace(variant) ? TRIPLE_DELTA + (variant-TRACE_DELTA) : variant;
-    const int delta = mode >= TRIPLE_DELTA && mode <= TRIPLE_BOTH;
-    U delta_count = 0, dense_count = 0, routers[2] = {0};
+    const U mode = is_triple_trace(variant) ? TRIPLE_BASE + (variant-TRACE_BASE3) : variant;
+    const int specialized = mode >= TRIPLE_BASE && mode <= TRIPLE_BOTH;
+    const int tiled = mode == TRIPLE_TILE || mode == TRIPLE_BOTH;
+    const int indirect = mode == TRIPLE_COMPACT || mode == TRIPLE_BOTH;
+    U delta_count = 0, dense_count = 0, tile_count = 0, routers[2] = {0};
     U fused = 0, grouped = 0, projected = 0, selection = 0;
     U *members = NULL;
     ze_command_list_desc_t desc = {.stype=ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC,
@@ -366,12 +388,13 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
         U *p = e->params + (variant*MAX_OP+i)*PARAMS;
         memcpy(p, cmd->p, PARAMS*sizeof(U));
         U op = cmd->op;
+        const ze_group_count_t *grid = NULL;
         void *data = NULL;
         ze_group_count_t groups = {cmd->x, cmd->y, cmd->z};
         ze_kernel_handle_t kernel = NULL;
         if (mtp && op == MTP_PAIR) {
             data = e->frames;
-        } else if (delta && op == 9) {
+        } else if (specialized && op == 9) {
             check_delta16(cmd);
             op = DELTA16;
             delta_count++;
@@ -381,6 +404,8 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
                 cmd->x != 1 || cmd->y != 1 || cmd->z != 1 || p[1] != grouped ||
                 grouped >= LAYERS || grouped != projected || grouped != fused)
                 fail("Invalid route grouping");
+            if (p[20]) fail("Unexpected grouping mode");
+            p[20] = indirect;
             U *record = e->routes + 64*grouped++;
             data = record;
             members = record + 32;
@@ -389,6 +414,9 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
             if (variant == PAIRED) fail("Unexpected paired fusion");
             if (reuse && (grouped != fused+1 || p[8] != selection || p[2] != 2048 || p[3] != 512))
                 fail("Missing gate/up route group");
+            if (p[20]) fail("Unexpected gate/up mode");
+            p[20] = indirect;
+            if (indirect) grid = expert_grid(members, p[3]);
             kernel = bind_gate_up(e, cmd, p, batch, gu ? members : NULL);
             fused++;
         } else if (op == 16 || op == DENSE66 || op == WIDE66) {
@@ -405,15 +433,19 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
                     fail("Unsupported oracle projection");
                 op = p[7] || batch == 2 ? MAT_BASE + m.kind :
                      batch == 3 ? TRIPLE_MAT : QUAD_MAT;
-                if (op == TRIPLE_MAT) {
+                if (op == TRIPLE_MAT && specialized) {
                     op = triple_projection(mode, m, p);
-                    if (op == DENSE3) dense_count++;
+                    if (op == DENSE3 || op == TILE3) dense_count++;
+                    if (op == TILE3) tile_count++;
                     if (op == ROUTER3) routers[m.kind]++;
                 }
                 if (reuse && p[7]) {
                     if (grouped != projected+1 || grouped != fused || p[8] != selection ||
                         m.width != 512 || m.rows != 2048)
                         fail("Missing down route group");
+                    if (p[20]) fail("Unexpected down mode");
+                    p[20] = indirect;
+                    if (indirect) grid = expert_grid(members, m.rows);
                     if (down) op = GROUP_DOWN;
                     projected++;
                 }
@@ -434,6 +466,7 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
             p[12] = 256;
             groups.groupCountX = m.rows < 32768 ? m.rows : 32768;
             groups.groupCountY = (m.rows + groups.groupCountX-1) / groups.groupCountX;
+            if (op == TILE3) groups = tile_grid(m.rows);
         } else if (op == 4 && p[7]) {
             if (variant != HALF_INPUT || p[7] != 1 || i+1 >= count ||
                 (cmd[1].op != DENSE66 && cmd[1].op != WIDE66) || !cmd[1].p[13])
@@ -463,13 +496,15 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
             ZE(zeCommandListAppendWriteGlobalTimestamp(list, e->timestamps+i, NULL, 0, NULL));
             ZE(zeCommandListAppendBarrier(list, NULL, 0, NULL));
         }
-        ZE(zeCommandListAppendLaunchKernel(list, kernel, &groups, NULL, 0, NULL));
+        if (grid) {
+            ZE(zeCommandListAppendLaunchKernelIndirect(list, kernel, grid, NULL, 0, NULL));
+        } else {
+            ZE(zeCommandListAppendLaunchKernel(list, kernel, &groups, NULL, 0, NULL));
+        }
     }
     if (reuse && projected != LAYERS) fail("Incomplete grouped expert schedule");
-    if ((delta && delta_count != 30) ||
-        ((mode == TRIPLE_DENSE || mode == TRIPLE_BOTH) && dense_count != 415) ||
-        ((mode == TRIPLE_ROUTER || mode == TRIPLE_BOTH) &&
-         (routers[0] != LAYERS || routers[1] != LAYERS)))
+    if (specialized && (delta_count != 30 || dense_count != 415 || tile_count != (tiled ? 123u : 0u) ||
+                        routers[0] != LAYERS || routers[1] != LAYERS))
         fail("Incomplete triple specialization");
     ZE(zeCommandListAppendBarrier(list, NULL, 0, NULL));
     if (tracing) ZE(zeCommandListAppendWriteGlobalTimestamp(list, e->timestamps+count, NULL, 0, NULL));
@@ -530,7 +565,7 @@ unsigned char *bs_frames(Engine *e, U bytes) {
     if (e->chosen == MTP_FULL) {
         if (bytes != MTP_ROW || !e->lists[MTP_FULL] || !e->lists[MTP_PRIME])
             fail("Invalid MTP input buffer");
-    } else if (e->chosen < TRIPLE_DELTA || e->chosen > TRACE_TRIPLE_BOTH ||
+    } else if (e->chosen < TRIPLE_BASE || e->chosen > TRACE_TRIPLE_BOTH ||
                bytes != 3*FRAME || !e->lists[e->chosen] || !e->lists[KV16]) {
         fail("Invalid triple input buffer");
     }
@@ -649,7 +684,7 @@ void bs_routes(Engine *e, U *records, U count) {
     // all 24 candidate slots. A later serial tail invalidates that snapshot.
     if (!e || !records || !e->routes || count != ROUTE_WORDS || e->last_target != e->chosen ||
         !((e->chosen == TRACE_REUSE && e->cursor >= 5) ||
-          (e->chosen == TRACE_DELTA && e->cursor > 1)))
+          (is_triple_trace(e->chosen) && e->cursor > 1)))
         fail("Invalid route replay read");
     memcpy(records, e->routes, ROUTE_WORDS*sizeof(U));
 }
