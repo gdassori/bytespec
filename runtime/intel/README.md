@@ -4,19 +4,19 @@
 
 The hosted build compiles mat.cl, ops.cl and io.cl offline for ARL-H B0
 and embeds the IR-free ZeBin in bytespec-intel-target.so. The C11 launcher
-uses Level Zero. Python records two fixed programs for the pinned checkpoint.
-Each round submits one closed list containing the embedding, all 40 text
-blocks, the complete 248,320-row head and greedy selection. The GPU owns
-recurrent and KV updates, including speculative rollback. Host work includes
-one-time packing, token history, sparse compressed input reads, submission,
-result validation and NPU coordination. No CPU model fallback is provided.
+initializes Level Zero in GPU-only mode. Python records two fixed programs
+for the pinned checkpoint. The active workload submits the single-position
+list containing the embedding, all 40 text blocks, the complete 248,320-row
+head and greedy selection. The paired list remains available for future GPU
+verification experiments. No drafts are generated or timed.
 
-The intel-decode workload runs the target alone, resets state and repeats
-with the OpenVINO MTP drafter on the NPU. The draft head covers 40,960
-tokens. Both timed arms produce 64 tokens after warm-up with FP32 KV.
-The supervisor checks both streams against the same six-thread CPU digest.
-Preparation and warm-up are excluded from throughput. Queue time includes
-synchronization and should not be interpreted as a GPU hardware counter.
+The host packs weights once, tracks token history, reads sparse compressed
+inputs and submits the list. The GPU keeps the model, recurrent state and KV
+cache across all steps. The intel-decode workload uses the standard Python
+library and runs three trials of 64 greedy tokens with FP32 KV. Each trial
+resets state, warms once and must match the same six-thread CPU digest.
+The reported speed is the median of the three whole-trial token rates.
+Queue time includes synchronization. It is a host measurement.
 
 The T3_2 probe compares a direct unpack with a lossless 2-bit layout and
 inline SIMD16 vISA multiply-adds for two positions over 4,096 expert rows.

@@ -1,0 +1,149 @@
+"""Cache-only Intel iGPU greedy decoding with a native vISA target."""
+from hashlib import sha256
+import json
+import math
+import os
+from pathlib import Path
+import re
+from statistics import median
+import struct
+import subprocess
+import sys
+import time
+
+from benchmarks import thinkpad_session as hw
+from benchmarks.native_runtime.decode_session import (
+    CPU_CONTROL_RUN, CPU_CONTROL_SHA256, EMISSIONS, REFERENCE_RUN, REFERENCE_TOK_S,
+    checkpoint, positive, read_result, valid_token, worker,
+)
+from benchmarks.native_runtime.kernel_session import identity
+from benchmarks.tqwen import native_session, session as tqwen, weights
+
+TRIALS = 3
+PCI = Path("/sys/class/drm/renderD128/device")
+RENDER = Path("/dev/dri/renderD128")
+
+
+def validate_probe(path, report):
+    from benchmarks.native_runtime.intel_session import timings
+
+    trial, digest = read_result(path)
+    summary = timings(trial["raw"])["summary"]
+    expected = dict(rows=4096, width=2048, batch=2, warmups=16, compared=8192, cpu_checked=128,
+                    raw_weight_bytes=4096*432, packed_weight_bytes=4096*528)
+    hashes = trial["y_sha256"]
+    if (any(type(trial[k]) is not int or trial[k] != v for k, v in expected.items()) or
+            not isinstance(hashes, list) or len(hashes) != 2 or hashes[0] != hashes[1] or
+            not all(re.fullmatch("[0-9a-f]{64}", h) for h in [*hashes, trial["raw_sha256"], trial["x_sha256"]]) or
+            not trial["tensor"] or summary != trial["summary"] or
+            type(trial["cpu_max_abs_error"]) not in (float, int) or trial["cpu_max_abs_error"] < 0):
+        raise ValueError("Invalid T3_2 projection evidence")
+    report.update(t3_sha256=digest, t3_summary=summary)
+
+
+def validate(path, wall_ns, report):
+    result, digest = read_result(path)
+    expected = dict(schema_version=5, seed=248044, target_backend="level_zero", kv="fp32",
+                    method="greedy", vendor_id=0x8086, device_id=0x7d51, blocks=40, vocabulary=248320)
+    if (set(result) != set(expected) | {"weight_bytes", "trials", "pack_ns"} or
+            any(type(result[k]) is not type(v) or result[k] != v for k, v in expected.items()) or
+            not positive(result["weight_bytes"]) or not 7_000_000_000 <= result["weight_bytes"] <= 16*1024**3 or
+            not positive(result["pack_ns"]) or not isinstance(result["trials"], list) or
+            len(result["trials"]) != TRIALS):
+        raise ValueError("Unexpected Level Zero workload")
+    total = result["pack_ns"]
+    rates, queue, fingerprints, hashes = [], [], [], []
+    for i, trial in enumerate(result["trials"]):
+        copy, checksum = read_result(path.with_name(f"target-{i}.json"))
+        hashes.append(checksum)
+        if json.dumps(copy, sort_keys=True) != json.dumps(trial, sort_keys=True):
+            raise ValueError("Independent target control mismatch")
+        tokens, first = trial["tokens"], trial["first_token"]
+        if (not valid_token(first) or not isinstance(tokens, list) or
+                len(tokens) != EMISSIONS or not all(map(valid_token, tokens))):
+            raise ValueError("Invalid target tokens")
+        fingerprints.append(sha256(struct.pack(f"<{EMISSIONS+1}I", first, *tokens)).hexdigest())
+        steps, waits = trial["step_ns"], trial["queue_ns"]
+        elapsed, rate = trial["elapsed_ns"], trial["tok_s"]
+        if (type(trial["submissions"]) is not int or trial["submissions"] != EMISSIONS or
+                type(trial["dispatches"]) is not int or trial["dispatches"] != 1825*EMISSIONS or
+                any(not isinstance(a, list) or len(a) != EMISSIONS or not all(map(positive, a))
+                    for a in (steps, waits)) or any(t > s for t, s in zip(waits, steps)) or
+                not positive(trial["warm_ns"]) or not positive(elapsed) or sum(steps) > elapsed or
+                type(rate) not in (float, int) or not math.isclose(rate, EMISSIONS*1e9/elapsed, rel_tol=1e-10)):
+            raise ValueError("Invalid Level Zero execution evidence")
+        total += elapsed + trial["warm_ns"]
+        rates.append(rate)
+        queue.extend(waits)
+    if total > wall_ns:
+        raise ValueError("Sequential durations exceed supervisor wall time")
+    report.update(trial_sha256=hashes, decode_sha256=digest, target_sha256=fingerprints)
+    if any(h != CPU_CONTROL_SHA256 for h in fingerprints):
+        raise ValueError("Level Zero output differs from CPU control")
+    report["performance"] = dict(cpu_control_run=CPU_CONTROL_RUN, cpu_control_sha256=CPU_CONTROL_SHA256,
+                                 tok_s=rates, median_tok_s=median(rates), median_queue_ns=median(queue),
+                                 reference_run=REFERENCE_RUN, reference_tok_s=REFERENCE_TOK_S,
+                                 beats_reference=median(rates) > REFERENCE_TOK_S)
+
+
+def session(report, output, binary_path):
+    files = ["decode.json", "intel-t3.json", *(f"target-{i}.json" for i in range(TRIALS))]
+    if any(os.path.lexists(output / name) for name in files):
+        raise ValueError("Existing decode evidence")
+    expected = os.environ["EXPECTED_BINARY"]
+    binary = Path(native_session.verified_binary(binary_path, expected)).absolute()
+    report["binary_sha256"] = expected
+    binary_before = identity(binary)
+    if not os.access(RENDER, os.R_OK | os.W_OK):
+        raise hw.Deferred("Intel render node unavailable")
+    report["pci"] = {k: int((PCI / k).read_text().strip(), 16) for k in ("vendor", "device", "revision")}
+    if report["pci"] != dict(vendor=0x8086, device=0x7d51, revision=3):
+        raise hw.Deferred("Expected ARL-H B0 on renderD128")
+    inputs = checkpoint(report)
+    core, table = inputs
+    inputs[binary] = binary_before
+    report["mem_available_kib"] = tqwen.available_kib()
+    if report["mem_available_kib"] < 14 * 1024**2:
+        raise hw.Deferred("Insufficient memory for GPU weights")
+    if any(identity(path) != before for path, before in inputs.items()):
+        raise ValueError("Decode input changed during setup")
+    report["phase"] = "decode"
+    start = time.monotonic_ns()
+    worker(report, Path(sys.executable), binary, core, table, output)
+    report["worker_wall_ns"] = time.monotonic_ns() - start
+    report["phase"] = "verify"
+    if any(identity(path) != before for path, before in inputs.items()):
+        raise ValueError("Decode input changed during execution")
+    validate_probe(output / "intel-t3.json", report)
+    validate(output / "decode.json", report["worker_wall_ns"], report)
+    hw.check(report)
+
+
+def run(output, binary_path):
+    output = output.absolute()
+    report = dict(type="bytespec_intel_decode", schema_version=5, status="failed",
+                  phase="preflight", git_revision=os.environ["GITHUB_SHA"],
+                  run_id=os.environ["GITHUB_RUN_ID"], attempt=os.environ["GITHUB_RUN_ATTEMPT"],
+                  conditions=[], started_utc=hw.now(), **hw.telemetry_policy(),
+                  model=weights.MODEL, target_backend="level_zero", method="greedy")
+    with (output / "native-decode.json").open("x") as receipt:
+        try:
+            hw.wait_ready(report)
+            session(report, output, binary_path)
+            report.update(status="ok", phase="complete")
+        except hw.Deferred as exc:
+            report.update(status="deferred", reason=str(exc))
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError, OverflowError,
+                StopIteration, subprocess.SubprocessError) as exc:
+            report["error"] = f"{type(exc).__name__}: {exc}"
+        report["ended_utc"] = hw.now()
+        json.dump(report, receipt, allow_nan=False, indent=2)
+    print("BYTESPEC_INTEL_DECODE", report["status"], report["phase"],
+          report.get("reason", report.get("error", "")))
+    return int(report["status"] != "ok")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 3:
+        raise SystemExit("usage: intel_session_decode OUTPUT BINARY")
+    raise SystemExit(run(Path(sys.argv[1]), Path(sys.argv[2])))
