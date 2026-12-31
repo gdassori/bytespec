@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <filesystem>
 #include <span>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -44,16 +46,17 @@ struct Directory {
 
     // Inspects only the directory and checks every declared tensor range.
     // The input span must describe the entire file.
-    static Directory parse(std::span<const std::byte> file);
+    static Directory parse(std::span<const std::byte> file, bool table_shard=false);
     const Tensor& at(std::string_view name) const;
     const MetadataEntry& field(std::string_view name) const;
 };
 
 // Linux read-only mapping. The underlying regular file must remain immutable
 // for the lifetime of this object; callers own checkpoint provenance and locking.
+struct ProjectionBasis;
 class ModelFile {
 public:
-    explicit ModelFile(const std::filesystem::path& path);
+    explicit ModelFile(const std::filesystem::path& path, bool table_shard=false);
     ~ModelFile();
     ModelFile(const ModelFile&) = delete;
     ModelFile& operator=(const ModelFile&) = delete;
@@ -67,7 +70,11 @@ public:
     // Reject either direction of a PRISM transform on the selected weight.
     void require_unrotated(std::string_view name) const;
 
+    const ProjectionBasis& basis() const;
+
 private:
+    mutable std::once_flag basis_once_;
+    mutable std::shared_ptr<const ProjectionBasis> basis_;
     const std::byte* mapping_ = nullptr;
     std::size_t size_ = 0;
     Directory directory_{};

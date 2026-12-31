@@ -8,7 +8,7 @@ namespace bytespec {
 
 // Scalar reference operations, intentionally independent of any accelerator
 // runtime. The input and output storage must not overlap.
-// Supported: F32, Q8_0, T3_1, T3_2, T3_3, U27_1, U81_1.
+// Supported: F32, F16, BF16, P5_1, Q8_0, T3_1, T3_2, T3_3, U27_1, U81_1.
 void decode_row(std::uint32_t type, std::span<const std::byte> packed,
                 std::span<float> output);
 

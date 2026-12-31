@@ -2,6 +2,7 @@
 
 #include "bytespec/qwen4_config.hpp"
 
+#include <functional>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -15,6 +16,8 @@ struct HcMatrix {
     std::uint32_t type;
     std::size_t columns, rows;
     std::span<const std::byte> data;
+    // The decoder supplies a bound kernel for signed/rotated checkpoints.
+    std::function<void(std::span<const float>,std::span<float>)> apply{};
 };
 
 struct HcWeights {

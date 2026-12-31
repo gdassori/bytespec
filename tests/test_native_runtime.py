@@ -44,6 +44,28 @@ def decode_q8(packed):
 
 
 def check_quant(test, driver):
+    # P5_1 independent encoder. Cover all 125 triples and 25 digit pairs.
+    raw, expected = bytearray(), bytearray()
+    for start in range(0, 128, 16):
+        block = bytearray(32)
+        codes = [0] * 128
+        high = 0
+        for lane in range(16):
+            a, b, pair = [(start+lane+offset) % radix for offset, radix in
+                          ((0, 125), (42, 125), (8, 25))]
+            group, j = divmod(lane, 4)
+            digits = [a//25, a//5%5, a%5, b//25, b//5%5, b%5, pair//5, pair%5]
+            for pos, digit in enumerate(digits):
+                codes[32*group+j+4*pos] = (digit-2)*0.125
+            field = (pair*32+24)//25
+            high |= (field >> 2) << (lane*3)
+            for offset, triple in ((0, a), (1, b)):
+                block[8*group+j+4*offset] = 2*((triple*128+124)//125)+((field >> offset)&1)
+        raw += block + high.to_bytes(6, "little") + struct.pack("<e", 0.125)
+        expected += struct.pack("<128f", *codes)
+    test.assertEqual(decode_native(driver, 64, 1024, raw), expected)
+    for kind, data in ((1, struct.pack("<ee", -1.25, 3.5)), (30, bytes.fromhex("a0bf6040"))):
+        test.assertEqual(decode_native(driver, kind, 2, data), struct.pack("<ff", -1.25, 3.5))
     random_source = random.Random(1729)
     for kind, size in ((66, 80), (68, 108)):
         raw = b"".join(struct.pack("<e", scale)+random_source.randbytes(size-2)

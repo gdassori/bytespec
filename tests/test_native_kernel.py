@@ -55,6 +55,20 @@ class KernelTests(unittest.TestCase):
                            check=True,timeout=120)
             model = folder / "model.gguf"
             model.write_bytes(fixture())
+            # A valid architecture-free PLE shard reaches the (deliberately
+            # incomplete) primary fixture. A wrong shard must fail earlier.
+            table = folder / "table.gguf"
+            for shard, message in ((0, b"split identity"), (1, b"qwen4exp.block_count")):
+                h = (struct.pack("<4sIQQ", b"GGUF", 3, 1, 2) +
+                     text("split.no") + struct.pack("<IH", 2, shard) +
+                     text("split.count") + struct.pack("<IH", 2, 2) +
+                     text("per_layer_token_embd.weight") + struct.pack("<IQQIQ", 2, 128, 1, 8, 0))
+                table.write_bytes(h + bytes((-len(h)) % 32) + bytes(136))
+                reply = subprocess.run([exe, model, "--decode", table], input=bytes(4),
+                                       capture_output=True, timeout=10)
+                self.assertEqual(reply.returncode, 1)
+                self.assertIn(message, reply.stderr)
+                self.assertFalse(reply.stdout)
             kinds = json.loads(subprocess.check_output([str(exe),str(model),"--list"]))
             self.assertEqual(kinds,[63,67,69])
             for kind in kinds:
