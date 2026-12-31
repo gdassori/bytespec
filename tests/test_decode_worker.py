@@ -1,10 +1,11 @@
-"""Offline checks for the two-position CPU target and one-token NPU draft."""
+"""Offline checks for the two-position Vulkan target and one-token NPU draft."""
 from contextlib import nullcontext, redirect_stderr
 from importlib.util import find_spec
 import io
 import json
 from pathlib import Path
 import struct
+import sys
 import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
@@ -39,14 +40,14 @@ class Draft:
                 sample.update(experts_ns=1, vocab_ns=1,
                               proposal=token + 1 if position in self.accepts else 0)
             samples.append(sample)
-        return dict(requested_device="NPU", execution_devices=["NPU"], samples=samples)
+        return dict(requested_device="NPU", execution_devices=["NPU"], samples=samples,
+                    vocabulary="high-tier-only", vocab_rows=40960, vocab_compile_ns=[1]*5)
 
 
 def profile(positions, pairs):
-    stages = ("ple", "mixer", "recurrent", "attention", "ffn", "vocabulary")
-    return dict(positions=positions, pairs=pairs, stages_ns={k: 1 for k in stages}, layer_ns=[1]*40,
-                matrices={k: dict(calls=positions - pairs, pairs=pairs, ns=1, packed_bytes=100)
-                          for k in ("66", "68")})
+    return dict(positions=positions, pairs=pairs, vulkan=dict(
+        vendor_id=0x8086, device_id=0x7d55, device_type=1, weight_bytes=8_000_000_000,
+        submissions=positions - pairs, dispatches=500 * (positions - pairs)))
 
 
 class DecodeTests(unittest.TestCase):
@@ -121,10 +122,11 @@ class DecodeTests(unittest.TestCase):
             decode_session.validate(output / "decode.json", 20_000_000_000)
             control = json.loads((output / "target-control.json").read_text())
             result = json.loads((output / "decode.json").read_text())
-        make_draft.assert_called_once_with("core", device="NPU")
-        self.assertEqual(launch.call_args_list[0].kwargs, {})
-        self.assertEqual(launch.call_args_list[1].kwargs, {"verify": True})
-        self.assertEqual(result["schema_version"], 2)
+        make_draft.assert_called_once_with("core", device="NPU", high_tier_only=True)
+        self.assertEqual(launch.call_args_list[0].kwargs, {"vulkan": True})
+        self.assertEqual(launch.call_args_list[1].kwargs, {"verify": True, "vulkan": True})
+        self.assertEqual(result["schema_version"], 3)
+        self.assertEqual(result["target_backend"], "vulkan")
         self.assertEqual(result["method"], "batch-two-depth-one")
         self.assertEqual(result["target"], control)
         self.assertEqual(result["verified"]["tokens"], control["tokens"])
@@ -134,7 +136,7 @@ class DecodeTests(unittest.TestCase):
         self.assertEqual(result["proposed"], control["tokens"][::2])
         self.assertEqual(result["npu"], draft.details())
 
-    def test_parity_failure_preserves_only_control(self):
+    def test_parity_failure_preserves_control_and_diagnostics(self):
         for at in (SEED, SEED + 64):
             def wrong(token, proposal=None):
                 if token == at:
@@ -149,6 +151,10 @@ class DecodeTests(unittest.TestCase):
                     worker.run("binary", "core", "table", output)
                 self.assertTrue((output / "target-control.json").exists())
                 self.assertFalse((output / "decode.json").exists())
+                diagnostic = json.loads((output / "parity-mismatch.json").read_text())
+                self.assertEqual(diagnostic["prediction_index"], at - SEED)
+                self.assertEqual((diagnostic["expected"], diagnostic["actual"]), (at + 1, 1))
+                self.assertNotIn("tok_s", diagnostic)
 
 
 def frame(token, value=0.75):
@@ -168,6 +174,12 @@ class NativeTests(unittest.TestCase):
         self.record = profile(64, 0)
         self.proc.stderr = io.BytesIO(json.dumps(self.record).encode() + b"\n")
 
+        def launch(*args, stderr, **kwargs):
+            stderr.write(self.proc.stderr.getvalue())
+            return self.launch.return_value
+
+        self.launch.side_effect = launch
+
     def test_target_framing(self):
         self.proc.stdout = io.BytesIO(frame(111))
         with worker.native("binary", "core", "table") as (step, result):
@@ -179,6 +191,27 @@ class NativeTests(unittest.TestCase):
             self.assertEqual(hidden.shape, (4, 2048))
             self.assertTrue((hidden == 0.75).all())
         self.assertEqual(result, self.record)
+
+    def test_vulkan_control_and_pair_framing(self):
+        for verify in (False, True):
+            self.proc.stdin = io.BytesIO()
+            self.proc.stdout = io.BytesIO(frame(111) + (frame(112) + frame(113) if verify else b""))
+            self.proc.stderr = io.BytesIO(json.dumps(self.record).encode() + b"\n")
+            with worker.native("binary", "core", "table", vulkan=True, verify=verify) as (step, _):
+                self.assertEqual(self.launch.call_args.args[0],
+                                 ["binary", "core", "--vulkan-verify", "table"])
+                (token, _), bonus = step(SEED)
+                self.assertEqual(token, 111)
+                self.assertIsNone(bonus)
+                expected = struct.pack("<II", SEED, worker.NO_DRAFT)
+                if verify:
+                    first, bonus = step(111, 112)
+                    self.assertEqual((first[0], bonus[0]), (112, 113))
+                    expected += struct.pack("<II", 111, 112)
+                else:
+                    with self.assertRaisesRegex(ValueError, "Target-only"):
+                        step(111, 112)
+                self.assertEqual(self.proc.stdin.getvalue(), expected)
 
     def test_variable_length_verified_replies(self):
         self.proc.stdout = io.BytesIO(frame(10) + frame(11) + frame(0, 0.5) +
@@ -229,6 +262,22 @@ class NativeTests(unittest.TestCase):
                 with worker.native("binary", "core", "table"):
                     pass
             self.assertLessEqual(len(log.getvalue()), 4097)
+
+
+@unittest.skipUnless(find_spec("numpy"), "Framing requires NumPy")
+class NativeDiagnosticsTests(unittest.TestCase):
+    def test_driver_warnings_larger_than_a_pipe(self):
+        with tempfile.TemporaryDirectory() as tmp, redirect_stderr(io.StringIO()) as log:
+            script = Path(tmp) / "emit.py"
+            script.write_text(
+                "import sys\n"
+                "sys.stderr.write('x' * 1048576 + '\\nMesa warning\\n')\n"
+                "sys.stderr.write('{\\\"positions\\\":64}\\n')\n")
+            with worker.native(sys.executable, script, "table", vulkan=True) as (_, result):
+                pass
+            self.assertEqual(result, {"positions": 64})
+            self.assertIn("Mesa warning", log.getvalue())
+            self.assertLessEqual(len(log.getvalue()), worker.PROFILE_LIMIT + 1)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,157 @@
+#version 450
+
+// One workgroup owns a complete output row. Specialization eliminates the
+// other unpackers, including the fourth trit plane in the common U27 path.
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint kind = 0;
+layout(set = 0, binding = 0, std430) buffer Arena { float a[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Weights { uint w[]; };
+layout(push_constant) uniform Params {
+    uint x, y, width, rows, batch, type, stride;
+    uint activeCount, selection, mapping, expertInput;
+} p;
+
+uint u8(uint b) {
+    return (w[b >> 2] >> ((b & 3u) * 8u)) & 255u;
+}
+
+// Tensor, row and scale starts are all at least 16-bit aligned.
+float f16(uint b) {
+    return unpackHalf2x16(w[b >> 2])[(b >> 1) & 1u];
+}
+
+vec2 inputs(uint i, bool paired) {
+    vec2 v = vec2(a[i], 0.0);
+    if (paired) v.y = a[i + p.width];
+    return v;
+}
+
+// A P5 lane contributes two base-five triples and one pair. The high
+// three bits of the pair may straddle byte or word boundaries.
+vec2 pentary(uint base, uint lane, uint x, bool paired) {
+    uint col = lane % 4u;
+    uint offset = base + 8u * (lane / 4u) + col;
+    uint lo = u8(offset);
+    uint hi = u8(offset + 4u);
+    uint bit = 3u * lane;
+    uint addr = base + 32u + bit / 8u;
+    uint extra = ((u8(addr) | (u8(addr + 1u) << 8u)) >> (bit % 8u)) & 7u;
+    uint pair = (lo & 1u) + 2u * (hi & 1u) + 4u * extra;
+    uvec3 code = (uvec3((lo >> 1u), (hi >> 1u), pair) * uvec3(125, 125, 25))
+               >> uvec3(7, 7, 5);
+    x += 32u * (lane / 4u) + col;
+    vec2 sum = vec2(0.0);
+    for (uint i = 0; i < 2; ++i) {
+        vec3 digit = vec3(code % 5u) - 2.0;
+        sum += digit.x * inputs(x + 8u - 4u * i, paired);
+        sum += digit.y * inputs(x + 20u - 4u * i, paired);
+        sum += digit.z * inputs(x + 28u - 4u * i, paired);
+        code /= 5u;
+    }
+    sum += (float(code.x) - 2.0) * inputs(x, paired);
+    sum += (float(code.y) - 2.0) * inputs(x + 12u, paired);
+    return sum * f16(base + 38u);
+}
+
+// Iterate in physical byte order, decoding a byte once for all its digits.
+// The first 16 bytes contain columns 0..19 in each 32-element group,
+// the next eight hold columns 20..29 and the last two cover 30..31.
+vec2 ternary(uint base, uint block, uint lane, uint x, bool paired) {
+    bool high = lane >= 24u;
+    uint codes, last = 0u;
+    float scale;
+    if (kind == 67u) {
+        // T3_2 stores four sub-blocks with all scale and high bytes first.
+        base += 108u * (block / 4u);
+        uint sub = block % 4u;
+        uint s = u8(base + sub);
+        scale = s == 0u ? 0.0 : exp2((float(s) - 328.0) / 32.0);
+        codes = u8(base + (high ? 4u + 2u * sub + lane - 24u : 12u + 24u * sub + lane));
+    } else {
+        base += block * (kind == 66u ? 80u : 108u);
+        scale = f16(base);
+        // U27/U81 interleave the two high bytes between low planes.
+        // Two guard bits per byte let one IMUL advance three digits at once.
+        uint i = base + (high ? lane - 24u : lane);
+        codes = u8(i + (high ? 2u : 4u))
+              | (u8(i + (high ? 52u : 28u)) << 10u)
+              | (u8(i + (high ? 54u : 56u)) << 20u);
+        if (kind == 68u) last = u8(i + (high ? 104u : 80u));
+    }
+    x += block * 128u;
+    uint col = lane < 16u ? 32u * (lane / 4u) + lane % 4u
+                          : 32u * ((lane - 16u) / 2u) + 20u + 4u * (lane % 2u);
+    vec2 sum = vec2(0.0);
+    for (uint j = 0; j < (high ? 4u : 5u); ++j) {
+        uint pos = col + 4u * j;
+        if (high) pos = 64u * (lane - 24u) + 32u * (j / 2u) + 30u + j % 2u;
+        else if (lane >= 16u) pos = j < 4u ? col + j : col + 8u - 3u * (lane % 2u);
+        uint expanded = codes * 3u;
+        codes = expanded & 0x0ff3fcffu;
+        uint digits = (expanded >> 8u) & 0x00300c03u;
+        int value = int(digits) - 1;
+        if (kind != 67u) {
+            // The coefficient at bit 20 is 9*d0 + 3*d1 + d2.
+            value = int(((digits * ((9u << 20u) + (3u << 10u) + 1u)) >> 20u) & 31u) - 13;
+            if (kind == 68u) {
+                last *= 3u;
+                value = 3 * value + int(last >> 8u) - 1;
+                last &= 255u;
+            }
+        }
+        sum += float(value) * inputs(x + pos, paired);
+    }
+    return sum * scale;
+}
+
+shared vec2 part[64];
+
+void main() {
+    uint row = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    if (row >= p.rows) return;
+    uint x = p.x;
+    uint y = p.y + row;
+    bool paired = p.batch == 2u && p.activeCount == 0u;
+    if (p.activeCount != 0u) {
+        uint slot = gl_WorkGroupID.z;
+        uint id = uint(a[p.selection + slot]);
+        int index = int(a[p.mapping + id]);
+        if (index < 0) return; // The other tier owns this slot.
+        row += uint(index) * p.rows;
+        x += (p.expertInput != 0u ? slot : slot / p.activeCount) * p.width;
+        y += slot * p.rows;
+    }
+    uint base = row * p.stride;
+    uint lane = gl_LocalInvocationID.x;
+    vec2 sum = vec2(0.0);
+    if (kind == 66u || kind == 67u || kind == 68u) {
+        for (uint i = lane; i < (p.width / 128u) * 26u; i += 64u)
+            sum += ternary(base, i / 26u, i % 26u, x, paired);
+    } else if (kind == 64u) {
+        for (uint i = lane; i < p.width / 8u; i += 64u)
+            sum += pentary(base + (i / 16u) * 40u, i % 16u, x + (i / 16u) * 128u, paired);
+    } else {
+        for (uint i = lane; i < p.width; i += 64u) {
+            float value;
+            if (kind == 0u) value = uintBitsToFloat(w[(base >> 2u) + i]);
+            else if (kind == 1u) value = f16(base + 2u * i);
+            else {
+                uint b = base + (i / 32u) * 34u;
+                int code = int(u8(b + 2u + i % 32u) ^ 128u) - 128;
+                value = f16(b) * float(code);
+            }
+            sum += value * inputs(x + i, paired);
+        }
+    }
+    // Fixed reduction order for both single and paired verification.
+    part[lane] = sum;
+    barrier();
+    for (uint n = 32u; n > 0u; n >>= 1u) {
+        if (lane < n) part[lane] += part[lane + n];
+        barrier();
+    }
+    if (lane == 0u) {
+        a[y] = part[0].x;
+        if (paired) a[y + p.rows] = part[0].y;
+    }
+}

@@ -56,11 +56,7 @@ double route_scale(const ModelFile& model) {
     return 1;
 }
 
-struct Slot {
-    bool high;
-    std::size_t local;
-    std::size_t count;
-};
+using Slot = ExpertSlot;
 
 // Tiered checkpoints partition global IDs independently for gate/up and down.
 // Exactly one map owns each ID. The other map has the skipped-slot sentinel -1.
@@ -317,6 +313,28 @@ std::array<Floats, N> ffn(const ModelFile& model, const Qwen4Config& c,
 
 } // namespace
 
+std::vector<ExpertSlot> expert_slots(const ModelFile& model, const std::string& prefix,
+                                     bool down, std::size_t count) {
+    return bind_slots(model, prefix, down, count);
+}
+
+float expert_scale(const ModelFile& model) {
+    return static_cast<float>(route_scale(model));
+}
+
+PleGeometry ple_geometry(const ModelFile& model) {
+    PleGeometry shape{scalar(model,"ngram_size"),scalar(model,"conv_kernel")};
+    if (shape.order < 2 || shape.order > 8 || !shape.kernel || shape.kernel > 1024)
+        throw std::runtime_error("Invalid PLE convolution parameters");
+    return shape;
+}
+
+std::vector<float> ple_embedding(const ModelFile& model, const ModelFile& table,
+                                 const Qwen4Config& c, std::span<const std::uint32_t> tokens) {
+    if (tokens.empty() || tokens.back() >= c.vocab) throw std::invalid_argument("Invalid PLE token");
+    return gather(model,table,c,tokens,ple_geometry(model).order);
+}
+
 std::vector<float> target_ffn(const ModelFile& model, const Qwen4Config& c,
                               std::uint32_t layer, Input mixed) {
     auto result = ffn<1>(model, c, layer, {mixed});
@@ -341,10 +359,7 @@ std::vector<float> target_ple(const ModelFile& model, const ModelFile& table,
         c.ple_layers.size() != 1 || layer != c.ple_layers.front() || hidden.size() != channels ||
         tokens.empty() || tokens.back() >= c.vocab)
         throw std::invalid_argument("Invalid PLE layer or token");
-    const std::size_t order = scalar(model, "ngram_size");
-    const std::size_t kernel = scalar(model, "conv_kernel");
-    if (order < 2 || order > 8 || kernel == 0 || kernel > 1024)
-        throw std::runtime_error("Invalid PLE convolution parameters");
+    const auto [order, kernel] = ple_geometry(model);
     const std::size_t capacity = (kernel - 1)*order;
     const auto history = std::span<const float>(state.history);
     const auto stored = history.size()/channels;

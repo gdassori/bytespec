@@ -1,4 +1,4 @@
-"""Supervise one private, cache-only Qwen4 CPU target and NPU draft session."""
+"""Supervise a cache-only Qwen4 Vulkan target and an OpenVINO NPU draft."""
 from contextlib import contextmanager
 from hashlib import sha256
 import json
@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 import signal
 import stat
+from statistics import median
+import struct
 import subprocess
 import sys
 import tempfile
@@ -17,6 +19,7 @@ from benchmarks.native_runtime.kernel_session import identity, prepare
 from benchmarks.native_runtime.mtp_npu_session import checked_setup
 from benchmarks.npu_probe import verified_execution
 from benchmarks.tqwen import native_session, session as tqwen, weights
+from speculative.qwen4_mtp_inventory import CORE_BYTES
 
 
 # Exact PLE size in GUI-225's verified native.json. PINS contains rounded sizes.
@@ -25,6 +28,14 @@ ROOT = Path(__file__).resolve().parents[2]
 EMISSIONS = 64
 PROFILE_STAGES = {"ple", "mixer", "recurrent", "attention", "ffn", "vocabulary"}
 MATRIX_KINDS = {str(i) for i in range(70)}
+# SHA-256 over the warm-up prediction and 64 greedy emissions, little-endian u32.
+# The six-thread native control is a regression check, not a model quality oracle.
+CPU_CONTROL_RUN = 52917666105
+CPU_CONTROL_SHA256 = "4f54ec757764f23a77599544295e43159188aa1cd235a31c35fa59c71f108343"
+# Prior llama-bench Vulkan tg64 with FP16 KV. This is a throughput threshold,
+# not a paired control for the current FP32 greedy sequence.
+REFERENCE_RUN = 52802251841
+REFERENCE_TOK_S = 14.430956782523317
 
 
 def checkpoint(report):
@@ -78,6 +89,7 @@ def worker(report, python, binary, core, table, output):
     command = [str(python), "-Es", "-m", "benchmarks.native_runtime.decode_worker",
                str(binary), str(core), str(table), str(output)]
     env = {"LC_ALL": "C", "PATH": os.defpath, "HOME": str(python.parent.parent),
+           "XDG_RUNTIME_DIR": str(python.parent.parent),
            "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "6"}
     # Preserve the job's orphan cleanup marker, never its credentials.
     if "RUNNER_TRACKING_ID" in os.environ:
@@ -160,7 +172,23 @@ def validate_profile(profile, rounds, pairs, budget_ns):
         raise ValueError("Matrix durations exceed target calls")
 
 
-def validate_arm(arm, rounds, pairs, wall_ns):
+def validate_vulkan_profile(profile, rounds, pairs):
+    """Require real Intel integrated GPU work in each timed round."""
+    if (not isinstance(profile, dict) or set(profile) != {"positions", "pairs", "vulkan"} or
+            type(profile["positions"]) is not int or profile["positions"] != rounds + pairs or
+            type(profile["pairs"]) is not int or profile["pairs"] != pairs):
+        raise ValueError("Invalid Vulkan batch counts")
+    vk = profile["vulkan"]
+    if (not isinstance(vk, dict) or set(vk) != {"vendor_id", "device_id", "device_type",
+                                               "weight_bytes", "submissions", "dispatches"} or
+            not all(map(positive, vk.values())) or vk["vendor_id"] != 0x8086 or
+            vk["device_type"] != 1 or vk["device_id"] > 0xffff or
+            not 7_000_000_000 <= vk["weight_bytes"] <= CORE_BYTES or
+            vk["submissions"] != rounds or vk["dispatches"] < 40 * rounds):
+        raise ValueError("Invalid Intel integrated Vulkan execution evidence")
+
+
+def validate_arm(arm, rounds, pairs, wall_ns, legacy_cpu):
     first, warm = arm["first_token"], arm["warm_ns"]
     if not valid_token(first) or not positive(warm):
         raise ValueError("Invalid decode warm-up")
@@ -173,7 +201,10 @@ def validate_arm(arm, rounds, pairs, wall_ns):
             not sum(steps) <= elapsed <= wall_ns or type(rate) not in (int, float) or
             not math.isfinite(rate) or not math.isclose(rate, EMISSIONS * 1e9 / elapsed, rel_tol=1e-10)):
         raise ValueError("Invalid wall time or token rate")
-    validate_profile(arm["profile"], rounds, pairs, sum(native))
+    if legacy_cpu:
+        validate_profile(arm["profile"], rounds, pairs, sum(native))
+    else:
+        validate_vulkan_profile(arm["profile"], rounds, pairs)
     return elapsed + warm
 
 
@@ -192,12 +223,35 @@ def sample_duration(sample, position, token, proposal=None):
     return sample["wall_ns"]
 
 
-def validate(path, wall_ns):
+def performance(result):
+    """Compute comparisons from validated emissions, never from attempted positions."""
+    target, verified = result["target"], result["verified"]
+    sequence = struct.pack(f"<{EMISSIONS + 1}I", target["first_token"], *target["tokens"])
+    fingerprint = sha256(sequence).hexdigest()
+    matches = fingerprint == CPU_CONTROL_SHA256
+    proposals, accepted = len(result["proposed"]), result["accepted"]
+    return dict(cpu_control_run=CPU_CONTROL_RUN, cpu_control_sha256=CPU_CONTROL_SHA256,
+                target_sha256=fingerprint, matches_cpu_control=matches,
+                target_tok_s=target["tok_s"], verified_tok_s=verified["tok_s"],
+                speedup_vs_target=verified["tok_s"] / target["tok_s"],
+                reference_run=REFERENCE_RUN, reference_tok_s=REFERENCE_TOK_S,
+                beats_reference=matches and verified["tok_s"] > REFERENCE_TOK_S,
+                proposed=proposals, accepted=accepted, rejected=proposals - accepted,
+                median_target_ns=median(target["target_ns"]),
+                median_pair_ns=median(verified["target_ns"][:proposals]),
+                median_proposal_ns=median(s["wall_ns"] for s in result["npu"]["samples"]
+                                          if "proposal" in s))
+
+
+def validate(path, wall_ns, *, legacy_cpu=False, report=None):
     """Reconstruct the committed prefix, including bonuses and a possible odd tail."""
     result, digest = read_result(path)
     control, control_digest = read_result(path.with_name("target-control.json"))
-    expected = dict(schema_version=2, seed=248044, cpu_threads=6, kv="fp32",
-                    method="batch-two-depth-one")
+    expected = dict(seed=248044, kv="fp32", method="batch-two-depth-one")
+    if legacy_cpu:
+        expected.update(schema_version=2, cpu_threads=6)
+    else:
+        expected.update(schema_version=3, target_backend="vulkan")
     if any(type(result[k]) is not type(v) or result[k] != v for k, v in expected.items()):
         raise ValueError("Unexpected decode workload")
     npu = result["npu"]
@@ -205,6 +259,12 @@ def validate(path, wall_ns):
     if (npu["requested_device"] != "NPU" or devices not in (["NPU"], ["NPU.0"]) or
             not verified_execution("NPU", devices)):
         raise ValueError("NPU execution unverified")
+    if not legacy_cpu:
+        compiled = npu.get("vocab_compile_ns")
+        if (npu.get("vocabulary") != "high-tier-only" or type(npu.get("vocab_rows")) is not int
+                or npu["vocab_rows"] != 40960 or not isinstance(compiled, list)
+                or len(compiled) != 5 or not all(map(positive, compiled))):
+            raise ValueError("Unexpected NPU draft vocabulary")
     target, verified = result["target"], result["verified"]
     proposed = result["proposed"]
     for ids in (target["tokens"], verified["tokens"], proposed):
@@ -231,8 +291,11 @@ def validate(path, wall_ns):
     measured = result["setup_ns"]
     if not positive(measured):
         raise ValueError("Invalid draft setup duration")
-    measured += validate_arm(target, EMISSIONS, 0, wall_ns)
-    measured += validate_arm(verified, pairs + tail, pairs, wall_ns)
+    measured += validate_arm(target, EMISSIONS, 0, wall_ns, legacy_cpu)
+    measured += validate_arm(verified, pairs + tail, pairs, wall_ns, legacy_cpu)
+    if not legacy_cpu and any(target["profile"]["vulkan"][key] != verified["profile"]["vulkan"][key]
+                              for key in ("device_id", "weight_bytes")):
+        raise ValueError("Vulkan device or resident weights changed between arms")
     if measured > wall_ns:
         raise ValueError("Sequential durations exceed supervisor wall time")
 
@@ -246,12 +309,15 @@ def validate(path, wall_ns):
             duration += sample_duration(samples[pos + 1], pos + 1, prefix[pos + 1])
         if duration + verified["target_ns"][i] > verified["step_ns"][i]:
             raise ValueError("NPU and target durations exceed the verification round")
+    if report is not None and not legacy_cpu:
+        report["performance"] = performance(result)
     return digest, control_digest
 
 
 def session(report, output, binary_path):
     evidence = output / "decode.json"
-    if os.path.lexists(evidence) or os.path.lexists(output / "target-control.json"):
+    if any(os.path.lexists(output / name)
+           for name in ("decode.json", "target-control.json", "parity-mismatch.json")):
         raise ValueError("Existing decode evidence")
     expected = os.environ["EXPECTED_BINARY"]
     binary = Path(native_session.verified_binary(binary_path, expected)).absolute()
@@ -260,6 +326,8 @@ def session(report, output, binary_path):
     report["device_access"] = hw.device_access()
     if report["device_access"]["npu"] != "read_write":
         raise hw.Deferred("NPU device unavailable")
+    if "read_write" not in report["device_access"]["gpu_render_nodes"].values():
+        raise hw.Deferred("GPU render node unavailable")
     inputs = checkpoint(report)
     core, table = inputs
     inputs[binary] = binary_before
@@ -284,17 +352,18 @@ def session(report, output, binary_path):
         if any(identity(path) != before for path, before in inputs.items()):
             raise ValueError("Decode input changed during execution")
         report["decode_sha256"], report["control_sha256"] = validate(
-            evidence, report["worker_wall_ns"])
+            evidence, report["worker_wall_ns"], report=report)
     hw.check(report)
 
 
 def run(output, binary_path):
     output = output.absolute()
-    report = dict(type="bytespec_native_decode", schema_version=2, status="failed",
+    report = dict(type="bytespec_native_decode", schema_version=3, status="failed",
                   phase="preflight", git_revision=os.environ["GITHUB_SHA"],
                   run_id=os.environ["GITHUB_RUN_ID"], attempt=os.environ["GITHUB_RUN_ATTEMPT"],
                   conditions=[], started_utc=hw.now(), **hw.telemetry_policy(),
-                  model=weights.MODEL, packages=hw.PACKAGES, requested_device="NPU")
+                  model=weights.MODEL, packages=hw.PACKAGES, requested_device="NPU",
+                  target_backend="vulkan", draft_vocabulary="high-tier-only")
     # Reserve the receipt before admission so reusing an output directory
     # cannot silently start another measurement.
     with (output / "native-decode.json").open("x") as receipt:
