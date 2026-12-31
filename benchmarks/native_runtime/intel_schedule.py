@@ -5,7 +5,7 @@ from benchmarks.native_runtime.intel_route import FUSED_GU
 ORDER = ("control", "optimized", "optimized", "control") * 2
 HALF_ORDER = ("optimized", "half", "half", "optimized")
 TRACE_STEPS = 8
-BASELINE, PAIRED, TUNED, HALF_INPUT, TRACE_BASELINE, TRACE_TUNED = range(6)
+BASELINE, PAIRED, TUNED, HALF_INPUT, KV16, TRACE_BASELINE, TRACE_TUNED = range(7)
 DENSE66, WIDE66 = 90, 91
 
 
@@ -34,6 +34,30 @@ def specialize(ops, half=False):
             p = [*p, 0, 0, int(use_half)]
         result.append((op, x, y, z, p, name))
     return result, stats
+
+
+def compact_kv(ops):
+    """Pack K and V into the first half of each consecutive FP32 cache pair."""
+    result = []
+    pairs = 0
+    elements = g.CAPACITY * 2 * 256
+    for op, x, y, z, p, name in ops:
+        if op == g.ROTATE:
+            if (len(p) != 14 or p[8:11] != [256, 16, 2] or p[7] != p[6]+elements or
+                    (x, y, z) != (18, 1, 1)):
+                raise ValueError("Unexpected KV append geometry")
+            p = [*p[:7], p[6]+elements//2, *p[8:], 1]
+        elif op == g.ATTENTION:
+            if (not result or result[-1][0] != g.ROTATE or len(p) != 8 or
+                    p[5:] != [256, 16, 2] or (x, y, z) != (16, 1, 1) or
+                    p[2] != result[-1][4][6] or p[3] != p[2]+elements):
+                raise ValueError("Mismatched KV consumer")
+            p = [*p[:3], p[2]+elements//2, *p[4:], 1]
+            pairs += 1
+        result.append((op, x, y, z, p, name))
+    if pairs != 10 or sum(op == g.ROTATE for op, *_ in result) != pairs:
+        raise ValueError("Expected ten attention layers")
+    return result
 
 
 def stages(ops):

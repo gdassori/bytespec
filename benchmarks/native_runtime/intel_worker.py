@@ -10,11 +10,11 @@ import struct
 import sys
 from time import perf_counter_ns
 
-from benchmarks.native_runtime import intel_graph, intel_session
+from benchmarks.native_runtime import intel_graph, intel_kv, intel_session
 from benchmarks.native_runtime.intel_route import FUSED_GU, optimize
 from benchmarks.native_runtime.intel_schedule import (
-    BASELINE, DENSE66, HALF_INPUT, HALF_ORDER, ORDER, PAIRED, TRACE_BASELINE,
-    TRACE_STEPS, TRACE_TUNED, TUNED, WIDE66, specialize, stages,
+    BASELINE, DENSE66, HALF_INPUT, HALF_ORDER, KV16, ORDER, PAIRED, TRACE_BASELINE,
+    TRACE_STEPS, TRACE_TUNED, TUNED, WIDE66, compact_kv, specialize, stages,
 )
 from benchmarks.native_runtime.decode_worker import COUNT, NO_DRAFT, SEED, VOCAB
 from benchmarks.native_runtime.intel_gather import Gather
@@ -155,7 +155,8 @@ class Target:
         self.programs = {}
         self.labels = {BASELINE: stages(fused), TUNED: stages(tuned)}
         for variant, batch, ops in ((BASELINE, 1, fused), (PAIRED, 2, g.programs[1]),
-                                    (TUNED, 1, tuned), (HALF_INPUT, 1, half)):
+                                    (TUNED, 1, tuned), (HALF_INPUT, 1, half),
+                                    (KV16, 1, compact_kv(tuned))):
             program = commands(g, batch, self.gather.scale, indices, ops)
             self.programs[variant] = program
             self.record(variant, program)
@@ -186,25 +187,32 @@ class Target:
         address, length = self.graph.arena.buffer_info()
         self.lib.bs_reset(self.engine, address, length, variant)
 
-    def measure(self, arm):
-        variant = {"control": BASELINE, "optimized": TUNED, "half": HALF_INPUT}[arm]
+    def measure(self, arm="fp16", inputs=None):
+        variant = {"control": BASELINE, "optimized": TUNED, "half": HALF_INPUT,
+                   "fp32": TUNED, "fp16": KV16}[arm]
+        if inputs is not None and (arm not in ("fp32", "fp16") or len(inputs) != COUNT):
+            raise ValueError("Expected a full KV replay")
         self.reset(variant)
         begin = perf_counter_ns()
         first, _ = self.step(SEED)
         warm_ns = perf_counter_ns() - begin
         token, tokens, steps, queue = first, [], [], []
         start = perf_counter_ns()
-        for _ in range(COUNT):
+        for i in range(COUNT):
             before = perf_counter_ns()
-            token, elapsed = self.step(token)
+            token, elapsed = self.step(token if inputs is None else inputs[i])
             steps.append(perf_counter_ns() - before)
             queue.append(elapsed)
             tokens.append(token)
         duration = perf_counter_ns() - start
-        return dict(arm=arm, first_token=first, tokens=tokens, warm_ns=warm_ns,
-                    start_ns=start, elapsed_ns=duration,
-                    step_ns=steps, queue_ns=queue, submissions=len(queue),
-                    dispatches=len(queue)*self.counts[variant], tok_s=COUNT*1e9/duration)
+        result = dict(arm=arm, first_token=first, tokens=tokens, warm_ns=warm_ns,
+                      start_ns=start, elapsed_ns=duration,
+                      step_ns=steps, queue_ns=queue, submissions=len(queue),
+                      dispatches=len(queue)*self.counts[variant], tok_s=COUNT*1e9/duration)
+
+        if inputs is not None:
+            result["inputs"] = list(inputs)
+        return result
 
     def stream(self):
         """Check useful bytes read on the inference queue after all replays."""
@@ -261,6 +269,11 @@ def run(binary, core_path, table_path, output):
                           method="greedy", trials=trials, vendor_id=info[0], device_id=info[1],
                           weight_bytes=gpu.bytes, blocks=40, vocabulary=VOCAB, pack_ns=gpu.pack_ns)
             write(output / "decode.json", result)
+            # Keep the 64 measured inputs constant even if rounding changes a prediction.
+            prefix = [trials[0]["first_token"], *trials[0]["tokens"][:-1]]
+            fixed = [gpu.measure(arm, prefix) for arm in intel_kv.KV_ORDER]
+            write(output / "kv.json", dict(active_kv_bytes=intel_kv.ACTIVE_KV_BYTES, trials=fixed))
+            write(output / "kv-greedy.json", [gpu.measure(), gpu.measure()])
             # A separate replay keeps the timestamps out of the throughput trials.
             profile = dict(frequency_hz=info[2], timestamp_bits=info[4],
                            control=gpu.trace(BASELINE, TRACE_BASELINE),
