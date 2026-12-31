@@ -456,7 +456,9 @@ kernel void tile3(global float *a, global const uint *p, global const uchar *w) 
     const uint tile = get_group_id(0) + get_num_groups(0) * get_group_id(1);
     const uint row = 4*tile + 2*get_sub_group_id(), lane = get_sub_group_local_id();
     const uint width = p[2], rows = p[3], blocks = width / 128;
-    if ((width != 256 && width != 2048) || rows < 8192 || rows > 248320 ||
+    const int large = (width == 256 || width == 2048) && rows >= 8192;
+    const int medium = rows == 2048 && (width == 512 || width == 2048 || width == 4096);
+    if ((!large && !medium) || rows > 248320 ||
         row >= rows || get_group_id(2) || p[4] != 3 || p[5] != 66 ||
         p[6] != blocks*82 || p[7] || p[10] || p[11] != 1 || p[13]) return;
     if (row+1 == rows) {

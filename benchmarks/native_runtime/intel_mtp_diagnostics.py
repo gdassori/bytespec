@@ -11,7 +11,7 @@ from statistics import median
 
 EMISSIONS = 64
 VOCAB = 248320
-ARMS = {"triple": (3, {"base", "tile", "compact", "both"}),
+ARMS = {"triple": (3, {"base", "tile", "compact", "both", "extended"}),
         "delta4": (4, {"op9", "delta16"})}
 
 

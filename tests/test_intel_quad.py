@@ -110,10 +110,11 @@ class QuadTests(unittest.TestCase):
                 self.host.simulate_dense3(None, p, None)
 
     def test_tile3_matches_triple(self):
-        # Exercise full mixer and QKV, an odd tail in either subgroup,
-        # and a complete last pair with the second subgroup idle.
+        # Include each full 2048-row shape as well as the original mixer,
+        # QKV and tail cases with either subgroup handling a final row.
         for width, rows in ((256, 8192), (2048, 12288), (2048, 8193),
-                            (256, 8194), (256, 8195)):
+                            (256, 8194), (256, 8195), (512, 2048),
+                            (2048, 2048), (4096, 2048)):
             with self.subTest(width=width, rows=rows):
                 buf = self.packed(66, width, rows)
                 x, y = 20, 20 + 3*width + 9
@@ -128,6 +129,12 @@ class QuadTests(unittest.TestCase):
                 self.check_output(control, result, y, 3*rows)
 
     def test_tile3_guards_before_reads(self):
+        for width, rows in ((256, 2048), (8192, 2048), (512, 2047), (512, 2049),
+                            (2048, 2047), (2048, 2049), (4096, 2047), (4096, 2049)):
+            with self.subTest(width=width, rows=rows):
+                p = (U*32)(0, 3*width, width, rows, 3, 66, self.host.packed_bytes(66, width),
+                           0, 0, 0, 0, 1, 256)
+                self.assertEqual(self.host.simulate_tile3(None, p, None), 0)
         for field, value in ((2, 512), (2, 4096), (3, 0), (3, 8191), (3, 248321),
                              (4, 2), (4, 4), (5, 68), (6, 163), (7, 8), (10, 1),
                              (11, 0), (11, 2), (13, 1)):

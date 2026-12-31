@@ -229,6 +229,25 @@ three widths group exactly 16, 24 and 32 expert slots per layer. Measure host fr
 proposal generation, target queue time and draft cache repair. All of
 these costs remain in the 64-token wall clock.
 
+### Draft ranks after timing
+
+After the last timestamped replay, reconstruct the three- and four-position
+rollouts from a clean draft cache. Start each block with the previous
+verified residual and feed tentative residuals to later predictions. Require
+every proposal to match the original rollout. Repair accepted rows as in
+causal decoding. Only after a prediction finishes, read its scores and rank
+the verified token among the 40,960 physical rows. Break ties by ascending
+logical token ID. Check the entire permutation and reproduce the device's
+winning ID and score. Rank zero denotes a token outside the shortlist.
+
+Record ranks through the first rejection only. Later proposals in that
+block use a different prefix. Require identical ranks where the two widths
+share a block start and prediction depth. The supervisor reports the number
+of eligible predictions and cumulative top-1, top-2, top-4, top-8 and
+out-of-shortlist counts by depth. These describe candidate coverage on the
+recorded prefix. They cannot measure acceptance or speed of a branching
+verifier. Neither the score reads nor the reference tokens enter timed runs.
+
 ### Four-position recurrence comparison
 
 Four ABBA cycles in `mtp4.json` under `delta4` compare the grouped
@@ -262,15 +281,19 @@ order. The shared-input crossover has these arms.
 | --- | --- | --- |
 | base | dense3 | 24 Z groups per row |
 | tile | tile3 on 123 large products | 24 Z groups per row |
-| compact | dense3 | 12 Z groups per row |
+| extended | tile3 on 204 products | 12 Z groups per row |
 | both | tile3 on 123 large products | 12 Z groups per row |
 
 The tile3 kernel maps two SIMD16 subgroups to four rows in a 32-lane
 workgroup. Each subgroup applies one load of the three input activations
 to two consecutive rows. It updates six independent MAD chains and keeps
 the original FP32 order of weights, scales and reductions for each row.
-An odd final row uses the dense3 row function. Only matrices with 256 or
-2,048 input columns and at least 8,192 output rows use this mapping.
+An odd final row uses the dense3 row function. The 123 large products
+have 256 or 2,048 input columns and at least 8,192 output rows. Compare
+`extended` directly with `both` to isolate 81 extra products with 2,048
+output rows. These comprise 40 output projections of width 4,096,
+40 shared expert down projections of width 512 and one PLE value
+projection of width 2,048. Both arms use the same compact expert grids.
 The earlier four-subgroup tile used independent activation loads per row.
 The new mapping halves logical activation requests on complete pairs.
 This does not imply that measured memory traffic will halve.

@@ -38,6 +38,16 @@ def fixture():
 
 
 class DiagnosticsTests(unittest.TestCase):
+    def test_extended_and_archived_compact_have_the_same_contract(self):
+        for arm in ("extended", "compact"):
+            with self.subTest(arm=arm):
+                data = fixture()
+                triple = data["triple"]
+                triple["replays"][arm] = triple["replays"].pop("both")
+                for trial in triple["trials"]:
+                    trial["arm"] = arm
+                self.assertEqual(summarize(data, "triple", arm)["median_discarded_predict_ns"], 20)
+
     def test_reached_and_discarded_are_distinct(self):
         report = summarize(fixture(), "triple", "both")
         first, second = report["positions"]
