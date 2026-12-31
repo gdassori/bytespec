@@ -11,7 +11,7 @@ enum { ARENA = 66u*1024*1024, FRAME = 3456, HIDDEN = 8192, VOCAB = 248320,
        MAX_MAT = 1024, MAX_OP = 4096, PARAMS = 32, ROUTE_GU = 89,
        DENSE66 = 90, WIDE66 = 91, QUAD_MAT = 92, GROUP = 93,
        GROUP_DOWN = 94, GROUP_GU = 95, MTP_PAIR = 96,
-       TRIPLE_MAT = 97, KERNELS = TRIPLE_MAT,
+       TRIPLE_MAT = 97, DELTA16 = 98, DENSE3 = 99, ROUTER3 = 100, KERNELS = ROUTER3,
        LAYERS = 40, ROUTE_WORDS = 64*LAYERS,
        EMBED = 17, WINNER = 18, CONTROL = 19, MAT_BASE = 20 };
 // Timestamped replays have their own lists. The throughput lists contain
@@ -19,7 +19,9 @@ enum { ARENA = 66u*1024*1024, FRAME = 3456, HIDDEN = 8192, VOCAB = 248320,
 enum { BASELINE, PAIRED, TUNED, HALF_INPUT, KV16, RESTORE_SHARED, RESTORE_MIXER, RESTORE_BOTH,
        TRACE_BASELINE, TRACE_TUNED, TRACE_KV16, TRACE_SHARED, TRACE_MIXER, TRACE_BOTH,
        ORACLE4, TRACE_ORACLE4, REUSE_DOWN, REUSE_GU, REUSE_BOTH,
-       TRACE_DOWN, TRACE_GU, TRACE_REUSE, REUSE_TRIPLE, REUSE_PAIR, LISTS,
+       TRACE_DOWN, TRACE_GU, TRACE_REUSE, REUSE_TRIPLE, REUSE_PAIR,
+       TRIPLE_DELTA, TRIPLE_DENSE, TRIPLE_ROUTER, TRIPLE_BOTH,
+       TRACE_DELTA, TRACE_DENSE, TRACE_ROUTER, TRACE_TRIPLE_BOTH, LISTS,
        MTP_FULL = LISTS, MTP_PRIME, ALL_LISTS };
 enum { MTP_PREFIX = 12, MTP_COMMANDS = 41, MTP_ROW = 1280, MTP_ROWS = 40960 };
 
@@ -27,17 +29,22 @@ static int is_quad(U variant) {
     return variant >= ORACLE4 && variant <= TRACE_REUSE;
 }
 
+static int is_triple_trace(U variant) {
+    return variant >= TRACE_DELTA && variant <= TRACE_TRIPLE_BOTH;
+}
+
 // Grouped KV16 pairs are distinct from the original FP32 PAIRED control.
 static U verification_width(U variant) {
     if (is_quad(variant)) return 4;
-    if (variant == REUSE_TRIPLE) return 3;
+    if (variant == REUSE_TRIPLE || (variant >= TRIPLE_DELTA && variant <= TRIPLE_BOTH) ||
+        is_triple_trace(variant)) return 3;
     if (variant == REUSE_PAIR) return 2;
     return 0;
 }
 
 static int is_trace(U variant) {
     return (variant >= TRACE_BASELINE && variant <= TRACE_BOTH) || variant == TRACE_ORACLE4 ||
-           (variant >= TRACE_DOWN && variant <= TRACE_REUSE);
+           (variant >= TRACE_DOWN && variant <= TRACE_REUSE) || is_triple_trace(variant);
 }
 extern const unsigned char _binary_target_bin_start[], _binary_target_bin_end[];
 
@@ -59,7 +66,7 @@ typedef struct {
     ze_command_list_handle_t lists[ALL_LISTS];
     ze_kernel_handle_t kernels[KERNELS+1];
     Matrix matrices[MAX_MAT];
-    U count, ordinal, hidden, winners, cursor, chosen, verifying, dispatches[ALL_LISTS];
+    U count, ordinal, hidden, winners, cursor, chosen, last_target, verifying, dispatches[ALL_LISTS];
     U mtp_perm;
     Command mtp_prefix[MTP_PREFIX];
     uint64_t *timestamps;
@@ -162,6 +169,9 @@ static ze_kernel_handle_t get_kernel(Engine *e, U op) {
         else if (op == WIDE66) strcpy(name, "wide66");
         else if (op == QUAD_MAT) strcpy(name, "quad");
         else if (op == TRIPLE_MAT) strcpy(name, "triple");
+        else if (op == DELTA16) strcpy(name, "delta16");
+        else if (op == DENSE3) strcpy(name, "dense3");
+        else if (op == ROUTER3) strcpy(name, "router3");
         else if (op == GROUP) strcpy(name, "expert_groups");
         else if (op == GROUP_DOWN) strcpy(name, "reuse_down");
         else if (op == GROUP_GU) strcpy(name, "reuse_gu");
@@ -301,6 +311,37 @@ static void check_mtp(const Engine *e, const Command *c, U count) {
     }
 }
 
+// The register-resident reduction covers exactly one 128-element state
+// row per workgroup. Keep all four rollback slots in the original layout.
+static void check_delta16(const Command *cmd) {
+    const U *p = cmd->p;
+    if (cmd->x != 4096 || cmd->y != 1 || cmd->z != 1 ||
+        p[8] != 128 || p[9] != 16 || p[10] != 32 || p[11] != 3 ||
+        (p[3] != 32 && p[3] != 64) || !span(p[0], 3*8192) ||
+        !span(p[1], 2*p[3]+32) || !span(p[2], 2*p[3]+32) ||
+        !span(p[4], 32) || !span(p[5], 32) || !span(p[6], 4*4096*128) ||
+        !span(p[7], 3*4096)) fail("Invalid SIMD16 delta geometry");
+}
+
+// A specialized matrix still consumes three contiguous FP32 vectors.
+// The U81 high vocabulary tier always uses the original triple kernel.
+static U triple_projection(U mode, Matrix m, const U *p) {
+    U op = TRIPLE_MAT;
+    if (m.kind == 66 && (mode == TRIPLE_DENSE || mode == TRIPLE_BOTH)) {
+        if (m.width != 256 && m.width != 512 && m.width != 2048 &&
+            m.width != 4096 && m.width != 8192) fail("Invalid dense3 input width");
+        op = DENSE3;
+    } else if ((m.kind == 0 || m.kind == 1) && (mode == TRIPLE_ROUTER || mode == TRIPLE_BOTH)) {
+        if (m.width != 2048 || m.rows != (m.kind ? 256u : 1u)) fail("Invalid router3 shape");
+        op = ROUTER3;
+    }
+    if (op != TRIPLE_MAT &&
+        (p[10] || !span(p[0], 3*m.width) || !span(p[1], 3*m.rows) ||
+         (p[0] < p[1]+3*m.rows && p[1] < p[0]+3*m.width) ||
+         m.stride != packed_row_bytes(m.kind, m.width))) fail("Invalid triple buffers");
+    return op;
+}
+
 static U record_list(Engine *e, U variant, U count, const Command *commands) {
     const int mtp = variant >= LISTS;
     const U width = verification_width(variant);
@@ -310,6 +351,10 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
     const int reuse = !mtp && variant >= REUSE_DOWN;
     const int gu = reuse && variant != REUSE_DOWN && variant != TRACE_DOWN;
     const int down = reuse && variant != REUSE_GU && variant != TRACE_GU;
+    // Traces use the same projection and recurrence bindings as timed lists.
+    const U mode = is_triple_trace(variant) ? TRIPLE_DELTA + (variant-TRACE_DELTA) : variant;
+    const int delta = mode >= TRIPLE_DELTA && mode <= TRIPLE_BOTH;
+    U delta_count = 0, dense_count = 0, routers[2] = {0};
     U fused = 0, grouped = 0, projected = 0, selection = 0;
     U *members = NULL;
     ze_command_list_desc_t desc = {.stype=ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC,
@@ -326,6 +371,10 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
         ze_kernel_handle_t kernel = NULL;
         if (mtp && op == MTP_PAIR) {
             data = e->frames;
+        } else if (delta && op == 9) {
+            check_delta16(cmd);
+            op = DELTA16;
+            delta_count++;
         } else if (op == GROUP) {
             if (!reuse || !i || cmd[-1].op != 5 || cmd[-1].y != batch || cmd[-1].p[3] != 256 ||
                 cmd[-1].p[4] != 8 || cmd[-1].p[1] != p[0] || p[2] != 8*batch || p[0] > ARENA-p[2] ||
@@ -356,6 +405,11 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
                     fail("Unsupported oracle projection");
                 op = p[7] || batch == 2 ? MAT_BASE + m.kind :
                      batch == 3 ? TRIPLE_MAT : QUAD_MAT;
+                if (op == TRIPLE_MAT) {
+                    op = triple_projection(mode, m, p);
+                    if (op == DENSE3) dense_count++;
+                    if (op == ROUTER3) routers[m.kind]++;
+                }
                 if (reuse && p[7]) {
                     if (grouped != projected+1 || grouped != fused || p[8] != selection ||
                         m.width != 512 || m.rows != 2048)
@@ -412,6 +466,11 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
         ZE(zeCommandListAppendLaunchKernel(list, kernel, &groups, NULL, 0, NULL));
     }
     if (reuse && projected != LAYERS) fail("Incomplete grouped expert schedule");
+    if ((delta && delta_count != 30) ||
+        ((mode == TRIPLE_DENSE || mode == TRIPLE_BOTH) && dense_count != 415) ||
+        ((mode == TRIPLE_ROUTER || mode == TRIPLE_BOTH) &&
+         (routers[0] != LAYERS || routers[1] != LAYERS)))
+        fail("Incomplete triple specialization");
     ZE(zeCommandListAppendBarrier(list, NULL, 0, NULL));
     if (tracing) ZE(zeCommandListAppendWriteGlobalTimestamp(list, e->timestamps+count, NULL, 0, NULL));
     ZE(zeCommandListClose(list));
@@ -444,6 +503,7 @@ U bs_mtp_record(Engine *e, U prime, U count, const Command *commands) {
 
 static void reset_state(Engine *e, const float *initial, size_t n, U variant) {
     e->chosen = variant;
+    e->last_target = LISTS;
     if (n) memcpy(e->arena, initial, n*sizeof(float));
     memset(e->arena+n, 0, (ARENA-n)*sizeof(float));
     e->cursor = 0;
@@ -463,6 +523,20 @@ void bs_mtp_reset(Engine *e, const float *initial, size_t n) {
     reset_state(e, initial, n, MTP_FULL);
 }
 
+// Borrow the synchronous queue's existing shared upload buffer. The caller
+// fills it between submissions and must reacquire it after changing lists.
+unsigned char *bs_frames(Engine *e, U bytes) {
+    if (!e || !e->frames) fail("Missing shared input buffer");
+    if (e->chosen == MTP_FULL) {
+        if (bytes != MTP_ROW || !e->lists[MTP_FULL] || !e->lists[MTP_PRIME])
+            fail("Invalid MTP input buffer");
+    } else if (e->chosen < TRIPLE_DELTA || e->chosen > TRACE_TRIPLE_BOTH ||
+               bytes != 3*FRAME || !e->lists[e->chosen] || !e->lists[KV16]) {
+        fail("Invalid triple input buffer");
+    }
+    return e->frames;
+}
+
 static uint64_t submit(Engine *e, U selected) {
     uint64_t start = now_ns();
     ZE(zeCommandQueueExecuteCommandLists(e->queue, 1, &e->lists[selected], NULL));
@@ -479,10 +553,12 @@ static uint64_t predict(Engine *e, U batch, const unsigned char *raw, U *ids) {
     U selected = verification_width(e->chosen) && batch == 1 ? KV16 :
                  e->chosen == PAIRED && batch == 1 ? BASELINE : e->chosen;
     if (!raw || !ids || selected >= LISTS || !e->lists[selected]) fail("Invalid decode request");
-    memcpy(e->frames, raw, batch*FRAME);
+    if (raw == e->frames) (void)bs_frames(e, 3*FRAME);
+    else memcpy(e->frames, raw, batch*FRAME);
     e->arena[0] = (float)e->cursor;
     e->arena[1] = (float)(e->cursor % 4);
     uint64_t elapsed = submit(e, selected);
+    e->last_target = selected;
     for (U i=0; i<batch; i++) ids[i] = winner_id(e->arena + e->winners + i*512);
     return elapsed;
 }
@@ -504,7 +580,7 @@ uint64_t bs_mtp_step(Engine *e, U position, U prime, const unsigned char *token_
         (prime ? id != NULL || out != NULL : !id || !out))
         fail("Invalid MTP step");
     for (U i=0; i<HIDDEN; ++i) if (!isfinite(hc[i])) fail("Invalid MTP input residual");
-    memcpy(e->frames, token_row, MTP_ROW);
+    if (token_row != e->frames) memcpy(e->frames, token_row, MTP_ROW);
     memcpy(e->arena+e->hidden, hc, HIDDEN*sizeof(float));
     e->arena[0] = (float)position;
     e->cursor = position;
@@ -525,7 +601,7 @@ uint64_t bs_step(Engine *e, U batch, U draft, const unsigned char *raw, U *ids, 
     // Perfect-draft replay accepts complete quartets after the seed. Shorter
     // verification lists can only advance through bs_verify4 after seeding.
     if (!e || e->verifying || (batch != 1 && batch != 2 && batch != 4) || e->cursor > 65-batch ||
-        (e->cursor && (e->chosen == REUSE_TRIPLE || e->chosen == REUSE_PAIR)) ||
+        (e->cursor && !is_quad(e->chosen) && verification_width(e->chosen)) ||
         (is_quad(e->chosen) ? batch != (e->cursor ? 4u : 1u) : batch == 4) ||
         (batch == 2 && e->chosen != PAIRED) || (!e->cursor && batch != 1) ||
         (batch == 2 ? draft >= VOCAB : draft != UINT32_MAX)) fail("Invalid decode cursor");
@@ -539,7 +615,7 @@ uint64_t bs_step(Engine *e, U batch, U draft, const unsigned char *raw, U *ids, 
 uint64_t bs_verify4(Engine *e, U batch, const U *drafts, const unsigned char *raw,
                     U *ids, float *hidden, U *accepted) {
     const U width = e ? verification_width(e->chosen) : 0;
-    if (!width || is_trace(e->chosen) || !e->cursor ||
+    if (!width || (is_trace(e->chosen) && !is_triple_trace(e->chosen)) || !e->cursor ||
         (!e->verifying && e->cursor != 1) || (batch != 1 && batch != width) ||
         e->cursor > 65-batch || (batch == 1 ? drafts != NULL : drafts == NULL) ||
         !accepted) fail("Invalid verification request");
@@ -569,13 +645,18 @@ const float *bs_state(Engine *e, U offset, U count) {
 }
 
 void bs_routes(Engine *e, U *records, U count) {
-    if (e->chosen != TRACE_REUSE || e->cursor < 5 || count != ROUTE_WORDS)
+    // A B3 pass may commit only one token. Its row grouping still describes
+    // all 24 candidate slots. A later serial tail invalidates that snapshot.
+    if (!e || !records || !e->routes || count != ROUTE_WORDS || e->last_target != e->chosen ||
+        !((e->chosen == TRACE_REUSE && e->cursor >= 5) ||
+          (e->chosen == TRACE_DELTA && e->cursor > 1)))
         fail("Invalid route replay read");
     memcpy(records, e->routes, ROUTE_WORDS*sizeof(U));
 }
 
 void bs_timestamps(Engine *e, uint64_t *timestamps, U count) {
-    if (!is_trace(e->chosen) || !e->cursor || (is_quad(e->chosen) && e->cursor == 1) ||
+    // Seed and single-token fallback submit KV16 without timestamps.
+    if (!e || !timestamps || !is_trace(e->chosen) || !e->cursor || e->last_target != e->chosen ||
         count != e->dispatches[e->chosen]+1)
         fail("Invalid trace read");
     memcpy(timestamps, e->timestamps, count*sizeof(uint64_t));

@@ -125,7 +125,9 @@ class ParityTests(unittest.TestCase):
                        str(paths[1]), "--atol", "0", "--rtol", "0", "--expected-rows", "2"]
             missing = subprocess.run(command, capture_output=True, text=True, check=False)
             self.assertEqual(missing.returncode, 2)
-            command += ["--workload", str(paths[2])]
+            command += ["--native-trace-sha256", hashlib.sha256(paths[0].read_bytes()).hexdigest(),
+                        "--oracle-trace-sha256", hashlib.sha256(paths[1].read_bytes()).hexdigest(),
+                        "--workload", str(paths[2])]
             unpinned = subprocess.run(command, capture_output=True, text=True, check=False)
             self.assertEqual(unpinned.returncode, 2)
             command += ["--workload-sha256", hashlib.sha256(paths[2].read_bytes()).hexdigest()]
@@ -148,6 +150,30 @@ class ParityTests(unittest.TestCase):
             invalid = subprocess.run(command, capture_output=True, text=True, check=False)
             self.assertEqual(invalid.returncode, 2)
             self.assertIn("Unexpected workload forced sequence", invalid.stderr)
+
+    def test_cli_binds_both_trace_receipts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            paths = [Path(directory) / name for name in ("native", "oracle", "workload")]
+            for path, obj in zip(paths, (self.a, self.b, self.workload)):
+                path.write_text(json.dumps(obj), encoding="utf-8")
+            command = [sys.executable, "-m", "benchmarks.external_parity", str(paths[0]), str(paths[1]),
+                       "--atol", "0", "--rtol", "0", "--expected-rows", "2", "--workload", str(paths[2]),
+                       "--workload-sha256", hashlib.sha256(paths[2].read_bytes()).hexdigest()]
+            missing = subprocess.run(command, capture_output=True, text=True, check=False)
+            self.assertEqual(missing.returncode, 2)
+            command += ["--native-trace-sha256", hashlib.sha256(paths[0].read_bytes()).hexdigest(),
+                        "--oracle-trace-sha256", hashlib.sha256(paths[1].read_bytes()).hexdigest()]
+            result = subprocess.run(command, capture_output=True, text=True, check=True)
+            self.assertEqual(json.loads(result.stdout)["status"], "pass")
+            for i, role in enumerate(("Native", "Oracle")):
+                with self.subTest(role=role):
+                    original = paths[i].read_bytes()
+                    paths[i].write_bytes(original + b"\n")
+                    changed = subprocess.run(command, capture_output=True, text=True, check=False)
+                    self.assertEqual(changed.returncode, 2)
+                    self.assertIn(f"{role} trace digest mismatch", changed.stderr)
+                    self.assertFalse(changed.stdout)
+                    paths[i].write_bytes(original)
 
     def test_workload_tolerances_cannot_be_relaxed(self):
         self.a["rows"][0]["logits"][0] = -1.

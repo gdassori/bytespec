@@ -72,7 +72,7 @@ static void simulate_groups(float *arena, uint *p, const uchar *gate_lo, uint ra
                     // Publish all 128 lanes to shared storage before replay.
                     // The first 16 repeat their own writes unchanged.
                     filling = 1;
-                    for (active_lane = 128; active_lane--;) wide66(arena, p, gate_lo);
+                    for (active_lane = 128; active_lane--;) dense(arena, p, gate_lo);
                     filling = 0;
                 }
                 // Lane zero consumes the result, so execute it last.
@@ -101,6 +101,10 @@ void simulate_u27(float *arena, uint *p, const uchar *weights, uint wide) {
 
 void simulate_triple(float *arena, uint *p, const uchar *weights) {
     simulate_groups(arena, p, weights, 0, NULL, NULL, NULL, triple, NULL);
+}
+
+void simulate_dense3(float *arena, uint *p, const uchar *weights) {
+    simulate_groups(arena, p, weights, 0, NULL, NULL, NULL, dense3, NULL);
 }
 
 void simulate_quad(float *arena, uint *p, const uchar *weights) {

@@ -147,38 +147,40 @@ def _traffic(before, after):
     return dict(without_reuse=before, with_reuse=after, saved=before-after)
 
 
-def summarize(blocks, tiers):
+def summarize(blocks, tiers, *, batch=4, block_count=BLOCKS):
     """Count distinct experts per layer per block, never across layer boundaries."""
     if (type(tiers) is not list or len(tiers) != LAYERS or
             any(type(row) is not list or len(row) != EXPERTS or
                 any(type(kind) is not int or kind not in _GATE_UP for kind in row) for row in tiers)):
         raise ValueError("Invalid expert tiers")
-    if type(blocks) is not list or len(blocks) != BLOCKS:
-        raise ValueError("Expected sixteen expert replay blocks")
-    fanout = {str(i): 0 for i in range(1, 5)}
+    if (type(batch) is not int or batch not in (3, 4) or not _uint(block_count) or
+            not block_count or type(blocks) is not list or len(blocks) != block_count):
+        raise ValueError("Invalid expert replay geometry")
+    slots_per_layer = 8*batch
+    fanout = {str(i): 0 for i in range(1, batch+1)}
     gu_before = gu_after = 0
     for block in blocks:
-        if type(block) is not list or len(block) != WORDS or not all(map(_uint, block)):
+        if type(block) is not list or len(block) != 2*LAYERS*slots_per_layer or not all(map(_uint, block)):
             raise ValueError("Invalid expert replay block")
         for layer, kinds in enumerate(tiers):
-            at = layer * 2 * SLOTS
-            ids = block[at:at+SLOTS]
+            at = layer * 2 * slots_per_layer
+            ids = block[at:at+slots_per_layer]
             if (max(ids) >= EXPERTS or
-                    any(len(set(ids[t:t+8])) != 8 for t in range(0, SLOTS, 8))):
+                    any(len(set(ids[t:t+8])) != 8 for t in range(0, slots_per_layer, 8))):
                 raise ValueError("Invalid token expert selection")
             groups = {}
             for slot, expert in enumerate(ids):
                 groups.setdefault(expert, []).append(slot)
-            expected = [0] * SLOTS
+            expected = [0] * slots_per_layer
             for expert, slots in groups.items():
                 expected[slots[0]] = int.from_bytes(bytes(i+1 for i in slots), "little")
                 fanout[str(len(slots))] += 1
                 size = _GATE_UP[kinds[expert]]
                 gu_before += size * len(slots)
                 gu_after += size
-            if block[at+SLOTS:at+2*SLOTS] != expected:
+            if block[at+slots_per_layer:at+2*slots_per_layer] != expected:
                 raise ValueError("Incorrect expert group descriptors")
-    assignments = BLOCKS * LAYERS * SLOTS
+    assignments = block_count * LAYERS * slots_per_layer
     unique = sum(fanout.values())
     down_before, down_after = assignments * _DOWN, unique * _DOWN
     return dict(assignments=assignments, unique=unique, collapsed_slots=assignments-unique,
@@ -186,3 +188,15 @@ def summarize(blocks, tiers):
                     gate_up=_traffic(gu_before, gu_after),
                     down=_traffic(down_before, down_after),
                     total=_traffic(gu_before+down_before, gu_after+down_after)))
+
+
+def active_weights(blocks, tiers, count, resident_bytes):
+    """Account for one logical read per selected packed row, before caches."""
+    routing = summarize(blocks, tiers, batch=3, block_count=count)
+    experts = sum(_GATE_UP[kind] + _DOWN for layer in tiers for kind in layer)
+    if type(resident_bytes) is not int or resident_bytes <= experts:
+        raise ValueError("Invalid target matrix footprint")
+    dense = resident_bytes-experts
+    selected = routing["logical_packed_bytes"]["total"]["with_reuse"]
+    return dict(dense_bytes_per_block=dense, blocks=count, routes=routing,
+                mean_matrix_bytes_per_block=dense+selected/count)

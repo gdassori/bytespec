@@ -98,12 +98,17 @@ def _imc(sys_root):
 def summary(sys_root=Path("/sys")):
     """Identify GT clock sources and PMU metadata without opening any counters."""
     card = _card(sys_root / "class/drm")
+    try:
+        name = (sys_root / "class/drm" / _RENDER / "device/driver").readlink().name
+    except OSError:
+        name = None
+    driver = name if name in ("i915", "xe") else None
 
     def source(field):
         path = _clock(card, field)
         return str(path.relative_to(sys_root)) if path else None
 
-    return dict(render=_RENDER, card=card.name if card else None,
+    return dict(render=_RENDER, driver=driver, card=card.name if card else None,
                 gt_actual_source=source("act"), gt_requested_source=source("cur"),
                 uncore_imc=_imc(sys_root))
 

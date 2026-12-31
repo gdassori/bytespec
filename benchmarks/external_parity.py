@@ -140,6 +140,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("native")
     parser.add_argument("oracle")
+    parser.add_argument("--native-trace-sha256", required=True,
+                        help="Expected native trace digest from a collection receipt")
+    parser.add_argument("--oracle-trace-sha256", required=True,
+                        help="Expected external trace digest from a collection receipt")
     parser.add_argument("--workload", required=True, help="Independently pinned workload JSON, including atol and rtol")
     parser.add_argument("--workload-sha256", required=True,
                         help="Expected raw workload digest from an independent receipt")
@@ -151,6 +155,10 @@ def main():
         native, a = load(args.native)
         oracle, b = load(args.oracle)
         workload, w = load(args.workload)
+        for role, actual, expected in (("Native", a, args.native_trace_sha256),
+                                       ("Oracle", b, args.oracle_trace_sha256)):
+            require(digest(expected, 64), f"Invalid expected {role.lower()} trace digest")
+            require(actual == expected, f"{role} trace digest mismatch")
         require(digest(args.workload_sha256, 64), "Invalid expected workload digest")
         require(w == args.workload_sha256, "Workload digest mismatch")
         report = compare(native, oracle, atol=args.atol, rtol=args.rtol,

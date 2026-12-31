@@ -1,16 +1,21 @@
 """Trained Qwen4 block 40 as a private, GPU-only proposer for one to three tokens."""
+from collections import Counter
 import ctypes as ct
 from hashlib import sha256
 from time import perf_counter_ns
 
-from benchmarks.native_runtime import intel_graph, intel_lookup
+from benchmarks.native_runtime import intel_graph, intel_lookup, intel_reuse
 from benchmarks.native_runtime.decode_session import valid_token
 from benchmarks.native_runtime.decode_worker import COUNT, NO_DRAFT, SEED
-from benchmarks.native_runtime.intel_schedule import KV16, REUSE_BOTH, REUSE_PAIR, REUSE_TRIPLE
+from benchmarks.native_runtime.intel_schedule import (
+    KV16, REUSE_BOTH, REUSE_PAIR, TRIPLE_DELTA, TRIPLE_DENSE, TRIPLE_ROUTER, TRIPLE_BOTH,
+    TRACE_DELTA, TRACE_DENSE, TRACE_ROUTER, TRACE_TRIPLE_BOTH,
+)
 
 U, Q = ct.c_uint32, ct.c_uint64
 HIDDEN = 8192
 ROW_BYTES = 1280
+FRAME = 3456
 HC = ct.c_float * HIDDEN
 
 
@@ -37,13 +42,43 @@ METHOD = "causal_mtp3_grouped_fp16"
 ARMS = ("fp16", "lookup", "grouped", "mtp")
 ORDER = tuple(ARMS[(i+j) % 4] for i in range(4) for j in (0, 1, 3, 2))
 WIDTHS = {"mtp2": 2, "mtp3": 3, "mtp4": 4}
-VARIANTS = {2: REUSE_PAIR, 3: REUSE_TRIPLE, 4: REUSE_BOTH}
+VARIANTS = {2: REUSE_PAIR, 3: TRIPLE_DELTA, 4: REUSE_BOTH}
 DEPTH_ARMS = ("fp16", *WIDTHS)
-# Mirror a balanced four-arm crossover to sample each arm early and late.
-_CYCLE = tuple(DEPTH_ARMS[(i+j) % 4] for i in range(4) for j in (0, 1, 3, 2))
-DEPTH_ORDER = _CYCLE + _CYCLE[::-1]
+TRIPLES = {"delta": TRIPLE_DELTA, "dense": TRIPLE_DENSE, "router": TRIPLE_ROUTER, "both": TRIPLE_BOTH}
+TRACES = {"delta": TRACE_DELTA, "dense": TRACE_DENSE, "router": TRACE_ROUTER, "both": TRACE_TRIPLE_BOTH}
+
+
+def _balanced(arms):
+    # Mirror a balanced four-arm crossover to sample each arm early and late.
+    cycle = tuple(arms[(i+j) % 4] for i in range(4) for j in (0, 1, 3, 2))
+    return cycle + cycle[::-1]
+
+
+DEPTH_ORDER = _balanced(DEPTH_ARMS)
+TRIPLE_ORDER = _balanced(tuple(TRIPLES))
+# Identical kernel lists, different input staging. The comparison uses
+# the original gather in mtp3 and shared input buffers in delta.
+MEMORY_ORDER = ("mtp3", "delta", "delta", "mtp3") * 4
 PACKED_BYTES = 987_115_520
 FULL, PRIME = 41, 12
+
+
+def _shared(engine, size):
+    """Borrow a bounded view of this engine's synchronous Level Zero input."""
+    address = engine.lib.bs_frames(engine.engine, size)
+    if not address:
+        raise ValueError("Missing GPU input buffer")
+    return (ct.c_ubyte*size).from_address(address)
+
+
+def _frames(target, tokens, shared):
+    if shared is None:
+        return b"".join(target.frame(t) for t in tokens)
+    rows = memoryview(shared).cast("B")
+    for i, token in enumerate(tokens):
+        target.history.append(token)
+        target.gather.rows_into(target.history, rows[i*FRAME:(i+1)*FRAME])
+    return shared
 
 
 class Draft:
@@ -72,13 +107,18 @@ class Draft:
                 raise ValueError("Invalid MTP recording")
         return size
 
-    def reset(self):
+    def reset(self, direct=False):
         self.lib.bs_mtp_reset(self.engine, *self.graph.arena.buffer_info())
+        self.row = _shared(self, ROW_BYTES) if direct else None
 
     def step(self, position, token, hc, output=None):
-        raw = self.gather.token_row(token)
-        if len(raw) != ROW_BYTES:
-            raise ValueError("Invalid MTP embedding")
+        raw = self.row
+        if raw is None:
+            raw = self.gather.token_row(token)
+            if len(raw) != ROW_BYTES:
+                raise ValueError("Invalid MTP embedding")
+        else:
+            self.gather.token_row_into(token, memoryview(raw).cast("B"))
         prime = output is None
         result = None if prime else ct.byref(self.output)
         ns = self.lib.bs_mtp_step(self.engine, position, int(prime), raw, hc, result, output)
@@ -97,15 +137,19 @@ def _rebuild(draft, inputs, residuals):
 
 def decode(target, draft, *, arm="mtp", replay=False):
     """Generate from the seed. Only target winners may extend the committed prefix."""
-    width = 4 if arm == "mtp" else WIDTHS[arm]
-    variant = VARIANTS[width]
+    if arm in TRIPLES:
+        width, variant = 3, TRIPLES[arm]
+    else:
+        width = 4 if arm == "mtp" else WIDTHS[arm]
+        variant = VARIANTS[width]
     target.reset(variant)
-    draft.reset()
+    shared = _shared(target, 3*FRAME) if arm in TRIPLES else None
+    draft.reset(direct=shared is not None)
     ids, committed = (U*width)(), U()
     history = (HC*width)()
     tentative = (HC*(width-1))()
     begin = perf_counter_ns()
-    target.lib.bs_step(target.engine, 1, NO_DRAFT, target.frame(SEED), ids, history)
+    target.lib.bs_step(target.engine, 1, NO_DRAFT, _frames(target, [SEED], shared), ids, history)
     first = ids[0]
     warm = perf_counter_ns() - begin
     emitted, steps, queue, blocks = [], [], [], []
@@ -126,7 +170,7 @@ def decode(target, draft, *, arm="mtp", replay=False):
                 predict_ns.append(ns)
                 residual = tentative[j]
         after_draft = perf_counter_ns()
-        raw = b"".join(target.frame(t) for t in (token, *proposals))
+        raw = _frames(target, (token, *proposals), shared)
         after_gather = perf_counter_ns()
         proposal_ids = (U*(width-1))(*proposals) if proposals else None
         batch = 1 + len(proposals)
@@ -169,6 +213,48 @@ def decode(target, draft, *, arm="mtp", replay=False):
                 tok_s=COUNT*1e9/elapsed)
 
 
+def _profile(target, variant, reference):
+    """Replay the same real proposal blocks on a separate timestamped list."""
+    labels = target.labels[variant]
+    stamps = (Q*(len(labels)+1))()
+    mask = (1 << target.info[4])-1
+    target.reset(variant)
+    shared = _shared(target, 3*FRAME)
+    seed = (U*3)()
+    target.lib.bs_step(target.engine, 1, NO_DRAFT, _frames(target, [SEED], shared), seed, None)
+    first = seed[0]
+    if first != reference["first_token"]:
+        raise ValueError("Changed B3 profiling seed")
+    ids, committed = (U*3)(), U()
+    samples = []
+    record = (U*intel_reuse.WORDS)() if variant == TRACE_DELTA else None
+    start = perf_counter_ns()
+    for block in reference["blocks"]:
+        pos = block["cursor"]
+        if len(target.history) != pos+1:
+            raise ValueError("Stale B3 profiling history")
+        token = reference["tokens"][pos-1] if pos else first
+        proposals = (U*2)(*block["proposals"])
+        raw = _frames(target, (token, *proposals), shared)
+        duration = target.lib.bs_verify4(target.engine, 3, proposals, raw, ids, None, ct.byref(committed))
+        if committed.value != block["committed"] or list(ids) != block["winners"]:
+            raise ValueError("Profiled B3 winners changed")
+        del target.history[pos+1+committed.value:]
+        target.lib.bs_timestamps(target.engine, stamps, len(stamps))
+        totals = Counter()
+        for i, label in enumerate(labels):
+            totals[label] += (stamps[i+1]-stamps[i]) & mask
+        samples.append(dict(token=ids[committed.value-1], cursor=pos, winners=list(ids),
+                            queue_ns=duration, ticks=dict(totals),
+                            begin_tick=stamps[0] & mask, end_tick=stamps[-1] & mask))
+        if record is not None:
+            target.lib.bs_routes(target.engine, record, len(record))
+            # Only the first 24 IDs and descriptors belong to this B3 pass.
+            samples[-1]["routes"] = [v for i in range(0, len(record), 32) for v in record[i:i+24]]
+    return dict(first_token=first, dispatches=dict(Counter(labels)), samples=samples,
+                start_ns=start, wall_ns=perf_counter_ns()-start)
+
+
 def run(target, core_path, core, command_type):
     from benchmarks.native_runtime import intel_mtp_graph
     start = perf_counter_ns()
@@ -196,9 +282,16 @@ def run(target, core_path, core, command_type):
         depth_trials = [target.measure() if arm == "fp16" else decode(target, draft, arm=arm)
                         for arm in DEPTH_ORDER]
         replays = {arm: decode(target, draft, arm=arm, replay=True) for arm in WIDTHS}
-        return dict(method=METHOD, seed=SEED, backend="level_zero", draft_rows=40960,
+        triple_trials = [decode(target, draft, arm=arm) for arm in TRIPLE_ORDER]
+        triple_replays = {arm: decode(target, draft, arm=arm, replay=True) for arm in TRIPLES}
+        memory_trials = [decode(target, draft, arm=arm) for arm in MEMORY_ORDER]
+        profiles = {arm: _profile(target, variant, triple_replays["delta"])
+                    for arm, variant in TRACES.items()}
+        return dict(method=METHOD, profiles=profiles, memory_trials=memory_trials,
+                    matrix_bytes=target.bytes, seed=SEED, backend="level_zero", draft_rows=40960,
                     weight_bytes=resident, full=FULL, prime=PRIME, setup_ns=setup,
                     trials=trials, grouped=grouped, mtp=mtp,
-                    depth=dict(trials=depth_trials, replays=replays))
+                    depth=dict(trials=depth_trials, replays=replays),
+                    triple=dict(trials=triple_trials, replays=triple_replays))
     finally:
         lib.bs_destroy(engine)

@@ -28,6 +28,7 @@ class QuadTests(unittest.TestCase):
                 (cls.host.pack, [U, U, U, ptr, ptr], None),
                 (cls.host.simulate, [ptr, ptr, ptr, U], None),
                 (cls.host.simulate_triple, [ptr, ptr, ptr], None),
+                (cls.host.simulate_dense3, [ptr, ptr, ptr], None),
                 (cls.host.simulate_quad, [ptr, ptr, ptr], None),
                 (cls.host.simulate_gu, [ptr]*6, None)):
             fn.argtypes, fn.restype = args, result
@@ -77,6 +78,35 @@ class QuadTests(unittest.TestCase):
                         p[0], p[1], p[4] = x + t*width, y + t*rows, 1
                         self.host.simulate(serial, p, buf, 0)
                     self.check_output(serial, result, y, batch*rows)
+
+    def test_dense3_matches_triple(self):
+        # Exercise the full mixer shape, odd grids, one row, more than
+        # 512 rows and each supported pair count with distinct scales.
+        for width, rows in ((256, 8192), (256, 1), (512, 513), (2048, 5),
+                            (2048, 64), (4096, 3), (8192, 260)):
+            with self.subTest(width=width, rows=rows):
+                buf = self.packed(66, width, rows)
+                x, y = 11, 11 + 3*width + 9
+                control = (F * (y + 3*rows + 16))()
+                control[x:x+3*width] = [self.rng.uniform(-1, 1) for _ in range(3*width)]
+                control[y:] = [1.e6] * (len(control)-y)
+                result = type(control).from_buffer_copy(control)
+                p = (U*32)(x, y, width, rows, 3, 66, self.host.packed_bytes(66, width),
+                           0, 0, 0, 0, 1, 256)
+                self.host.simulate_triple(control, p, buf)
+                self.host.simulate_dense3(result, p, buf)
+                self.check_output(control, result, y, 3*rows)
+
+    def test_dense3_guards_before_reads(self):
+        for field, value in ((2, 0), (2, 128), (2, 1024), (2, 2049), (2, 8193),
+                             (3, 0), (3, 248321), (4, 1), (4, 2), (4, 4),
+                             (5, 64), (5, 68), (6, 1311), (7, 8), (13, 1)):
+            with self.subTest(field=field, value=value):
+                p = (U*32)(0, 6144, 2048, 1, 3, 66, 1312, 0, 0, 0, 0, 1, 256)
+                p[field] = value
+                if field == 2:
+                    p[6] = (value // 128)*82
+                self.host.simulate_dense3(None, p, None)
 
     def test_all_32_routed_slots(self):
         rows, width, experts, k = 3, 2048, 11, 8

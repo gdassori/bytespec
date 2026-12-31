@@ -6,6 +6,10 @@
 
 _Static_assert(ARENA == 66u*1024*1024, "Four recurrent state slots must fit");
 _Static_assert(REUSE_TRIPLE == 22 && REUSE_PAIR == 23, "Verification ABI changed");
+_Static_assert(TRIPLE_DELTA == 24 && TRIPLE_DENSE == 25 && TRIPLE_ROUTER == 26 &&
+               TRIPLE_BOTH == 27, "Triple ABI changed");
+_Static_assert(TRACE_DELTA == 28 && TRACE_DENSE == 29 && TRACE_ROUTER == 30 &&
+               TRACE_TRIPLE_BOTH == 31, "Triple trace ABI changed");
 
 static Engine engine;
 static float arena[ARENA], hidden[4*HIDDEN+1];
@@ -58,13 +62,21 @@ static void check(int copied) {
     position += keep;
 }
 
+static const unsigned char *upload(void) {
+    if (engine.chosen < TRIPLE_DELTA || engine.chosen > TRACE_TRIPLE_BOTH) return raw;
+    unsigned char *direct = bs_frames(&engine, 3*FRAME);
+    assert(direct == frames);
+    memcpy(direct, raw, batch*FRAME);
+    return direct;
+}
+
 static void seed(U variant) {
     const float initial[] = {0, 0, 1};
     bs_reset(&engine, initial, 3, variant);
     assert(!engine.verifying && !engine.cursor && arena[2] == 1 && arena[ARENA-1] == 0);
     position = 0;
     prepare(variant == PAIRED ? BASELINE : KV16, 1, 1);
-    bs_step(&engine, 1, UINT32_MAX, raw, ids, hidden);
+    bs_step(&engine, 1, UINT32_MAX, upload(), ids, hidden);
     check(1);
 }
 
@@ -73,7 +85,8 @@ static void verify(U width, U committed) {
     U drafts[] = {700+position, 701+position, 702+position};
     if (committed < width) drafts[committed-1] = VOCAB-1; // Later matches cannot reopen the prefix.
     int copy = position % 7 != 0;
-    bs_verify4(&engine, width, width == 1 ? NULL : drafts, raw, ids, copy ? hidden : NULL, &accepted);
+    const unsigned char *input = (width == 1 || position % 2) ? upload() : raw;
+    bs_verify4(&engine, width, width == 1 ? NULL : drafts, input, ids, copy ? hidden : NULL, &accepted);
     assert(accepted == committed);
     check(copy);
 }
@@ -92,6 +105,124 @@ static void verify(U width, U committed) {
     assert(waitpid(child, &status, 0) == child); \
     assert(WIFEXITED(status) && WEXITSTATUS(status) == EXIT_FAILURE); \
 } while (0)
+
+static void delta_geometry(void) {
+    Command c = {.op=9, .x=4096, .y=1, .z=1,
+                 .p={2, 24578, 24610, 64, 24770, 24802, 24834, ARENA-3*4096, 128, 16, 32, 3}};
+    check_delta16(&c);
+    MUST_FAIL(c.x--; check_delta16(&c));
+    MUST_FAIL(c.y++; check_delta16(&c));
+    MUST_FAIL(c.z++; check_delta16(&c));
+    for (U i=0; i<12; ++i) {
+        MUST_FAIL(c.p[i] = UINT32_MAX; check_delta16(&c));
+    }
+    MUST_FAIL(c.p[6] = ARENA-4*4096*128+1; check_delta16(&c));
+    MUST_FAIL(c.p[7]++; check_delta16(&c));
+    MUST_FAIL(c.p[11] = 4; check_delta16(&c));
+}
+
+static void projection_geometry(void) {
+    const U widths[] = {256, 512, 2048, 4096, 8192};
+    U p[PARAMS] = {2, ARENA-3*8192};
+    Matrix m = {.kind=66, .depth=1, .rows=8192};
+    for (U i=0; i<sizeof(widths)/sizeof(*widths); ++i) {
+        m.width = widths[i];
+        m.stride = packed_row_bytes(m.kind, m.width);
+        assert(triple_projection(TRIPLE_DELTA, m, p) == TRIPLE_MAT);
+        assert(triple_projection(TRIPLE_DENSE, m, p) == DENSE3);
+        assert(triple_projection(TRIPLE_ROUTER, m, p) == TRIPLE_MAT);
+        assert(triple_projection(TRIPLE_BOTH, m, p) == DENSE3);
+    }
+    MUST_FAIL(m.stride--; triple_projection(TRIPLE_DENSE, m, p));
+    MUST_FAIL(p[1]++; triple_projection(TRIPLE_DENSE, m, p));
+    MUST_FAIL(p[0] = p[1]-1; triple_projection(TRIPLE_DENSE, m, p));
+    MUST_FAIL(m.width = 1024; m.stride = packed_row_bytes(66, 1024);
+              triple_projection(TRIPLE_BOTH, m, p));
+    m.width = 2048;
+    for (m.kind=0; m.kind<=1; ++m.kind) {
+        m.stride = packed_row_bytes(m.kind, m.width);
+        m.rows = m.kind ? 256 : 1;
+        assert(triple_projection(TRIPLE_DELTA, m, p) == TRIPLE_MAT);
+        assert(triple_projection(TRIPLE_DENSE, m, p) == TRIPLE_MAT);
+        assert(triple_projection(TRIPLE_ROUTER, m, p) == ROUTER3);
+        assert(triple_projection(TRIPLE_BOTH, m, p) == ROUTER3);
+        MUST_FAIL(p[10] = 1; triple_projection(TRIPLE_ROUTER, m, p));
+        MUST_FAIL(m.rows++; triple_projection(TRIPLE_ROUTER, m, p));
+        MUST_FAIL(m.width--; triple_projection(TRIPLE_ROUTER, m, p));
+        MUST_FAIL(p[0] = ARENA-1; triple_projection(TRIPLE_BOTH, m, p));
+        MUST_FAIL(p[1] = 1; triple_projection(TRIPLE_BOTH, m, p));
+    }
+    m.kind = 68;
+    m.stride = packed_row_bytes(m.kind, m.width);
+    m.rows = 40960;
+    assert(triple_projection(TRIPLE_BOTH, m, p) == TRIPLE_MAT);
+}
+
+static void invalid_frames(void) {
+    MUST_FAIL(bs_frames(NULL, 3*FRAME));
+    MUST_FAIL(bs_frames(&engine, 3*FRAME));
+    seed(TRIPLE_DELTA);
+    MUST_FAIL(bs_frames(&engine, 3*FRAME-1));
+    MUST_FAIL(bs_frames(&engine, 3*FRAME+1));
+    MUST_FAIL(bs_frames(&engine, MTP_ROW));
+    MUST_FAIL(engine.frames = NULL; bs_frames(&engine, 3*FRAME));
+    MUST_FAIL(engine.lists[KV16] = NULL; bs_frames(&engine, 3*FRAME));
+    MUST_FAIL(engine.lists[TRIPLE_DELTA] = NULL; bs_frames(&engine, 3*FRAME));
+    MUST_FAIL(engine.chosen = REUSE_TRIPLE; bs_frames(&engine, 3*FRAME));
+    MUST_FAIL(engine.chosen = REUSE_PAIR; bs_frames(&engine, 3*FRAME));
+    MUST_FAIL(engine.chosen = TRACE_REUSE; bs_frames(&engine, 3*FRAME));
+    unsigned char *stale = bs_frames(&engine, 3*FRAME);
+    bs_reset(&engine, NULL, 0, KV16);
+    MUST_FAIL(bs_frames(&engine, 3*FRAME));
+    MUST_FAIL(bs_step(&engine, 1, UINT32_MAX, stale, ids, hidden));
+}
+
+static void trace_reads(void) {
+    uint64_t ticks[] = {11, 22, 33}, out[3];
+    engine.timestamps = ticks;
+    U routes[ROUTE_WORDS], records[ROUTE_WORDS];
+    engine.routes = routes;
+    for (U i=0; i<ROUTE_WORDS; ++i) routes[i] = i;
+    for (U v=TRACE_DELTA; v<=TRACE_TRIPLE_BOTH; ++v) {
+        engine.dispatches[v] = 2;
+        seed(v);
+        MUST_FAIL(bs_timestamps(&engine, out, 3));
+        MUST_FAIL(bs_routes(&engine, records, ROUTE_WORDS));
+        verify(3, 1);
+        if (v == TRACE_DELTA) {
+            bs_routes(&engine, records, ROUTE_WORDS);
+            assert(!memcmp(records, routes, sizeof(routes)));
+            MUST_FAIL(bs_routes(&engine, records, ROUTE_WORDS-1));
+            MUST_FAIL(bs_routes(&engine, records, ROUTE_WORDS+1));
+            MUST_FAIL(bs_routes(&engine, NULL, ROUTE_WORDS));
+        } else {
+            MUST_FAIL(bs_routes(&engine, records, ROUTE_WORDS));
+        }
+        bs_timestamps(&engine, out, 3);
+        assert(!memcmp(ticks, out, sizeof(ticks)));
+        MUST_FAIL(bs_timestamps(&engine, out, 2));
+        verify(1, 1);
+        MUST_FAIL(bs_timestamps(&engine, out, 3));
+        MUST_FAIL(bs_routes(&engine, records, ROUTE_WORDS));
+        verify(3, 3);
+        bs_timestamps(&engine, out, 3);
+        bs_reset(&engine, NULL, 0, v);
+        MUST_FAIL(bs_timestamps(&engine, out, 3));
+    }
+    seed(TRIPLE_DELTA);
+    verify(3, 3);
+    MUST_FAIL(bs_timestamps(&engine, out, 1));
+    MUST_FAIL(bs_routes(&engine, records, ROUTE_WORDS));
+    seed(TRACE_REUSE);
+    MUST_FAIL(bs_routes(&engine, records, ROUTE_WORDS));
+    prepare(TRACE_REUSE, 4, 4);
+    bs_step(&engine, 4, UINT32_MAX, raw, ids, hidden);
+    check(1);
+    bs_routes(&engine, records, ROUTE_WORDS);
+    assert(!memcmp(records, routes, sizeof(routes)));
+    engine.routes = NULL;
+    engine.timestamps = NULL;
+}
 
 static void invalid_calls(void) {
     seed(ORACLE4);
@@ -159,10 +290,15 @@ int main(void) {
     engine.hidden = 2;
     engine.winners = 2+4*HIDDEN;
     for (U i=0; i<LISTS; ++i) engine.lists[i] = (ze_command_list_handle_t)(uintptr_t)(i+1);
+    delta_geometry();
+    projection_geometry();
+    invalid_frames();
+    trace_reads();
     invalid_calls();
     const U variants[] = {ORACLE4, REUSE_DOWN, REUSE_GU, REUSE_BOTH};
     for (U v=0; v<4; ++v) mixed_rejections(variants[v], 4);
     mixed_rejections(REUSE_TRIPLE, 3);
+    for (U v=TRIPLE_DELTA; v<=TRACE_TRIPLE_BOTH; ++v) mixed_rejections(v, 3);
     mixed_rejections(REUSE_PAIR, 2);
     MUST_FAIL(bs_verify4(&engine, 1, NULL, raw, ids, NULL, &accepted));
     MUST_FAIL(bs_state(&engine, ARENA-1, 2));

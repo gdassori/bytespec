@@ -135,7 +135,13 @@ static void step(U pos, U warm) {
     memset(token, (int)position, MTP_ROW);
     id = UINT32_MAX;
     out[0] = out[HIDDEN] = -1;
-    bs_mtp_step(&engine, position, prime, token, hc, prime ? NULL : &id, prime ? NULL : out);
+    unsigned char *input = token;
+    if (pos % 4 < 2) {
+        input = bs_frames(&engine, MTP_ROW);
+        assert(input == frames);
+        memcpy(input, token, MTP_ROW);
+    }
+    bs_mtp_step(&engine, position, prime, input, hc, prime ? NULL : &id, prime ? NULL : out);
     assert(engine.cursor == position+1 && out[HIDDEN] == -1);
     if (prime) assert(id == UINT32_MAX && out[0] == -1);
     else {
@@ -181,11 +187,17 @@ int main(void) {
     recording = MTP_PRIME;
     MUST_FAIL(commands[11].p[3]++; bs_mtp_record(&engine, 1, MTP_PREFIX, commands));
     assert(bs_mtp_record(&engine, 1, MTP_PREFIX, commands) == MTP_PREFIX);
-    MUST_FAIL(step(0, 0));
+    MUST_FAIL(bs_frames(&engine, MTP_ROW));
+    MUST_FAIL(bs_mtp_step(&engine, 0, 0, token, hc, &id, out));
     assert(engine.mtp_perm+VOCAB <= sizeof(initial)/sizeof(*initial));
     for (U i=0; i<VOCAB; ++i) initial[engine.mtp_perm+i] = (float)(VOCAB-1-i);
     MUST_FAIL(bs_mtp_reset(&engine, initial, 2));
     bs_mtp_reset(&engine, initial, sizeof(initial)/sizeof(*initial));
+    MUST_FAIL(bs_frames(&engine, MTP_ROW-1));
+    MUST_FAIL(bs_frames(&engine, MTP_ROW+1));
+    MUST_FAIL(bs_frames(&engine, 3*FRAME));
+    MUST_FAIL(engine.lists[MTP_PRIME] = NULL; bs_frames(&engine, MTP_ROW));
+    MUST_FAIL(engine.chosen = MTP_PRIME; bs_frames(&engine, MTP_ROW));
     MUST_FAIL(step(1, 0));
     MUST_FAIL(bs_mtp_step(&engine, 0, 1, token, hc, &id, out));
     MUST_FAIL(bs_mtp_step(&engine, 0, 0, token, hc, NULL, NULL));
