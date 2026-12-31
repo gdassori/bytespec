@@ -134,7 +134,7 @@ kernel void expert_groups(global const float *a, global const uint *p, global ui
     const uint slot = get_local_id(0);
     const uint slots = p[2], compact = p[20];
     if (slots != 16 && slots != 24 && slots != 32) return;
-    if (compact && (compact != 1 || slots != 24)) return;
+    if (compact && (compact != 1 || (slots != 24 && slots != 32))) return;
     // Even inactive lanes must participate in the compact workgroup scan.
     global const float *ids = a + p[0];
     const float id = slot < slots ? ids[slot] : -1.0f;

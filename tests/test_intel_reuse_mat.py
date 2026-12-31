@@ -116,23 +116,23 @@ class ReuseMatrixTests(unittest.TestCase):
                 self.host.simulate_reuse_gu(result, self.gu, *gate_up, members)
                 self.host.simulate_reuse_down(result, self.down, down, members)
                 self.assertTrue(bytes(expected) == bytes(result))
-                if batch == 3:
+                if batch in (3, 4):
                     words = [w for w in members if w]
-                    self.assertEqual(len(words), 14)
-                    compact = (U*24)(*words)
-                    gu3 = type(self.gu).from_buffer_copy(self.gu)
-                    down3 = type(self.down).from_buffer_copy(self.down)
-                    gu3[20] = down3[20] = 1
+                    self.assertEqual(len(words), 14 if batch == 3 else 15)
+                    compact = (U*(8*batch))(*words)
+                    gu_compact = type(self.gu).from_buffer_copy(self.gu)
+                    down_compact = type(self.down).from_buffer_copy(self.down)
+                    gu_compact[20] = down_compact[20] = 1
                     result = type(self.arena).from_buffer_copy(self.arena)
-                    self.host.simulate_reuse_gu(result, gu3, *gate_up, compact)
-                    self.host.simulate_reuse_down(result, down3, down, compact)
+                    self.host.simulate_reuse_gu(result, gu_compact, *gate_up, compact)
+                    self.host.simulate_reuse_down(result, down_compact, down, compact)
                     self.assertTrue(bytes(expected) == bytes(result))
 
     def test_compact_geometry(self):
         for batch in (2, 3, 4):
             self.assertEqual(self.host.reuse_stride(batch, 0, batch*8), batch*8)
-            for z in (1, 8, 11, 12, 13, 24):
-                stride = 12 if batch == 3 and z == 12 else 0
+            for z in range(34):
+                stride = 4*batch if batch in (3, 4) and z == 4*batch else 0
                 self.assertEqual(self.host.reuse_stride(batch, 1, z), stride)
                 self.assertEqual(self.host.reuse_stride(batch, 2, z), 0)
 
@@ -175,6 +175,34 @@ class ReuseMatrixTests(unittest.TestCase):
             members[z] = word
             self.host.simulate_reuse_gu(None, self.gu, None, None, dummy, None, members)
             self.host.simulate_reuse_down(None, self.down, None, members)
+
+    def test_b4_compact_second_rank_and_four_member_prefix(self):
+        # One four-member group and twenty-eight distinct experts would
+        # exceed 32 slots. Use one repeated expert and 28 singletons instead.
+        selection = list(range(32))
+        for slot in (8, 16, 24):
+            selection[slot] = selection[0]
+        sparse = members_for(selection)
+        words = [w for w in sparse if w]
+        self.assertEqual(len(words), 29)
+        self.assertEqual(words[0], 0x19110901)
+        self.assertNotEqual(words[16], 0)
+        # All selector entries map to an allocated zero-filled row stack.
+        self.arena[:32] = selection
+        self.arena[32:288] = [0]*256
+        self.arena[544:800] = [0]*256
+        weights = ct.create_string_buffer(2048*800)
+        compact = (U*32)(*words)
+        for params, fn, buffers in ((self.gu, self.host.simulate_reuse_gu, [weights]*4),
+                                    (self.down, self.host.simulate_reuse_down, [weights])):
+            expected = type(self.arena).from_buffer_copy(self.arena)
+            result = type(self.arena).from_buffer_copy(self.arena)
+            fn(expected, params, *buffers, sparse)
+            params[20] = 1
+            fn(result, params, *buffers, compact)
+            self.assertTrue(bytes(expected) == bytes(result))
+            for slot in range(32):
+                self.assertNotEqual(result[params[1]+slot*params[3]], SENTINEL)
 
     def test_stale_member_beyond_short_batch_rejects_whole_group(self):
         before = bytes(self.arena)

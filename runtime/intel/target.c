@@ -405,13 +405,13 @@ static ze_group_count_t tile_grid(U rows) {
     return (ze_group_count_t){(groups+y-1)/y, y, 1};
 }
 
-// Compact B3 maps two possible descriptors onto each of twelve Z groups.
+// Compact B3/B4 maps two possible descriptors onto each Z group.
 // Keep the rest of the launch geometry and the packed row strides intact.
-static void fold_experts(ze_group_count_t *groups, U rows) {
-    if ((rows != 512 && rows != 2048) || groups->groupCountX != rows ||
-        groups->groupCountY != 1 || groups->groupCountZ != 24)
+static void fold_experts(ze_group_count_t *groups, U rows, U batch) {
+    if ((batch != 3 && batch != 4) || (rows != 512 && rows != 2048) ||
+        groups->groupCountX != rows || groups->groupCountY != 1 || groups->groupCountZ != 8*batch)
         fail("Invalid compact expert grid");
-    groups->groupCountZ = 12;
+    groups->groupCountZ = 4*batch;
 }
 
 static U record_list(Engine *e, U variant, U count, const Command *commands) {
@@ -468,7 +468,7 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
                 fail("Missing gate/up route group");
             if (p[20]) fail("Unexpected gate/up mode");
             p[20] = folded;
-            if (folded) fold_experts(&groups, 512);
+            if (folded) fold_experts(&groups, 512, batch);
             kernel = bind_gate_up(e, cmd, p, batch, gu ? members : NULL);
             fused++;
         } else if (op == 16 || op == DENSE66 || op == WIDE66) {
@@ -497,7 +497,7 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
                         fail("Missing down route group");
                     if (p[20]) fail("Unexpected down mode");
                     p[20] = folded;
-                    if (folded) fold_experts(&groups, 2048);
+                    if (folded) fold_experts(&groups, 2048, batch);
                     if (down) op = GROUP_DOWN;
                     projected++;
                 }
