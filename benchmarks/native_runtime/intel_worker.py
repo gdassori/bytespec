@@ -1,4 +1,5 @@
 """Pinned T-Qwen4 Level Zero target with persistent model allocations."""
+from collections import Counter
 import ctypes as ct
 from hashlib import sha256
 import json
@@ -10,6 +11,10 @@ import sys
 from time import perf_counter_ns
 
 from benchmarks.native_runtime import intel_graph, intel_session
+from benchmarks.native_runtime.intel_route import FUSED_GU, optimize
+from benchmarks.native_runtime.intel_schedule import (
+    FUSED, ORDER, PAIRED, SPLIT, TRACE_FUSED, TRACE_SPLIT, TRACE_STEPS, stages,
+)
 from benchmarks.native_runtime.decode_worker import COUNT, NO_DRAFT, SEED, VOCAB
 from benchmarks.native_runtime.intel_gather import Gather
 from speculative.qwen4_shared_repack import _slot
@@ -18,7 +23,6 @@ U, Q, P = ct.c_uint32, ct.c_uint64, ct.c_void_p
 FRAME = 3456
 ROWS = 4096
 WIDTH = 2048
-TRIALS = 3
 
 
 class Command(ct.Structure):
@@ -32,8 +36,9 @@ def bind(path):
         (lib.bs_create, P, [U, U, P]),
         (lib.bs_weight, Q, [P, ct.c_int, Q, Q, U, U, U, U]),
         (lib.bs_probe, None, [P, U, ct.c_char_p, P, P, P, P]),
-        (lib.bs_record, None, [P, U, U, P]),
-        (lib.bs_reset, None, [P, P, ct.c_size_t]),
+        (lib.bs_record, U, [P, U, U, P]),
+        (lib.bs_timestamps, None, [P, P, U]),
+        (lib.bs_reset, None, [P, P, ct.c_size_t, U]),
         (lib.bs_step, Q, [P, U, U, ct.c_char_p, P, P]),
         (lib.bs_destroy, None, [P]),
     ):
@@ -41,14 +46,20 @@ def bind(path):
     return lib
 
 
-def commands(graph, batch, scale, indices):
+def commands(graph, batch, scale, indices, ops=None):
     bits, = struct.unpack("<I", struct.pack("<f", scale))
-    ops = graph.programs[batch-1]
+    if ops is None:
+        ops = graph.programs[batch-1]
     if sum(op == intel_graph.ROUTE for op, *_ in ops) != 40 or ops[-1][0] != intel_graph.ARGMAX:
         raise ValueError("Expected all 40 target blocks and the full vocabulary")
     commands = [Command(17, 16, batch, 1, 0, (U*32)(graph.hidden, graph.lookup, bits))]
     for op, x, y, z, params, name in ops:
-        if (op == intel_graph.MAT) != (name is not None) or any(
+        if op == FUSED_GU:
+            if not isinstance(name, tuple) or len(name) != 4 or len(params) != 17:
+                raise ValueError("Invalid fused gate/up arguments")
+            params = [*params, *(indices[n] for n in name[1:])]
+            name = name[0]
+        if (op in (intel_graph.MAT, FUSED_GU)) != (name is not None) or any(
                 type(p) is not int or not 0 <= p <= 0xffffffff for p in [op, x, y, z, *params]):
             raise ValueError("Invalid command arguments")
         commands.append(Command(op, x, y, z, indices[name] if name else 0, (U*32)(*params)))
@@ -133,10 +144,24 @@ class Target:
         self.pack_ns = perf_counter_ns()-start
         trial = probe(self.lib, self.engine, self.info, core, g, indices)
         write(output / "intel-t3.json", trial)
-        for batch in (1, 2):
-            program = commands(g, batch, self.gather.scale, indices)
-            self.lib.bs_record(self.engine, batch, len(program), program)
-            self.counts[batch] = len(program)
+        fused, self.routing = optimize(g, 1)
+        self.programs = {}
+        self.labels = {SPLIT: stages(g.programs[0]), FUSED: stages(fused)}
+        for variant, batch, ops in ((SPLIT, 1, g.programs[0]), (PAIRED, 2, g.programs[1]),
+                                    (FUSED, 1, fused)):
+            program = commands(g, batch, self.gather.scale, indices, ops)
+            self.programs[variant] = program
+            self.record(variant, program)
+        write(output / "routing.json", self.routing)
+        if not self.routing["fused_layers"]:
+            raise ValueError("No gate/up contractions for this checkpoint")
+
+    def record(self, variant, program):
+        fused = self.lib.bs_record(self.engine, variant, len(program), program)
+        expected = self.routing["fused_layers"] if variant in (FUSED, TRACE_FUSED) else 0
+        if fused != expected:
+            raise ValueError("Unexpected recorded gate/up count")
+        self.counts[variant] = len(program)
 
     def step(self, token):
         self.history.append(token)
@@ -149,10 +174,14 @@ class Target:
             raise ValueError("Invalid Level Zero reply")
         return ids[0], elapsed
 
-    def measure(self):
+    def reset(self, variant):
         self.history = []
         address, length = self.graph.arena.buffer_info()
-        self.lib.bs_reset(self.engine, address, length)
+        self.lib.bs_reset(self.engine, address, length, variant)
+
+    def measure(self, arm):
+        variant = {"split": SPLIT, "fused": FUSED}[arm]
+        self.reset(variant)
         begin = perf_counter_ns()
         first, _ = self.step(SEED)
         warm_ns = perf_counter_ns() - begin
@@ -165,9 +194,30 @@ class Target:
             queue.append(elapsed)
             tokens.append(token)
         duration = perf_counter_ns() - start
-        return dict(first_token=first, tokens=tokens, warm_ns=warm_ns, elapsed_ns=duration,
+        return dict(arm=arm, first_token=first, tokens=tokens, warm_ns=warm_ns, elapsed_ns=duration,
                     step_ns=steps, queue_ns=queue, submissions=len(queue),
-                    dispatches=len(queue)*self.counts[1], tok_s=COUNT*1e9/duration)
+                    dispatches=len(queue)*self.counts[variant], tok_s=COUNT*1e9/duration)
+
+    def trace(self, variant, replay):
+        """Profile the same prefix on a separate list with device clock writes."""
+        self.record(replay, self.programs[variant])
+        self.reset(replay)
+        bits = self.info[4]
+        if not 16 <= bits <= 64:
+            raise ValueError("Invalid GPU timestamp width")
+        mask = (1 << bits) - 1
+        labels = self.labels[variant]
+        stamps = (Q * (len(labels)+1))()
+        first, _ = self.step(SEED)
+        token, samples = first, []
+        for _ in range(TRACE_STEPS):
+            token, elapsed = self.step(token)
+            self.lib.bs_timestamps(self.engine, stamps, len(stamps))
+            totals = Counter()
+            for i, label in enumerate(labels):
+                totals[label] += (stamps[i+1]-stamps[i]) & mask
+            samples.append(dict(token=token, queue_ns=elapsed, ticks=dict(totals)))
+        return dict(first_token=first, dispatches=dict(Counter(labels)), samples=samples)
 
 
 def run(binary, core_path, table_path, output):
@@ -177,20 +227,24 @@ def run(binary, core_path, table_path, output):
         raise ValueError("Expected the pinned Qwen4 text graph")
     with core_path.open("rb") as core, table_path.open("rb") as table:
         gather = Gather(graph, core, table)
-        lib, info = bind(binary), (Q*4)()
+        lib, info = bind(binary), (Q*5)()
         engine = lib.bs_create(graph.hidden, graph.winners, info)
         try:
             gpu = Target(lib, engine, graph, gather, info)
             gpu.prepare(core, output)
             trials = []
-            for i in range(TRIALS):
-                trial = gpu.measure()
+            for i, arm in enumerate(ORDER):
+                trial = gpu.measure(arm)
                 write(output / f"target-{i}.json", trial)
                 trials.append(trial)
-            result = dict(schema_version=5, seed=SEED, target_backend="level_zero", kv="fp32",
+            result = dict(schema_version=6, routing=gpu.routing, seed=SEED, target_backend="level_zero", kv="fp32",
                           method="greedy", trials=trials, vendor_id=info[0], device_id=info[1],
                           weight_bytes=gpu.bytes, blocks=40, vocabulary=VOCAB, pack_ns=gpu.pack_ns)
             write(output / "decode.json", result)
+            # A separate replay keeps the timestamps out of the throughput trials.
+            profile = dict(frequency_hz=info[2], timestamp_bits=info[4],
+                           split=gpu.trace(SPLIT, TRACE_SPLIT), fused=gpu.trace(FUSED, TRACE_FUSED))
+            write(output / "trace.json", profile)
         finally:
             lib.bs_destroy(engine)
 

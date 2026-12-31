@@ -167,4 +167,82 @@ BS_MAT(mat67, 67, 0)
 BS_MAT(mat68, 68, 0)
 BS_MAT(control67, 67, 1)
 #undef BS_MAT
+
+// Gate and up share the routing tables and input vector. Keep their two
+// independent FP32 chains in the exact order used by mat67 and mat64.
+typedef struct { float gate, up; } bs_gu_pair;
+
+BS_MAT_INLINE uint bs_gu_codes(global const uchar *src, uint lane, int pentary) {
+    uint bits = src[lane] | ((uint)src[16 + lane] << 8);
+    if (pentary) bits |= (uint)src[32 + lane] << 16;
+    return bits;
+}
+
+BS_MAT_INLINE float bs_gu_weight(uint bits, uint j, int pentary) {
+    uint value = (bits >> (2*j)) & 3u;
+    if (pentary) value |= ((bits >> (16+j)) & 1u) << 2;
+    return (float)((int)value - (pentary ? 2 : 1));
+}
+
+// The caller specializes the format once per subgroup, outside both loops.
+BS_MAT_INLINE bs_gu_pair bs_gu_dot(global const float *x, global const uchar *gate,
+                                   global const uchar *up, uint blocks, int pentary) {
+    const uint lane = get_local_id(0), bytes = pentary ? 48 : 32;
+    global const uchar *gs = gate + bytes * blocks;
+    global const uchar *us = up + bytes * blocks;
+    bs_gu_pair sum = {0.0f, 0.0f};
+    for (uint b = 0; b < blocks; ++b) {
+        const uint g = bs_gu_codes(gate + bytes*b, lane, pentary);
+        const uint u = bs_gu_codes(up + bytes*b, lane, pentary);
+        const float gate_scale = pentary ? bs_half_load(gs + 2*b) : bs_t3_scale(gs[b]);
+        const float up_scale = pentary ? bs_half_load(us + 2*b) : bs_t3_scale(us[b]);
+        const float first = x[128*b + lane];
+        float gp = bs_gu_weight(g, 0, pentary) * first;
+        float upart = bs_gu_weight(u, 0, pentary) * first;
+        #pragma unroll 7
+        for (uint j = 1; j < 8; ++j) {
+            const float v = x[128*b + lane + 16*j];
+            gp = bs_mad16(bs_gu_weight(g, j, pentary), v, gp);
+            upart = bs_mad16(bs_gu_weight(u, j, pentary), v, upart);
+        }
+        sum.gate = fma(gp, gate_scale, sum.gate);
+        sum.up = fma(upart, up_scale, sum.up);
+    }
+    return sum;
+}
+
+// p[0..12] describes the low gate. The remaining fields are the high
+// map, high stride, high depth and the output offset for up, respectively.
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(16, 1, 1)))
+kernel void route_gu(global float *a, global const uint *p,
+                     global const uchar *gate_lo, global const uchar *gate_hi,
+                     global const uchar *up_lo, global const uchar *up_hi) {
+    const uint row = get_group_id(0) + get_num_groups(0) * get_group_id(1);
+    const uint slot = get_group_id(2);
+    const uint width = p[2], rows = p[3], batch = p[4], active = p[7];
+    if (row >= rows || (batch != 1 && batch != 2) || !active || slot >= active*batch ||
+        !width || width % 512 || p[5] != 67 || p[10]) return;
+    const float id = a[p[8] + slot];
+    if (!(id >= 0.0f && id < (float)p[12]) || (float)(uint)id != id) return;
+    const float low = a[p[9] + (uint)id];
+    global const float *x = a + p[0] + (slot >= active ? width : 0u);
+    bs_gu_pair sum;
+    if (low == -1.0f) {
+        const float high = a[p[13] + (uint)id];
+        if (!(high >= 0.0f && high < (float)p[15]) || (float)(uint)high != high) return;
+        const uint offset = ((uint)high * rows + row) * p[14];
+        sum = bs_gu_dot(x, gate_hi + offset, up_hi + offset, width / 128, 1);
+    } else {
+        if (!(low >= 0.0f && low < (float)p[11]) || (float)(uint)low != low) return;
+        const uint offset = ((uint)low * rows + row) * p[6];
+        sum = bs_gu_dot(x, gate_lo + offset, up_lo + offset, width / 128, 0);
+    }
+    const float gate = sub_group_reduce_add(sum.gate);
+    const float up = sub_group_reduce_add(sum.up);
+    if (get_local_id(0) == 0) {
+        const uint out = slot * rows + row;
+        a[p[1] + out] = gate;
+        a[p[16] + out] = up;
+    }
+}
 #undef BS_MAT_INLINE

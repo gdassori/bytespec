@@ -44,7 +44,8 @@ float t3_scale(uint code) {
     return bs_t3_scale(code);
 }
 
-void simulate(float *arena, uint *p, const uchar *weights, uint raw) {
+static void simulate_groups(float *arena, uint *p, const uchar *gate_lo, uint raw,
+                            const uchar *gate_hi, const uchar *up_lo, const uchar *up_hi) {
     grid[0] = 2;
     grid[1] = (p[3] + 1) / 2;
     grid[2] = p[7] ? p[7] * p[4] : 1;
@@ -56,7 +57,17 @@ void simulate(float *arena, uint *p, const uchar *weights, uint raw) {
                 // Lane zero consumes the result, so execute it last.
                 for (active_lane = 16; active_lane--;) {
                     result_index = 0;
-                    bs_project(arena, p, weights, p[5], raw);
+                    if (up_lo) route_gu(arena, p, gate_lo, gate_hi, up_lo, up_hi);
+                    else bs_project(arena, p, gate_lo, p[5], raw);
                 }
             }
+}
+
+void simulate(float *arena, uint *p, const uchar *weights, uint raw) {
+    simulate_groups(arena, p, weights, raw, NULL, NULL, NULL);
+}
+
+void simulate_gu(float *arena, uint *p, const uchar *gate_lo, const uchar *gate_hi,
+                 const uchar *up_lo, const uchar *up_hi) {
+    simulate_groups(arena, p, gate_lo, 0, gate_hi, up_lo, up_hi);
 }

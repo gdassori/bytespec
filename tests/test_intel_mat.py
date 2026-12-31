@@ -86,6 +86,8 @@ class IntelMatrix(unittest.TestCase):
         cls.host.pack.restype = None
         cls.host.simulate.argtypes = [ct.POINTER(F), ct.POINTER(U), ct.c_void_p, U]
         cls.host.simulate.restype = None
+        cls.host.simulate_gu.argtypes = [ct.POINTER(F), ct.POINTER(U)] + [ct.c_void_p]*4
+        cls.host.simulate_gu.restype = None
 
     def test_geometry_and_scale_grid(self):
         for kind, width in ((0, 0), (8, 31), (64, 65), (66, 17), (67, 128), (68, 127), (123, 512)):
@@ -145,3 +147,62 @@ class IntelMatrix(unittest.TestCase):
             for routed, per_slot in ((False, False), (True, False), (True, True)):
                 with self.subTest(kind=kind, routed=routed, per_slot=per_slot):
                     self.check_shape(kind, width, routed, per_slot)
+
+    def test_route_gu_matches_four_split_projections_bitwise(self):
+        for width in (512, 2048):
+            rng = random.Random(101 + width)
+            rows, active = 3, 4
+            selection = [2, 3, 1, 0, 4, 0, 3, 2]
+            low_map, high_map = [2, -1, 0, -1, 1], [-1, 1, -1, 0, -1]
+            lo, hi = len(selection), len(selection) + len(low_map)
+            x = 32
+            gate = x + 2*width + 7
+            up = gate + rows*len(selection) + 5
+            sentinel = 1.e6
+            arena = (F * (up + rows*len(selection) + 16))(*selection, *low_map, *high_map)
+            arena[x:x+2*width] = [rng.uniform(-1, 1) for _ in range(2*width)]
+            arena[x+2*width:] = [sentinel] * (len(arena)-x-2*width)
+
+            def packed(kind, depth):
+                # Unequal scales across projections catch accidental reuse.
+                raw = bytearray()
+                for _ in range(rows * depth):
+                    raw.extend(fixture(rng, kind, width)[0])
+                if kind == 67:
+                    for i in range(0, len(raw), 108):
+                        raw[i:i+4] = rng.randbytes(4)
+                else:
+                    for i in range(38, len(raw), 40):
+                        struct.pack_into("<e", raw, i, rng.choice([2**-24, -0.1, 0.5, 0.375]))
+                buf = ct.create_string_buffer(rows * depth * self.host.packed_bytes(kind, width))
+                self.host.pack(kind, width, rows*depth, bytes(raw), buf)
+                return buf
+
+            weights = [packed(67, 3), packed(64, 2), packed(67, 3), packed(64, 2)]
+            ls, hs = (self.host.packed_bytes(kind, width) for kind in (67, 64))
+            for batch in (1, 2):
+                with self.subTest(width=width, batch=batch):
+                    p = (U * 17)(x, gate, width, rows, batch, 67, ls, active, 0, lo, 0,
+                                 3, len(low_map), hi, hs, 2, up)
+                    split = type(arena).from_buffer_copy(arena)
+                    fused = type(arena).from_buffer_copy(arena)
+                    for i, buf in enumerate(weights):
+                        q = (U * 13)(*p[:13])
+                        if i >= 2:
+                            q[1] = up
+                        if i % 2:
+                            q[5], q[6], q[9], q[11] = 64, hs, hi, 2
+                        self.host.simulate(split, q, buf, 0)
+                    self.host.simulate_gu(fused, p, *weights)
+                    self.assertEqual(bytes(fused), bytes(split))
+                    for out in (gate, up):
+                        self.assertNotIn(sentinel, fused[out:out+batch*active*rows])
+                        self.assertEqual(fused[out+batch*active*rows], sentinel)
+
+            invalid = type(arena).from_buffer_copy(arena)
+            invalid[:8] = [-1, 5, 1.5, math.nan, 0, 1, 2, 3]
+            invalid[lo:lo+4] = [3, -1, 0.5, -1]
+            invalid[hi:hi+4] = [-1, 2, -1, -1]
+            before = bytes(invalid)
+            self.host.simulate_gu(invalid, p, *weights)
+            self.assertEqual(bytes(invalid), before)
