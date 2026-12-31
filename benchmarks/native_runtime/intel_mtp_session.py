@@ -291,6 +291,14 @@ def validate(output, report, replay_stats):
         data["triple"], expected, teacher, previous, report["oracle4"], order=mtp.TRIPLE_ORDER,
         widths=dict.fromkeys(mtp.TRIPLES, 3), signatures=dict.fromkeys(mtp.TRIPLES, signatures["mtp3"]),
         controls={"base": "base", "both": "both"})
+    # The new drafter may change the rollout, never the greedy continuation.
+    # Anchor-free block zero and every first prediction remain pinned.
+    correction, previous, compared = _crossover(
+        data["correction"], expected, teacher, previous, report["oracle4"],
+        order=mtp.CORRECTION_ORDER, widths={"both": 3, "corrected": 3},
+        signatures={"both": signatures["mtp3"]}, controls={"both": "both"})
+    if compared["corrected"][0] != compared["both"][0]:
+        raise ValueError("MTP correction changed the initial block")
     memory, previous = _memory(data["memory_trials"], expected, teacher, previous, signatures["mtp3"])
     triple["profiles"], previous = _profiles(output, report, data, previous, replay_stats)
     ranks, previous = _rank_summary(data.get("ranking"), data["depth"]["replays"], previous)
@@ -301,4 +309,4 @@ def validate(output, report, replay_stats):
                 speedup={arm: rate/medians["fp16"] for arm, rate in medians.items()},
                 teacher_matches=sum(a == b for a, b in zip(teacher, expected[1:], strict=True)),
                 mtp=stats, times=times, depth=depth, delta4=delta4, triple=triple, memory=memory,
-                proposal_ranks=ranks)
+                proposal_ranks=ranks, correction=correction)

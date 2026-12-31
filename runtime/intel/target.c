@@ -23,7 +23,10 @@ enum { BASELINE, PAIRED, TUNED, HALF_INPUT, KV16, RESTORE_SHARED, RESTORE_MIXER,
        TRIPLE_BASE, TRIPLE_TILE, TRIPLE_EXTENDED, TRIPLE_BOTH,
        TRACE_BASE3, TRACE_TILE, TRACE_EXTENDED, TRACE_TRIPLE_BOTH, QUAD_DELTA, LISTS,
        MTP_FULL = LISTS, MTP_PRIME, ALL_LISTS };
-enum { MTP_PREFIX = 12, MTP_COMMANDS = 41, MTP_ROW = 1280, MTP_ROWS = 40960 };
+enum { MTP_PREFIX = 12, MTP_COMMANDS = 41, MTP_ROW = 1280, MTP_ROWS = 40960,
+       MTP_HC_BYTES = HIDDEN*sizeof(float), MTP_FRAME_BYTES = MTP_ROW+3*MTP_HC_BYTES };
+_Static_assert(MTP_FRAME_BYTES >= 4*FRAME && MTP_ROW % 64 == 0 && sizeof(float) == 4,
+               "Invalid shared frame layout");
 
 static int is_quad(U variant) {
     return (variant >= ORACLE4 && variant <= TRACE_REUSE) || variant == QUAD_DELTA;
@@ -67,7 +70,7 @@ typedef struct {
     ze_kernel_handle_t kernels[KERNELS+1];
     Matrix matrices[MAX_MAT];
     U count, ordinal, hidden, winners, cursor, chosen, last_target, verifying, dispatches[ALL_LISTS];
-    U mtp_perm, mtp_scores;
+    U mtp_perm, mtp_scores, mtp_updates, mtp_last_update;
     Command mtp_prefix[MTP_PREFIX];
     uint64_t *timestamps;
     U *params, *routes;
@@ -107,7 +110,7 @@ Engine *bs_create(U hidden, U winners, uint64_t *info) {
         .ordinal = e->ordinal, .mode = ZE_COMMAND_QUEUE_MODE_SYNCHRONOUS};
     ZE(zeCommandQueueCreate(e->ctx, e->dev, &qd, &e->queue));
     e->arena = shared(e, sizeof(float)*ARENA);
-    e->frames = shared(e, 4*FRAME);
+    e->frames = shared(e, MTP_FRAME_BYTES);
     e->params = shared(e, ALL_LISTS*MAX_OP*PARAMS*sizeof(U));
     e->routes = shared(e, ROUTE_WORDS*sizeof(U));
     e->timestamps = shared(e, (MAX_OP+1)*sizeof(uint64_t));
@@ -557,6 +560,7 @@ static void reset_state(Engine *e, const float *initial, size_t n, U variant) {
     memset(e->arena+n, 0, (ARENA-n)*sizeof(float));
     e->cursor = 0;
     e->verifying = 0;
+    e->mtp_updates = e->mtp_last_update = 0;
 }
 
 void bs_reset(Engine *e, const float *initial, size_t n, U variant) {
@@ -622,9 +626,9 @@ static void commit(Engine *e, U committed, float *hidden) {
 
 // Position is the number of already valid token/HC pairs. A rollback
 // overwrites the current row. Attention never sees rows beyond it.
-uint64_t bs_mtp_step(Engine *e, U position, U prime, const unsigned char *token_row,
-                     const float *hc, U *id, float *out) {
-    if (!e || e->chosen != MTP_FULL || prime > 1 || !e->lists[MTP_FULL+prime] ||
+static uint64_t mtp_step(Engine *e, U position, U prime, const unsigned char *token_row,
+                         const float *hc, U *id, float *out, float update) {
+    if (!e || !e->arena || !e->frames || e->chosen != MTP_FULL || prime > 1 || !e->lists[MTP_FULL+prime] ||
         position > e->cursor || position >= 64 || !token_row || !hc ||
         (prime ? id != NULL || out != NULL : !id || !out))
         fail("Invalid MTP step");
@@ -632,6 +636,7 @@ uint64_t bs_mtp_step(Engine *e, U position, U prime, const unsigned char *token_
     if (token_row != e->frames) memcpy(e->frames, token_row, MTP_ROW);
     memcpy(e->arena+e->hidden, hc, HIDDEN*sizeof(float));
     e->arena[0] = (float)position;
+    e->arena[1] = update;
     e->cursor = position;
     uint64_t elapsed = submit(e, MTP_FULL+prime);
     e->last_target = MTP_FULL+prime;
@@ -644,6 +649,34 @@ uint64_t bs_mtp_step(Engine *e, U position, U prime, const unsigned char *token_
             fail("Invalid MTP shortlist prediction");
         commit(e, 1, out);
     }
+    return elapsed;
+}
+
+uint64_t bs_mtp_step(Engine *e, U position, U prime, const unsigned char *token_row,
+                     const float *hc, U *id, float *out) {
+    return mtp_step(e, position, prime, token_row, hc, id, out, 0.0f);
+}
+
+// Only the second proposal can consume a correction. Its input must be
+// the preceding ordinary full step's output, even after a cursor rollback.
+uint64_t bs_mtp_corrected(Engine *e, U position, const unsigned char *token_row,
+                          const float *hc, U *id, float *out,
+                          const float *verified, const float *predicted) {
+    if (!e || !e->arena || !e->frames || !token_row || !hc || !id || !out ||
+        !verified || !predicted || e->chosen != MTP_FULL || e->last_target != MTP_FULL ||
+        position < 2 || position >= 64 || position != e->cursor || position <= e->mtp_last_update ||
+        e->arena[0] != (float)(position-1) || e->arena[1] != 0.0f ||
+        memcmp(hc, e->arena+e->hidden, MTP_HC_BYTES))
+        fail("Invalid MTP correction step");
+    for (U i=0; i<HIDDEN; ++i)
+        if (!isfinite(verified[i]) || !isfinite(predicted[i])) fail("Invalid MTP correction anchor");
+    // Stage the preceding block's two unmodified anchors. The GPU owns
+    // the third vector and overwrites it on the first update after reset.
+    memcpy(e->frames+MTP_ROW, verified, MTP_HC_BYTES);
+    memcpy(e->frames+MTP_ROW+MTP_HC_BYTES, predicted, MTP_HC_BYTES);
+    uint64_t elapsed = mtp_step(e, position, 0, token_row, hc, id, out, 1.0f/(e->mtp_updates+1));
+    ++e->mtp_updates;
+    e->mtp_last_update = position;
     return elapsed;
 }
 

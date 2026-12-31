@@ -32,11 +32,13 @@ kernel void embed(global float *a, global const uint *p, global const uchar *fra
 }
 
 // Each HC lane pairs the same normalized token with its own normalized
-// residual. The draft frame contains only the 1,280-byte U27_1 token row.
+// residual. Ordinary proposals and cache repair use only the token row.
 __attribute__((reqd_work_group_size(128, 1, 1)))
-kernel void mtp_pair(global float *a, global const uint *p, global const uchar *frames) {
+kernel void mtp_pair(global float *a, global const uint *p, global uchar *frames) {
     local float s[128];
     const uint hc = get_group_id(0), lid = get_local_id(0);
+    const float alpha = a[1];
+    if (hc >= 4 || get_group_id(1) || get_group_id(2) || !(alpha >= 0.0f && alpha <= 1.0f)) return;
     const uint hidden = p[0] + hc*2048, out = p[1] + hc*4096;
     const float eps = as_float(p[4]);
     float token[16], squares = 0.0f;
@@ -47,11 +49,44 @@ kernel void mtp_pair(global float *a, global const uint *p, global const uchar *
     }
     const float einv = rsqrt(bs_sum(s, squares) / 2048.0f + eps);
     const float hinv = bs_rms(a + hidden, s, 2048, eps);
+    if (alpha == 0.0f) {
+        #pragma unroll
+        for (uint j = 0; j < 16; ++j) {
+            const uint i = lid + j*128;
+            a[out + i] = token[j] * einv * a[p[2] + i];
+            a[out + 2048 + i] = a[hidden + i] * hinv * a[p[3] + hc*2048 + i];
+        }
+        return;
+    }
+
+    // Only a corrected proposal reads the preceding verified and predicted
+    // states. Each lane exclusively owns its stripe of the persistent mean.
+    global float *verified = (global float *)(frames + 1280) + hc*2048;
+    global float *predicted = verified + 8192;
+    global float *bias = predicted + 8192;
+    const float vinv = bs_rms(verified, s, 2048, eps);
+    const float pinv = bs_rms(predicted, s, 2048, eps);
+    float corrected[16];
+    squares = 0.0f;
     #pragma unroll
     for (uint j = 0; j < 16; ++j) {
         const uint i = lid + j*128;
         a[out + i] = token[j] * einv * a[p[2] + i];
-        a[out + 2048 + i] = a[hidden + i] * hinv * a[p[3] + hc*2048 + i];
+        const float error = verified[i]*vinv - predicted[i]*pinv;
+        float mean = error;
+        if (alpha != 1.0f) {
+            const float old = bias[i];
+            mean = old + alpha*(error - old);
+        }
+        bias[i] = mean;
+        corrected[j] = a[hidden + i]*hinv + mean;
+        squares += corrected[j] * corrected[j];
+    }
+    const float cinv = rsqrt(bs_sum(s, squares) / 2048.0f + eps);
+    #pragma unroll
+    for (uint j = 0; j < 16; ++j) {
+        const uint i = lid + j*128;
+        a[out + 2048 + i] = corrected[j] * cinv * a[p[3] + hc*2048 + i];
     }
 }
 

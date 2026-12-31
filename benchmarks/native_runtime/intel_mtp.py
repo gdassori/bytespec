@@ -50,6 +50,7 @@ TRIPLES = {"base": TRIPLE_BASE, "tile": TRIPLE_TILE, "extended": TRIPLE_EXTENDED
 TRACES = {"base": TRACE_BASE3, "tile": TRACE_TILE, "extended": TRACE_EXTENDED, "both": TRACE_TRIPLE_BOTH}
 QUADS = {"op9": REUSE_BOTH, "delta16": QUAD_DELTA}
 QUAD_ORDER = ("op9", "delta16", "delta16", "op9") * 4
+CORRECTION_ORDER = ("both", "corrected", "corrected", "both") * 4
 
 
 def _balanced(arms):
@@ -115,7 +116,7 @@ class Draft:
         self.lib.bs_mtp_reset(self.engine, *self.graph.arena.buffer_info())
         self.row = _shared(self, ROW_BYTES) if direct else None
 
-    def step(self, position, token, hc, output=None):
+    def step(self, position, token, hc, output=None, *, anchors=None):
         raw = self.row
         if raw is None:
             raw = self.gather.token_row(token)
@@ -125,7 +126,14 @@ class Draft:
             self.gather.token_row_into(token, memoryview(raw).cast("B"))
         prime = output is None
         result = None if prime else ct.byref(self.output)
-        ns = self.lib.bs_mtp_step(self.engine, position, int(prime), raw, hc, result, output)
+        if anchors is None:
+            ns = self.lib.bs_mtp_step(self.engine, position, int(prime), raw, hc, result, output)
+        else:
+            if prime:
+                raise ValueError("MTP correction cannot prime the cache")
+            verified, predicted = anchors
+            ns = self.lib.bs_mtp_corrected(self.engine, position, raw, hc, result, output,
+                                           verified, predicted)
         token = None if prime else self.output.value
         if not prime and not valid_token(token):
             raise ValueError("Invalid proposal")
@@ -166,7 +174,9 @@ def _rank_replay(draft, replay, states):
 
 def decode(target, draft, *, arm="mtp", replay=False, capture_states=None):
     """Generate from the seed. Only target winners may extend the committed prefix."""
-    if arm in TRIPLES:
+    if arm == "corrected":
+        width, variant = 3, TRIPLE_BOTH
+    elif arm in TRIPLES:
         width, variant = 3, TRIPLES[arm]
     elif arm in QUADS:
         width, variant = 4, QUADS[arm]
@@ -174,7 +184,7 @@ def decode(target, draft, *, arm="mtp", replay=False, capture_states=None):
         width = 4 if arm == "mtp" else WIDTHS[arm]
         variant = VARIANTS[width]
     target.reset(variant)
-    shared = _shared(target, 3*FRAME) if arm in TRIPLES else None
+    shared = _shared(target, 3*FRAME) if variant in TRIPLES.values() else None
     draft.reset(direct=shared is not None)
     ids, committed = (U*width)(), U()
     history = (HC*width)()
@@ -195,8 +205,15 @@ def decode(target, draft, *, arm="mtp", replay=False, capture_states=None):
         proposals, predict_ns, prime_ns = [], [], []
         if pos + width <= COUNT:
             candidate, residual = token, hc
+            # The first input of the previous block always committed. Save
+            # its draft estimate before the next proposal overwrites it.
+            # history stays live until the subsequent target submission.
+            anchors = None
+            if arm == "corrected" and pos:
+                anchors = history[0], HC.from_buffer_copy(tentative[0])
             for j in range(width-1):
-                candidate, ns = draft.step(pos+j, candidate, residual, tentative[j])
+                candidate, ns = draft.step(pos+j, candidate, residual, tentative[j],
+                                           anchors=anchors if j == 1 else None)
                 proposals.append(candidate)
                 predict_ns.append(ns)
                 residual = tentative[j]
@@ -355,6 +372,9 @@ def run(target, core_path, core, command_type):
         quad_replays = {arm: decode(target, draft, arm=arm, replay=True) for arm in QUADS}
         triple_trials = [decode(target, draft, arm=arm) for arm in TRIPLE_ORDER]
         triple_replays = {arm: decode(target, draft, arm=arm, replay=True) for arm in TRIPLES}
+        correction_trials = [decode(target, draft, arm=arm) for arm in CORRECTION_ORDER]
+        correction_replays = {arm: decode(target, draft, arm=arm, replay=True)
+                              for arm in ("both", "corrected")}
         memory_trials = [decode(target, draft, arm=arm) for arm in MEMORY_ORDER]
         profiles = {arm: _profile(target, variant, triple_replays["base"])
                     for arm, variant in TRACES.items()}
@@ -367,6 +387,7 @@ def run(target, core_path, core, command_type):
                     trials=trials, grouped=grouped, mtp=mtp,
                     depth=dict(trials=depth_trials, replays=replays),
                     delta4=dict(trials=quad_trials, replays=quad_replays),
+                    correction=dict(trials=correction_trials, replays=correction_replays),
                     triple=dict(trials=triple_trials, replays=triple_replays))
     finally:
         lib.bs_destroy(engine)
