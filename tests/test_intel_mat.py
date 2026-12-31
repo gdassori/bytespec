@@ -86,6 +86,8 @@ class IntelMatrix(unittest.TestCase):
         cls.host.pack.restype = None
         cls.host.simulate.argtypes = [ct.POINTER(F), ct.POINTER(U), ct.c_void_p, U]
         cls.host.simulate.restype = None
+        cls.host.simulate_u27.argtypes = cls.host.simulate.argtypes
+        cls.host.simulate_u27.restype = None
         cls.host.simulate_gu.argtypes = [ct.POINTER(F), ct.POINTER(U)] + [ct.c_void_p]*4
         cls.host.simulate_gu.restype = None
 
@@ -114,7 +116,7 @@ class IntelMatrix(unittest.TestCase):
         arena[x:y] = sum(inputs, [])
         sentinel = 1.e6
         arena[y:] = [sentinel] * 64
-        p = (U * 13)(x, y, width, rows, 2, kind, stride, active, 0, 4, per_slot, depth, 3)
+        p = (U * 32)(x, y, width, rows, 2, kind, stride, active, 0, 4, per_slot, depth, 3)
         self.host.simulate(arena, p, buf, 0)
         paired = bytes(arena)
         slots = 4 if routed else 2
@@ -147,6 +149,57 @@ class IntelMatrix(unittest.TestCase):
             for routed, per_slot in ((False, False), (True, False), (True, True)):
                 with self.subTest(kind=kind, routed=routed, per_slot=per_slot):
                     self.check_shape(kind, width, routed, per_slot)
+
+    def test_single_u27_bitwise_against_mat66(self):
+        rng = random.Random(66128)
+        for width, rows in ((256, 5), (512, 7), (2048, 9), (4096, 3), (8192, 5)):
+            # Vary the scale even within a block pair. Include binary16
+            # subnormals and enough dynamic range to expose reassociation.
+            scales = (2**-24, -0.125, 0.2, -3.5, -2**-18, 0, 1.1, 17.25)
+            raw = b"".join(struct.pack("<e", rng.choice(scales)) + rng.randbytes(78)
+                           for _ in range(rows * width // 128))
+            size = self.host.packed_bytes(66, width)
+            buf = ct.create_string_buffer(size*rows)
+            self.host.pack(66, width, rows, raw, buf)
+            values = [rng.uniform(-1, 1) for _ in range(width)]
+            values[:4] = [2**-24, -2**-23, 0, -0.]
+            half = struct.pack(f"<{width}e", *values)
+            expanded = struct.unpack(f"<{width}e", half)
+            x, y = 5, width + 17
+            initial = (F * (y + rows + 32))()
+            initial[:] = [1.e6] * len(initial)
+            for padding in (0, 12):
+                weights = b"".join(buf.raw[i:i+size] + b"\xff"*padding
+                                   for i in range(0, rows*size, size))
+                p = (U * 32)(x, y, width, rows, 1, 66, size+padding, 0, 0, 0, 0, 1, 256)
+                for packed in (0, 1):
+                    reference = type(initial).from_buffer_copy(initial)
+                    reference[x:x+width] = expanded if packed else values
+                    p[13] = 0
+                    self.host.simulate(reference, p, weights, 0)
+                    self.assertTrue(all(math.isfinite(v) and v != 1.e6 for v in reference[y:y+rows]))
+                    p[13] = packed
+                    for wide in (0, 1) if width in (2048, 8192) else (0,):
+                        with self.subTest(width=width, rows=rows, padding=padding, packed=packed, wide=wide):
+                            result = type(initial).from_buffer_copy(initial)
+                            if packed:
+                                ct.memmove(ct.byref(result, 4*x), half, len(half))
+                            else:
+                                result[x:x+width] = values
+                            expected = type(initial).from_buffer_copy(result)
+                            expected[y:y+rows] = reference[y:y+rows]
+                            self.host.simulate_u27(result, p, weights, wide)
+                            self.assertEqual(bytes(result), bytes(expected))
+
+    def test_single_u27_guards(self):
+        for wide in (0, 1):
+            for field, value in ((2, 128), (4, 2), (5, 67), (7, 8), (13, 2)):
+                p = (U * 32)(0, 2048, 2048, 1, 1, 66, 1312, 0, 0, 0, 0, 1, 256)
+                p[field] = value
+                arena = (F * 2050)()
+                arena[2048] = 1
+                self.host.simulate_u27(arena, p, bytes(1312), wide)
+                self.assertEqual(arena[2048], 1)
 
     def test_route_gu_matches_four_split_projections_bitwise(self):
         for width in (512, 2048):
@@ -182,12 +235,12 @@ class IntelMatrix(unittest.TestCase):
             ls, hs = (self.host.packed_bytes(kind, width) for kind in (67, 64))
             for batch in (1, 2):
                 with self.subTest(width=width, batch=batch):
-                    p = (U * 17)(x, gate, width, rows, batch, 67, ls, active, 0, lo, 0,
+                    p = (U * 32)(x, gate, width, rows, batch, 67, ls, active, 0, lo, 0,
                                  3, len(low_map), hi, hs, 2, up)
                     split = type(arena).from_buffer_copy(arena)
                     fused = type(arena).from_buffer_copy(arena)
                     for i, buf in enumerate(weights):
-                        q = (U * 13)(*p[:13])
+                        q = (U * 32)(*p[:13])
                         if i >= 2:
                             q[1] = up
                         if i % 2:

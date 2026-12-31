@@ -13,7 +13,8 @@ from time import perf_counter_ns
 from benchmarks.native_runtime import intel_graph, intel_session
 from benchmarks.native_runtime.intel_route import FUSED_GU, optimize
 from benchmarks.native_runtime.intel_schedule import (
-    FUSED, ORDER, PAIRED, SPLIT, TRACE_FUSED, TRACE_SPLIT, TRACE_STEPS, stages,
+    BASELINE, DENSE66, HALF_INPUT, HALF_ORDER, ORDER, PAIRED, TRACE_BASELINE,
+    TRACE_STEPS, TRACE_TUNED, TUNED, WIDE66, specialize, stages,
 )
 from benchmarks.native_runtime.decode_worker import COUNT, NO_DRAFT, SEED, VOCAB
 from benchmarks.native_runtime.intel_gather import Gather
@@ -36,6 +37,7 @@ def bind(path):
         (lib.bs_create, P, [U, U, P]),
         (lib.bs_weight, Q, [P, ct.c_int, Q, Q, U, U, U, U]),
         (lib.bs_probe, None, [P, U, ct.c_char_p, P, P, P, P]),
+        (lib.bs_stream, None, [P, U, P, P, P]),
         (lib.bs_record, U, [P, U, U, P]),
         (lib.bs_timestamps, None, [P, P, U]),
         (lib.bs_reset, None, [P, P, ct.c_size_t, U]),
@@ -59,7 +61,7 @@ def commands(graph, batch, scale, indices, ops=None):
                 raise ValueError("Invalid fused gate/up arguments")
             params = [*params, *(indices[n] for n in name[1:])]
             name = name[0]
-        if (op in (intel_graph.MAT, FUSED_GU)) != (name is not None) or any(
+        if (op in (intel_graph.MAT, FUSED_GU, DENSE66, WIDE66)) != (name is not None) or any(
                 type(p) is not int or not 0 <= p <= 0xffffffff for p in [op, x, y, z, *params]):
             raise ValueError("Invalid command arguments")
         commands.append(Command(op, x, y, z, indices[name] if name else 0, (U*32)(*params)))
@@ -145,10 +147,15 @@ class Target:
         trial = probe(self.lib, self.engine, self.info, core, g, indices)
         write(output / "intel-t3.json", trial)
         fused, self.routing = optimize(g, 1)
+        self.stream_index = indices["output_lo.weight"]
+        tuned, stats = specialize(fused)
+        half, self.specialization = specialize(fused, half=True)
+        if stats != dict(self.specialization, fp16_inputs=0):
+            raise ValueError("Activation trial changed projection schedule")
         self.programs = {}
-        self.labels = {SPLIT: stages(g.programs[0]), FUSED: stages(fused)}
-        for variant, batch, ops in ((SPLIT, 1, g.programs[0]), (PAIRED, 2, g.programs[1]),
-                                    (FUSED, 1, fused)):
+        self.labels = {BASELINE: stages(fused), TUNED: stages(tuned)}
+        for variant, batch, ops in ((BASELINE, 1, fused), (PAIRED, 2, g.programs[1]),
+                                    (TUNED, 1, tuned), (HALF_INPUT, 1, half)):
             program = commands(g, batch, self.gather.scale, indices, ops)
             self.programs[variant] = program
             self.record(variant, program)
@@ -158,7 +165,7 @@ class Target:
 
     def record(self, variant, program):
         fused = self.lib.bs_record(self.engine, variant, len(program), program)
-        expected = self.routing["fused_layers"] if variant in (FUSED, TRACE_FUSED) else 0
+        expected = self.routing["fused_layers"] if variant != PAIRED else 0
         if fused != expected:
             raise ValueError("Unexpected recorded gate/up count")
         self.counts[variant] = len(program)
@@ -180,7 +187,7 @@ class Target:
         self.lib.bs_reset(self.engine, address, length, variant)
 
     def measure(self, arm):
-        variant = {"split": SPLIT, "fused": FUSED}[arm]
+        variant = {"control": BASELINE, "optimized": TUNED, "half": HALF_INPUT}[arm]
         self.reset(variant)
         begin = perf_counter_ns()
         first, _ = self.step(SEED)
@@ -194,9 +201,18 @@ class Target:
             queue.append(elapsed)
             tokens.append(token)
         duration = perf_counter_ns() - start
-        return dict(arm=arm, first_token=first, tokens=tokens, warm_ns=warm_ns, elapsed_ns=duration,
+        return dict(arm=arm, first_token=first, tokens=tokens, warm_ns=warm_ns,
+                    start_ns=start, elapsed_ns=duration,
                     step_ns=steps, queue_ns=queue, submissions=len(queue),
                     dispatches=len(queue)*self.counts[variant], tok_s=COUNT*1e9/duration)
+
+    def stream(self):
+        """Check useful bytes read on the inference queue after all replays."""
+        ticks, wall, digest = (Q*11)(), (Q*11)(), (U*(4096*128))()
+        self.lib.bs_stream(self.engine, self.stream_index, ticks, wall, digest)
+        return dict(frequency_hz=self.info[2], timestamp_bits=self.info[4],
+                    bytes_read=2**28, warmups=4, ticks=list(ticks), wall_ns=list(wall),
+                    checksum_sha256=sha256(digest).hexdigest())
 
     def trace(self, variant, replay):
         """Profile the same prefix on a separate list with device clock writes."""
@@ -236,18 +252,21 @@ def run(binary, core_path, table_path, output):
             gpu = Target(lib, engine, graph, gather, info)
             gpu.prepare(core, output)
             trials = []
-            for i, arm in enumerate(ORDER):
+            for i, arm in enumerate(ORDER + HALF_ORDER):
                 trial = gpu.measure(arm)
                 write(output / f"target-{i}.json", trial)
                 trials.append(trial)
-            result = dict(schema_version=6, routing=gpu.routing, seed=SEED, target_backend="level_zero", kv="fp32",
+            result = dict(schema_version=7, routing=gpu.routing, specialization=gpu.specialization,
+                          seed=SEED, target_backend="level_zero", kv="fp32",
                           method="greedy", trials=trials, vendor_id=info[0], device_id=info[1],
                           weight_bytes=gpu.bytes, blocks=40, vocabulary=VOCAB, pack_ns=gpu.pack_ns)
             write(output / "decode.json", result)
             # A separate replay keeps the timestamps out of the throughput trials.
             profile = dict(frequency_hz=info[2], timestamp_bits=info[4],
-                           split=gpu.trace(SPLIT, TRACE_SPLIT), fused=gpu.trace(FUSED, TRACE_FUSED))
+                           control=gpu.trace(BASELINE, TRACE_BASELINE),
+                           optimized=gpu.trace(TUNED, TRACE_TUNED))
             write(output / "trace.json", profile)
+            write(output / "stream.json", gpu.stream())
         finally:
             lib.bs_destroy(engine)
 

@@ -108,8 +108,13 @@ BS_OP op4(global float *a, global const uint *p) {
         barrier(CLK_LOCAL_MEM_FENCE);
     }
     float factor = rsqrt((float)block);
-    for (uint j = BS_LANE; j < block; j += 128)
-        a[p[1] + offset + base + j] = s[j] * factor;
+    for (uint j = BS_LANE; j < block; j += 128) {
+        const uint out = offset + base + j;
+        const float value = s[j] * factor;
+        // Only an immediately consumed, private projection input can opt in.
+        if (p[7]) vstore_half_rte(value, out, (global half *)(a + p[1]));
+        else a[p[1] + out] = value;
+    }
 }
 
 // Stable top-k routing over at most 256 experts. Only lane zero publishes

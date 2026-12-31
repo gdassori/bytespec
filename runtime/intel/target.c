@@ -8,11 +8,12 @@
 
 typedef uint32_t U;
 enum { ARENA = 64u*1024*1024, FRAME = 3456, HIDDEN = 8192, VOCAB = 248320,
-       MAX_MAT = 1024, MAX_OP = 4096, PARAMS = 32, ROUTE_GU = 89, KERNELS = ROUTE_GU,
+       MAX_MAT = 1024, MAX_OP = 4096, PARAMS = 32, ROUTE_GU = 89,
+       DENSE66 = 90, WIDE66 = 91, KERNELS = WIDE66,
        EMBED = 17, WINNER = 18, CONTROL = 19, MAT_BASE = 20 };
 // Timestamped replays have their own lists. The throughput lists contain
 // no instrumentation. Paired verification stays separate from greedy trials.
-enum { SPLIT, PAIRED, FUSED, TRACE_SPLIT, TRACE_FUSED, LISTS };
+enum { BASELINE, PAIRED, TUNED, HALF_INPUT, TRACE_BASELINE, TRACE_TUNED, LISTS };
 extern const unsigned char _binary_target_bin_start[], _binary_target_bin_end[];
 
 typedef struct {
@@ -129,11 +130,13 @@ static ze_kernel_handle_t get_kernel(Engine *e, U op) {
         else if (op == WINNER) strcpy(name, "winner");
         else if (op == CONTROL) strcpy(name, "control67");
         else if (op == ROUTE_GU) strcpy(name, "route_gu");
+        else if (op == DENSE66) strcpy(name, "dense66");
+        else if (op == WIDE66) strcpy(name, "wide66");
         else if (op >= MAT_BASE) snprintf(name, sizeof(name), "mat%u", op-MAT_BASE);
         else snprintf(name, sizeof(name), "op%u", op);
         ze_kernel_desc_t desc = {.stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName=name};
         ZE(zeKernelCreate(e->module, &desc, &e->kernels[op]));
-        U size = op == WINNER ? 1 : op >= CONTROL ? 16 : 128;
+        U size = op == WINNER ? 1 : op == WIDE66 || op < CONTROL ? 128 : 16;
         ZE(zeKernelSetGroupSize(e->kernels[op], size, 1, 1));
         ZE(zeKernelSetArgumentValue(e->kernels[op], 0, sizeof(e->arena), &e->arena));
     }
@@ -169,7 +172,7 @@ static ze_kernel_handle_t bind_gate_up(Engine *e, const Command *cmd, U *p) {
 
 U bs_record(Engine *e, U variant, U count, const Command *commands) {
     U batch = variant == PAIRED ? 2 : 1;
-    U tracing = variant == TRACE_SPLIT || variant == TRACE_FUSED;
+    U tracing = variant == TRACE_BASELINE || variant == TRACE_TUNED;
     U fused = 0;
     if (variant >= LISTS || count < 2 || count > MAX_OP ||
         commands[0].op != EMBED || commands[count-1].op != WINNER ||
@@ -187,22 +190,36 @@ U bs_record(Engine *e, U variant, U count, const Command *commands) {
         ze_group_count_t groups = {cmd->x, cmd->y, cmd->z};
         ze_kernel_handle_t kernel = NULL;
         if (op == ROUTE_GU) {
-            if (variant != FUSED && variant != TRACE_FUSED) fail("Unexpected fusion");
+            if (batch != 1) fail("Unexpected paired fusion");
             kernel = bind_gate_up(e, cmd, p);
             fused++;
-        } else if (op == 16) {
+        } else if (op == 16 || op == DENSE66 || op == WIDE66) {
             if (cmd->weight >= e->count) fail("Missing matrix");
             Matrix m = e->matrices[cmd->weight];
             if (m.width != p[2] || m.rows != p[3] || p[4] != batch || m.kind != p[5] ||
                 (p[7] != 0 && p[7] != 8) || cmd->z != (p[7] ? p[7]*batch : 1) ||
                 (!p[7] && m.depth != 1)) fail("Invalid projection binding");
-            op = MAT_BASE + m.kind;
+            if (op == 16) {
+                op = MAT_BASE + m.kind;
+            } else {
+                if ((variant != TUNED && variant != TRACE_TUNED && variant != HALF_INPUT) ||
+                    m.kind != 66 || p[7] || m.width % 256 || m.width > 8192 || p[13] > 1 ||
+                    (op == WIDE66 && ((m.width != 8192 && m.width != 2048) || m.rows > 512)))
+                    fail("Invalid dense specialization");
+                if (p[13] && (variant != HALF_INPUT || !i || cmd[-1].op != 4 ||
+                              !cmd[-1].p[7] || cmd[-1].p[1] != p[0] || cmd[-1].p[2] != m.width))
+                    fail("Missing half input producer");
+            }
             data = m.data;
             p[6] = m.stride;
             p[11] = m.depth;
             p[12] = 256;
             groups.groupCountX = m.rows < 32768 ? m.rows : 32768;
             groups.groupCountY = (m.rows + groups.groupCountX-1) / groups.groupCountX;
+        } else if (op == 4 && p[7]) {
+            if (variant != HALF_INPUT || p[7] != 1 || i+1 >= count ||
+                (cmd[1].op != DENSE66 && cmd[1].op != WIDE66) || !cmd[1].p[13])
+                fail("Invalid half scratch consumer");
         } else if (op == EMBED) {
             data = e->frames;
         } else if (op > 15 && op != WINNER) fail("Invalid operation");
@@ -227,7 +244,7 @@ U bs_record(Engine *e, U variant, U count, const Command *commands) {
 
 void bs_reset(Engine *e, const float *initial, size_t n, U variant) {
     if (n > ARENA || variant >= LISTS || !e->lists[variant] ||
-        (variant == PAIRED && !e->lists[SPLIT])) fail("Invalid initial state");
+        (variant == PAIRED && !e->lists[BASELINE])) fail("Invalid initial state");
     e->chosen = variant;
     memcpy(e->arena, initial, n*sizeof(float));
     memset(e->arena+n, 0, (ARENA-n)*sizeof(float));
@@ -242,7 +259,7 @@ uint64_t bs_step(Engine *e, U batch, U draft, const unsigned char *raw, U *ids, 
     e->arena[0] = (float)e->cursor;
     e->arena[1] = (float)(e->cursor % 3);
     uint64_t start = now_ns();
-    U selected = e->chosen == PAIRED && batch == 1 ? SPLIT : e->chosen;
+    U selected = e->chosen == PAIRED && batch == 1 ? BASELINE : e->chosen;
     ZE(zeCommandQueueExecuteCommandLists(e->queue, 1, &e->lists[selected], NULL));
     uint64_t elapsed = now_ns() - start;
     for (U i=0; i<batch; i++) {
@@ -261,7 +278,7 @@ uint64_t bs_step(Engine *e, U batch, U draft, const unsigned char *raw, U *ids, 
 }
 
 void bs_timestamps(Engine *e, uint64_t *timestamps, U count) {
-    if (e->chosen < TRACE_SPLIT || !e->cursor || count != e->dispatches[e->chosen]+1)
+    if (e->chosen < TRACE_BASELINE || !e->cursor || count != e->dispatches[e->chosen]+1)
         fail("Invalid trace read");
     memcpy(timestamps, e->timestamps, count*sizeof(uint64_t));
 }
@@ -286,7 +303,8 @@ void bs_destroy(Engine *e) {
 enum { PROBE_ROWS = 4096, PROBE_WIDTH = 2048, PROBE_OUT = 2*PROBE_ROWS, SAMPLES = 20 };
 void bs_probe(Engine *e, U id, const void *raw, const float *x, float *outputs,
               uint64_t *ticks, uint64_t *wall) {
-    if (id >= e->count || e->lists[0] || e->lists[1]) fail("Invalid probe state");
+    for (U i=0; i<LISTS; ++i) if (e->lists[i]) fail("Late probe");
+    if (id >= e->count) fail("Invalid probe state");
     const Matrix m = e->matrices[id];
     if (m.kind != 67 || m.width != PROBE_WIDTH || m.rows != 512 || m.depth < 8)
         fail("Expected an expert gate or up projection");
@@ -342,4 +360,61 @@ void bs_probe(Engine *e, U id, const void *raw, const float *x, float *outputs,
     ZE(zeKernelDestroy(e->kernels[CONTROL]));
     e->kernels[CONTROL] = NULL;
     ZE(zeMemFree(e->ctx, original));
+}
+
+// Run after model measurements. Output scratch is shared with the decoder
+// arena, which is no longer live. Read the same allocation class and GPU
+// queue as inference. The ratio is useful bytes per second, not DRAM events.
+void bs_stream(Engine *e, U id, uint64_t *ticks, uint64_t *wall, U *digest) {
+    enum { GROUPS = 4096, LANES = 128, VECTORS = 32, N = GROUPS*LANES };
+    if (id >= e->count || !e->lists[TRACE_TUNED]) fail("Invalid stream state");
+    Matrix m = e->matrices[id];
+    if (m.kind != 66 || m.depth != 1 || (size_t)m.rows*m.stride < N*VECTORS*16u)
+        fail("Missing packed vocabulary for streaming read");
+    const U bits = e->props.timestampValidBits;
+    if (!bits || bits > 64) fail("Invalid streaming clock");
+    const uint64_t mask = UINT64_MAX >> (64-bits);
+    ze_kernel_desc_t kd = {.stype=ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName="stream_read"};
+    ze_kernel_handle_t kernel;
+    ZE(zeKernelCreate(e->module, &kd, &kernel));
+    ZE(zeKernelSetGroupSize(kernel, LANES, 1, 1));
+    U *out = (U *)e->arena;
+    ZE(zeKernelSetArgumentValue(kernel, 0, sizeof(m.data), &m.data));
+    ZE(zeKernelSetArgumentValue(kernel, 1, sizeof(out), &out));
+    ze_command_list_desc_t desc = {.stype=ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC,
+                                   .commandQueueGroupOrdinal=e->ordinal};
+    ze_command_list_handle_t list;
+    ZE(zeCommandListCreate(e->ctx, e->dev, &desc, &list));
+    ze_group_count_t groups = {GROUPS,1,1};
+    ZE(zeCommandListAppendWriteGlobalTimestamp(list, e->timestamps, NULL, 0, NULL));
+    ZE(zeCommandListAppendBarrier(list, NULL, 0, NULL));
+    ZE(zeCommandListAppendLaunchKernel(list, kernel, &groups, NULL, 0, NULL));
+    ZE(zeCommandListAppendBarrier(list, NULL, 0, NULL));
+    ZE(zeCommandListAppendWriteGlobalTimestamp(list, e->timestamps+1, NULL, 0, NULL));
+    ZE(zeCommandListClose(list));
+    memset(out, 0, N*sizeof(U));
+    for (int i=-4; i<11; ++i) {
+        uint64_t start = now_ns();
+        ZE(zeCommandQueueExecuteCommandLists(e->queue, 1, &list, NULL));
+        uint64_t elapsed = now_ns()-start;
+        if (i>=0) {
+            ticks[i] = (e->timestamps[1]-e->timestamps[0]) & mask;
+            wall[i] = elapsed;
+        }
+    }
+    // Read back and verify every word after timing, using byte-safe host reads.
+    const unsigned char *src = m.data;
+    for (U g=0; g<GROUPS; ++g) {
+        U oracle[LANES] = {0};
+        for (U j=0; j<VECTORS; ++j)
+            for (U lane=0; lane<LANES; ++lane) {
+                U v[4];
+                memcpy(v, src + ((g*VECTORS+j)*LANES+lane)*16u, sizeof(v));
+                oracle[lane] ^= v[0]^v[1]^v[2]^v[3];
+            }
+        if (memcmp(out + g*LANES, oracle, sizeof(oracle))) fail("Invalid stream checksum");
+    }
+    memcpy(digest, out, N*sizeof(U));
+    ZE(zeCommandListDestroy(list));
+    ZE(zeKernelDestroy(kernel));
 }

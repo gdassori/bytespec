@@ -42,3 +42,16 @@ kernel void winner(global float *a, global const uint *p) {
     a[base] = best;
     a[base+1] = id;
 }
+
+// Streaming read diagnostic over 256 MiB of resident packed weights. Each
+// workgroup reads 64 KiB in contiguous 2 KiB stripes. A checksum per lane
+// makes every input word observable. No part of this is in a decode list.
+__attribute__((reqd_work_group_size(128, 1, 1)))
+kernel void stream_read(global const uint4 *src, global uint *checksums) {
+    const uint lane = get_local_id(0);
+    const uint base = get_group_id(0) * 4096u + lane;
+    uint4 x = 0;
+    #pragma unroll 8
+    for (uint j=0; j<32; ++j) x ^= src[base+128u*j];
+    checksums[get_global_id(0)] = x.s0 ^ x.s1 ^ x.s2 ^ x.s3;
+}

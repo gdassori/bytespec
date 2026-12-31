@@ -168,6 +168,100 @@ BS_MAT(mat68, 68, 0)
 BS_MAT(control67, 67, 1)
 #undef BS_MAT
 
+// A U27 lane consumes eight low nibbles and the corresponding eight
+// fifth bits. Shift the entire high plane once before extracting digits.
+BS_MAT_INLINE float bs_u27_weight(uint lo, uint hi, uint j) {
+    return (float)((int)(((lo >> (4*j)) & 15u) | ((hi >> j) & 16u)) - 13);
+}
+
+typedef struct { float first, second; } bs_u27_pair;
+
+BS_MAT_INLINE float bs_u27_input(global const float *x, uint i, int packed) {
+    return packed ? vload_half(i, (global const half *)x) : x[i];
+}
+
+// Interleave two independent blocks to expose work between dependent
+// MADs. Scaling and accumulation across blocks remain ordered as in mat66.
+BS_MAT_INLINE bs_u27_pair bs_u27_dots(global const float *x, global const uchar *w,
+                                      uint lane, uint step, int packed) {
+    const uint lo0 = ((global const uint *)w)[lane];
+    const uint lo1 = ((global const uint *)(w + 80*step))[lane];
+    const uint hi0 = (uint)w[64 + lane] << 4;
+    const uint hi1 = (uint)w[80*step + 64 + lane] << 4;
+    bs_u27_pair dots;
+    dots.first = bs_u27_weight(lo0, hi0, 0) * bs_u27_input(x, lane, packed);
+    dots.second = bs_u27_weight(lo1, hi1, 0) * bs_u27_input(x, 128*step + lane, packed);
+    #pragma unroll 7
+    for (uint j = 1; j < 8; ++j) {
+        const uint i = lane + 16*j;
+        const float x0 = bs_u27_input(x, i, packed);
+        const float x1 = bs_u27_input(x, 128*step + i, packed);
+        dots.first = bs_mad16(bs_u27_weight(lo0, hi0, j), x0, dots.first);
+        dots.second = bs_mad16(bs_u27_weight(lo1, hi1, j), x1, dots.second);
+    }
+    return dots;
+}
+
+// p[0] is always an arena offset in floats. With p[13] set, each input
+// block occupies 64 float slots and is widened to FP32 on load.
+BS_MAT_INLINE bs_u27_pair bs_u27_blocks(global const float *x, global const uchar *base,
+                                        uint b, uint lane, uint step, uint packed) {
+    if (packed) return bs_u27_dots(x + b*64, base + b*80, lane, step, 1);
+    return bs_u27_dots(x + b*128, base + b*80, lane, step, 0);
+}
+
+BS_MAT_INLINE int bs_u27_single(global const uint *p, uint row) {
+    return !get_group_id(2) && row < p[3] && p[4] == 1 && p[5] == 66 && !p[7] && p[13] <= 1;
+}
+
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(16, 1, 1)))
+kernel void dense66(global float *a, global const uint *p, global const uchar *w) {
+    const uint row = get_group_id(0) + get_num_groups(0) * get_group_id(1);
+    const uint width = p[2], lane = get_local_id(0);
+    if (!bs_u27_single(p, row) || !width || width % 256) return;
+    const uint blocks = width / 128;
+    global const uchar *base = w + row * p[6], *scales = base + blocks*80;
+    global const float *x = a + p[0];
+    float sum = 0.0f;
+    for (uint b = 0; b < blocks; b += 2) {
+        const float s0 = bs_half_load(scales + 2*b);
+        const float s1 = bs_half_load(scales + 2*b + 2);
+        const bs_u27_pair dots = bs_u27_blocks(x, base, b, lane, 1, p[13]);
+        sum = fma(dots.first, s0, sum);
+        sum = fma(dots.second, s1, sum);
+    }
+    const float result = sub_group_reduce_add(sum);
+    if (!lane) a[p[1] + row] = result;
+}
+
+// Small row counts benefit from parallel work within the row. Each of
+// eight subgroups owns every eighth block, with one SLM slot per lane.
+// The first subgroup replays mat66's FP32 chain without reassociation.
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(128, 1, 1)))
+kernel void wide66(global float *a, global const uint *p, global const uchar *w) {
+    local float parts[64*16], scales[64];
+    const uint row = get_group_id(0) + get_num_groups(0) * get_group_id(1);
+    const uint width = p[2];
+    if (!bs_u27_single(p, row) || (width != 2048 && width != 8192)) return;
+    const uint lane = get_sub_group_local_id(), subgroup = get_sub_group_id();
+    const uint blocks = width / 128, i = get_local_id(0);
+    global const uchar *base = w + row * p[6];
+    global const float *x = a + p[0];
+    if (i < blocks) scales[i] = bs_half_load(base + blocks*80 + 2*i);
+    for (uint b = subgroup; b < blocks; b += 16) {
+        const bs_u27_pair dots = bs_u27_blocks(x, base, b, lane, 8, p[13]);
+        parts[b*16 + lane] = dots.first;
+        parts[(b+8)*16 + lane] = dots.second;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (subgroup) return;
+    float sum = 0.0f;
+    #pragma unroll 8
+    for (uint b = 0; b < blocks; ++b) sum = fma(parts[b*16 + lane], scales[b], sum);
+    const float result = sub_group_reduce_add(sum);
+    if (!lane) a[p[1] + row] = result;
+}
+
 // Gate and up share the routing tables and input vector. Keep their two
 // independent FP32 chains in the exact order used by mat67 and mat64.
 typedef struct { float gate, up; } bs_gu_pair;
