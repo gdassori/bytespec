@@ -64,10 +64,9 @@ uint test(float *a, uint *out, uint slots, uint compact) {
                 for expert in leaders:
                     members = [i for i, value in enumerate(ids) if value == expert]
                     words.append(sum((i+1) << (8*j) for j, i in enumerate(members)))
-                count = max(len(words), 1)
                 expected = [expert if 0 <= expert < 256 else 256 for expert in ids] + [sentinel]*8
                 expected += words + [0]*(24-len(words))
-                expected += [512, 1, count, sentinel, 2048, 1, count, sentinel, sentinel]
+                expected += [sentinel]*9
                 self.assertEqual(list(out), expected)
 
             for unique in range(8, 25):

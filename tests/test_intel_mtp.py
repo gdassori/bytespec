@@ -80,9 +80,6 @@ class MtpTests(unittest.TestCase):
         self.assertEqual(count, 2560)
         layer = list(range(8))*3 + [0xffffffff]*8
         layer += [(i+1) | ((i+9)<<8) | ((i+17)<<16) for i in range(8)] + [0]*16 + [0xffffffff]*8
-        if self.recordings[-1] in (mtp.TRACES["compact"], mtp.TRACES["both"]):
-            layer[56:59] = [512, 1, 8]
-            layer[60:63] = [2048, 1, 8]
         record[:] = layer*40
 
     def create(self, hidden, winners, info):
@@ -193,7 +190,8 @@ class MtpTests(unittest.TestCase):
                 self.assertEqual(traffic["dense_bytes_per_block"], 1_524_453_376)
                 self.assertEqual(triple["profiles"]["expert_workgroups"],
                                  dict(direct=traffic["blocks"]*40*24*2560,
-                                      indirect=traffic["blocks"]*40*8*2560))
+                                      compact=traffic["blocks"]*40*12*2560,
+                                      live_rows=traffic["blocks"]*40*8*2560))
                 for arm in mtp.TRIPLES:
                     self.assertEqual(triple["stats"][arm], depth["stats"]["mtp3"])
                     self.assertEqual(len(triple["tok_s"][arm]), 8)
@@ -214,6 +212,31 @@ class MtpTests(unittest.TestCase):
                 committed = 64-depth["stats"]["mtp3"]["serial_steps"]
                 self.assertEqual(self.target.history, [worker.SEED, *self.base.tokens[:committed]])
 
+    def test_prefix_checks_each_list_and_all_hidden_rows(self):
+        mtp.check_prefix(self.target, self.base.reference)
+        self.assertEqual(self.recordings, [*mtp.TRIPLES.values(), *mtp.TRACES.values()])
+        bad = mtp.TRACES["compact"]
+        def corrupt(engine, batch, proposal, raw, ids, hidden, accepted):
+            duration = self.verify(engine, batch, proposal, raw, ids, hidden, accepted)
+            if self.recordings[-1] == bad:
+                hidden[2][29] = 1.0
+            return duration
+
+        self.target.lib.bs_verify4 = corrupt
+        with self.assertRaisesRegex(ValueError, "compact list 30 at position 2"):
+            mtp.check_prefix(self.target, self.base.reference)
+
+    def test_prefix_rejects_changed_winner(self):
+        def corrupt(engine, batch, proposal, raw, ids, hidden, accepted):
+            duration = self.verify(engine, batch, proposal, raw, ids, hidden, accepted)
+            if self.recordings[-1] == mtp.TRIPLES["tile"]:
+                ids[2] += 1
+            return duration
+
+        self.target.lib.bs_verify4 = corrupt
+        with self.assertRaisesRegex(ValueError, "tile list 25 at cursor 0"):
+            mtp.check_prefix(self.target, self.base.reference)
+
     def test_reject_forged_timing_results_or_prefix(self):
         data, report = self.record()
         self.validate(data, report)
@@ -230,8 +253,7 @@ class MtpTests(unittest.TestCase):
                 (("profiles", "tile", "samples", 0, "ticks", "expert_groups"), 0),
                 (("profiles", "base", "start_ns"), 1),
                 (("profiles", "both", "samples", 0, "route_sha256"), "a"*64),
-                (("profiles", "compact", "samples", 0, "route_sha256"),
-                 data["profiles"]["tile"]["samples"][0]["route_sha256"]),
+                (("profiles", "compact", "samples", 0, "route_sha256"), "f"*64),
                 (("profiles", "base", "samples", 0, "routes", 0), 999),
                 (("memory_trials", 0, "arm"), "base"),
                 (("memory_trials", 0, "blocks", 0, "winners", 2), 777),

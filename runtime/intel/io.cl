@@ -129,15 +129,4 @@ kernel void expert_groups(global const float *a, global const uint *p, global ui
     const uint rank = work_group_scan_exclusive_add((uint)(members != 0));
     if (members) words[rank] = members;
     else if (slot < slots) words[slots-1-(slot-rank)] = 0;
-    if (slot == 31) {
-        // Lane 31 is inactive, so its exclusive prefix is the total. Keep
-        // one inert Z group for malformed inputs with no valid experts.
-        const uint groups = rank ? rank : 1;
-        words[24] = 512;
-        words[25] = 1;
-        words[26] = groups;
-        words[28] = 2048;
-        words[29] = 1;
-        words[30] = groups;
-    }
 }

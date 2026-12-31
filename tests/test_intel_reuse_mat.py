@@ -32,6 +32,7 @@ class ReuseMatrixTests(unittest.TestCase):
                         str(root / "mat_host.c"), "-lm", "-o", str(lib)], check=True, timeout=30)
         cls.host = ct.CDLL(str(lib))
         ptr = ct.c_void_p
+        cls.host.reuse_stride.argtypes, cls.host.reuse_stride.restype = [U]*3, U
         for fn, args in (
                 (cls.host.pack, [U, U, U, ptr, ptr]),
                 (cls.host.simulate, [ptr, ptr, ptr, U]),
@@ -117,10 +118,8 @@ class ReuseMatrixTests(unittest.TestCase):
                 self.assertTrue(bytes(expected) == bytes(result))
                 if batch == 3:
                     words = [w for w in members if w]
-                    count = len(words)
-                    compact = (U*32)(*words)
-                    compact[24:27] = [512, 1, count]
-                    compact[28:31] = [2048, 1, count]
+                    self.assertEqual(len(words), 14)
+                    compact = (U*24)(*words)
                     gu3 = type(self.gu).from_buffer_copy(self.gu)
                     down3 = type(self.down).from_buffer_copy(self.down)
                     gu3[20] = down3[20] = 1
@@ -129,13 +128,52 @@ class ReuseMatrixTests(unittest.TestCase):
                     self.host.simulate_reuse_down(result, down3, down, compact)
                     self.assertTrue(bytes(expected) == bytes(result))
 
+    def test_compact_geometry(self):
+        for batch in (2, 3, 4):
+            self.assertEqual(self.host.reuse_stride(batch, 0, batch*8), batch*8)
+            for z in (1, 8, 11, 12, 13, 24):
+                stride = 12 if batch == 3 and z == 12 else 0
+                self.assertEqual(self.host.reuse_stride(batch, 1, z), stride)
+                self.assertEqual(self.host.reuse_stride(batch, 2, z), 0)
+
+    def test_compact_second_rank_survives_invalid_first(self):
+        self.gu[4] = self.down[4] = 3
+        # Ranks 6..11 are empty, malformed, invalid ID, invalid low tier,
+        # invalid high tier and reversed leader. Ranks 18..23 are valid.
+        self.arena[8] = -1
+        low, high = self.selection[9], self.selection[3]
+        self.arena[10] = high
+        self.arena[32+low], self.arena[288+high] = 192, 64
+        self.arena[544+low], self.arena[544+high] = 256, -1
+        # Pair a three-member and a two-member descriptor in Z=0.
+        self.arena[12] = self.arena[16] = self.selection[1]
+        self.arena[13] = self.arena[17] = self.selection[0]
+        sparse = (U*24)()
+        sparse[0] = 1 | (14 << 8) | (18 << 16)
+        sparse[12] = 13 | (17 << 8)
+        sparse[18:] = range(19, 25)
+        compact = (U*24)(*sparse)
+        compact[6:12] = [0, 25, 9, 10, 11, 5]
+        weights = ct.create_string_buffer(15*2048*200)
+        for params, fn, buffers in ((self.gu, self.host.simulate_reuse_gu, [weights]*4),
+                                    (self.down, self.host.simulate_reuse_down, [weights])):
+            expected = type(self.arena).from_buffer_copy(self.arena)
+            result = type(self.arena).from_buffer_copy(self.arena)
+            fn(expected, params, *buffers, sparse)
+            params[20] = 1
+            fn(result, params, *buffers, compact)
+            for slot in (0, 12, 13, 16, 17, *range(18, 24)):
+                self.assertNotEqual(result[params[1] + slot*params[3]], SENTINEL)
+            self.assertTrue(bytes(expected) == bytes(result))
+
     def test_invalid_compact_leaders_are_rejected_before_any_reads(self):
         self.gu[4] = self.down[4] = 3
         self.gu[20] = self.down[20] = 1
-        for z, word in ((0, 25), (0, 256), (2, 1), (0, 0x1901), (0, 0x1a110901)):
-            members = (U*32)()
+        dummy = ct.create_string_buffer(1)
+        for z, word in ((0, 25), (0, 256), (2, 1), (0, 0x1901), (0, 0x1a110901), (12, 1), (23, 23)):
+            members = (U*24)()
             members[z] = word
-            self.host.simulate_reuse_gu(None, self.gu, *([None]*4), members)
+            self.host.simulate_reuse_gu(None, self.gu, None, None, dummy, None, members)
             self.host.simulate_reuse_down(None, self.down, None, members)
 
     def test_stale_member_beyond_short_batch_rejects_whole_group(self):
