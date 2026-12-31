@@ -382,47 +382,59 @@ kernel void wide66(global float *a, global const uint *p, global const uchar *w)
     if (!lane) a[p[1] + row] = result;
 }
 
-// Narrow triple projections split a row over eight SIMD16 subgroups.
-// Publish three independent dots per block in 12 KiB of SLM, plus 256
-// bytes of scales. Subgroup zero applies the scales in triple's order.
-__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(128, 1, 1)))
-kernel void wide3(global float *a, global const uint *p, global const uchar *w) {
-    local float parts[3][64*16], scales[64];
+// Six independent vISA MAD chains share the unpacking of two adjacent
+// U27 blocks across three positions. Keep only the per-lane dots live.
+// Apply the two scales in the same FP32 order as the serial projection.
+BS_MAT_INLINE bs_dense_sums bs_u27_pair3(bs_dense_sums sum, global const float *x,
+                                          global const uchar *src, global const uchar *scales,
+                                          uint width) {
+    const uint lane = get_local_id(0);
+    const uint lo0 = ((global const uint *)src)[lane];
+    const uint lo1 = ((global const uint *)(src + 80))[lane];
+    const uint hi0 = (uint)src[64 + lane] << 4;
+    const uint hi1 = (uint)src[144 + lane] << 4;
+    const float s0 = bs_half_load(scales), s1 = bs_half_load(scales + 2);
+    const float w0 = bs_u27_weight(lo0, hi0, 0), w1 = bs_u27_weight(lo1, hi1, 0);
+    global const float *a = x + lane, *b = a + 128;
+    bs_dense_sums first = {w0*a[0], w0*a[width], w0*a[2*width], 0.0f};
+    bs_dense_sums second = {w1*b[0], w1*b[width], w1*b[2*width], 0.0f};
+    #pragma unroll 7
+    for (uint j = 1; j < 8; ++j) {
+        first = bs_dense_mad(first, bs_u27_weight(lo0, hi0, j), a + 16*j, width, 0);
+        second = bs_dense_mad(second, bs_u27_weight(lo1, hi1, j), b + 16*j, width, 0);
+    }
+    sum.t0 = fma(first.t0, s0, sum.t0);
+    sum.t1 = fma(first.t1, s0, sum.t1);
+    sum.t2 = fma(first.t2, s0, sum.t2);
+    sum.t0 = fma(second.t0, s1, sum.t0);
+    sum.t1 = fma(second.t1, s1, sum.t1);
+    sum.t2 = fma(second.t2, s1, sum.t2);
+    return sum;
+}
+
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(16, 1, 1)))
+kernel void dense3(global float *a, global const uint *p, global const uchar *w) {
     const uint row = get_group_id(0) + get_num_groups(0) * get_group_id(1);
     const uint width = p[2], rows = p[3], blocks = width / 128;
-    if (row >= rows || rows > 512 || get_group_id(2) || (width != 2048 && width != 8192) ||
-        p[4] != 3 || p[5] != 66 || p[6] != blocks*82 || p[7] || p[13]) return;
-    const uint lane = get_sub_group_local_id(), subgroup = get_sub_group_id();
-    const uint i = get_local_id(0);
+    if (row >= rows || rows > 248320 || get_group_id(2) || p[4] != 3 || p[5] != 66 ||
+        p[6] != blocks*82 || p[7] || p[13] ||
+        (width != 256 && width != 512 && width != 2048 && width != 4096 && width != 8192)) return;
     global const uchar *base = w + row*p[6];
-    if (i < blocks) scales[i] = bs_half_load(base + 80*blocks + 2*i);
-    #pragma unroll 2
-    for (uint b = subgroup; b < blocks; b += 8) {
-        global const uchar *src = base + 80*b;
-        const uint lo = ((global const uint *)src)[lane], hi = (uint)src[64 + lane] << 4;
-        global const float *x = a + p[0] + 128*b + lane;
-        const float first = bs_u27_weight(lo, hi, 0);
-        bs_dense_sums dot = {first*x[0], first*x[width], first*x[2*width], 0.0f};
-        #pragma unroll 7
-        for (uint j = 1; j < 8; ++j)
-            dot = bs_dense_mad(dot, bs_u27_weight(lo, hi, j), x + 16*j, width, 0);
-        parts[0][16*b + lane] = dot.t0;
-        parts[1][16*b + lane] = dot.t1;
-        parts[2][16*b + lane] = dot.t2;
+    global const float *x = a + p[0];
+    bs_dense_sums sum = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (width == 256) {
+        // The channel mixer up projection is exactly one pair per row.
+        sum = bs_u27_pair3(sum, x, base, base + 160, 256);
+    } else {
+        global const uchar *scales = base + 80*blocks;
+        #pragma unroll 1
+        for (uint b = 0; b < blocks; b += 2)
+            sum = bs_u27_pair3(sum, x + 128*b, base + 80*b, scales + 2*b, width);
     }
-    barrier(CLK_LOCAL_MEM_FENCE);
-    if (subgroup) return;
-    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
-    #pragma unroll 4
-    for (uint b = 0; b < blocks; ++b) {
-        s0 = fma(parts[0][16*b + lane], scales[b], s0);
-        s1 = fma(parts[1][16*b + lane], scales[b], s1);
-        s2 = fma(parts[2][16*b + lane], scales[b], s2);
-    }
-    const float y0 = sub_group_reduce_add(s0);
-    const float y1 = sub_group_reduce_add(s1);
-    const float y2 = sub_group_reduce_add(s2);
-    if (!lane) {
+    const float y0 = sub_group_reduce_add(sum.t0);
+    const float y1 = sub_group_reduce_add(sum.t1);
+    const float y2 = sub_group_reduce_add(sum.t2);
+    if (!get_local_id(0)) {
         global float *y = a + p[1] + row;
         y[0] = y0;
         y[rows] = y1;

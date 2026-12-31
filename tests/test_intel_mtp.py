@@ -1,5 +1,6 @@
 """Native MTP controller and graph binding tests."""
 from copy import deepcopy
+from hashlib import sha256
 import ctypes as ct
 import json
 import struct
@@ -14,6 +15,7 @@ from test_intel_mtp_graph import fixture
 from benchmarks.native_runtime import intel_lookup as lookup, intel_mtp_session as session
 
 from benchmarks.native_runtime import intel_mtp as mtp, intel_worker as worker
+from benchmarks.native_runtime.intel_session_decode import replay_stats
 
 
 def host_fixture(graph):
@@ -38,12 +40,23 @@ class MtpTests(unittest.TestCase):
         self.target = target = self.base.target
         target.counts.update(dict.fromkeys(mtp.VARIANTS.values(), 1625))
         target.counts.update(dict.fromkeys(mtp.TRIPLES.values(), 1625))
-        target.info = [0]*5
+        target.info = [0, 0, 10**9, 32, 36]
+        target.labels = {k: ["expert_gate_up"]*40 + ["expert_groups"]*40 + ["other"]*1545
+                         for k in mtp.TRACES.values()}
         target.gather.token_row = lambda token: struct.pack("<I", token).ljust(1280, b"\0")
+        target.bytes = 1_524_453_376 + 40*256*(2*512*16*33 + 2048*4*50)
+        target.gather.rows_into = lambda h, out: out.__setitem__(slice(None), self.base.frame(h))
+        target.gather.token_row_into = lambda t, out: out.__setitem__(slice(None), target.gather.token_row(t))
+        self.buffers = {target.engine: (ct.c_ubyte*(3*worker.FRAME))(), 123: (ct.c_ubyte*1280)()}
         lib = target.lib
+        lib.bs_frames = self.frames
+        lib.bs_step = self.seed
+        lib.bs_routes = self.routes
         self.recordings = []
         lib.bs_reset = self.reset_target
-        lib.bs_create = lambda *_: 123
+        lib.bs_verify4 = self.verify
+        lib.bs_timestamps = self.timestamps
+        lib.bs_create = self.create
         lib.bs_destroy = lambda *_: None
         lib.bs_mtp_reset = self.reset
         lib.bs_mtp_step = self.step
@@ -52,7 +65,45 @@ class MtpTests(unittest.TestCase):
         self.reset()
         self.mode = "mixed"
 
+    def frames(self, engine, size):
+        self.assertEqual(size, ct.sizeof(self.buffers[engine]))
+        return ct.addressof(self.buffers[engine])
+
+    def seed(self, engine, width, draft, raw, ids, hidden):
+        if not isinstance(raw, bytes):
+            self.assertEqual(ct.addressof(raw), ct.addressof(self.buffers[engine]))
+            raw = bytes(raw[:worker.FRAME])
+        return self.base.step(engine, width, draft, raw, ids, hidden)
+
+    def routes(self, engine, record, count):
+        self.assertEqual(self.recordings[-1], mtp.TRACES["delta"])
+        self.assertEqual(count, 2560)
+        layer = list(range(8))*3 + [0xffffffff]*8
+        layer += [(i+1) | ((i+9)<<8) | ((i+17)<<16) for i in range(8)] + [0]*16 + [0xffffffff]*8
+        record[:] = layer*40
+
+    def create(self, hidden, winners, info):
+        info[:] = self.target.info
+        return 123
+
+    def verify(self, engine, batch, proposal, raw, *args):
+        if not isinstance(raw, bytes):
+            self.assertEqual(ct.addressof(raw), ct.addressof(self.buffers[engine]))
+            raw = bytes(raw[:batch*worker.FRAME])
+        duration = self.base.verify(engine, batch, proposal, raw, *args)
+        if self.recordings[-1] in mtp.TRACES.values():
+            self.assertEqual(batch, 3)
+            return 1625
+        return duration
+
+    def timestamps(self, engine, stamps, count):
+        self.assertIn(self.recordings[-1], mtp.TRACES.values())
+        self.assertEqual(count, 1626)
+        stamps[:] = range(self.clock, self.clock+count)
+        self.clock += count
+
     def reset_target(self, engine, address, length, variant):
+        self.clock = 0
         self.recordings.append(variant)
         self.base.reset()
 
@@ -84,6 +135,13 @@ class MtpTests(unittest.TestCase):
 
     def record(self):
         control, report = self.base.record()
+        prior = self.base.root / "reuse4.json"
+        rows = json.loads(prior.read_text())
+        rows["tiers"] = [[67]*256 for _ in range(40)]
+        rows["replays"]["both"]["dispatches"] = dict(expert_gate_up=40, expert_groups=40, other=1545)
+        prior.write_text(json.dumps(rows))
+        report["reuse4"]["sha256"] = sha256(prior.read_bytes()).hexdigest()
+        report.update(frequency_hz=10**9, timestamp_bits=36)
         report["lookup4"] = self.base.validate(control, report)
         with patch("benchmarks.native_runtime.intel_mtp_graph.build", return_value=fixture()):
             data = mtp.run(self.target, None, SimpleNamespace(fileno=lambda: 0), worker.Command)
@@ -93,7 +151,7 @@ class MtpTests(unittest.TestCase):
     def validate(self, data, report):
         path = self.base.root / session.FILE
         path.write_text(json.dumps(data))
-        return session.validate(self.base.root, report)
+        return session.validate(self.base.root, report, replay_stats)
 
     def test_rebuild_and_greedy_parity(self):
         for mode in ("all", "mixed", "none"):
@@ -115,15 +173,28 @@ class MtpTests(unittest.TestCase):
                     if mode == "none":
                         self.assertEqual((roll["accepted"], roll["serial_steps"]), (0, width-1))
                 self.assertEqual(depth["stats"]["mtp4"], result["mtp"])
-                self.assertEqual(mtp.TRIPLES, {"mtp3": 22, "delta": 24, "wide": 25, "both": 26})
-                order = (*mtp.TRIPLE_ORDER, *mtp.TRIPLES)
-                self.assertEqual(self.recordings[-len(order):], [mtp.TRIPLES[k] for k in order])
+                self.assertEqual(mtp.VARIANTS[3], 24)
+                self.assertEqual(mtp.TRIPLES, {"delta": 24, "dense": 25, "router": 26, "both": 27})
+                self.assertEqual(mtp.TRACES, {"delta": 28, "dense": 29, "router": 30, "both": 31})
+                order = [mtp.TRIPLES[k] for k in (*mtp.TRIPLE_ORDER, *mtp.TRIPLES)]
+                order.extend([24]*len(mtp.MEMORY_ORDER))
+                order.extend(mtp.TRACES.values())
+                self.assertEqual(self.recordings[-len(order):], order)
+                self.assertNotIn(22, self.recordings)
                 triple = result["triple"]
-                self.assertEqual(triple["speedup_vs_triple"]["mtp3"], 1)
+                self.assertEqual(triple["speedup_vs_delta"]["delta"], 1)
+                self.assertEqual(set(result["memory"]["tok_s"]), {"mtp3", "delta"})
+                self.assertTrue(all(len(v) == 8 for v in result["memory"]["tok_s"].values()))
+                traffic = triple["profiles"]["active_weights"]
+                self.assertEqual(traffic["routes"]["unique"], traffic["blocks"]*40*8)
+                self.assertEqual(traffic["dense_bytes_per_block"], 1_524_453_376)
                 for arm in mtp.TRIPLES:
                     self.assertEqual(triple["stats"][arm], depth["stats"]["mtp3"])
                     self.assertEqual(len(triple["tok_s"][arm]), 8)
                     self.assertEqual(len(triple["times"][arm]), 8)
+                    self.assertEqual(triple["profiles"]["median_stage_ns"][arm]["expert_groups"], 40)
+                    self.assertEqual(len(data["profiles"][arm]["samples"]),
+                                     len(data["triple"]["replays"][arm]["blocks"]))
                 stats = result["mtp"]
                 self.assertEqual(stats["accepted"]+stats["submissions"], 64)
                 self.assertEqual(len(result["times"]), 4)
@@ -134,7 +205,8 @@ class MtpTests(unittest.TestCase):
                 if mode == "none":
                     self.assertEqual((stats["submissions"], stats["serial_steps"]), (64, 3))
                 self.assertEqual(data["mtp"]["tokens"], self.base.tokens[1:])
-                self.assertEqual(self.target.history, [worker.SEED, *self.base.tokens[:-1]])
+                committed = 64-depth["stats"]["mtp3"]["serial_steps"]
+                self.assertEqual(self.target.history, [worker.SEED, *self.base.tokens[:committed]])
 
     def test_reject_forged_timing_results_or_prefix(self):
         data, report = self.record()
@@ -147,7 +219,16 @@ class MtpTests(unittest.TestCase):
         both = ("triple", "trials", mtp.TRIPLE_ORDER.index("both"))
         delta = ("triple", "replays", "delta")
         for path, value in [
-                (both + ("arm",), "wide"), (both + ("queue_ns", 0), 10**12),
+                (("profiles", "router", "samples", 0, "winners", 2), 882),
+                (("profiles", "both", "samples", 0, "cursor"), False),
+                (("profiles", "dense", "samples", 0, "ticks", "expert_groups"), 0),
+                (("profiles", "delta", "start_ns"), 1),
+                (("profiles", "delta", "samples", 0, "routes", 0), 999),
+                (("memory_trials", 0, "arm"), "delta"),
+                (("memory_trials", 0, "blocks", 0, "winners", 2), 777),
+                (("matrix_bytes",), 1),
+                (("profiles", "delta", "dispatches", "other"), 1),
+                (both + ("arm",), "dense"), (both + ("queue_ns", 0), 10**12),
                 (both + ("blocks", 0, "winners", 2), 111),
                 (both + ("blocks", 0, "proposals", 1), 555),
                 (delta + ("hidden_sha256",), "c"*64), (delta + ("teacher", 53), 888),
