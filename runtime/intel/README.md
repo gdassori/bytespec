@@ -69,6 +69,36 @@ reference and times five ABBA cycles after 16 warmups. Its ratio includes
 both layout and arithmetic changes. Physical register allocation and final
 instruction selection are handled by Intel's compiler.
 
+## FP16 key and value storage
+
+The single-position decoder defaults to KV16. After normalization and
+RoPE, op11 rounds K and V into contiguous binary16 arrays using ties-to-even.
+Op12 expands on load and retains FP32 score, softmax and value accumulation.
+The 30 recurrent layers and every projection input stay FP32. Ten attention
+layers with two KV heads of width 256 use 1,331,200 active bytes at 65 slots
+instead of 2,662,400. The shared arena still reserves room for the control.
+The paired command list and its bootstrap remain FP32.
+
+The version 8 receipt preserves the earlier version 7 FP32 controls and
+adds two tests. First, reset state for each arm of two FP32/FP16 ABBA cycles.
+Process seed 248044 outside the timer. Feed exactly the first 64 predictions
+from the CPU-matched control, computing all logits and a winner at each step.
+This measures the same workload even if outputs change. Record every
+prediction and the first difference with the seed prediction at index zero.
+Then measure two independent FP16 greedy trials with actual feedback.
+
+The optional kv-match controller runs a separate pinned Vulkan reference
+after the Intel process exits. Its build changes only the llama-bench
+generation routine on top of the existing Qwen4 Vulkan patch. Both
+implementations evaluate exactly the same seed and 64 inputs from the
+same two GGUF files, one position per submission. Both time the full
+vocabulary and selection. The reference selects on the host and the Intel
+target selects on device. Only the inner 64-step interval is compared.
+The outer llama-bench timing includes setup for the seed and logging.
+The four fixed-prefix trials per implementation run sequentially on the
+same machine. The previous random-input tg64 figure is historical only.
+The Intel library has no link to the reference executable or its runtime.
+
 ## U27_1 projection experiment
 
 This is a single GPU kernel experiment, not a decoder. The test uses all 207,360

@@ -13,7 +13,7 @@ enum { ARENA = 64u*1024*1024, FRAME = 3456, HIDDEN = 8192, VOCAB = 248320,
        EMBED = 17, WINNER = 18, CONTROL = 19, MAT_BASE = 20 };
 // Timestamped replays have their own lists. The throughput lists contain
 // no instrumentation. Paired verification stays separate from greedy trials.
-enum { BASELINE, PAIRED, TUNED, HALF_INPUT, TRACE_BASELINE, TRACE_TUNED, LISTS };
+enum { BASELINE, PAIRED, TUNED, HALF_INPUT, KV16, TRACE_BASELINE, TRACE_TUNED, LISTS };
 extern const unsigned char _binary_target_bin_start[], _binary_target_bin_end[];
 
 typedef struct {
@@ -202,7 +202,7 @@ U bs_record(Engine *e, U variant, U count, const Command *commands) {
             if (op == 16) {
                 op = MAT_BASE + m.kind;
             } else {
-                if ((variant != TUNED && variant != TRACE_TUNED && variant != HALF_INPUT) ||
+                if ((variant != TUNED && variant != TRACE_TUNED && variant != HALF_INPUT && variant != KV16) ||
                     m.kind != 66 || p[7] || m.width % 256 || m.width > 8192 || p[13] > 1 ||
                     (op == WIDE66 && ((m.width != 8192 && m.width != 2048) || m.rows > 512)))
                     fail("Invalid dense specialization");
@@ -220,6 +220,16 @@ U bs_record(Engine *e, U variant, U count, const Command *commands) {
             if (variant != HALF_INPUT || p[7] != 1 || i+1 >= count ||
                 (cmd[1].op != DENSE66 && cmd[1].op != WIDE66) || !cmd[1].p[13])
                 fail("Invalid half scratch consumer");
+        } else if (op == 11 || op == 12) {
+            const U compact = variant == KV16;
+            const U key = op == 11 ? 6 : 2;
+            const U dim = op == 11 ? 8 : 5;
+            const U stride = (65u * 512u) >> compact;
+            if (p[op == 11 ? 14 : 8] != compact || p[dim] != 256 ||
+                p[dim+1] != 16 || p[dim+2] != 2 || cmd->y != batch ||
+                cmd->x != (op == 11 ? 18u : 16u) || cmd->z != 1 ||
+                p[key] > ARENA - 2u*stride || p[key+1] != p[key]+stride)
+                fail("Invalid KV storage layout");
         } else if (op == EMBED) {
             data = e->frames;
         } else if (op > 15 && op != WINNER) fail("Invalid operation");

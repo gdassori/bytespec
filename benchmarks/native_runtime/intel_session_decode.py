@@ -12,7 +12,7 @@ import sys
 import time
 
 from benchmarks import thinkpad_session as hw
-from benchmarks.native_runtime import intel_telemetry
+from benchmarks.native_runtime import intel_kv, intel_telemetry
 from benchmarks.native_runtime.decode_session import (
     CPU_CONTROL_RUN, CPU_CONTROL_SHA256, EMISSIONS, REFERENCE_RUN, REFERENCE_TOK_S,
     checkpoint, positive, read_result, valid_token, worker,
@@ -228,8 +228,20 @@ def validate(path, wall_ns, report):
                   performance=primary, activation=activation)
 
 
+def validate_kv(output, report):
+    reference, _ = read_result(output / "target-0.json")
+    previous, _ = read_result(output / f"target-{len(ORDER + HALF_ORDER)-1}.json")
+    calls = dispatch_counts(report["routing"])["optimized"]
+    details = intel_kv.validate(output / "kv.json", reference, calls,
+                                previous_end=previous["start_ns"]+previous["elapsed_ns"])
+    report["kv_replay"] = details
+    report["kv_greedy"] = intel_kv.validate_greedy(output / "kv-greedy.json", reference, calls,
+                                                  details["end_ns"], report["worker_start_ns"] +
+                                                  report["worker_wall_ns"])
+
+
 def session(report, output, binary_path):
-    files = ["decode.json", "intel-t3.json", "routing.json", "trace.json", "stream.json",
+    files = ["kv.json", "kv-greedy.json", "decode.json", "intel-t3.json", "routing.json", "trace.json", "stream.json",
              *(f"target-{i}.json" for i in range(len(ORDER + HALF_ORDER)))]
     if any(os.path.lexists(output / name) for name in files):
         raise ValueError("Existing decode evidence")
@@ -264,12 +276,13 @@ def session(report, output, binary_path):
         raise ValueError("Decode input changed during execution")
     validate_probe(output / "intel-t3.json", report)
     validate(output / "decode.json", report["worker_wall_ns"], report)
+    validate_kv(output, report)
     hw.check(report)
 
 
 def run(output, binary_path):
     output = output.absolute()
-    report = dict(type="bytespec_intel_decode", schema_version=7, status="failed",
+    report = dict(type="bytespec_intel_decode", schema_version=8, status="failed",
                   phase="preflight", git_revision=os.environ["GITHUB_SHA"],
                   run_id=os.environ["GITHUB_RUN_ID"], attempt=os.environ["GITHUB_RUN_ATTEMPT"],
                   conditions=[], started_utc=hw.now(), **hw.telemetry_policy(),

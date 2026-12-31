@@ -242,6 +242,17 @@ BS_OP op10(global float *a, global const uint *p) {
     }
 }
 
+// Cache base pointers always use FP32 arena offsets. The index counts
+// logical K/V elements, including the time and head dimensions.
+static inline void bs_kv_store(global float *base, uint i, float value, uint compact) {
+    if (compact) vstore_half_rte(value, i, (global half *)base);
+    else base[i] = value;
+}
+
+static inline float bs_kv_load(global const float *base, uint i, uint compact) {
+    return compact ? vload_half(i, (global const half *)base) : base[i];
+}
+
 // Split-half text RoPE and KV append. Each Q projection includes its gate.
 BS_OP op11(global float *a, global const uint *p) {
     local float s[128];
@@ -251,23 +262,24 @@ BS_OP op11(global float *a, global const uint *p) {
     uint src = query ? p[0] + (BS_TOKEN * heads + g) * 2 * d
                      : p[1] + (BS_TOKEN * kv + g - heads) * d;
     uint gain = query ? p[3] : p[4];
-    uint dest = query ? p[5] + (BS_TOKEN * heads + g) * d
-                      : p[6] + (pos * kv + g - heads) * d;
+    global float *dest = a + (query ? p[5] : p[6]);
+    uint row = (query ? BS_TOKEN * heads + g : pos * kv + g - heads) * d;
+    uint compact = !query && p[14];
     float inv = bs_rms(a + src, s, d, as_float(p[13]));
     for (uint j = BS_LANE; j < pairs; j += 128) {
         float angle = (float)pos * pow(as_float(p[12]), -(float)j / (float)pairs);
         float c = cos(angle), sn = sin(angle);
         float x = a[src + j] * inv * a[gain + j];
         float y = a[src + j + pairs] * inv * a[gain + j + pairs];
-        a[dest + j] = x * c - y * sn;
-        a[dest + j + pairs] = x * sn + y * c;
+        bs_kv_store(dest, row + j, x * c - y * sn, compact);
+        bs_kv_store(dest, row + j + pairs, x * sn + y * c, compact);
     }
     for (uint j = p[11] + BS_LANE; j < d; j += 128)
-        a[dest + j] = a[src + j] * inv * a[gain + j];
+        bs_kv_store(dest, row + j, a[src + j] * inv * a[gain + j], compact);
     if (!query) {
         uint vsrc = p[2] + (BS_TOKEN * kv + g - heads) * d;
-        uint vdest = p[7] + (pos * kv + g - heads) * d;
-        for (uint j = BS_LANE; j < d; j += 128) a[vdest + j] = a[vsrc + j];
+        for (uint j = BS_LANE; j < d; j += 128)
+            bs_kv_store(a + p[7], row + j, a[vsrc + j], compact);
     }
 }
 
@@ -279,9 +291,10 @@ BS_OP op12(global float *a, global const uint *p) {
     uint group = BS_GROUP / (heads / kv), count = (uint)a[0] + BS_TOKEN + 1u;
     uint start = (BS_TOKEN * heads + BS_GROUP) * d;
     if (BS_LANE < count) {
-        uint k = p[2] + (BS_LANE * kv + group) * d;
+        uint k = (BS_LANE * kv + group) * d;
         float score = 0.0f;
-        for (uint j = 0; j < d; ++j) score += a[p[0] + start + j] * a[k + j];
+        for (uint j = 0; j < d; ++j)
+            score += a[p[0] + start + j] * bs_kv_load(a + p[2], k + j, p[8]);
         s[128 + BS_LANE] = score * rsqrt((float)d);
     }
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -298,7 +311,7 @@ BS_OP op12(global float *a, global const uint *p) {
     for (uint j = BS_LANE; j < d; j += 128) {
         float value = 0.0f;
         for (uint i = 0; i < count; ++i)
-            value += s[128 + i] * a[p[3] + (i * kv + group) * d + j];
+            value += s[128 + i] * bs_kv_load(a + p[3], (i * kv + group) * d + j, p[8]);
         a[p[4] + start + j] = value * bs_sigmoid(a[p[1] + 2 * start + d + j]);
     }
 }
