@@ -11,7 +11,7 @@ def check(path):
     if module.count(note) != 1 or struct.unpack_from("<I", module, module.index(note)+len(note))[0] != 0x03128004:
         raise ValueError("Expected ARL-H B0, IP 12.74.4")
     sections = subprocess.check_output(["readelf", "-W", "-S", path], text=True).split()
-    required = {"embed", "winner", "control67", "route_gu", "dense66", "wide66", "stream_read",
+    required = {"embed", "winner", "control67", "route_gu", "dense66", "wide66", "stream_read", "dispatch_marker",
                 *(f"op{i}" for i in range(16)),
                 *(f"mat{i}" for i in (0, 1, 8, 64, 66, 67, 68))}
     found = {name[6:] for name in sections if name.startswith(".text.")}
