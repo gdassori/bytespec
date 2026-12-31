@@ -181,7 +181,7 @@ static ze_kernel_handle_t get_kernel(Engine *e, U op) {
         else snprintf(name, sizeof(name), "op%u", op);
         ze_kernel_desc_t desc = {.stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName=name};
         ZE(zeKernelCreate(e->module, &desc, &e->kernels[op]));
-        U size = op == WINNER ? 1 : op == GROUP ? 32 : op == TILE3 ? 64 :
+        U size = op == WINNER ? 1 : (op == GROUP || op == TILE3) ? 32 :
                  op == WIDE66 || op == MTP_PAIR || op < CONTROL ? 128 : 16;
         ZE(zeKernelSetGroupSize(e->kernels[op], size, 1, 1));
         ZE(zeKernelSetArgumentValue(e->kernels[op], 0, sizeof(e->arena), &e->arena));

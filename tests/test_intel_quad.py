@@ -29,7 +29,7 @@ class QuadTests(unittest.TestCase):
                 (cls.host.simulate, [ptr, ptr, ptr, U], None),
                 (cls.host.simulate_triple, [ptr, ptr, ptr], None),
                 (cls.host.simulate_dense3, [ptr, ptr, ptr], None),
-                (cls.host.simulate_tile3, [ptr, ptr, ptr], None),
+                (cls.host.simulate_tile3, [ptr, ptr, ptr], U),
                 (cls.host.simulate_quad, [ptr, ptr, ptr], None),
                 (cls.host.simulate_gu, [ptr]*6, None)):
             fn.argtypes, fn.restype = args, result
@@ -110,8 +110,10 @@ class QuadTests(unittest.TestCase):
                 self.host.simulate_dense3(None, p, None)
 
     def test_tile3_matches_triple(self):
-        # Exercise full mixer, QKV and partial final subgroup tiles.
-        for width, rows in ((256, 8192), (2048, 12288), (2048, 8193)):
+        # Exercise full mixer and QKV, an odd tail in either subgroup,
+        # and a complete last pair with the second subgroup idle.
+        for width, rows in ((256, 8192), (2048, 12288), (2048, 8193),
+                            (256, 8194), (256, 8195)):
             with self.subTest(width=width, rows=rows):
                 buf = self.packed(66, width, rows)
                 x, y = 20, 20 + 3*width + 9
@@ -122,18 +124,19 @@ class QuadTests(unittest.TestCase):
                 p = (U*32)(x, y, width, rows, 3, 66, self.host.packed_bytes(66, width),
                            0, 0, 0, 0, 1, 256)
                 self.host.simulate_triple(control, p, buf)
-                self.host.simulate_tile3(result, p, buf)
+                self.assertEqual(self.host.simulate_tile3(result, p, buf), (rows + 1) // 2)
                 self.check_output(control, result, y, 3*rows)
 
     def test_tile3_guards_before_reads(self):
-        for field, value in ((2, 512), (2, 4096), (3, 8191), (3, 248321), (4, 2), (4, 4),
-                             (5, 68), (6, 163), (7, 8), (10, 1), (11, 2), (13, 1)):
+        for field, value in ((2, 512), (2, 4096), (3, 0), (3, 8191), (3, 248321),
+                             (4, 2), (4, 4), (5, 68), (6, 163), (7, 8), (10, 1),
+                             (11, 0), (11, 2), (13, 1)):
             with self.subTest(field=field, value=value):
                 p = (U*32)(0, 768, 256, 8192, 3, 66, 164, 0, 0, 0, 0, 1, 256)
                 p[field] = value
                 if field == 2:
                     p[6] = self.host.packed_bytes(66, value)
-                self.host.simulate_tile3(None, p, None)
+                self.assertEqual(self.host.simulate_tile3(None, p, None), 0)
 
     def test_all_32_routed_slots(self):
         rows, width, experts, k = 3, 2048, 11, 8

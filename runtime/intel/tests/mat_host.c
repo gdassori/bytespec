@@ -116,20 +116,27 @@ void simulate_dense3(float *arena, uint *p, const uchar *weights) {
     simulate_groups(arena, p, weights, 0, NULL, NULL, NULL, dense3, NULL);
 }
 
-void simulate_tile3(float *arena, uint *p, const uchar *weights) {
-    // Compact X dimension to exercise tiled Y offsets and excess groups
-    // even in small tests. Each subgroup has a separate reduction.
+uint simulate_tile3(float *arena, uint *p, const uchar *weights) {
+    // Two SIMD16 subgroups each reduce a pair of rows. Count active
+    // subgroups to catch duplicate work in the padded X/Y and Z groups.
+    uint active = 0;
     grid[0] = 32;
     grid[1] = ((p[3]+3)/4 + grid[0]-1) / grid[0];
     grid[2] = 1;
     for (group[2] = 0; group[2] <= grid[2]; ++group[2])
         for (group[1] = 0; group[1] <= grid[1]; ++group[1])
             for (group[0] = 0; group[0] < grid[0]; ++group[0])
-                for (active_lane = 64; active_lane--;) {
+                for (active_lane = 32; active_lane--;) {
                     if (get_sub_group_local_id() == 15) memset(accumulators, 0, sizeof(accumulators));
                     result_index = 0;
                     tile3(arena, p, weights);
+                    if (!result_index) continue;
+                    const uint row = 4*(group[0] + grid[0]*group[1]) + 2*get_sub_group_id();
+                    if (group[2] || row >= p[3] || result_index != (row+1 == p[3] ? 3u : 6u))
+                        return UINT32_MAX;
+                    if (!get_sub_group_local_id()) ++active;
                 }
+    return active;
 }
 
 void simulate_quad(float *arena, uint *p, const uchar *weights) {

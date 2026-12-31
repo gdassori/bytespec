@@ -248,11 +248,15 @@ order. The shared-input crossover has these arms.
 | compact | dense3 | 12 Z groups per row |
 | both | tile3 on 123 large products | 12 Z groups per row |
 
-The tile3 kernel assigns a complete row to each of four SIMD16 subgroups
-in a 64-lane workgroup. Both layouts use the same inlined dense3 row
-function, paired U27 input loads, SIMD16 MADs and FP32 reduction order.
-No inter-row synchronization is needed. Only matrices with 256 or
+The tile3 kernel maps two SIMD16 subgroups to four rows in a 32-lane
+workgroup. Each subgroup applies one load of the three input activations
+to two consecutive rows. It updates six independent MAD chains and keeps
+the original FP32 order of weights, scales and reductions for each row.
+An odd final row uses the dense3 row function. Only matrices with 256 or
 2,048 input columns and at least 8,192 output rows use this mapping.
+The earlier four-subgroup tile used independent activation loads per row.
+The new mapping halves logical activation requests on complete pairs.
+This does not imply that measured memory traffic will halve.
 
 The compact variants scan the 24 candidate slots into a dense prefix
 of membership words. The low byte holds the original leader slot.
