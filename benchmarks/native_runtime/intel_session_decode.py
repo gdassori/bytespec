@@ -12,7 +12,7 @@ import sys
 import time
 
 from benchmarks import thinkpad_session as hw
-from benchmarks.native_runtime import intel_bottleneck, intel_kv, intel_telemetry
+from benchmarks.native_runtime import intel_bottleneck, intel_kv, intel_oracle, intel_telemetry
 from benchmarks.native_runtime.decode_session import (
     CPU_CONTROL_RUN, CPU_CONTROL_SHA256, EMISSIONS, REFERENCE_RUN, REFERENCE_TOK_S,
     checkpoint, positive, read_result, valid_token, worker,
@@ -249,7 +249,8 @@ def validate_kv(output, report):
 
 
 def session(report, output, binary_path):
-    files = [*intel_bottleneck.FILES, "kv.json", "kv-greedy.json", "decode.json", "intel-t3.json", "routing.json", "trace.json", "stream.json",
+    files = [intel_oracle.FILE, *intel_bottleneck.FILES, "kv.json", "kv-greedy.json", "decode.json",
+             "intel-t3.json", "routing.json", "trace.json", "stream.json",
              *(f"target-{i}.json" for i in range(len(ORDER + HALF_ORDER)))]
     if any(os.path.lexists(output / name) for name in files):
         raise ValueError("Existing decode evidence")
@@ -286,6 +287,7 @@ def session(report, output, binary_path):
     validate(output / "decode.json", report["worker_wall_ns"], report)
     validate_kv(output, report)
     report["bottleneck"] = intel_bottleneck.validate(output, report, replay_stats)
+    report["oracle4"] = intel_oracle.validate(output, report, replay_stats)
     hw.check(report)
 
 

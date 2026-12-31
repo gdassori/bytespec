@@ -68,7 +68,8 @@ BS_MAT_INLINE void bs_project(global float *a, global const uint *p,
     uint row = get_group_id(0) + get_num_groups(0) * get_group_id(1);
     const uint slot = get_group_id(2);
     const uint width = p[2], rows = p[3], batch = p[4], active = p[7];
-    if (row >= rows || (batch != 1 && batch != 2) ||
+    const int four_routed = kind == 64 && batch == 4 && active == 8;
+    if (row >= rows || (batch != 1 && batch != 2 && !four_routed) ||
         slot >= (active ? active * batch : 1u)) return;
     uint x = p[0], y = p[1] + row;
     const int paired = batch == 2 && !active;
@@ -172,6 +173,103 @@ BS_MAT(control67, 67, 1)
 // fifth bits. Shift the entire high plane once before extracting digits.
 BS_MAT_INLINE float bs_u27_weight(uint lo, uint hi, uint j) {
     return (float)((int)(((lo >> (4*j)) & 15u) | ((hi >> j) & 16u)) - 13);
+}
+
+// Four independent FP32 accumulators share one weight decode. Preserve
+// the column order within each lane and the per-block scaling of mat66/68.
+typedef struct { float t0, t1, t2, t3; } bs_quad_sums;
+
+BS_MAT_INLINE bs_quad_sums bs_quad_mad(bs_quad_sums sums, float w,
+                                       global const float *x, uint width) {
+    const float x0 = x[0], x1 = x[width], x2 = x[2*width], x3 = x[3*width];
+    sums.t0 = bs_mad16(w, x0, sums.t0);
+    sums.t1 = bs_mad16(w, x1, sums.t1);
+    sums.t2 = bs_mad16(w, x2, sums.t2);
+    sums.t3 = bs_mad16(w, x3, sums.t3);
+    return sums;
+}
+
+BS_MAT_INLINE bs_quad_sums bs_quad_float(global const float *x, global const uchar *base,
+                                         uint width, int binary16) {
+    const uint lane = get_local_id(0);
+    bs_quad_sums sums = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (lane < width) {
+        // Seed the vISA accumulator registers with the same first FMA as
+        // mat0/mat1, preserving the rounding and sign of a zero result.
+        const float w = binary16 ? bs_half_load(base + 2*lane) : ((global const float *)base)[lane];
+        sums.t0 = fma(w, x[lane], 0.0f);
+        sums.t1 = fma(w, x[width + lane], 0.0f);
+        sums.t2 = fma(w, x[2*width + lane], 0.0f);
+        sums.t3 = fma(w, x[3*width + lane], 0.0f);
+        for (uint i = lane + 16; i < width; i += 16) {
+            const float value = binary16 ? bs_half_load(base + 2*i) : ((global const float *)base)[i];
+            sums = bs_quad_mad(sums, value, x + i, width);
+        }
+    }
+    return sums;
+}
+
+BS_MAT_INLINE bs_quad_sums bs_quad_quant(global const float *x, global const uchar *base,
+                                         uint width, int u81) {
+    const uint lane = get_local_id(0), blocks = width / 128, bytes = u81 ? 112 : 80;
+    global const uchar *scales = base + bytes * blocks;
+    bs_quad_sums sums = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint b = 0; b < blocks; ++b) {
+        global const uchar *src = base + b * bytes;
+        const uint lo = ((global const uint *)src)[lane];
+        const uint mid = u81 ? (uint)((global const ushort *)(src + 64))[lane] << 4 : 0u;
+        const uint hi = (uint)src[(u81 ? 96 : 64) + lane] << (u81 ? 6 : 4);
+        const float scale = bs_half_load(scales + 2*b);
+        global const float *block = x + 128*b + lane;
+        bs_quad_sums part;
+        #pragma unroll 8
+        for (uint j = 0; j < 8; ++j) {
+            const float weight = u81
+                ? (float)((int)(((lo >> (4*j)) & 15u) | ((mid >> (2*j)) & 48u)
+                                 | ((hi >> j) & 64u)) - 40)
+                : bs_u27_weight(lo, hi, j);
+            if (j == 0) {
+                part.t0 = weight * block[0];
+                part.t1 = weight * block[width];
+                part.t2 = weight * block[2*width];
+                part.t3 = weight * block[3*width];
+            } else {
+                part = bs_quad_mad(part, weight, block + 16*j, width);
+            }
+        }
+        sums.t0 = fma(part.t0, scale, sums.t0);
+        sums.t1 = fma(part.t1, scale, sums.t1);
+        sums.t2 = fma(part.t2, scale, sums.t2);
+        sums.t3 = fma(part.t3, scale, sums.t3);
+    }
+    return sums;
+}
+
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(16, 1, 1)))
+kernel void quad(global float *a, global const uint *p, global const uchar *w) {
+    const uint row = get_group_id(0) + get_num_groups(0) * get_group_id(1);
+    const uint width = p[2], rows = p[3], kind = p[5];
+    if (row >= rows || get_group_id(2) || !width || p[4] != 4 || p[7] || p[13] ||
+        (kind >= 64 && width % 128)) return;
+    global const float *x = a + p[0];
+    global const uchar *base = w + row*p[6];
+    bs_quad_sums sums;
+    if (kind == 66) sums = bs_quad_quant(x, base, width, 0);
+    else if (kind == 68) sums = bs_quad_quant(x, base, width, 1);
+    else if (kind == 0) sums = bs_quad_float(x, base, width, 0);
+    else if (kind == 1) sums = bs_quad_float(x, base, width, 1);
+    else return;
+    const float y0 = sub_group_reduce_add(sums.t0);
+    const float y1 = sub_group_reduce_add(sums.t1);
+    const float y2 = sub_group_reduce_add(sums.t2);
+    const float y3 = sub_group_reduce_add(sums.t3);
+    if (!get_local_id(0)) {
+        global float *y = a + p[1] + row;
+        y[0] = y0;
+        y[rows] = y1;
+        y[2*rows] = y2;
+        y[3*rows] = y3;
+    }
 }
 
 typedef struct { float first, second; } bs_u27_pair;
@@ -314,12 +412,14 @@ kernel void route_gu(global float *a, global const uint *p,
     const uint row = get_group_id(0) + get_num_groups(0) * get_group_id(1);
     const uint slot = get_group_id(2);
     const uint width = p[2], rows = p[3], batch = p[4], active = p[7];
-    if (row >= rows || (batch != 1 && batch != 2) || !active || slot >= active*batch ||
+    if (row >= rows || (batch != 1 && batch != 2 && !(batch == 4 && active == 8)) ||
+        !active || slot >= active*batch ||
         !width || width % 512 || p[5] != 67 || p[10]) return;
     const float id = a[p[8] + slot];
     if (!(id >= 0.0f && id < (float)p[12]) || (float)(uint)id != id) return;
     const float low = a[p[9] + (uint)id];
-    global const float *x = a + p[0] + (slot >= active ? width : 0u);
+    const uint token = batch == 4 ? slot / 8 : (uint)(slot >= active);
+    global const float *x = a + p[0] + token * width;
     bs_gu_pair sum;
     if (low == -1.0f) {
         const float high = a[p[13] + (uint)id];

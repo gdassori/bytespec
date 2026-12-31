@@ -12,7 +12,7 @@ static inline float bs_sigmoid(float x) {
     return x >= 0.0f ? 1.0f / (1.0f + z) : z / (1.0f + z);
 }
 
-// A fixed reduction tree keeps single and paired requests in the same
+// A fixed reduction tree keeps all batch sizes in the same
 // summation order. The final fence protects a subsequent reuse of scratch.
 static inline float bs_sum(local float *s, float value) {
     const uint i = BS_LANE;
@@ -166,8 +166,9 @@ BS_OP op7(global float *a, global const uint *p) {
     a[p[4] + out] = sum + a[p[2] + out] * bs_sigmoid(a[p[3] + BS_TOKEN]);
 }
 
-// Causal depthwise convolution. A taps+1 ring preserves the prefix on
-// rejection. Read same-batch inputs directly from the QKV projection.
+// Causal depthwise convolution. A taps+1 ring permits pair rejection.
+// Each lane owns its channels and writes history in chronological order.
+// Read same-batch inputs directly from the QKV projection.
 BS_OP op8(global float *a, global const uint *p) {
     local float s[128];
     uint d = p[5], groups = p[6], taps = p[8], channels = (2 * groups + p[7]) * d;
@@ -198,6 +199,7 @@ BS_OP op8(global float *a, global const uint *p) {
 
 // One workgroup updates one value channel. The host publishes the slot of
 // the last accepted step. A speculative pair never overwrites the prior slot.
+// A four-position oracle wraps the ring and must commit all four steps.
 BS_OP op9(global float *a, global const uint *p) {
     local float s[128];
     uint d = p[8], groups = p[9], inner = p[10] * d;

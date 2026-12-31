@@ -1,0 +1,146 @@
+"""Check four-position execution against four independent serial submissions."""
+from array import array
+import ctypes as ct
+import math
+from pathlib import Path
+from random import Random
+import struct
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import test_native_verify as fixture
+from benchmarks.native_runtime import intel_graph as g
+from benchmarks.native_runtime.intel_route import optimize
+from benchmarks.native_runtime.intel_schedule import compact_kv
+
+ARENA = 65536
+
+
+class QuadGraph(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        folder = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(folder.cleanup)
+        path = Path(folder.name)
+        core = path / "core.gguf"
+        fixture.checkpoint(core, path / "table.gguf")
+        with patch.object(g, "ARENA_FLOATS", ARENA):
+            cls.graph = g.build(core)
+
+    def test_spans_and_frames(self):
+        graph = self.graph
+        self.assertEqual(g.BATCHES, (1, 2, 4))
+        self.assertEqual(graph.lookup - graph.hidden, 4 * 256)
+        self.assertEqual(graph.winners - graph.lookup, 4 * 128)
+        for batch, ops in zip(g.BATCHES, graph.programs, strict=True):
+            self.assertEqual(optimize(graph, batch)[0], ops)
+            args = {op: p for op, _, _, _, p, _ in ops}
+            self.assertEqual(args[g.ARGMAX][2], graph.winners + 4 * 2 * g.TILES)
+            self.assertEqual(args[g.CONVOLVE][9], batch)
+            self.assertEqual(args[g.DELTA][11], batch)
+            self.assertEqual(graph.state_spans, (
+                (args[g.PLE_GATE][6], 65 * 256),
+                (args[g.CONVOLVE][3], 4 * 64),
+                (args[g.DELTA][6], 3 * 32 * 8),
+                (args[g.ROTATE][6], 65 * 64),
+                (args[g.ROTATE][7], 65 * 64),
+            ))
+        end = graph.winners + 8 * g.TILES
+        for offset, count in graph.state_spans:
+            self.assertGreaterEqual(offset, end)
+            end = offset + count
+            self.assertLessEqual(end, len(graph.arena))
+            self.assertFalse(any(graph.arena[offset:end]))
+
+    def test_pack_all_positions(self):
+        size = g.CAPACITY * 2 * 256
+        ops = []
+        for layer in range(10):
+            k = 4096 + 2 * size * layer
+            v = k + size
+            ops.append((g.ROTATE, 18, 4, 1, [1, 2, 3, 4, 5, 6, k, v, 256, 16, 2, 64, 7, 8], None))
+            ops.append((g.ATTENTION, 16, 4, 1, [6, 1, k, v, 9, 256, 16, 2], None))
+        compact = compact_kv(ops, batch=4)
+        for old, new in zip(ops, compact, strict=True):
+            self.assertEqual(old[:4], new[:4])
+            i = 7 if old[0] == g.ROTATE else 3
+            p = old[4]
+            self.assertEqual(new[4], [*p[:i], p[i] - size // 2, *p[i+1:], 1])
+        for bad in (True, 0, 1, 2, 3, 4., 8):
+            with self.assertRaises(ValueError):
+                compact_kv(ops, batch=bad)
+        ops[-1] = (g.ATTENTION, 16, 2, 1, *ops[-1][4:])
+        with self.assertRaises(ValueError):
+            compact_kv(ops, batch=4)
+
+    def test_serial_state_and_outputs(self):
+        root = Path(__file__).resolve().parents[1] / "runtime/intel"
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        path = Path(folder.name)
+        # Reuse the KV test's cooperative CPU lanes for all stateful kernels.
+        source = (root / "ops.cl").read_text().replace("local float s[", "static float s[")
+        (path / "ops_host.inc").write_text(source)
+        lib = path / "quad.so"
+        subprocess.run(["cc", "-std=c11", "-O2", "-fPIC", "-shared", "-fno-strict-aliasing",
+                        "-Wall", "-Wextra", "-Werror", "-Wno-attributes",
+                        "-I", str(path), str(root / "tests/kv_host.c"), "-lm", "-o", str(lib)], check=True, timeout=30)
+        run = ct.CDLL(str(lib)).execute
+        run.argtypes = [ct.c_uint32] * 3 + [ct.c_void_p] * 2
+        run.restype = None
+        for pos, packed in ((1, False), (61, True)):
+            with self.subTest(pos=pos, packed=packed):
+                serial = self.replay(run, 1, pos, packed)
+                quad = self.replay(run, 4, pos, packed)
+                for key in serial:
+                    self.assertTrue(serial[key] == quad[key], f"Mismatch at {key}")
+
+    def replay(self, run, batch, pos, packed):
+        # Inject identical nonzero projected rows in both recordings, isolating
+        # the causal kernels from any differences between matrix kernels.
+        rng = Random(940)
+        graph = self.graph
+        ops = graph.programs[g.BATCHES.index(batch)]
+        a = graph.arena[:] + array("f", [0]) * (ARENA - len(graph.arena))
+
+        def values(n):
+            return array("f", (rng.uniform(-1., 1.) for _ in range(n)))
+
+        for start, size in graph.state_spans:
+            a[start:start+size] = values(size)
+        if packed:
+            key, size = graph.state_spans[-2]
+            a[key:key+size] = array("f", struct.pack(f"<{2*size}e", *values(2*size)))
+        initial = a[:len(graph.arena)].tobytes()
+        hidden = values(4 * 256)
+        data = {name: values(4 * p[3]) for op, _, _, _, p, name in ops if op == g.MAT and not p[7]}
+        outputs = {g.CONVOLVE: (4, 64), g.DELTA: (7, 32), g.GATE: (4, 32), g.ROTATE: (5, 128),
+                   g.ATTENTION: (4, 128), g.PLE_GATE: (5, 256), g.PLE_ADD: (0, 256)}
+        result = {op: bytearray() for op in outputs}
+        for step in range(0, 4, batch):
+            a[0], a[1] = pos + step, (pos + step) % 3
+            a[graph.hidden:graph.hidden+batch*256] = hidden[step*256:(step+batch)*256]
+            for op, x, y, _, params, name in ops:
+                if op == g.MAT and name in data:
+                    start, width = params[1], params[3]
+                    a[start:start+batch*width] = data[name][step*width:(step+batch)*width]
+                if op not in outputs:
+                    continue
+                p = params.copy()
+                if packed and op in (g.ROTATE, g.ATTENTION):
+                    p[7 if op == g.ROTATE else 3] -= size // 2
+                    p.append(1)
+                run(op, x, y, a.buffer_info()[0], (ct.c_uint32 * 32)(*p))
+                i, width = outputs[op]
+                rows = a[p[i]:p[i]+batch*width]
+                self.assertTrue(all(map(math.isfinite, rows)))
+                result[op].extend(rows.tobytes())
+        for start, size in graph.state_spans:
+            result["state", start] = a[start:start+size].tobytes()
+        # The inactive half of the KV allocation remains untouched.
+        if packed:
+            start, size = graph.state_spans[-1]
+            self.assertTrue(result["state", start] == initial[4*start:4*(start+size)])
+        return result
