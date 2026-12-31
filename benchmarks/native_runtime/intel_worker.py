@@ -16,7 +16,7 @@ from benchmarks.native_runtime import (
 )
 from benchmarks.native_runtime.intel_route import FUSED_GU, optimize
 from benchmarks.native_runtime.intel_schedule import (
-    BASELINE, DENSE66, FACTORS, HALF_INPUT, HALF_ORDER, KV16, ORACLE4, ORDER, PAIRED, REUSE_PAIR, REUSE_TRIPLE,
+    BASELINE, DENSE66, FACTORS, HALF_INPUT, HALF_ORDER, KV16, ORACLE4, ORDER, PAIRED, REUSE_PAIR,
     TRACE_BASELINE, TRACE_KV16, TRACE_ORACLE4, TRACE_REUSE, TRACE_STEPS, TRACE_TUNED, TUNED,
     VERIFY_LISTS, WIDE66, compact_kv, specialize, stages,
 )
@@ -372,16 +372,18 @@ class Target:
 
     def record_widths(self):
         """Record only the candidate positions used by each shorter MTP rollout."""
-        for batch, variant in ((2, REUSE_PAIR), (3, REUSE_TRIPLE)):
+        for batch, variants in ((2, (REUSE_PAIR,)), (3, intel_mtp.TRIPLES.values())):
             ops, routing = optimize(self.graph, batch)
             expected = dict(self.routing, skipped_groups=batch*self.routing["skipped_groups"])
             grouped = intel_reuse.grouped(compact_kv(ops, batch=batch), batch=batch)
             labels = intel_reuse.labels(grouped, batch=batch)
             if routing != expected or [k for k in labels if k != "expert_groups"] != self.labels[KV16]:
                 raise ValueError("Changed short verification schedule")
-            self.record(variant, commands(self.graph, batch, self.gather.scale, self.indices, grouped))
-            if self.counts[variant] != 1625:
-                raise ValueError("Invalid short verification dispatch count")
+            program = commands(self.graph, batch, self.gather.scale, self.indices, grouped)
+            for variant in variants:
+                self.record(variant, program)
+                if self.counts[variant] != 1625:
+                    raise ValueError("Invalid short verification dispatch count")
 
     def reuse(self, ops, greedy, output):
         """Cross gate/up and down reuse on the same four-position graph."""

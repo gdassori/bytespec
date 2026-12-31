@@ -6,6 +6,7 @@
 
 _Static_assert(ARENA == 66u*1024*1024, "Four recurrent state slots must fit");
 _Static_assert(REUSE_TRIPLE == 22 && REUSE_PAIR == 23, "Verification ABI changed");
+_Static_assert(TRIPLE_DELTA == 24 && TRIPLE_WIDE == 25 && TRIPLE_BOTH == 26, "Triple ABI changed");
 
 static Engine engine;
 static float arena[ARENA], hidden[4*HIDDEN+1];
@@ -93,6 +94,21 @@ static void verify(U width, U committed) {
     assert(WIFEXITED(status) && WEXITSTATUS(status) == EXIT_FAILURE); \
 } while (0)
 
+static void delta_geometry(void) {
+    Command c = {.op=9, .x=4096, .y=1, .z=1,
+                 .p={2, 24578, 24610, 64, 24770, 24802, 24834, ARENA-3*4096, 128, 16, 32, 3}};
+    check_delta16(&c);
+    MUST_FAIL(c.x--; check_delta16(&c));
+    MUST_FAIL(c.y++; check_delta16(&c));
+    MUST_FAIL(c.z++; check_delta16(&c));
+    for (U i=0; i<12; ++i) {
+        MUST_FAIL(c.p[i] = UINT32_MAX; check_delta16(&c));
+    }
+    MUST_FAIL(c.p[6] = ARENA-4*4096*128+1; check_delta16(&c));
+    MUST_FAIL(c.p[7]++; check_delta16(&c));
+    MUST_FAIL(c.p[11] = 4; check_delta16(&c));
+}
+
 static void invalid_calls(void) {
     seed(ORACLE4);
     prepare(ORACLE4, 4, 1);
@@ -159,10 +175,14 @@ int main(void) {
     engine.hidden = 2;
     engine.winners = 2+4*HIDDEN;
     for (U i=0; i<LISTS; ++i) engine.lists[i] = (ze_command_list_handle_t)(uintptr_t)(i+1);
+    delta_geometry();
     invalid_calls();
     const U variants[] = {ORACLE4, REUSE_DOWN, REUSE_GU, REUSE_BOTH};
     for (U v=0; v<4; ++v) mixed_rejections(variants[v], 4);
     mixed_rejections(REUSE_TRIPLE, 3);
+    mixed_rejections(TRIPLE_DELTA, 3);
+    mixed_rejections(TRIPLE_WIDE, 3);
+    mixed_rejections(TRIPLE_BOTH, 3);
     mixed_rejections(REUSE_PAIR, 2);
     MUST_FAIL(bs_verify4(&engine, 1, NULL, raw, ids, NULL, &accepted));
     MUST_FAIL(bs_state(&engine, ARENA-1, 2));

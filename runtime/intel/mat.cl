@@ -382,6 +382,54 @@ kernel void wide66(global float *a, global const uint *p, global const uchar *w)
     if (!lane) a[p[1] + row] = result;
 }
 
+// Narrow triple projections split a row over eight SIMD16 subgroups.
+// Publish three independent dots per block in 12 KiB of SLM, plus 256
+// bytes of scales. Subgroup zero applies the scales in triple's order.
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(128, 1, 1)))
+kernel void wide3(global float *a, global const uint *p, global const uchar *w) {
+    local float parts[3][64*16], scales[64];
+    const uint row = get_group_id(0) + get_num_groups(0) * get_group_id(1);
+    const uint width = p[2], rows = p[3], blocks = width / 128;
+    if (row >= rows || rows > 512 || get_group_id(2) || (width != 2048 && width != 8192) ||
+        p[4] != 3 || p[5] != 66 || p[6] != blocks*82 || p[7] || p[13]) return;
+    const uint lane = get_sub_group_local_id(), subgroup = get_sub_group_id();
+    const uint i = get_local_id(0);
+    global const uchar *base = w + row*p[6];
+    if (i < blocks) scales[i] = bs_half_load(base + 80*blocks + 2*i);
+    #pragma unroll 2
+    for (uint b = subgroup; b < blocks; b += 8) {
+        global const uchar *src = base + 80*b;
+        const uint lo = ((global const uint *)src)[lane], hi = (uint)src[64 + lane] << 4;
+        global const float *x = a + p[0] + 128*b + lane;
+        const float first = bs_u27_weight(lo, hi, 0);
+        bs_dense_sums dot = {first*x[0], first*x[width], first*x[2*width], 0.0f};
+        #pragma unroll 7
+        for (uint j = 1; j < 8; ++j)
+            dot = bs_dense_mad(dot, bs_u27_weight(lo, hi, j), x + 16*j, width, 0);
+        parts[0][16*b + lane] = dot.t0;
+        parts[1][16*b + lane] = dot.t1;
+        parts[2][16*b + lane] = dot.t2;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (subgroup) return;
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
+    #pragma unroll 4
+    for (uint b = 0; b < blocks; ++b) {
+        s0 = fma(parts[0][16*b + lane], scales[b], s0);
+        s1 = fma(parts[1][16*b + lane], scales[b], s1);
+        s2 = fma(parts[2][16*b + lane], scales[b], s2);
+    }
+    const float y0 = sub_group_reduce_add(s0);
+    const float y1 = sub_group_reduce_add(s1);
+    const float y2 = sub_group_reduce_add(s2);
+    if (!lane) {
+        global float *y = a + p[1] + row;
+        y[0] = y0;
+        y[rows] = y1;
+        y[2*rows] = y2;
+    }
+}
+
 // Gate and up share the routing tables and input vector. Keep their two
 // independent FP32 chains in the exact order used by mat67 and mat64.
 typedef struct { float gate, up; } bs_gu_pair;

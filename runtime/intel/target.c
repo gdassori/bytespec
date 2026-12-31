@@ -11,7 +11,7 @@ enum { ARENA = 66u*1024*1024, FRAME = 3456, HIDDEN = 8192, VOCAB = 248320,
        MAX_MAT = 1024, MAX_OP = 4096, PARAMS = 32, ROUTE_GU = 89,
        DENSE66 = 90, WIDE66 = 91, QUAD_MAT = 92, GROUP = 93,
        GROUP_DOWN = 94, GROUP_GU = 95, MTP_PAIR = 96,
-       TRIPLE_MAT = 97, KERNELS = TRIPLE_MAT,
+       TRIPLE_MAT = 97, DELTA16 = 98, WIDE3 = 99, KERNELS = WIDE3,
        LAYERS = 40, ROUTE_WORDS = 64*LAYERS,
        EMBED = 17, WINNER = 18, CONTROL = 19, MAT_BASE = 20 };
 // Timestamped replays have their own lists. The throughput lists contain
@@ -19,7 +19,8 @@ enum { ARENA = 66u*1024*1024, FRAME = 3456, HIDDEN = 8192, VOCAB = 248320,
 enum { BASELINE, PAIRED, TUNED, HALF_INPUT, KV16, RESTORE_SHARED, RESTORE_MIXER, RESTORE_BOTH,
        TRACE_BASELINE, TRACE_TUNED, TRACE_KV16, TRACE_SHARED, TRACE_MIXER, TRACE_BOTH,
        ORACLE4, TRACE_ORACLE4, REUSE_DOWN, REUSE_GU, REUSE_BOTH,
-       TRACE_DOWN, TRACE_GU, TRACE_REUSE, REUSE_TRIPLE, REUSE_PAIR, LISTS,
+       TRACE_DOWN, TRACE_GU, TRACE_REUSE, REUSE_TRIPLE, REUSE_PAIR,
+       TRIPLE_DELTA, TRIPLE_WIDE, TRIPLE_BOTH, LISTS,
        MTP_FULL = LISTS, MTP_PRIME, ALL_LISTS };
 enum { MTP_PREFIX = 12, MTP_COMMANDS = 41, MTP_ROW = 1280, MTP_ROWS = 40960 };
 
@@ -30,7 +31,7 @@ static int is_quad(U variant) {
 // Grouped KV16 pairs are distinct from the original FP32 PAIRED control.
 static U verification_width(U variant) {
     if (is_quad(variant)) return 4;
-    if (variant == REUSE_TRIPLE) return 3;
+    if (variant == REUSE_TRIPLE || (variant >= TRIPLE_DELTA && variant <= TRIPLE_BOTH)) return 3;
     if (variant == REUSE_PAIR) return 2;
     return 0;
 }
@@ -162,6 +163,8 @@ static ze_kernel_handle_t get_kernel(Engine *e, U op) {
         else if (op == WIDE66) strcpy(name, "wide66");
         else if (op == QUAD_MAT) strcpy(name, "quad");
         else if (op == TRIPLE_MAT) strcpy(name, "triple");
+        else if (op == DELTA16) strcpy(name, "delta16");
+        else if (op == WIDE3) strcpy(name, "wide3");
         else if (op == GROUP) strcpy(name, "expert_groups");
         else if (op == GROUP_DOWN) strcpy(name, "reuse_down");
         else if (op == GROUP_GU) strcpy(name, "reuse_gu");
@@ -171,7 +174,7 @@ static ze_kernel_handle_t get_kernel(Engine *e, U op) {
         ze_kernel_desc_t desc = {.stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName=name};
         ZE(zeKernelCreate(e->module, &desc, &e->kernels[op]));
         U size = op == WINNER ? 1 : op == GROUP ? 32 :
-                 op == WIDE66 || op == MTP_PAIR || op < CONTROL ? 128 : 16;
+                 op == WIDE66 || op == WIDE3 || op == MTP_PAIR || op < CONTROL ? 128 : 16;
         ZE(zeKernelSetGroupSize(e->kernels[op], size, 1, 1));
         ZE(zeKernelSetArgumentValue(e->kernels[op], 0, sizeof(e->arena), &e->arena));
     }
@@ -301,6 +304,18 @@ static void check_mtp(const Engine *e, const Command *c, U count) {
     }
 }
 
+// The register-resident reduction covers exactly one 128-element state
+// row per workgroup. Keep all four rollback slots in the original layout.
+static void check_delta16(const Command *cmd) {
+    const U *p = cmd->p;
+    if (cmd->x != 4096 || cmd->y != 1 || cmd->z != 1 ||
+        p[8] != 128 || p[9] != 16 || p[10] != 32 || p[11] != 3 ||
+        (p[3] != 32 && p[3] != 64) || !span(p[0], 3*8192) ||
+        !span(p[1], 2*p[3]+32) || !span(p[2], 2*p[3]+32) ||
+        !span(p[4], 32) || !span(p[5], 32) || !span(p[6], 4*4096*128) ||
+        !span(p[7], 3*4096)) fail("Invalid SIMD16 delta geometry");
+}
+
 static U record_list(Engine *e, U variant, U count, const Command *commands) {
     const int mtp = variant >= LISTS;
     const U width = verification_width(variant);
@@ -310,6 +325,9 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
     const int reuse = !mtp && variant >= REUSE_DOWN;
     const int gu = reuse && variant != REUSE_DOWN && variant != TRACE_DOWN;
     const int down = reuse && variant != REUSE_GU && variant != TRACE_GU;
+    const int delta = variant == TRIPLE_DELTA || variant == TRIPLE_BOTH;
+    const int wide = variant == TRIPLE_WIDE || variant == TRIPLE_BOTH;
+    U delta_count = 0, wide_count = 0;
     U fused = 0, grouped = 0, projected = 0, selection = 0;
     U *members = NULL;
     ze_command_list_desc_t desc = {.stype=ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC,
@@ -326,6 +344,10 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
         ze_kernel_handle_t kernel = NULL;
         if (mtp && op == MTP_PAIR) {
             data = e->frames;
+        } else if (delta && op == 9) {
+            check_delta16(cmd);
+            op = DELTA16;
+            delta_count++;
         } else if (op == GROUP) {
             if (!reuse || !i || cmd[-1].op != 5 || cmd[-1].y != batch || cmd[-1].p[3] != 256 ||
                 cmd[-1].p[4] != 8 || cmd[-1].p[1] != p[0] || p[2] != 8*batch || p[0] > ARENA-p[2] ||
@@ -356,6 +378,13 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
                     fail("Unsupported oracle projection");
                 op = p[7] || batch == 2 ? MAT_BASE + m.kind :
                      batch == 3 ? TRIPLE_MAT : QUAD_MAT;
+                if (wide && op == TRIPLE_MAT && m.kind == 66 && m.rows <= 512 &&
+                    (m.width == 2048 || m.width == 8192)) {
+                    if (!span(p[0], 3*m.width) || !span(p[1], 3*m.rows))
+                        fail("Invalid wide triple buffers");
+                    op = WIDE3;
+                    wide_count++;
+                }
                 if (reuse && p[7]) {
                     if (grouped != projected+1 || grouped != fused || p[8] != selection ||
                         m.width != 512 || m.rows != 2048)
@@ -412,6 +441,8 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
         ZE(zeCommandListAppendLaunchKernel(list, kernel, &groups, NULL, 0, NULL));
     }
     if (reuse && projected != LAYERS) fail("Incomplete grouped expert schedule");
+    if ((delta && delta_count != 30) || (wide && wide_count != 211))
+        fail("Incomplete triple specialization");
     ZE(zeCommandListAppendBarrier(list, NULL, 0, NULL));
     if (tracing) ZE(zeCommandListAppendWriteGlobalTimestamp(list, e->timestamps+count, NULL, 0, NULL));
     ZE(zeCommandListClose(list));
@@ -525,7 +556,7 @@ uint64_t bs_step(Engine *e, U batch, U draft, const unsigned char *raw, U *ids, 
     // Perfect-draft replay accepts complete quartets after the seed. Shorter
     // verification lists can only advance through bs_verify4 after seeding.
     if (!e || e->verifying || (batch != 1 && batch != 2 && batch != 4) || e->cursor > 65-batch ||
-        (e->cursor && (e->chosen == REUSE_TRIPLE || e->chosen == REUSE_PAIR)) ||
+        (e->cursor && !is_quad(e->chosen) && verification_width(e->chosen)) ||
         (is_quad(e->chosen) ? batch != (e->cursor ? 4u : 1u) : batch == 4) ||
         (batch == 2 && e->chosen != PAIRED) || (!e->cursor && batch != 1) ||
         (batch == 2 ? draft >= VOCAB : draft != UINT32_MAX)) fail("Invalid decode cursor");

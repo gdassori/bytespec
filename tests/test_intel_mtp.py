@@ -37,9 +37,12 @@ class MtpTests(unittest.TestCase):
         self.addCleanup(self.base.doCleanups)
         self.target = target = self.base.target
         target.counts.update(dict.fromkeys(mtp.VARIANTS.values(), 1625))
+        target.counts.update(dict.fromkeys(mtp.TRIPLES.values(), 1625))
         target.info = [0]*5
         target.gather.token_row = lambda token: struct.pack("<I", token).ljust(1280, b"\0")
         lib = target.lib
+        self.recordings = []
+        lib.bs_reset = self.reset_target
         lib.bs_create = lambda *_: 123
         lib.bs_destroy = lambda *_: None
         lib.bs_mtp_reset = self.reset
@@ -48,6 +51,10 @@ class MtpTests(unittest.TestCase):
         lib.bs_weight = lambda *_: mtp.PACKED_BYTES
         self.reset()
         self.mode = "mixed"
+
+    def reset_target(self, engine, address, length, variant):
+        self.recordings.append(variant)
+        self.base.reset()
 
     def reset(self, *args):
         self.kv = []
@@ -108,6 +115,15 @@ class MtpTests(unittest.TestCase):
                     if mode == "none":
                         self.assertEqual((roll["accepted"], roll["serial_steps"]), (0, width-1))
                 self.assertEqual(depth["stats"]["mtp4"], result["mtp"])
+                self.assertEqual(mtp.TRIPLES, {"mtp3": 22, "delta": 24, "wide": 25, "both": 26})
+                order = (*mtp.TRIPLE_ORDER, *mtp.TRIPLES)
+                self.assertEqual(self.recordings[-len(order):], [mtp.TRIPLES[k] for k in order])
+                triple = result["triple"]
+                self.assertEqual(triple["speedup_vs_triple"]["mtp3"], 1)
+                for arm in mtp.TRIPLES:
+                    self.assertEqual(triple["stats"][arm], depth["stats"]["mtp3"])
+                    self.assertEqual(len(triple["tok_s"][arm]), 8)
+                    self.assertEqual(len(triple["times"][arm]), 8)
                 stats = result["mtp"]
                 self.assertEqual(stats["accepted"]+stats["submissions"], 64)
                 self.assertEqual(len(result["times"]), 4)
@@ -128,7 +144,13 @@ class MtpTests(unittest.TestCase):
         block = trial + ("blocks", 0)
         triple = ("depth", "trials", mtp.DEPTH_ORDER.index("mtp3"))
         pair = ("depth", "replays", "mtp2")
+        both = ("triple", "trials", mtp.TRIPLE_ORDER.index("both"))
+        delta = ("triple", "replays", "delta")
         for path, value in [
+                (both + ("arm",), "wide"), (both + ("queue_ns", 0), 10**12),
+                (both + ("blocks", 0, "winners", 2), 111),
+                (both + ("blocks", 0, "proposals", 1), 555),
+                (delta + ("hidden_sha256",), "c"*64), (delta + ("teacher", 53), 888),
                 (("depth", "trials", 0, "arm"), "mtp4"),
                 (triple + ("blocks", 0, "proposals"), [1, 2, 3]),
                 (triple + ("blocks", 0, "gather_ns"), 10**12),
