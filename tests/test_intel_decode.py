@@ -22,8 +22,9 @@ class IntelDecodeTests(unittest.TestCase):
                                       removed_dispatches=240, skipped_groups=327680)
         self.trace = dict(frequency_hz=10**9, timestamp_bits=32)
         for arm, count in (("split", 320), ("fused", 80)):
-            self.trace[arm] = dict(first_token=47, dispatches=dict(other=1505, expert_gate_up=count),
-                                   samples=[dict(token=i, queue_ns=1300, ticks=dict(other=300, expert_gate_up=600))
+            self.trace[arm] = dict(first_token=47, wall_ns=12500, dispatches=dict(other=1505, expert_gate_up=count),
+                                   samples=[dict(token=i, queue_ns=970, begin_tick=i*1400, end_tick=i*1400+900,
+                                                 ticks=dict(other=300, expert_gate_up=600))
                                             for i in range(8)])
         for arm in session.ORDER:
             seconds = 5 if arm == "split" else 4
@@ -81,6 +82,24 @@ class IntelDecodeTests(unittest.TestCase):
             (self.result["routing"], {"skipped_groups": 983040}),
             (self.result["routing"], {"removed_hadamards": 100}),
         ):
+            with self.subTest(change=changed), patch.dict(record, changed), self.assertRaises(ValueError):
+                self.validate()
+
+    def test_gpu_replay_preserves_ticks_across_wrap_and_clock_skew(self):
+        samples = self.trace["fused"]["samples"]
+        for sample in samples:
+            for key in ("begin_tick", "end_tick"):
+                sample[key] = (sample[key]-550) % 2**32
+        samples[0]["queue_ns"] = 897
+        clocks = self.validate()["replay_clocks"]["fused"]
+        self.assertEqual(clocks["nominal_overruns"], [0])
+        self.assertEqual((clocks["device_ticks"], clocks["span_ticks"]), (7200, 10700))
+        for record, changed in (
+                (samples[1], {"end_tick": samples[1]["end_tick"]+1}),
+                (samples[1], {"begin_tick": 100, "end_tick": 1000}),
+                (samples[1], {"begin_tick": True}),
+                (self.trace["fused"], {"wall_ns": 10000}),
+                (self.trace["fused"], {"wall_ns": 2**32})):
             with self.subTest(change=changed), patch.dict(record, changed), self.assertRaises(ValueError):
                 self.validate()
 
@@ -143,7 +162,8 @@ class IntelDecodeTests(unittest.TestCase):
         target.programs = {intel_worker.SPLIT: (ct.c_uint32 * 2)()}
         target.step = Mock(side_effect=[(i, 100) for i in range(9)])
         profile = target.trace(intel_worker.SPLIT, intel_worker.TRACE_SPLIT)
-        self.assertEqual(profile["samples"][-1], dict(token=8, queue_ns=100, ticks={"a": 37, "b": 31}))
+        self.assertEqual(profile["samples"][-1], dict(token=8, queue_ns=100, begin_tick=2**32-27,
+                                                       end_tick=41, ticks={"a": 37, "b": 31}))
         self.assertEqual(lib.bs_timestamps.call_count, 8)
 
     def test_projection(self):
