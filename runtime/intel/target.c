@@ -9,11 +9,21 @@
 typedef uint32_t U;
 enum { ARENA = 64u*1024*1024, FRAME = 3456, HIDDEN = 8192, VOCAB = 248320,
        MAX_MAT = 1024, MAX_OP = 4096, PARAMS = 32, ROUTE_GU = 89,
-       DENSE66 = 90, WIDE66 = 91, KERNELS = WIDE66,
+       DENSE66 = 90, WIDE66 = 91, QUAD_MAT = 92, KERNELS = QUAD_MAT,
        EMBED = 17, WINNER = 18, CONTROL = 19, MAT_BASE = 20 };
 // Timestamped replays have their own lists. The throughput lists contain
 // no instrumentation. Paired verification stays separate from greedy trials.
-enum { BASELINE, PAIRED, TUNED, HALF_INPUT, KV16, TRACE_BASELINE, TRACE_TUNED, LISTS };
+enum { BASELINE, PAIRED, TUNED, HALF_INPUT, KV16, RESTORE_SHARED, RESTORE_MIXER, RESTORE_BOTH,
+       TRACE_BASELINE, TRACE_TUNED, TRACE_KV16, TRACE_SHARED, TRACE_MIXER, TRACE_BOTH,
+       ORACLE4, TRACE_ORACLE4, LISTS };
+
+static int is_quad(U variant) {
+    return variant == ORACLE4 || variant == TRACE_ORACLE4;
+}
+
+static int is_trace(U variant) {
+    return (variant >= TRACE_BASELINE && variant <= TRACE_BOTH) || variant == TRACE_ORACLE4;
+}
 extern const unsigned char _binary_target_bin_start[], _binary_target_bin_end[];
 
 typedef struct {
@@ -52,7 +62,7 @@ static void *shared(Engine *e, size_t bytes) {
 }
 
 Engine *bs_create(U hidden, U winners, uint64_t *info) {
-    if (hidden < 2 || hidden > ARENA-2*HIDDEN || winners > ARENA-1024)
+    if (hidden < 2 || hidden > ARENA-4*HIDDEN || winners > ARENA-4*512)
         fail("Invalid frame offsets");
     Engine *e = calloc(1, sizeof(*e));
     if (!e) fail("No engine memory");
@@ -73,7 +83,7 @@ Engine *bs_create(U hidden, U winners, uint64_t *info) {
         .ordinal = e->ordinal, .mode = ZE_COMMAND_QUEUE_MODE_SYNCHRONOUS};
     ZE(zeCommandQueueCreate(e->ctx, e->dev, &qd, &e->queue));
     e->arena = shared(e, sizeof(float)*ARENA);
-    e->frames = shared(e, 2*FRAME);
+    e->frames = shared(e, 4*FRAME);
     e->params = shared(e, LISTS*MAX_OP*PARAMS*sizeof(U));
     e->timestamps = shared(e, (MAX_OP+1)*sizeof(uint64_t));
     e->hidden = hidden;
@@ -132,6 +142,7 @@ static ze_kernel_handle_t get_kernel(Engine *e, U op) {
         else if (op == ROUTE_GU) strcpy(name, "route_gu");
         else if (op == DENSE66) strcpy(name, "dense66");
         else if (op == WIDE66) strcpy(name, "wide66");
+        else if (op == QUAD_MAT) strcpy(name, "quad");
         else if (op >= MAT_BASE) snprintf(name, sizeof(name), "mat%u", op-MAT_BASE);
         else snprintf(name, sizeof(name), "op%u", op);
         ze_kernel_desc_t desc = {.stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName=name};
@@ -150,11 +161,11 @@ static ze_kernel_handle_t bind_kernel(Engine *e, U op, U *p, void *weight) {
     return kernel;
 }
 
-static ze_kernel_handle_t bind_gate_up(Engine *e, const Command *cmd, U *p) {
-    if (!p[2] || p[2] % 512 || !p[3] || p[3] > 32768 || p[4] != 1 ||
+static ze_kernel_handle_t bind_gate_up(Engine *e, const Command *cmd, U *p, U batch) {
+    if (!p[2] || p[2] % 512 || !p[3] || p[3] > 32768 || p[4] != batch ||
         p[5] != 67 || p[7] != 8 || p[10] || p[12] != 256 ||
         !p[11] || p[11] >= 256 || p[15] != 256-p[11] ||
-        cmd->x != p[3] || cmd->y != 1 || cmd->z != p[7])
+        cmd->x != p[3] || cmd->y != 1 || cmd->z != p[7]*batch)
         fail("Invalid fused gate/up geometry");
     const U ids[] = {cmd->weight, p[17], p[18], p[19]};
     ze_kernel_handle_t kernel = bind_kernel(e, ROUTE_GU, p, NULL);
@@ -171,8 +182,9 @@ static ze_kernel_handle_t bind_gate_up(Engine *e, const Command *cmd, U *p) {
 }
 
 U bs_record(Engine *e, U variant, U count, const Command *commands) {
-    U batch = variant == PAIRED ? 2 : 1;
-    U tracing = variant == TRACE_BASELINE || variant == TRACE_TUNED;
+    U batch = is_quad(variant) ? 4 : variant == PAIRED ? 2 : 1;
+    U tracing = is_trace(variant);
+    U compact = (variant >= KV16 && variant <= RESTORE_BOTH) || variant >= TRACE_KV16;
     U fused = 0;
     if (variant >= LISTS || count < 2 || count > MAX_OP ||
         commands[0].op != EMBED || commands[count-1].op != WINNER ||
@@ -190,8 +202,8 @@ U bs_record(Engine *e, U variant, U count, const Command *commands) {
         ze_group_count_t groups = {cmd->x, cmd->y, cmd->z};
         ze_kernel_handle_t kernel = NULL;
         if (op == ROUTE_GU) {
-            if (batch != 1) fail("Unexpected paired fusion");
-            kernel = bind_gate_up(e, cmd, p);
+            if (batch == 2) fail("Unexpected paired fusion");
+            kernel = bind_gate_up(e, cmd, p, batch);
             fused++;
         } else if (op == 16 || op == DENSE66 || op == WIDE66) {
             if (cmd->weight >= e->count) fail("Missing matrix");
@@ -199,10 +211,16 @@ U bs_record(Engine *e, U variant, U count, const Command *commands) {
             if (m.width != p[2] || m.rows != p[3] || p[4] != batch || m.kind != p[5] ||
                 (p[7] != 0 && p[7] != 8) || cmd->z != (p[7] ? p[7]*batch : 1) ||
                 (!p[7] && m.depth != 1)) fail("Invalid projection binding");
-            if (op == 16) {
+            if (batch == 4) {
+                if (op != 16 || p[13] || cmd->x != m.rows || cmd->y != 1 ||
+                    (p[7] ? (m.kind != 64 || !p[10] || m.depth != 256)
+                          : (m.kind != 0 && m.kind != 1 && m.kind != 66 && m.kind != 68)))
+                    fail("Unsupported oracle projection");
+                op = p[7] ? MAT_BASE + m.kind : QUAD_MAT;
+            } else if (op == 16) {
                 op = MAT_BASE + m.kind;
             } else {
-                if ((variant != TUNED && variant != TRACE_TUNED && variant != HALF_INPUT && variant != KV16) ||
+                if ((variant != TUNED && variant != TRACE_TUNED && variant != HALF_INPUT && !compact) ||
                     m.kind != 66 || p[7] || m.width % 256 || m.width > 8192 || p[13] > 1 ||
                     (op == WIDE66 && ((m.width != 8192 && m.width != 2048) || m.rows > 512)))
                     fail("Invalid dense specialization");
@@ -221,7 +239,6 @@ U bs_record(Engine *e, U variant, U count, const Command *commands) {
                 (cmd[1].op != DENSE66 && cmd[1].op != WIDE66) || !cmd[1].p[13])
                 fail("Invalid half scratch consumer");
         } else if (op == 11 || op == 12) {
-            const U compact = variant == KV16;
             const U key = op == 11 ? 6 : 2;
             const U dim = op == 11 ? 8 : 5;
             const U stride = (65u * 512u) >> compact;
@@ -230,12 +247,14 @@ U bs_record(Engine *e, U variant, U count, const Command *commands) {
                 cmd->x != (op == 11 ? 18u : 16u) || cmd->z != 1 ||
                 p[key] > ARENA - 2u*stride || p[key+1] != p[key]+stride)
                 fail("Invalid KV storage layout");
-        } else if (op == EMBED) {
-            data = e->frames;
-        } else if (op > 15 && op != WINNER) fail("Invalid operation");
+        } else if (op == EMBED || op == WINNER) {
+            if (cmd->y != batch || cmd->z != 1 || cmd->x != (op == EMBED ? 16u : 1u) ||
+                p[0] != (op == EMBED ? e->hidden : e->winners)) fail("Invalid frame geometry");
+            if (op == EMBED) data = e->frames;
+        } else if (op > 15) fail("Invalid operation");
         if (!groups.groupCountX || groups.groupCountX > 65535 ||
             !groups.groupCountY || groups.groupCountY > 65535 ||
-            !groups.groupCountZ || groups.groupCountZ > 16) fail("Invalid dispatch");
+            !groups.groupCountZ || groups.groupCountZ > 8*batch) fail("Invalid dispatch");
         if (!kernel) kernel = bind_kernel(e, op, p, data);
         ZE(zeCommandListAppendBarrier(list, NULL, 0, NULL));
         if (tracing) {
@@ -254,7 +273,8 @@ U bs_record(Engine *e, U variant, U count, const Command *commands) {
 
 void bs_reset(Engine *e, const float *initial, size_t n, U variant) {
     if (n > ARENA || variant >= LISTS || !e->lists[variant] ||
-        (variant == PAIRED && !e->lists[BASELINE])) fail("Invalid initial state");
+        (variant == PAIRED && !e->lists[BASELINE]) ||
+        (is_quad(variant) && !e->lists[KV16])) fail("Invalid initial state");
     e->chosen = variant;
     memcpy(e->arena, initial, n*sizeof(float));
     memset(e->arena+n, 0, (ARENA-n)*sizeof(float));
@@ -262,14 +282,19 @@ void bs_reset(Engine *e, const float *initial, size_t n, U variant) {
 }
 
 uint64_t bs_step(Engine *e, U batch, U draft, const unsigned char *raw, U *ids, float *hidden) {
-    if (!batch || batch > 2 || e->cursor+batch > 65 ||
+    // The oracle has no rejection path. Bootstrap with the production KV16
+    // list and then consume exactly sixteen complete blocks of four.
+    int oracle = is_quad(e->chosen);
+    if ((batch != 1 && batch != 2 && batch != 4) || e->cursor+batch > 65 ||
+        (oracle ? batch != (e->cursor ? 4u : 1u) : batch == 4) ||
         (batch == 2 && e->chosen != PAIRED) || (!e->cursor && batch != 1) ||
-        (batch == 1 ? draft != UINT32_MAX : draft >= VOCAB)) fail("Invalid decode cursor");
+        (batch == 2 ? draft >= VOCAB : draft != UINT32_MAX)) fail("Invalid decode cursor");
     memcpy(e->frames, raw, batch*FRAME);
     e->arena[0] = (float)e->cursor;
     e->arena[1] = (float)(e->cursor % 3);
     uint64_t start = now_ns();
-    U selected = e->chosen == PAIRED && batch == 1 ? BASELINE : e->chosen;
+    U selected = oracle && batch == 1 ? KV16 :
+                 e->chosen == PAIRED && batch == 1 ? BASELINE : e->chosen;
     ZE(zeCommandQueueExecuteCommandLists(e->queue, 1, &e->lists[selected], NULL));
     uint64_t elapsed = now_ns() - start;
     for (U i=0; i<batch; i++) {
@@ -278,7 +303,7 @@ uint64_t bs_step(Engine *e, U batch, U draft, const unsigned char *raw, U *ids, 
             (float)(U)winner[1] != winner[1]) fail("Nonfinite prediction or invalid token ID");
         ids[i] = (U)winner[1];
     }
-    U committed = ids[0] == draft ? 2 : 1;
+    U committed = batch == 2 && ids[0] != draft ? 1 : batch;
     const float *state = e->arena + e->hidden;
     for (U i=0; i<committed*HIDDEN; ++i)
         if (!isfinite(state[i])) fail("Nonfinite GPU hidden state");
@@ -287,8 +312,18 @@ uint64_t bs_step(Engine *e, U batch, U draft, const unsigned char *raw, U *ids, 
     return elapsed;
 }
 
+// Read only completed, synchronous validation replays. The worker hashes
+// the logical state spans while the engine is alive and before any reset.
+const float *bs_state(Engine *e, U offset, U count) {
+    if ((e->chosen != TRACE_KV16 && e->chosen != TRACE_ORACLE4) || e->cursor != 65 ||
+        !count || count > ARENA || offset < 2 || offset > ARENA-count)
+        fail("Invalid oracle state range");
+    return e->arena + offset;
+}
+
 void bs_timestamps(Engine *e, uint64_t *timestamps, U count) {
-    if (e->chosen < TRACE_BASELINE || !e->cursor || count != e->dispatches[e->chosen]+1)
+    if (!is_trace(e->chosen) || !e->cursor || (e->chosen == TRACE_ORACLE4 && e->cursor == 1) ||
+        count != e->dispatches[e->chosen]+1)
         fail("Invalid trace read");
     memcpy(timestamps, e->timestamps, count*sizeof(uint64_t));
 }
@@ -427,4 +462,98 @@ void bs_stream(Engine *e, U id, uint64_t *ticks, uint64_t *wall, U *digest) {
     memcpy(digest, out, N*sizeof(U));
     ZE(zeCommandListDestroy(list));
     ZE(zeKernelDestroy(kernel));
+}
+
+// Run only after the last model step. Calibrate a list with the same number
+// of launches and barriers, without a timestamp or a matrix in the loop.
+void bs_launch_control(Engine *e, U count, uint64_t *wall) {
+    if (!count || count > MAX_OP || count != e->dispatches[KV16] || !e->lists[TRACE_BOTH])
+        fail("Invalid launch control");
+    ze_kernel_desc_t kd = {.stype=ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName="dispatch_marker"};
+    ze_kernel_handle_t kernel;
+    ZE(zeKernelCreate(e->module, &kd, &kernel));
+    ZE(zeKernelSetGroupSize(kernel, 1, 1, 1));
+    U *counter = shared(e, sizeof(U));
+    *counter = 0;
+    ZE(zeKernelSetArgumentValue(kernel, 0, sizeof(counter), &counter));
+    ze_command_list_desc_t desc = {.stype=ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC,
+                                   .commandQueueGroupOrdinal=e->ordinal};
+    ze_command_list_handle_t list;
+    ZE(zeCommandListCreate(e->ctx, e->dev, &desc, &list));
+    ze_group_count_t one = {1,1,1};
+    for (U i=0; i<count; ++i) {
+        ZE(zeCommandListAppendBarrier(list, NULL, 0, NULL));
+        ZE(zeCommandListAppendLaunchKernel(list, kernel, &one, NULL, 0, NULL));
+    }
+    ZE(zeCommandListAppendBarrier(list, NULL, 0, NULL));
+    ZE(zeCommandListClose(list));
+    for (U i=0; i<15; ++i) {
+        uint64_t start = now_ns();
+        ZE(zeCommandQueueExecuteCommandLists(e->queue, 1, &list, NULL));
+        if (i>=4) wall[i-4] = now_ns()-start;
+        if (*counter != (i+1)*count) fail("Lost launch dependency");
+    }
+    ZE(zeCommandListDestroy(list));
+    ZE(zeKernelDestroy(kernel));
+    ZE(zeMemFree(e->ctx, counter));
+}
+
+// Vary only the weight working set and projection kernel. Reuse the final
+// layer's real weight pointer or traverse distinct same-shape matrices.
+// Every output is written separately, so repeated rows remain observable.
+// Model state and the recorded lists are no longer needed at this point.
+U bs_workset(Engine *e, U count, const U *ids, U op, const U *order, uint64_t *wall) {
+    if (!e->lists[TRACE_BOTH] || count < 2 || count > 40 || ids[0] >= e->count ||
+        (op != DENSE66 && op != WIDE66)) fail("Invalid workset");
+    Matrix m = e->matrices[ids[0]];
+    if (m.kind != 66 || m.depth != 1 || !m.width || m.width % 256 || m.width > 8192 ||
+        m.rows > 12288 || (op == WIDE66 && m.width != 2048 && m.width != 8192))
+        fail("Invalid workset shape");
+    const U length = count*m.rows;
+    for (U i=0; i<count; ++i) {
+        if (ids[i] >= e->count) fail("Invalid workset index");
+        Matrix a = e->matrices[ids[i]];
+        if (a.kind != 66 || a.depth != 1 || a.width != m.width || a.rows != m.rows ||
+            a.stride != m.stride) fail("Mismatched workset geometry");
+        for (U j=0; j<i; ++j) if (ids[i] == ids[j]) fail("Repeated workset index");
+    }
+    for (U i=0; i<m.width; ++i) e->arena[i] = ((int)(i*37u % 251u)-125) / 128.0f;
+    float *out = e->arena + m.width;
+    for (U i=0; i<4*length; ++i) out[i] = NAN;
+    ze_command_list_desc_t desc = {.stype=ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC,
+                                   .commandQueueGroupOrdinal=e->ordinal};
+    ze_command_list_handle_t lists[4];
+    ze_group_count_t groups = {m.rows,1,1};
+    for (U arm=0; arm<4; ++arm) {
+        ZE(zeCommandListCreate(e->ctx, e->dev, &desc, &lists[arm]));
+        for (U i=0; i<count; ++i) {
+            U *p = e->params + PARAMS*(arm*count+i);
+            U plan[PARAMS] = {0, m.width+arm*length+i*m.rows, m.width, m.rows, 1, 66, m.stride};
+            memcpy(p, plan, sizeof(plan));
+            const U id = ids[(arm & 1) ? count-1 : i];
+            ze_kernel_handle_t k = bind_kernel(e, arm < 2 ? op : MAT_BASE+66, p, e->matrices[id].data);
+            ZE(zeCommandListAppendBarrier(lists[arm], NULL, 0, NULL));
+            ZE(zeCommandListAppendLaunchKernel(lists[arm], k, &groups, NULL, 0, NULL));
+        }
+        ZE(zeCommandListAppendBarrier(lists[arm], NULL, 0, NULL));
+        ZE(zeCommandListClose(lists[arm]));
+    }
+    for (U i=0; i<20; ++i) {
+        U arm = i<4 ? i : order[i-4];
+        if (arm>=4) fail("Invalid workset schedule");
+        uint64_t start = now_ns();
+        ZE(zeCommandQueueExecuteCommandLists(e->queue, 1, &lists[arm], NULL));
+        if (i>=4) wall[i-4] = now_ns()-start;
+    }
+    for (U i=0; i<4*length; ++i) if (!isfinite(out[i])) fail("Invalid workset result");
+    for (U arm=0; arm<4; ++arm) {
+        if (arm & 1) {
+            const float *last = out + arm*length - m.rows;
+            for (U i=0; i<count; ++i)
+                if (memcmp(last, out + arm*length + i*m.rows, m.rows*sizeof(float)))
+                    fail("Inconsistent repeated weights");
+        }
+        ZE(zeCommandListDestroy(lists[arm]));
+    }
+    return memcmp(out, out + 2*length, 2*length*sizeof(float)) == 0;
 }

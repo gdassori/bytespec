@@ -1,9 +1,10 @@
-"""Record single and paired Qwen4 text command lists for the Intel GPU.
+"""Record single, paired and four-position Qwen4 command lists for Intel.
 
-All offsets in the two programs are FP32 element indices in one arena.
+All offsets in the programs are FP32 element indices in one arena.
 The low end holds persistent state and constants shared between recordings.
 Scratch at the high end is recycled after each residual injection. Only
 constant vectors and routing tables are read here, never the matrix payloads.
+Four positions require unconditional commit because recurrent slots wrap.
 """
 from array import array
 from dataclasses import dataclass
@@ -18,6 +19,7 @@ from speculative.qwen4_shared_repack import repack
 ARENA_FLOATS = 64 * 1024 * 1024
 CAPACITY = 65
 TILES = 256
+BATCHES = (1, 2, 4)
 (NORMALIZE, LOW_RANK, MIX, SCATTER, HADAMARD, ROUTE, SWIGLU, REDUCE,
  CONVOLVE, DELTA, GATE, ROTATE, ATTENTION, PLE_GATE, PLE_ADD, ARGMAX, MAT) = range(17)
 
@@ -35,6 +37,9 @@ class Graph:
     vocab: int
     width: int
     lanes: int
+    # Mutable model state in allocation order, including unused KV capacity.
+    # The submission cursor and public input/output frames are transient.
+    state_spans: tuple[tuple[int, int], ...]
 
 
 def _bits(value):
@@ -130,10 +135,12 @@ class _Recorder:
         self._configure(meta)
         self.arena = array("f", [0, 0])  # Position and committed recurrent slot.
         self.persistent = {}
-        self.top = ARENA_FLOATS
-        self.hidden = self._reserve(self.size * 2)
-        self.lookup = self._reserve(self.d * 2)
-        self.winners = self._reserve(TILES * 4)
+        self.state_spans = []
+        self.top = self.scratch_floor = ARENA_FLOATS
+        frames = max(BATCHES)
+        self.hidden = self._reserve(self.size * frames)
+        self.lookup = self._reserve(self.d * frames)
+        self.winners = self._reserve(2 * TILES * frames)
         self._vocabulary()
 
     def _configure(self, metadata):
@@ -223,7 +230,8 @@ class _Recorder:
 
     def _reserve(self, n):
         offset = len(self.arena)
-        if n <= 0 or offset + n > self.top:
+        # A later layer's state must also survive earlier layers' scratch.
+        if n <= 0 or offset + n > self.scratch_floor:
             raise ValueError("Intel state exceeds arena")
         self.arena.extend(array("f", [0]) * n)
         return offset
@@ -233,9 +241,10 @@ class _Recorder:
         if n <= 0 or self.top - n < len(self.arena):
             raise ValueError("Intel scratch exceeds arena")
         self.top -= n
+        self.scratch_floor = min(self.scratch_floor, self.top)
         return self.top
 
-    def _state(self, name, n):
+    def _persistent(self, name, n):
         if name not in self.persistent:
             self.persistent[name] = self._reserve(n), n
         offset, count = self.persistent[name]
@@ -243,16 +252,23 @@ class _Recorder:
             raise ValueError(f"Conflicting persistent shape {name}")
         return offset
 
+    def _state(self, name, n):
+        new = name not in self.persistent
+        offset = self._persistent(name, n)
+        if new:
+            self.state_spans.append((offset, n))
+        return offset
+
     def _constant(self, name, values):
         new = name not in self.persistent
-        offset = self._state(name, len(values))
+        offset = self._persistent(name, len(values))
         if new:
             self.arena[offset:offset + len(values)] = array("f", values)
         return offset
 
     def _vector(self, name, count):
         if name in self.persistent:
-            return self._state(name, count)
+            return self._persistent(name, count)
         tensor = self.tensors[name]
         if math.prod(tensor.shape) != count:
             raise ValueError(f"Invalid vector shape {name}")
@@ -447,16 +463,16 @@ class _Recorder:
         return self.program
 
     def build(self):
-        # Record the larger scratch requirement first, while allocating state.
-        paired = self._record(2)
-        single = self._record(1)
-        return Graph(self.arena, self.hidden, self.lookup, self.winners, [single, paired],
+        # Record the largest scratch requirement first, while allocating state.
+        programs = [self._record(batch) for batch in reversed(BATCHES)]
+        programs.reverse()
+        return Graph(self.arena, self.hidden, self.lookup, self.winners, programs,
                      self.tensors, self.directory.data_base, self.directory.metadata,
-                     self.vocab, self.d, self.lanes)
+                     self.vocab, self.d, self.lanes, tuple(self.state_spans))
 
 
 def build(core_path, check=lambda: None):
-    """Record both programs for an already verified, immutable core GGUF."""
+    """Record all programs for an already verified, immutable core GGUF."""
     if sys.byteorder != "little" or array("f").itemsize != 4 or array("i").itemsize != 4:
         raise ValueError("Expected little-endian FP32 and INT32")
     with Path(core_path).open("rb") as stream:

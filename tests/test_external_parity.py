@@ -20,7 +20,7 @@ def trace(engine):
 def workload():
     return dict(schema_version=1, native_revision="a"*40, oracle_revision="e"*40,
                 core_sha256="b"*64, ple_sha256="c"*64, tokenizer_sha256="d"*64,
-                vocab_size=3, seed=[1, 0], forced_next=[2, 1])
+                vocab_size=3, seed=[1, 0], forced_next=[2, 1], atol=0., rtol=0.)
 
 
 class ParityTests(unittest.TestCase):
@@ -42,10 +42,12 @@ class ParityTests(unittest.TestCase):
 
     def test_near_tie_different_token(self):
         self.a["rows"][1]["logits"][1] += .001
+        self.workload["atol"] = .01
         self.assertEqual(self.compare(atol=.01)["status"], "fail")
 
     def test_tolerance(self):
         self.a["rows"][0]["logits"][2] += .001
+        self.workload["rtol"] = .001
         self.assertEqual(self.compare(rtol=.001)["status"], "pass")
 
     def test_provenance(self):
@@ -131,6 +133,23 @@ class ParityTests(unittest.TestCase):
             paths[2].write_text(json.dumps(self.workload), encoding="utf-8")
             invalid = subprocess.run(command, capture_output=True, text=True, check=False)
             self.assertEqual(invalid.returncode, 2)
+
+    def test_workload_tolerances_cannot_be_relaxed(self):
+        self.a["rows"][0]["logits"][0] = -1.
+        for atol, rtol in ((10., 0.), (0., 10.)):
+            with self.subTest(atol=atol, rtol=rtol):
+                with self.assertRaisesRegex(ValueError, "Unexpected workload (atol|rtol)"):
+                    self.compare(atol=atol, rtol=rtol)
+        self.assertEqual(self.compare()["status"], "fail")
+
+    def test_invalid_pinned_tolerances(self):
+        for key in ("atol", "rtol"):
+            for value in (None, True, -1., float("inf"), float("nan"), "0"):
+                with self.subTest(key=key, value=value):
+                    self.workload = workload()
+                    self.workload[key] = value
+                    with self.assertRaisesRegex(ValueError, f"Invalid workload {key}"):
+                        self.compare()
 
     def test_bad_tolerance(self):
         for value in (float("inf"), -1, True):

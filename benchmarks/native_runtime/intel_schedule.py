@@ -5,7 +5,11 @@ from benchmarks.native_runtime.intel_route import FUSED_GU
 ORDER = ("control", "optimized", "optimized", "control") * 2
 HALF_ORDER = ("optimized", "half", "half", "optimized")
 TRACE_STEPS = 8
-BASELINE, PAIRED, TUNED, HALF_INPUT, KV16, TRACE_BASELINE, TRACE_TUNED = range(7)
+(BASELINE, PAIRED, TUNED, HALF_INPUT, KV16, RESTORE_SHARED, RESTORE_MIXER, RESTORE_BOTH,
+ TRACE_BASELINE, TRACE_TUNED, TRACE_KV16, TRACE_SHARED, TRACE_MIXER, TRACE_BOTH,
+ ORACLE4, TRACE_ORACLE4) = range(16)
+FACTORS = {"current": (KV16, TRACE_KV16), "shared": (RESTORE_SHARED, TRACE_SHARED),
+           "mixer": (RESTORE_MIXER, TRACE_MIXER), "both": (RESTORE_BOTH, TRACE_BOTH)}
 DENSE66, WIDE66 = 90, 91
 
 
@@ -36,20 +40,22 @@ def specialize(ops, half=False):
     return result, stats
 
 
-def compact_kv(ops):
+def compact_kv(ops, batch=1):
     """Pack K and V into the first half of each consecutive FP32 cache pair."""
+    if type(batch) is not int or batch not in g.BATCHES:
+        raise ValueError("Unexpected KV batch size")
     result = []
     pairs = 0
     elements = g.CAPACITY * 2 * 256
     for op, x, y, z, p, name in ops:
         if op == g.ROTATE:
             if (len(p) != 14 or p[8:11] != [256, 16, 2] or p[7] != p[6]+elements or
-                    (x, y, z) != (18, 1, 1)):
+                    (x, y, z) != (18, batch, 1)):
                 raise ValueError("Unexpected KV append geometry")
             p = [*p[:7], p[6]+elements//2, *p[8:], 1]
         elif op == g.ATTENTION:
             if (not result or result[-1][0] != g.ROTATE or len(p) != 8 or
-                    p[5:] != [256, 16, 2] or (x, y, z) != (16, 1, 1) or
+                    p[5:] != [256, 16, 2] or (x, y, z) != (16, batch, 1) or
                     p[2] != result[-1][4][6] or p[3] != p[2]+elements):
                 raise ValueError("Mismatched KV consumer")
             p = [*p[:3], p[2]+elements//2, *p[4:], 1]

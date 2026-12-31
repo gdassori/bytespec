@@ -48,7 +48,7 @@ def validate(trace):
                 "Nonfinite or invalid logit")
 
 
-def validate_workload(workload, native, oracle, expected_rows):
+def validate_workload(workload, native, oracle, expected_rows, *, atol, rtol):
     """Bind both traces to an independently selected model and token sequence."""
     require(isinstance(workload, dict), "Expected workload object")
     require(type(workload.get("schema_version")) is int and workload["schema_version"] == 1,
@@ -59,6 +59,11 @@ def validate_workload(workload, native, oracle, expected_rows):
     for key, trace in (("native_revision", native), ("oracle_revision", oracle)):
         require(digest(workload.get(key), 40), f"Invalid workload {key}")
         require(workload[key] == trace["revision"], f"Unexpected workload {key}")
+    for key, actual in (("atol", atol), ("rtol", rtol)):
+        pinned = workload.get(key)
+        require(type(pinned) in (int, float) and math.isfinite(pinned) and pinned >= 0,
+                f"Invalid workload {key}")
+        require(pinned == actual, f"Unexpected workload {key}")
     size = workload.get("vocab_size")
     require(type(size) is int and size == native["vocab_size"] == oracle["vocab_size"],
             "Unexpected workload vocabulary size")
@@ -86,7 +91,7 @@ def compare(native, oracle, *, atol, rtol, expected_rows, workload):
     require(type(expected_rows) is int and expected_rows > 0 and
             len(native["rows"]) == len(oracle["rows"]) == expected_rows,
             "Incomplete position coverage")
-    validate_workload(workload, native, oracle, expected_rows)
+    validate_workload(workload, native, oracle, expected_rows, atol=atol, rtol=rtol)
     results = []
     for a, b in zip(native["rows"], oracle["rows"]):
         require(a["forced_next"] == b["forced_next"], "Divergent teacher-forced prefix")
@@ -121,7 +126,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("native")
     parser.add_argument("oracle")
-    parser.add_argument("--workload", required=True, help="Independently pinned workload JSON")
+    parser.add_argument("--workload", required=True, help="Independently pinned workload JSON, including atol and rtol")
     parser.add_argument("--atol", type=float, required=True)
     parser.add_argument("--rtol", type=float, required=True)
     parser.add_argument("--expected-rows", type=int, required=True)

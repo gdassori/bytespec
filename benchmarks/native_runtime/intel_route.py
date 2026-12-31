@@ -1,7 +1,7 @@
 """Fuse compatible routed gate/up projections in a recorded Intel program."""
 import re
 
-from benchmarks.native_runtime.intel_graph import ARENA_FLOATS, HADAMARD, MAT, ROUTE, SWIGLU
+from benchmarks.native_runtime.intel_graph import ARENA_FLOATS, BATCHES, HADAMARD, MAT, ROUTE, SWIGLU
 from speculative.qwen4_gguf_header import TYPES
 
 
@@ -121,9 +121,9 @@ def _fuse(graph, batch, route, transforms, mats, activation):
 
 def optimize(graph, batch):
     """Return a separate command list. Unmatched layers keep the control path."""
-    if type(batch) is not int or batch not in (1, 2):
-        raise ValueError("Expected a single or paired Intel program")
-    program = graph.programs[batch - 1]
+    if type(batch) is not int or batch not in BATCHES:
+        raise ValueError("Expected a single, paired or four-position Intel program")
+    program = graph.programs[BATCHES.index(batch)]
     result = []
     stats = dict(fused_layers=0, skipped_groups=0, removed_hadamards=0, removed_dispatches=0)
     i = 0

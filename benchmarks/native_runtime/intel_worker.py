@@ -8,13 +8,14 @@ from pathlib import Path
 from random import Random
 import struct
 import sys
-from time import perf_counter_ns
+from time import perf_counter_ns, sleep
 
-from benchmarks.native_runtime import intel_graph, intel_kv, intel_session
+from benchmarks.native_runtime import intel_factor, intel_graph, intel_imc, intel_kv, intel_oracle, intel_session
 from benchmarks.native_runtime.intel_route import FUSED_GU, optimize
 from benchmarks.native_runtime.intel_schedule import (
-    BASELINE, DENSE66, HALF_INPUT, HALF_ORDER, KV16, ORDER, PAIRED, TRACE_BASELINE,
-    TRACE_STEPS, TRACE_TUNED, TUNED, WIDE66, compact_kv, specialize, stages,
+    BASELINE, DENSE66, FACTORS, HALF_INPUT, HALF_ORDER, KV16, ORACLE4, ORDER, PAIRED,
+    TRACE_BASELINE, TRACE_ORACLE4,
+    TRACE_KV16, TRACE_STEPS, TRACE_TUNED, TUNED, WIDE66, compact_kv, specialize, stages,
 )
 from benchmarks.native_runtime.decode_worker import COUNT, NO_DRAFT, SEED, VOCAB
 from benchmarks.native_runtime.intel_gather import Gather
@@ -38,10 +39,13 @@ def bind(path):
         (lib.bs_weight, Q, [P, ct.c_int, Q, Q, U, U, U, U]),
         (lib.bs_probe, None, [P, U, ct.c_char_p, P, P, P, P]),
         (lib.bs_stream, None, [P, U, P, P, P]),
+        (lib.bs_launch_control, None, [P, U, P]),
+        (lib.bs_workset, U, [P, U, P, U, P, P]),
         (lib.bs_record, U, [P, U, U, P]),
         (lib.bs_timestamps, None, [P, P, U]),
         (lib.bs_reset, None, [P, P, ct.c_size_t, U]),
         (lib.bs_step, Q, [P, U, U, ct.c_char_p, P, P]),
+        (lib.bs_state, P, [P, U, U]),
         (lib.bs_destroy, None, [P]),
     ):
         func.restype, func.argtypes = result, args
@@ -51,7 +55,7 @@ def bind(path):
 def commands(graph, batch, scale, indices, ops=None):
     bits, = struct.unpack("<I", struct.pack("<f", scale))
     if ops is None:
-        ops = graph.programs[batch-1]
+        ops = graph.programs[intel_graph.BATCHES.index(batch)]
     if sum(op == intel_graph.ROUTE for op, *_ in ops) != 40 or ops[-1][0] != intel_graph.ARGMAX:
         raise ValueError("Expected all 40 target blocks and the full vocabulary")
     commands = [Command(17, 16, batch, 1, 0, (U*32)(graph.hidden, graph.lookup, bits))]
@@ -148,15 +152,17 @@ class Target:
         write(output / "intel-t3.json", trial)
         fused, self.routing = optimize(g, 1)
         self.stream_index = indices["output_lo.weight"]
+        self.indices = indices
         tuned, stats = specialize(fused)
         half, self.specialization = specialize(fused, half=True)
         if stats != dict(self.specialization, fp16_inputs=0):
             raise ValueError("Activation trial changed projection schedule")
         self.programs = {}
         self.labels = {BASELINE: stages(fused), TUNED: stages(tuned)}
+        self.compact = compact_kv(tuned)
         for variant, batch, ops in ((BASELINE, 1, fused), (PAIRED, 2, g.programs[1]),
                                     (TUNED, 1, tuned), (HALF_INPUT, 1, half),
-                                    (KV16, 1, compact_kv(tuned))):
+                                    (KV16, 1, self.compact)):
             program = commands(g, batch, self.gather.scale, indices, ops)
             self.programs[variant] = program
             self.record(variant, program)
@@ -171,11 +177,15 @@ class Target:
             raise ValueError("Unexpected recorded gate/up count")
         self.counts[variant] = len(program)
 
-    def step(self, token):
+    def frame(self, token):
         self.history.append(token)
         raw = self.gather.rows(self.history)
         if len(raw) != FRAME:
             raise ValueError("Invalid embedding frame")
+        return raw
+
+    def step(self, token):
+        raw = self.frame(token)
         ids = (U*2)()
         elapsed = self.lib.bs_step(self.engine, 1, NO_DRAFT, raw, ids, None)
         if ids[0] >= VOCAB:
@@ -187,16 +197,23 @@ class Target:
         address, length = self.graph.arena.buffer_info()
         self.lib.bs_reset(self.engine, address, length, variant)
 
-    def measure(self, arm="fp16", inputs=None):
-        variant = {"control": BASELINE, "optimized": TUNED, "half": HALF_INPUT,
-                   "fp32": TUNED, "fp16": KV16}[arm]
-        if inputs is not None and (arm not in ("fp32", "fp16") or len(inputs) != COUNT):
+    def measure(self, arm="fp16", inputs=None, counter=None):
+        if arm in FACTORS:
+            variant = FACTORS[arm][0]
+            if inputs is None:
+                raise ValueError("Factor trials require fixed inputs")
+        else:
+            variant = {"control": BASELINE, "optimized": TUNED, "half": HALF_INPUT,
+                       "fp32": TUNED, "fp16": KV16}[arm]
+        if inputs is not None and (arm not in ("fp32", "fp16", *FACTORS) or len(inputs) != COUNT):
             raise ValueError("Expected a full KV replay")
         self.reset(variant)
         begin = perf_counter_ns()
         first, _ = self.step(SEED)
         warm_ns = perf_counter_ns() - begin
         token, tokens, steps, queue = first, [], [], []
+        if counter is not None:
+            before_counts = counter.snapshot()
         start = perf_counter_ns()
         for i in range(COUNT):
             before = perf_counter_ns()
@@ -205,6 +222,8 @@ class Target:
             queue.append(elapsed)
             tokens.append(token)
         duration = perf_counter_ns() - start
+        if counter is not None:
+            self.traffic = counter.delta(before_counts, counter.snapshot())
         result = dict(arm=arm, first_token=first, tokens=tokens, warm_ns=warm_ns,
                       start_ns=start, elapsed_ns=duration,
                       step_ns=steps, queue_ns=queue, submissions=len(queue),
@@ -222,7 +241,7 @@ class Target:
                     bytes_read=2**28, warmups=4, ticks=list(ticks), wall_ns=list(wall),
                     checksum_sha256=sha256(digest).hexdigest())
 
-    def trace(self, variant, replay):
+    def trace(self, variant, replay, inputs=None):
         """Profile the same prefix on a separate list with device clock writes."""
         self.record(replay, self.programs[variant])
         self.reset(replay)
@@ -235,16 +254,128 @@ class Target:
         first, _ = self.step(SEED)
         token, samples = first, []
         started = perf_counter_ns()
-        for _ in range(TRACE_STEPS):
-            token, elapsed = self.step(token)
+        for i in range(TRACE_STEPS if inputs is None else len(inputs)):
+            token, elapsed = self.step(token if inputs is None else inputs[i])
             self.lib.bs_timestamps(self.engine, stamps, len(stamps))
             totals = Counter()
-            for i, label in enumerate(labels):
-                totals[label] += (stamps[i+1]-stamps[i]) & mask
+            for j, label in enumerate(labels):
+                totals[label] += (stamps[j+1]-stamps[j]) & mask
             samples.append(dict(token=token, queue_ns=elapsed, ticks=dict(totals),
                                 begin_tick=stamps[0] & mask, end_tick=stamps[-1] & mask))
         return dict(first_token=first, dispatches=dict(Counter(labels)), samples=samples,
                     wall_ns=perf_counter_ns()-started)
+
+    def factors(self, prefix, output):
+        """Use separate lists for the crossed trials and the timestamp replays."""
+        changed = {}
+        for arm, (variant, _) in FACTORS.items():
+            ops, changed[arm] = intel_factor.variant(self.compact, arm)
+            self.labels[variant] = intel_factor.labels(ops)
+            if variant != KV16:
+                program = commands(self.graph, 1, self.gather.scale, self.indices, ops)
+                self.programs[variant] = program
+                self.record(variant, program)
+        trials = [self.measure(arm, prefix) for arm in intel_factor.ORDER]
+        write(output / "factors.json", dict(changed=changed, trials=trials))
+        replays = {arm: self.trace(variant, replay, prefix)
+                   for arm, (variant, replay) in FACTORS.items()}
+        write(output / "stages.json", dict(frequency_hz=self.info[2], timestamp_bits=self.info[4],
+                                            inputs=prefix, replays=replays))
+
+        # No PMU setup, snapshots or timestamp recording in throughput trials.
+        with intel_imc.Counter() as counter:
+            before = counter.snapshot()
+            if before is not None:
+                sleep(1)
+            idle = counter.delta(before, counter.snapshot())
+            sample = self.measure("current", prefix, counter)
+        write(output / "traffic.json", dict(idle=idle, decode=self.traffic, trial=sample))
+
+    def oracle_trial(self, arm, inputs, trace=False):
+        """Use the serial greedy prefix as a perfect, zero-cost proposer."""
+        width = intel_oracle.WIDTHS[arm]
+        lists = (ORACLE4, TRACE_ORACLE4) if width == 4 else (KV16, TRACE_KV16)
+        variant = lists[1] if trace else lists[0]
+        self.reset(variant)
+        ids = (U*width)()
+        if trace:
+            labels = self.labels[KV16]
+            stamps = (Q * (len(labels)+1))()
+            mask = (1 << self.info[4])-1
+            samples, hidden_hash = [], sha256()
+        hidden = (ct.c_float * (width*8192))() if trace else None
+        begin = perf_counter_ns()
+        first, _ = self.step(SEED)
+        warm = perf_counter_ns()-begin
+        steps, queue, tokens = [], [], []
+        start = perf_counter_ns()
+        for i in range(0, COUNT, width):
+            before = perf_counter_ns()
+            # Each PLE gather sees only its own causal prefix.
+            raw = b"".join(self.frame(t) for t in inputs[i:i+width])
+            duration = self.lib.bs_step(self.engine, width, NO_DRAFT, raw, ids, hidden)
+            tokens.extend(ids)
+            queue.append(duration)
+            steps.append(perf_counter_ns()-before)
+            if trace:
+                hidden_hash.update(hidden)
+                self.lib.bs_timestamps(self.engine, stamps, len(stamps))
+                ticks = Counter()
+                for j, label in enumerate(labels):
+                    ticks[label] += (stamps[j+1]-stamps[j]) & mask
+                samples.append(dict(token=ids[-1], queue_ns=duration, ticks=dict(ticks),
+                                    begin_tick=stamps[0] & mask, end_tick=stamps[-1] & mask))
+        elapsed = perf_counter_ns()-start
+        if trace:
+            state = sha256()
+            for offset, size in self.graph.state_spans:
+                ptr = self.lib.bs_state(self.engine, offset, size)
+                state.update((ct.c_ubyte * (4*size)).from_address(ptr))
+            return dict(first_token=first, tokens=tokens, dispatches=dict(Counter(labels)),
+                        start_ns=start, samples=samples, wall_ns=elapsed,
+                        state_sha256=state.hexdigest(), hidden_sha256=hidden_hash.hexdigest())
+        return dict(arm=arm, inputs=inputs, first_token=first, tokens=tokens, warm_ns=warm,
+                    start_ns=start, elapsed_ns=elapsed, step_ns=steps, queue_ns=queue,
+                    submissions=len(steps), dispatches=len(steps)*self.counts[variant],
+                    tok_s=COUNT*1e9/elapsed)
+
+    def oracle(self, greedy, output):
+        # Round FP16 KV before reuse, exactly as in the serial production list.
+        ops, routing = optimize(self.graph, 4)
+        ops = compact_kv(ops, batch=4)
+        expected = dict(self.routing, skipped_groups=4*self.routing["skipped_groups"])
+        if routing != expected or intel_factor.labels(ops, batch=4) != self.labels[KV16]:
+            raise ValueError("Changed four-position operation sequence")
+        program = commands(self.graph, 4, self.gather.scale, self.indices, ops)
+        self.record(ORACLE4, program)
+        inputs = [greedy["first_token"], *greedy["tokens"][:-1]]
+        trials = [self.oracle_trial(arm, inputs) for arm in intel_oracle.ORDER]
+        self.record(TRACE_ORACLE4, program)
+        replays = {arm: self.oracle_trial(arm, inputs, trace=True) for arm in intel_oracle.WIDTHS}
+        write(output / intel_oracle.FILE, dict(method=intel_oracle.METHOD, seed=SEED, trials=trials,
+                                               state_spans=self.graph.state_spans, replays=replays))
+
+    def controls(self, output):
+        """Overwrite scratch only after the final decode and timestamped replay."""
+        launches = self.counts[KV16]
+        wall = (Q*11)()
+        self.lib.bs_launch_control(self.engine, launches, wall)
+        order = (U*16)(*(intel_factor.ARMS.index(arm) for arm in intel_factor.ORDER))
+        results = {}
+        for stem, (op, width, rows, count) in intel_factor.WORKSETS.items():
+            ids = []
+            for code, _, _, _, p, name in self.compact:
+                if isinstance(name, str) and name.endswith("." + stem + ".weight"):
+                    if code != op or p[2:4] != [width, rows]:
+                        raise ValueError("Unexpected working set shape")
+                    ids.append(self.indices[name])
+            if len(ids) != count or len(set(ids)) != count:
+                raise ValueError("Missing distinct working set weights")
+            samples = (Q*16)()
+            equal = self.lib.bs_workset(self.engine, count, (U*count)(*ids), op, order, samples)
+            results[stem] = dict(samples_ns=list(samples), equal=bool(equal), indices=ids)
+        write(output / "controls.json", dict(launches=launches, launch_ns=list(wall),
+                                              order=list(order), worksets=results))
 
 
 def run(binary, core_path, table_path, output):
@@ -273,12 +404,16 @@ def run(binary, core_path, table_path, output):
             prefix = [trials[0]["first_token"], *trials[0]["tokens"][:-1]]
             fixed = [gpu.measure(arm, prefix) for arm in intel_kv.KV_ORDER]
             write(output / "kv.json", dict(active_kv_bytes=intel_kv.ACTIVE_KV_BYTES, trials=fixed))
-            write(output / "kv-greedy.json", [gpu.measure(), gpu.measure()])
+            greedy = [gpu.measure(), gpu.measure()]
+            write(output / "kv-greedy.json", greedy)
             # A separate replay keeps the timestamps out of the throughput trials.
             profile = dict(frequency_hz=info[2], timestamp_bits=info[4],
                            control=gpu.trace(BASELINE, TRACE_BASELINE),
                            optimized=gpu.trace(TUNED, TRACE_TUNED))
             write(output / "trace.json", profile)
+            gpu.factors(prefix, output)
+            gpu.oracle(greedy[0], output)
+            gpu.controls(output)
             write(output / "stream.json", gpu.stream())
         finally:
             lib.bs_destroy(engine)

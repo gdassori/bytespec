@@ -12,7 +12,7 @@ import sys
 import time
 
 from benchmarks import thinkpad_session as hw
-from benchmarks.native_runtime import intel_kv, intel_telemetry
+from benchmarks.native_runtime import intel_bottleneck, intel_kv, intel_oracle, intel_telemetry
 from benchmarks.native_runtime.decode_session import (
     CPU_CONTROL_RUN, CPU_CONTROL_SHA256, EMISSIONS, REFERENCE_RUN, REFERENCE_TOK_S,
     checkpoint, positive, read_result, valid_token, worker,
@@ -56,22 +56,17 @@ def dispatch_counts(routing):
     return {arm: BASE_DISPATCHES-routing["removed_dispatches"] for arm in ("control", "optimized", "half")}
 
 
-def validate_trace(path, report, control, counts):
-    trace, digest = read_result(path)
-    if not isinstance(trace, dict) or set(trace) != {"frequency_hz", "timestamp_bits", "control", "optimized"}:
-        raise ValueError("Unexpected GPU replay arms")
-    hz, bits = trace["frequency_hz"], trace["timestamp_bits"]
-    if (not positive(hz) or hz != report["frequency_hz"] or type(bits) is not int or not 16 <= bits <= 64):
-        raise ValueError("Unexpected GPU clock")
+def replay_stats(trace, control, counts, hz, bits, steps):
+    """Check per-step conservation and cumulative device and queue budgets."""
     summary, clocks, wall = {}, {}, 0
     modulus = 1 << bits
-    for arm in ("control", "optimized"):
+    for arm in counts:
         replay = trace[arm]
         calls, samples = replay["dispatches"], replay["samples"]
         if (not isinstance(calls, dict) or not all(map(positive, calls.values())) or
                 sum(calls.values()) != counts[arm] or calls.get("expert_gate_up", 0) < 40 or
                 replay["first_token"] != control["first_token"] or not valid_token(replay["first_token"]) or
-                not isinstance(samples, list) or len(samples) != TRACE_STEPS):
+                not isinstance(samples, list) or len(samples) != steps):
             raise ValueError("Incomplete GPU replay")
         # Device stamps and host queue calls use different clocks. Require
         # exact per-step conservation of device ticks, then check both time
@@ -105,8 +100,21 @@ def validate_trace(path, report, control, counts):
         clocks[arm] = dict(wall_ns=elapsed, queue_ns=queue_ns, device_ticks=gpu_ticks,
                            span_ticks=span, nominal_overruns=excess)
         summary[arm] = {key: median(s["ticks"][key] for s in samples)*1e9/hz for key in calls}
-    if trace["control"]["dispatches"] != trace["optimized"]["dispatches"]:
+    if any(arm["dispatches"] != next(iter(trace.values()))["dispatches"] for arm in trace.values()):
         raise ValueError("Unexpected dispatch changes between GPU replays")
+    return summary, clocks, wall
+
+
+def validate_trace(path, report, control, counts):
+    trace, digest = read_result(path)
+    if not isinstance(trace, dict) or set(trace) != {"frequency_hz", "timestamp_bits", "control", "optimized"}:
+        raise ValueError("Unexpected GPU replay arms")
+    hz, bits = trace["frequency_hz"], trace["timestamp_bits"]
+    if (not positive(hz) or hz != report["frequency_hz"] or type(bits) is not int or not 16 <= bits <= 64):
+        raise ValueError("Unexpected GPU clock")
+    names = ("control", "optimized")
+    summary, clocks, wall = replay_stats({k: trace[k] for k in names}, control, {k: counts[k] for k in names},
+                                         hz, bits, TRACE_STEPS)
     report.update(trace_sha256=digest, timestamp_bits=bits, median_stage_ns=summary, replay_clocks=clocks)
     return wall
 
@@ -241,7 +249,8 @@ def validate_kv(output, report):
 
 
 def session(report, output, binary_path):
-    files = ["kv.json", "kv-greedy.json", "decode.json", "intel-t3.json", "routing.json", "trace.json", "stream.json",
+    files = [intel_oracle.FILE, *intel_bottleneck.FILES, "kv.json", "kv-greedy.json", "decode.json",
+             "intel-t3.json", "routing.json", "trace.json", "stream.json",
              *(f"target-{i}.json" for i in range(len(ORDER + HALF_ORDER)))]
     if any(os.path.lexists(output / name) for name in files):
         raise ValueError("Existing decode evidence")
@@ -277,6 +286,8 @@ def session(report, output, binary_path):
     validate_probe(output / "intel-t3.json", report)
     validate(output / "decode.json", report["worker_wall_ns"], report)
     validate_kv(output, report)
+    report["bottleneck"] = intel_bottleneck.validate(output, report, replay_stats)
+    report["oracle4"] = intel_oracle.validate(output, report, replay_stats)
     hw.check(report)
 
 

@@ -1,0 +1,117 @@
+"""Four-position projections must match four independent serial calls."""
+import ctypes as ct
+import math
+from pathlib import Path
+import random
+import struct
+import subprocess
+import tempfile
+import unittest
+
+from test_intel_mat import F, U, fixture
+
+
+class QuadTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        root = Path(__file__).resolve().parents[1] / "runtime/intel/tests"
+        folder = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(folder.cleanup)
+        lib = Path(folder.name) / "quad.so"
+        subprocess.run(["cc", "-std=c11", "-O3", "-Wall", "-Wextra", "-Werror", "-Wno-attributes",
+                        "-Wno-unknown-pragmas", "-fno-strict-aliasing", "-shared", "-fPIC",
+                        str(root / "mat_host.c"), "-lm", "-o", str(lib)], check=True, timeout=30)
+        cls.host = ct.CDLL(str(lib))
+        ptr = ct.c_void_p
+        for fn, args, result in (
+                (cls.host.packed_bytes, [U, U], ct.c_size_t),
+                (cls.host.pack, [U, U, U, ptr, ptr], None),
+                (cls.host.simulate, [ptr, ptr, ptr, U], None),
+                (cls.host.simulate_quad, [ptr, ptr, ptr], None),
+                (cls.host.simulate_gu, [ptr]*6, None)):
+            fn.argtypes, fn.restype = args, result
+
+    def setUp(self):
+        self.rng = random.Random(413)
+
+    def packed(self, kind, width, rows):
+        if kind in (66, 68):
+            scales = (2**-24, -0.125, 0.2, -3.5, -2**-18, 0, 1.1, 17.25)
+            raw = b"".join(struct.pack("<e", self.rng.choice(scales)) +
+                           self.rng.randbytes(78 if kind == 66 else 106)
+                           for _ in range(rows * width // 128))
+        else:
+            raw = b"".join(fixture(self.rng, kind, width)[0] for _ in range(rows))
+        stride = self.host.packed_bytes(kind, width)
+        buf = ct.create_string_buffer(rows * stride)
+        self.host.pack(kind, width, rows, raw, buf)
+        return buf
+
+    def check_output(self, serial, result, start, length):
+        self.assertTrue(all(math.isfinite(v) and v != 1.e6 for v in serial[start:start+length]))
+        # Includes all input and guard bytes between outputs.
+        self.assertTrue(bytes(serial) == bytes(result))
+
+    def test_shared_dense_weight(self):
+        rows, x = 5, 11
+        for kind, width in ((0, 7), (0, 2048), (1, 35), (1, 2048), (66, 256), (66, 512),
+                            (66, 2048), (66, 4096), (66, 8192), (68, 384), (68, 2048)):
+            with self.subTest(kind=kind, width=width):
+                y = x + 4*width + 9
+                serial = (F * (y + 4*rows + 16))()
+                serial[x:x+4*width] = [self.rng.uniform(-1, 1) for _ in range(4*width)]
+                serial[y:] = [1.e6] * (len(serial)-y)
+                result = type(serial).from_buffer_copy(serial)
+                buf = self.packed(kind, width, rows)
+                p = (U*32)(x, y, width, rows, 4, kind, self.host.packed_bytes(kind, width),
+                           0, 0, 0, 0, 1, 256)
+                self.host.simulate_quad(result, p, buf)
+                for t in range(4):
+                    p[0], p[1], p[4] = x + t*width, y + t*rows, 1
+                    self.host.simulate(serial, p, buf, 0)
+                self.check_output(serial, result, y, 4*rows)
+
+    def test_all_32_routed_slots(self):
+        rows, width, experts, k = 3, 2048, 11, 8
+        selection = [i for _ in range(4) for i in self.rng.sample(range(experts), k)]
+        lo, hi, down_map = 32, 32+experts, 32+2*experts
+        low = [4, -1, 3, -1, 2, -1, 1, -1, 0, -1, -1]
+        high = [-1, 3, -1, 1, -1, 0, -1, 2, -1, 5, 4]
+        down = self.rng.sample(range(experts), experts)
+        x = 80
+        gate = x + 4*width + 3
+        up = gate + 32*rows + 9
+        slot_x = up + 32*rows + 7
+        out = slot_x + 32*512 + 5
+        serial = (F * (out + 32*rows + 15))(*selection, *low, *high, *down)
+        serial[x:] = [1.e6] * (len(serial)-x)
+        for start, length in ((x, 4*width), (slot_x, 32*512)):
+            serial[start:start+length] = [self.rng.uniform(-1, 1) for _ in range(length)]
+        result = type(serial).from_buffer_copy(serial)
+        weights = [self.packed(kind, width, rows*depth)
+                   for kind, depth in ((67, 5), (64, 6), (67, 5), (64, 6))]
+        p = (U*32)(x, gate, width, rows, 4, 67, self.host.packed_bytes(67, width),
+                   k, 0, lo, 0, 5, experts, hi, self.host.packed_bytes(64, width), 6, up)
+        self.host.simulate_gu(result, p, *weights)
+        down_weights = self.packed(64, 512, rows*experts)
+        q = (U*32)(slot_x, out, 512, rows, 4, 64, self.host.packed_bytes(64, 512),
+                   k, 0, down_map, 1, experts, experts)
+        self.host.simulate(result, q, down_weights, 0)
+        for t in range(4):
+            p[0], p[1], p[16] = x + t*width, gate + t*k*rows, up + t*k*rows
+            q[0], q[1] = slot_x + t*k*512, out + t*k*rows
+            p[4] = q[4] = 1
+            p[8] = q[8] = t*k
+            self.host.simulate_gu(serial, p, *weights)
+            self.host.simulate(serial, q, down_weights, 0)
+        for offset in (gate, up, out):
+            self.check_output(serial, result, offset, 32*rows)
+
+    def test_quad_guards(self):
+        for field, value in ((2, 127), (4, 1), (4, 2), (4, 3), (5, 64), (5, 67), (7, 8), (13, 1)):
+            p = (U*32)(0, 1024, 256, 1, 4, 66, 164, 0, 0, 0, 0, 1, 256)
+            p[field] = value
+            arena = (F*1028)()
+            arena[1024:] = [1.e6]*4
+            self.host.simulate_quad(arena, p, bytes(164))
+            self.assertEqual(arena[1024:], [1.e6]*4)
