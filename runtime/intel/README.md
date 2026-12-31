@@ -228,6 +228,23 @@ three widths group exactly 16, 24 and 32 expert slots per layer. Measure host fr
 proposal generation, target queue time and draft cache repair. All of
 these costs remain in the 64-token wall clock.
 
+### Three-position verification costs
+
+Keep two MTP proposals and the same 1,625-dispatch target graph. Compare
+the original three-position list, a register-based recurrent reduction,
+parallel projection across the input dimension, and both changes together.
+Each arm has eight timed continuations followed by a separate correctness
+replay. The supervisor compares every proposal and every winner against
+the earlier three-position study, including those past the accepted prefix.
+
+The delta16 kernel maps 128 state elements onto 16 lanes with eight
+register values each. It preserves the original tree of additions across
+the columns and the four rollback slots. The wide3 kernel splits one
+U27_1 row among eight SIMD16 subgroups, preserving the order of block
+scaling and the final lane reduction. It only handles matrices with 2,048
+or 8,192 input columns and at most 512 output rows. All other operations
+use the original three-position kernels.
+
 ## Locating FP16 decode costs
 
 The Intel session keeps the original throughput results and adds a nested

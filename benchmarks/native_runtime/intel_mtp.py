@@ -6,7 +6,9 @@ from time import perf_counter_ns
 from benchmarks.native_runtime import intel_graph, intel_lookup
 from benchmarks.native_runtime.decode_session import valid_token
 from benchmarks.native_runtime.decode_worker import COUNT, NO_DRAFT, SEED
-from benchmarks.native_runtime.intel_schedule import KV16, REUSE_BOTH, REUSE_PAIR, REUSE_TRIPLE
+from benchmarks.native_runtime.intel_schedule import (
+    KV16, REUSE_BOTH, REUSE_PAIR, REUSE_TRIPLE, TRIPLE_DELTA, TRIPLE_WIDE, TRIPLE_BOTH,
+)
 
 U, Q = ct.c_uint32, ct.c_uint64
 HIDDEN = 8192
@@ -39,9 +41,17 @@ ORDER = tuple(ARMS[(i+j) % 4] for i in range(4) for j in (0, 1, 3, 2))
 WIDTHS = {"mtp2": 2, "mtp3": 3, "mtp4": 4}
 VARIANTS = {2: REUSE_PAIR, 3: REUSE_TRIPLE, 4: REUSE_BOTH}
 DEPTH_ARMS = ("fp16", *WIDTHS)
-# Mirror a balanced four-arm crossover to sample each arm early and late.
-_CYCLE = tuple(DEPTH_ARMS[(i+j) % 4] for i in range(4) for j in (0, 1, 3, 2))
-DEPTH_ORDER = _CYCLE + _CYCLE[::-1]
+TRIPLES = {"mtp3": REUSE_TRIPLE, "delta": TRIPLE_DELTA, "wide": TRIPLE_WIDE, "both": TRIPLE_BOTH}
+
+
+def _balanced(arms):
+    # Mirror a balanced four-arm crossover to sample each arm early and late.
+    cycle = tuple(arms[(i+j) % 4] for i in range(4) for j in (0, 1, 3, 2))
+    return cycle + cycle[::-1]
+
+
+DEPTH_ORDER = _balanced(DEPTH_ARMS)
+TRIPLE_ORDER = _balanced(tuple(TRIPLES))
 PACKED_BYTES = 987_115_520
 FULL, PRIME = 41, 12
 
@@ -97,8 +107,11 @@ def _rebuild(draft, inputs, residuals):
 
 def decode(target, draft, *, arm="mtp", replay=False):
     """Generate from the seed. Only target winners may extend the committed prefix."""
-    width = 4 if arm == "mtp" else WIDTHS[arm]
-    variant = VARIANTS[width]
+    if arm in TRIPLES:
+        width, variant = 3, TRIPLES[arm]
+    else:
+        width = 4 if arm == "mtp" else WIDTHS[arm]
+        variant = VARIANTS[width]
     target.reset(variant)
     draft.reset()
     ids, committed = (U*width)(), U()
@@ -196,9 +209,12 @@ def run(target, core_path, core, command_type):
         depth_trials = [target.measure() if arm == "fp16" else decode(target, draft, arm=arm)
                         for arm in DEPTH_ORDER]
         replays = {arm: decode(target, draft, arm=arm, replay=True) for arm in WIDTHS}
+        triple_trials = [decode(target, draft, arm=arm) for arm in TRIPLE_ORDER]
+        triple_replays = {arm: decode(target, draft, arm=arm, replay=True) for arm in TRIPLES}
         return dict(method=METHOD, seed=SEED, backend="level_zero", draft_rows=40960,
                     weight_bytes=resident, full=FULL, prime=PRIME, setup_ns=setup,
                     trials=trials, grouped=grouped, mtp=mtp,
-                    depth=dict(trials=depth_trials, replays=replays))
+                    depth=dict(trials=depth_trials, replays=replays),
+                    triple=dict(trials=triple_trials, replays=triple_replays))
     finally:
         lib.bs_destroy(engine)

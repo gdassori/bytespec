@@ -234,6 +234,64 @@ BS_OP op9(global float *a, global const uint *p) {
     }
 }
 
+// Fixed-width B3 delta. Each lane owns the same column in eight stripes.
+// Preserve op9's 128-element reduction tree. Its products round before
+// the shared-memory reduction, so keep them separate from the first adds.
+#ifdef __OPENCL_C_VERSION__
+#pragma OPENCL EXTENSION cl_intel_subgroups : enable
+#pragma OPENCL FP_CONTRACT OFF
+#endif
+static inline float bs_delta_dot(const float *state, const float *x) {
+    float v[8];
+    for (uint i = 0; i < 8; ++i) v[i] = state[i] * x[i] + 0.0f;
+    for (uint i = 0; i < 4; ++i) v[i] += v[i + 4];
+    v[0] += v[2];
+    v[1] += v[3];
+    float sum = v[0] + v[1];
+    sum += intel_sub_group_shuffle_xor(sum, 8u);
+    sum += intel_sub_group_shuffle_xor(sum, 4u);
+    sum += intel_sub_group_shuffle_xor(sum, 2u);
+    sum += intel_sub_group_shuffle_xor(sum, 1u);
+    return intel_sub_group_shuffle(sum, 0u);
+}
+#ifdef __OPENCL_C_VERSION__
+#pragma OPENCL FP_CONTRACT ON
+#endif
+
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(16, 1, 1)))
+kernel void delta16(global float *a, global const uint *p) {
+    const uint d = p[8], groups = p[9], inner = p[10] * d, channel = BS_GROUP;
+    if (d != 128 || groups != 16 || p[10] != 32 || p[11] != 3 || channel >= inner) return;
+    const uint head = channel / d, group = head % groups;
+    const uint previous = (uint)a[1], row = p[6] + channel * d + BS_LANE;
+    float state[8];
+    for (uint i = 0; i < 8; ++i)
+        state[i] = a[row + previous * inner * d + 16*i];
+    for (uint step = 0; step < 3; ++step) {
+        const uint control = step * p[3] + head;
+        const float alpha = a[p[2] + control] + a[p[4] + head];
+        const float dt = fmax(alpha, 0.0f) + log(1.0f + exp(-fabs(alpha)));
+        const float decay = exp(a[p[5] + head] * dt);
+        const float beta = bs_sigmoid(a[p[1] + control]);
+        const uint src = p[0] + step * (2 * groups * d + inner);
+        float key[8], query[8];
+        for (uint i = 0; i < 8; ++i) {
+            const uint j = BS_LANE + 16*i;
+            query[i] = a[src + group * d + j];
+            key[i] = a[src + (groups + group) * d + j];
+            state[i] *= decay;
+        }
+        const float predicted = bs_delta_dot(state, key);
+        const float residual = beta * (a[src + 2 * groups * d + channel] - predicted);
+        for (uint i = 0; i < 8; ++i) state[i] += residual * key[i];
+        const float value = bs_delta_dot(state, query) * rsqrt((float)d);
+        if (BS_LANE == 0) a[p[7] + step * inner + channel] = value;
+        const uint next = (previous + step + 1u) % 4u;
+        for (uint i = 0; i < 8; ++i)
+            a[row + next * inner * d + 16*i] = state[i];
+    }
+}
+
 BS_OP op10(global float *a, global const uint *p) {
     local float s[128];
     uint d = p[5], start = (BS_TOKEN * p[6] + BS_GROUP) * d;

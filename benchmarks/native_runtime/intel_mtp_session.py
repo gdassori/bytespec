@@ -64,21 +64,21 @@ def _check_draft(record, expected, teacher, timed, width=4):
     return stats, signature, times
 
 
-def _depth(data, expected, teacher, previous, oracle, quad_signature):
+def _crossover(data, expected, teacher, previous, oracle, *, order, widths, signatures):
     trials, replays = data["trials"], data["replays"]
     if (set(data) != {"trials", "replays"} or not isinstance(trials, list) or
-            len(trials) != len(mtp.DEPTH_ORDER) or set(replays) != set(mtp.WIDTHS)):
+            len(trials) != len(order) or set(replays) != set(widths)):
         raise ValueError("Invalid MTP depth design")
-    rates = {arm: [] for arm in mtp.DEPTH_ARMS}
-    times = {arm: [] for arm in mtp.WIDTHS}
-    signatures, stats = {"mtp4": quad_signature}, {}
-    for arm, trial in zip(mtp.DEPTH_ORDER, trials, strict=True):
+    rates = {arm: [] for arm in order}
+    times = {arm: [] for arm in widths}
+    signatures, stats = dict(signatures), {}
+    for arm, trial in zip(order, trials, strict=True):
         fields = _TIMED if arm == "fp16" else _TIMED | {"blocks", "draft_dispatches"}
         if set(trial) != fields or trial["arm"] != arm or intel_kv._predictions(trial) != expected:
             raise ValueError("Invalid depth trial order or greedy output")
         count, extra = EMISSIONS, 0
         if arm != "fp16":
-            measured, blocks, costs = _check_draft(trial, expected, teacher, True, mtp.WIDTHS[arm])
+            measured, blocks, costs = _check_draft(trial, expected, teacher, True, widths[arm])
             if blocks != signatures.setdefault(arm, blocks):
                 raise ValueError("MTP rollout changed between trials")
             stats[arm] = measured
@@ -86,7 +86,7 @@ def _depth(data, expected, teacher, previous, oracle, quad_signature):
             count, extra = measured["submissions"], 40*len(blocks)
         previous = intel_kv._timing(trial, 1585, previous, submissions=count, extra_dispatches=extra)
         rates[arm].append(trial["tok_s"])
-    for arm, width in mtp.WIDTHS.items():
+    for arm, width in widths.items():
         replay = replays[arm]
         if (not positive(replay["start_ns"]) or replay["start_ns"] < previous or
                 not positive(replay["elapsed_ns"]) or intel_kv._predictions(replay) != expected or
@@ -98,9 +98,11 @@ def _depth(data, expected, teacher, previous, oracle, quad_signature):
             raise ValueError("MTP depth replay changed proposals")
         previous = replay["start_ns"] + replay["elapsed_ns"]
     medians = {arm: median(samples) for arm, samples in rates.items()}
-    return dict(tok_s=rates, median_tok_s=medians, stats=stats, times=times,
-                speedup_vs_serial={arm: rate/medians["fp16"] for arm, rate in medians.items()},
-                speedup_vs_quad={arm: rate/medians["mtp4"] for arm, rate in medians.items()}), previous
+    result = dict(tok_s=rates, median_tok_s=medians, stats=stats, times=times)
+    controls = {"serial": "fp16", "quad": "mtp4"} if "fp16" in rates else {"triple": "mtp3"}
+    for name, control in controls.items():
+        result["speedup_vs_"+name] = {arm: rate/medians[control] for arm, rate in medians.items()}
+    return result, previous, signatures
 
 
 def validate(output, report):
@@ -151,11 +153,17 @@ def validate(output, report):
         if arm == "grouped":
             intel_lookup._check_blocks(replay["blocks"], expected, False)
         previous = replay["start_ns"] + replay["elapsed_ns"]
-    depth, previous = _depth(data["depth"], expected, teacher, previous, report["oracle4"], signature)
+    depth, previous, signatures = _crossover(
+        data["depth"], expected, teacher, previous, report["oracle4"], order=mtp.DEPTH_ORDER,
+        widths=mtp.WIDTHS, signatures={"mtp4": signature})
+    # Every factor must reproduce even speculative, subsequently rejected winners.
+    triple, previous, _ = _crossover(
+        data["triple"], expected, teacher, previous, report["oracle4"], order=mtp.TRIPLE_ORDER,
+        widths=dict.fromkeys(mtp.TRIPLES, 3), signatures=dict.fromkeys(mtp.TRIPLES, signatures["mtp3"]))
     if previous > report["worker_start_ns"] + report["worker_wall_ns"]:
         raise ValueError("MTP replay exceeds worker lifetime")
     medians = {arm: median(samples) for arm, samples in rates.items()}
     return dict(method=mtp.METHOD, sha256=digest, tok_s=rates, median_tok_s=medians,
                 speedup={arm: rate/medians["fp16"] for arm, rate in medians.items()},
                 teacher_matches=sum(a == b for a, b in zip(teacher, expected[1:], strict=True)),
-                mtp=stats, times=times, depth=depth)
+                mtp=stats, times=times, depth=depth, triple=triple)
