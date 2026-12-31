@@ -1,0 +1,113 @@
+"""Compare independently collected, teacher-forced Qwen4 logits offline.
+
+This consumer never runs either inference engine. Agreement on synthetic
+fixtures is not evidence of checkpoint parity or inference performance.
+"""
+import argparse
+import hashlib
+import json
+import math
+from pathlib import Path
+import re
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def digest(value, width):
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{%d}" % width, value) is not None
+
+
+def validate(trace):
+    require(isinstance(trace, dict), "Expected trace object")
+    require(type(trace.get("schema_version")) is int and trace["schema_version"] == 1,
+            "Unsupported schema")
+    for key in ("core_sha256", "ple_sha256", "tokenizer_sha256"):
+        require(digest(trace.get(key), 64), f"Invalid {key}")
+    require(digest(trace.get("revision"), 40), "Invalid source revision")
+    require(trace.get("engine") in ("bytespec", "external-oracle"), "Invalid engine role")
+    size = trace.get("vocab_size")
+    require(type(size) is int and size > 1, "Invalid vocabulary size")
+    seed = trace.get("seed")
+    rows = trace.get("rows")
+    require(isinstance(seed, list) and seed and isinstance(rows, list) and rows,
+            "Missing seed or rows")
+    def valid_id(token):
+        return type(token) is int and 0 <= token < size
+    require(all(map(valid_id, seed)), "Invalid seed token")
+    for index, row in enumerate(rows):
+        require(isinstance(row, dict), "Invalid row")
+        pos = row.get("position")
+        require(type(pos) is int and pos == len(seed) + index - 1, "Noncontiguous position")
+        require(valid_id(row.get("forced_next")), "Invalid forced token")
+        logits = row.get("logits")
+        require(isinstance(logits, list) and len(logits) == size, "Incomplete logits")
+        require(all(type(x) in (float, int) and math.isfinite(x) for x in logits),
+                "Nonfinite or invalid logit")
+
+
+def compare(native, oracle, *, atol, rtol, expected_rows):
+    require(all(type(v) in (int, float) and math.isfinite(v) and v >= 0
+                for v in (atol, rtol)), "Invalid tolerances")
+    validate(native)
+    validate(oracle)
+    require(native["engine"] == "bytespec" and oracle["engine"] == "external-oracle",
+            "Expected native and external roles")
+    for key in ("core_sha256", "ple_sha256", "tokenizer_sha256", "vocab_size", "seed"):
+        require(native[key] == oracle[key], f"Mismatched {key}")
+    require(type(expected_rows) is int and expected_rows > 0 and
+            len(native["rows"]) == len(oracle["rows"]) == expected_rows,
+            "Incomplete position coverage")
+    results = []
+    for a, b in zip(native["rows"], oracle["rows"]):
+        require(a["forced_next"] == b["forced_next"], "Divergent teacher-forced prefix")
+        x, y = a["logits"], b["logits"]
+        # Python max preserves the first index on ties (lowest token ID).
+        top_a = max(range(len(x)), key=x.__getitem__)
+        top_b = max(range(len(y)), key=y.__getitem__)
+        errors = [abs(u-v) for u, v in zip(x, y)]
+        limits = [atol + rtol * abs(v) for v in y]
+        require(all(map(math.isfinite, errors + limits)), "Nonfinite error or tolerance")
+        results.append(dict(position=a["position"], native_top1=top_a, oracle_top1=top_b,
+                            max_abs=max(errors), violations=sum(e > t for e, t in zip(errors, limits))))
+    return dict(status="pass" if all(r["native_top1"] == r["oracle_top1"] and not r["violations"]
+                                     for r in results) else "fail",
+                scope="teacher-forced full logits; not free-running generation",
+                native_revision=native["revision"], oracle_revision=oracle["revision"],
+                atol=atol, rtol=rtol, expected_rows=expected_rows, rows=results)
+
+
+def load(path):
+    raw = Path(path).read_bytes()
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            require(key not in result, "Duplicate JSON key")
+            result[key] = value
+        return result
+    return json.loads(raw, object_pairs_hook=unique), hashlib.sha256(raw).hexdigest()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("native")
+    parser.add_argument("oracle")
+    parser.add_argument("--atol", type=float, required=True)
+    parser.add_argument("--rtol", type=float, required=True)
+    parser.add_argument("--expected-rows", type=int, required=True)
+    args = parser.parse_args()
+    try:
+        native, a = load(args.native)
+        oracle, b = load(args.oracle)
+        report = compare(native, oracle, atol=args.atol, rtol=args.rtol, expected_rows=args.expected_rows)
+        report.update(native_trace_sha256=a, oracle_trace_sha256=b)
+        print(json.dumps(report, allow_nan=False, sort_keys=True))
+        return int(report["status"] != "pass")
+    except (ValueError, TypeError, OverflowError, OSError) as exc:
+        parser.exit(2, f"Invalid evidence: {exc}\n")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
