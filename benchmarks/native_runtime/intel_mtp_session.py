@@ -66,7 +66,7 @@ def _check_draft(record, expected, teacher, timed, width=4):
     return stats, signature, times
 
 
-def _crossover(data, expected, teacher, previous, oracle, *, order, widths, signatures):
+def _crossover(data, expected, teacher, previous, oracle, *, order, widths, signatures, controls):
     trials, replays = data["trials"], data["replays"]
     if (set(data) != {"trials", "replays"} or not isinstance(trials, list) or
             len(trials) != len(order) or set(replays) != set(widths)):
@@ -101,7 +101,6 @@ def _crossover(data, expected, teacher, previous, oracle, *, order, widths, sign
         previous = replay["start_ns"] + replay["elapsed_ns"]
     medians = {arm: median(samples) for arm, samples in rates.items()}
     result = dict(tok_s=rates, median_tok_s=medians, stats=stats, times=times)
-    controls = {"serial": "fp16", "quad": "mtp4"} if "fp16" in rates else {"base": "base"}
     for name, control in controls.items():
         result["speedup_vs_"+name] = {arm: rate/medians[control] for arm, rate in medians.items()}
     return result, previous, signatures
@@ -235,11 +234,16 @@ def validate(output, report, replay_stats):
         previous = replay["start_ns"] + replay["elapsed_ns"]
     depth, previous, signatures = _crossover(
         data["depth"], expected, teacher, previous, report["oracle4"], order=mtp.DEPTH_ORDER,
-        widths=mtp.WIDTHS, signatures={"mtp4": signature})
+        widths=mtp.WIDTHS, signatures={"mtp4": signature}, controls={"serial": "fp16", "quad": "mtp4"})
+    delta4, previous, _ = _crossover(
+        data["delta4"], expected, teacher, previous, report["oracle4"], order=mtp.QUAD_ORDER,
+        widths=dict.fromkeys(mtp.QUADS, 4), signatures=dict.fromkeys(mtp.QUADS, signature),
+        controls={"op9": "op9"})
     # Every factor must reproduce even speculative, subsequently rejected winners.
     triple, previous, _ = _crossover(
         data["triple"], expected, teacher, previous, report["oracle4"], order=mtp.TRIPLE_ORDER,
-        widths=dict.fromkeys(mtp.TRIPLES, 3), signatures=dict.fromkeys(mtp.TRIPLES, signatures["mtp3"]))
+        widths=dict.fromkeys(mtp.TRIPLES, 3), signatures=dict.fromkeys(mtp.TRIPLES, signatures["mtp3"]),
+        controls={"base": "base"})
     memory, previous = _memory(data["memory_trials"], expected, teacher, previous, signatures["mtp3"])
     triple["profiles"], previous = _profiles(output, report, data, previous, replay_stats)
     if previous > report["worker_start_ns"] + report["worker_wall_ns"]:
@@ -248,4 +252,4 @@ def validate(output, report, replay_stats):
     return dict(method=mtp.METHOD, sha256=digest, tok_s=rates, median_tok_s=medians,
                 speedup={arm: rate/medians["fp16"] for arm, rate in medians.items()},
                 teacher_matches=sum(a == b for a, b in zip(teacher, expected[1:], strict=True)),
-                mtp=stats, times=times, depth=depth, triple=triple, memory=memory)
+                mtp=stats, times=times, depth=depth, delta4=delta4, triple=triple, memory=memory)

@@ -65,11 +65,71 @@ class Delta16(unittest.TestCase):
                     self.assertNotEqual(b[output + (batch-1)*inner + rows[-1]], -91.0)
                 previous = (previous + committed) % 4
 
+    def test_four_step_rollback_against_op9_prefix(self):
+        rng = Random(164)
+        d, groups, heads, batch = 128, 16, 32, 4
+        inner, channels = heads*d, (2*groups+heads)*d
+        conv = 8
+        beta = conv + batch*channels
+        bias = beta + 2*batch*heads
+        rate = bias + heads
+        memory = rate + heads
+        output = memory + 4*inner*d
+        rows = (0, groups*d-1, groups*d, inner-1)
+
+        def inputs():
+            return array("f", (rng.uniform(-0.5, 0.5) for _ in range(bias-conv)))
+
+        def run(optimized, arena, params):
+            for row in rows:
+                self.row(optimized, row, arena.buffer_info()[0], params)
+
+        for stride in (32, 64):
+            alpha = beta + (heads if stride == 64 else batch*heads)
+            p = (ct.c_uint32*32)(conv, beta, alpha, stride, bias, rate, memory, output,
+                                  d, groups, heads, batch)
+            initial = array("f", [-91.0])*(output + batch*inner + 8)
+            initial[rate:memory] = array("f", (rng.uniform(-1, 0) for _ in range(heads)))
+            initial[bias:rate] = array("f", (rng.uniform(-2, 2) for _ in range(heads)))
+            for slot in range(4):
+                for row in rows:
+                    start = memory + (slot*inner + row)*d
+                    initial[start:start+d] = array("f", (rng.uniform(-2, 2) for _ in range(d)))
+            for previous in range(4):
+                initial[1] = previous
+                initial[conv:bias] = inputs()
+                full = initial[:]
+                run(1, full, p)
+                for row in rows:
+                    start = memory + (previous*inner + row)*d
+                    self.assertNotEqual(full[start:start+d], initial[start:start+d])
+                    self.assertNotEqual(full[output + 3*inner + row], -91.0)
+                for committed in range(1, 5):
+                    with self.subTest(stride=stride, previous=previous, committed=committed):
+                        # op9 writes only the accepted prefix. The optimized
+                        # path retains its rejected snapshots until the next
+                        # four-step block overwrites all four ring slots.
+                        expected = initial[:]
+                        prefix = type(p).from_buffer_copy(p)
+                        prefix[11] = committed
+                        run(0, expected, prefix)
+                        if committed == 4:
+                            self.assertTrue(expected.tobytes() == full.tobytes(), "B4 mismatch")
+                        actual = full[:]
+                        expected[1] = actual[1] = (previous + committed) % 4
+                        expected[conv:bias] = actual[conv:bias] = inputs()
+                        run(0, expected, p)
+                        run(1, actual, p)
+                        self.assertTrue(expected.tobytes() == actual.tobytes(), "Rollback mismatch")
+
     def test_wrong_shape_is_inactive(self):
-        for index, value in ((8, 64), (9, 8), (10, 16), (11, 4)):
+        for steps in (3, 4):
             p = (ct.c_uint32*32)()
-            p[8:12] = [128, 16, 32, 3]
-            p[index] = value
-            self.row(1, 0, None, p)
-        p[8:12] = [128, 16, 32, 3]
-        self.row(1, 4096, None, p)
+            p[3] = 32
+            p[8:12] = [128, 16, 32, steps]
+            for index, value in ((3, 0), (3, 31), (3, 33), (3, 65), (8, 64), (9, 8),
+                                 (10, 16), (11, 0), (11, 1), (11, 2), (11, 5), (11, 0xffffffff)):
+                bad = type(p).from_buffer_copy(p)
+                bad[index] = value
+                self.row(1, 0, None, bad)
+            self.row(1, 4096, None, p)

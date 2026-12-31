@@ -9,7 +9,7 @@ from benchmarks.native_runtime import intel_graph, intel_lookup, intel_reuse
 from benchmarks.native_runtime.decode_session import valid_token
 from benchmarks.native_runtime.decode_worker import COUNT, NO_DRAFT, SEED
 from benchmarks.native_runtime.intel_schedule import (
-    KV16, REUSE_BOTH, REUSE_PAIR, TRIPLE_BASE, TRIPLE_TILE, TRIPLE_COMPACT, TRIPLE_BOTH,
+    KV16, QUAD_DELTA, REUSE_BOTH, REUSE_PAIR, TRIPLE_BASE, TRIPLE_TILE, TRIPLE_COMPACT, TRIPLE_BOTH,
     TRACE_BASE3, TRACE_TILE, TRACE_COMPACT, TRACE_TRIPLE_BOTH,
 )
 
@@ -47,6 +47,8 @@ VARIANTS = {2: REUSE_PAIR, 3: TRIPLE_BASE, 4: REUSE_BOTH}
 DEPTH_ARMS = ("fp16", *WIDTHS)
 TRIPLES = {"base": TRIPLE_BASE, "tile": TRIPLE_TILE, "compact": TRIPLE_COMPACT, "both": TRIPLE_BOTH}
 TRACES = {"base": TRACE_BASE3, "tile": TRACE_TILE, "compact": TRACE_COMPACT, "both": TRACE_TRIPLE_BOTH}
+QUADS = {"op9": REUSE_BOTH, "delta16": QUAD_DELTA}
+QUAD_ORDER = ("op9", "delta16", "delta16", "op9") * 4
 
 
 def _balanced(arms):
@@ -140,6 +142,8 @@ def decode(target, draft, *, arm="mtp", replay=False):
     """Generate from the seed. Only target winners may extend the committed prefix."""
     if arm in TRIPLES:
         width, variant = 3, TRIPLES[arm]
+    elif arm in QUADS:
+        width, variant = 4, QUADS[arm]
     else:
         width = 4 if arm == "mtp" else WIDTHS[arm]
         variant = VARIANTS[width]
@@ -318,6 +322,8 @@ def run(target, core_path, core, command_type):
         depth_trials = [target.measure() if arm == "fp16" else decode(target, draft, arm=arm)
                         for arm in DEPTH_ORDER]
         replays = {arm: decode(target, draft, arm=arm, replay=True) for arm in WIDTHS}
+        quad_trials = [decode(target, draft, arm=arm) for arm in QUAD_ORDER]
+        quad_replays = {arm: decode(target, draft, arm=arm, replay=True) for arm in QUADS}
         triple_trials = [decode(target, draft, arm=arm) for arm in TRIPLE_ORDER]
         triple_replays = {arm: decode(target, draft, arm=arm, replay=True) for arm in TRIPLES}
         memory_trials = [decode(target, draft, arm=arm) for arm in MEMORY_ORDER]
@@ -328,6 +334,7 @@ def run(target, core_path, core, command_type):
                     weight_bytes=resident, full=FULL, prime=PRIME, setup_ns=setup,
                     trials=trials, grouped=grouped, mtp=mtp,
                     depth=dict(trials=depth_trials, replays=replays),
+                    delta4=dict(trials=quad_trials, replays=quad_replays),
                     triple=dict(trials=triple_trials, replays=triple_replays))
     finally:
         lib.bs_destroy(engine)

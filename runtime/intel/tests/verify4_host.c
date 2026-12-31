@@ -10,6 +10,8 @@ _Static_assert(TRIPLE_BASE == 24 && TRIPLE_TILE == 25 && TRIPLE_COMPACT == 26 &&
                TRIPLE_BOTH == 27, "Triple ABI changed");
 _Static_assert(TRACE_BASE3 == 28 && TRACE_TILE == 29 && TRACE_COMPACT == 30 &&
                TRACE_TRIPLE_BOTH == 31, "Triple trace ABI changed");
+_Static_assert(QUAD_DELTA == 32 && LISTS == 33 && MTP_FULL == LISTS &&
+               MTP_PRIME == LISTS+1 && ALL_LISTS == LISTS+2, "Quad and draft lists overlap");
 
 static Engine engine;
 static float arena[ARENA], hidden[4*HIDDEN+1];
@@ -106,19 +108,34 @@ static void verify(U width, U committed) {
     assert(WIFEXITED(status) && WEXITSTATUS(status) == EXIT_FAILURE); \
 } while (0)
 
-static void delta_geometry(void) {
+static void delta_geometry(U width) {
     Command c = {.op=9, .x=4096, .y=1, .z=1,
-                 .p={2, 24578, 24610, 64, 24770, 24802, 24834, ARENA-3*4096, 128, 16, 32, 3}};
-    check_delta16(&c);
-    MUST_FAIL(c.x--; check_delta16(&c));
-    MUST_FAIL(c.y++; check_delta16(&c));
-    MUST_FAIL(c.z++; check_delta16(&c));
+                 .p={2, 32770, 32802, 64, 33026, 33058, 33090, ARENA-width*4096, 128, 16, 32, width}};
+    check_delta16(&c, width);
+    MUST_FAIL(c.op = DELTA16; check_delta16(&c, width));
+    MUST_FAIL(c.x--; check_delta16(&c, width));
+    MUST_FAIL(c.y++; check_delta16(&c, width));
+    MUST_FAIL(c.z++; check_delta16(&c, width));
+    MUST_FAIL(c.p[11] = 7-width; check_delta16(&c, width));
+    MUST_FAIL(c.p[11] = 2; check_delta16(&c, 2));
     for (U i=0; i<12; ++i) {
-        MUST_FAIL(c.p[i] = UINT32_MAX; check_delta16(&c));
+        MUST_FAIL(c.p[i] = UINT32_MAX; check_delta16(&c, width));
     }
-    MUST_FAIL(c.p[6] = ARENA-4*4096*128+1; check_delta16(&c));
-    MUST_FAIL(c.p[7]++; check_delta16(&c));
-    MUST_FAIL(c.p[11] = 4; check_delta16(&c));
+    // Each operand must fit through the last head of the last position,
+    // even when the other half of a fused control row is not read.
+    for (U stride=32; stride<=64; stride+=32) {
+        c.p[3] = stride;
+        const U controls = (width-1)*stride+32;
+        const U lengths[] = {width*8192, controls, controls, 0, 32, 32, 4*4096*128, width*4096};
+        for (U i=0; i<8; ++i) {
+            if (i == 3) continue;
+            Command edge = c;
+            edge.p[i] = ARENA-lengths[i];
+            check_delta16(&edge, width);
+            MUST_FAIL(edge.p[i]++; check_delta16(&edge, width));
+            MUST_FAIL(edge.p[i] = 1; check_delta16(&edge, width));
+        }
+    }
 }
 
 static void projection_geometry(void) {
@@ -198,6 +215,7 @@ static void invalid_frames(void) {
     MUST_FAIL(engine.chosen = REUSE_TRIPLE; bs_frames(&engine, 3*FRAME));
     MUST_FAIL(engine.chosen = REUSE_PAIR; bs_frames(&engine, 3*FRAME));
     MUST_FAIL(engine.chosen = TRACE_REUSE; bs_frames(&engine, 3*FRAME));
+    MUST_FAIL(engine.chosen = QUAD_DELTA; bs_frames(&engine, 3*FRAME));
     unsigned char *stale = bs_frames(&engine, 3*FRAME);
     bs_reset(&engine, NULL, 0, KV16);
     MUST_FAIL(bs_frames(&engine, 3*FRAME));
@@ -234,6 +252,10 @@ static void trace_reads(void) {
     }
     seed(TRIPLE_BASE);
     verify(3, 3);
+    MUST_FAIL(bs_timestamps(&engine, out, 1));
+    MUST_FAIL(bs_routes(&engine, records, ROUTE_WORDS));
+    seed(QUAD_DELTA);
+    verify(4, 4);
     MUST_FAIL(bs_timestamps(&engine, out, 1));
     MUST_FAIL(bs_routes(&engine, records, ROUTE_WORDS));
     seed(TRACE_REUSE);
@@ -313,14 +335,20 @@ int main(void) {
     engine.hidden = 2;
     engine.winners = 2+4*HIDDEN;
     for (U i=0; i<LISTS; ++i) engine.lists[i] = (ze_command_list_handle_t)(uintptr_t)(i+1);
-    delta_geometry();
+    for (U v=0; v<ALL_LISTS; ++v) {
+        U expected = v == QUAD_DELTA ? 4 : v >= TRIPLE_BASE && v <= TRACE_TRIPLE_BOTH ? 3 : 0;
+        assert(delta16_width(v) == expected);
+    }
+    assert(is_quad(QUAD_DELTA) && !is_trace(QUAD_DELTA));
+    delta_geometry(3);
+    delta_geometry(4);
     projection_geometry();
     grid_geometry();
     invalid_frames();
     trace_reads();
     invalid_calls();
-    const U variants[] = {ORACLE4, REUSE_DOWN, REUSE_GU, REUSE_BOTH};
-    for (U v=0; v<4; ++v) mixed_rejections(variants[v], 4);
+    const U variants[] = {ORACLE4, REUSE_DOWN, REUSE_GU, REUSE_BOTH, QUAD_DELTA};
+    for (U v=0; v<sizeof(variants)/sizeof(*variants); ++v) mixed_rejections(variants[v], 4);
     mixed_rejections(REUSE_TRIPLE, 3);
     for (U v=TRIPLE_BASE; v<=TRACE_TRIPLE_BOTH; ++v) mixed_rejections(v, 3);
     mixed_rejections(REUSE_PAIR, 2);

@@ -229,6 +229,23 @@ three widths group exactly 16, 24 and 32 expert slots per layer. Measure host fr
 proposal generation, target queue time and draft cache repair. All of
 these costs remain in the 64-token wall clock.
 
+### Four-position recurrence comparison
+
+Four ABBA cycles in `mtp4.json` under `delta4` compare the grouped
+four-position verifier (`op9`) with `delta16` on all 30 recurrent layers.
+The two lists use the same 1,625 commands per full block, KV16, three real
+MTP proposals, buffered input and cache repair. Only the recurrent kernel
+binding changes. The original depth, lookup and perfect-proposal studies
+keep the 128-lane control. Report eight whole-trial rates per arm and the
+queue time for full blocks separately from any serial tail.
+
+The fourth state write wraps to the starting slot after its previous
+contents have been loaded. Since the first input always commits, no
+rejected suffix can require the overwritten snapshot. Each timed trial
+must reproduce all proposals and winners from the original four-position
+MTP replay, including discarded predictions. Separate replays also check
+the committed hidden vectors and final state against serial KV16.
+
 ### Three-position verification costs
 
 All three-position MTP arms now use delta16. It maps each 128-element

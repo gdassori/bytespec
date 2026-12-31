@@ -21,12 +21,12 @@ enum { BASELINE, PAIRED, TUNED, HALF_INPUT, KV16, RESTORE_SHARED, RESTORE_MIXER,
        ORACLE4, TRACE_ORACLE4, REUSE_DOWN, REUSE_GU, REUSE_BOTH,
        TRACE_DOWN, TRACE_GU, TRACE_REUSE, REUSE_TRIPLE, REUSE_PAIR,
        TRIPLE_BASE, TRIPLE_TILE, TRIPLE_COMPACT, TRIPLE_BOTH,
-       TRACE_BASE3, TRACE_TILE, TRACE_COMPACT, TRACE_TRIPLE_BOTH, LISTS,
+       TRACE_BASE3, TRACE_TILE, TRACE_COMPACT, TRACE_TRIPLE_BOTH, QUAD_DELTA, LISTS,
        MTP_FULL = LISTS, MTP_PRIME, ALL_LISTS };
 enum { MTP_PREFIX = 12, MTP_COMMANDS = 41, MTP_ROW = 1280, MTP_ROWS = 40960 };
 
 static int is_quad(U variant) {
-    return variant >= ORACLE4 && variant <= TRACE_REUSE;
+    return (variant >= ORACLE4 && variant <= TRACE_REUSE) || variant == QUAD_DELTA;
 }
 
 static int is_triple_trace(U variant) {
@@ -312,16 +312,25 @@ static void check_mtp(const Engine *e, const Command *c, U count) {
     }
 }
 
-// The register-resident reduction covers exactly one 128-element state
-// row per workgroup. Keep all four rollback slots in the original layout.
-static void check_delta16(const Command *cmd) {
+// Only the new grouped quad and specialized triples use SIMD16 recurrence.
+// Derive the expected width from the list, independently of the command.
+static U delta16_width(U variant) {
+    if (variant == QUAD_DELTA || (variant >= TRIPLE_BASE && variant <= TRACE_TRIPLE_BOTH))
+        return verification_width(variant);
+    return 0;
+}
+
+// Each workgroup owns a 128-element state row and four rollback slots.
+// Alpha and beta are either separate or interleaved at a 64-float stride.
+static void check_delta16(const Command *cmd, U width) {
     const U *p = cmd->p;
-    if (cmd->x != 4096 || cmd->y != 1 || cmd->z != 1 ||
-        p[8] != 128 || p[9] != 16 || p[10] != 32 || p[11] != 3 ||
-        (p[3] != 32 && p[3] != 64) || !span(p[0], 3*8192) ||
-        !span(p[1], 2*p[3]+32) || !span(p[2], 2*p[3]+32) ||
+    if ((width != 3 && width != 4) || cmd->op != 9 ||
+        cmd->x != 4096 || cmd->y != 1 || cmd->z != 1 ||
+        p[8] != 128 || p[9] != 16 || p[10] != 32 || p[11] != width ||
+        (p[3] != 32 && p[3] != 64) || !span(p[0], width*8192) ||
+        !span(p[1], (width-1)*p[3]+32) || !span(p[2], (width-1)*p[3]+32) ||
         !span(p[4], 32) || !span(p[5], 32) || !span(p[6], 4*4096*128) ||
-        !span(p[7], 3*4096)) fail("Invalid SIMD16 delta geometry");
+        !span(p[7], width*4096)) fail("Invalid SIMD16 delta geometry");
 }
 
 // A specialized matrix still consumes three contiguous FP32 vectors.
@@ -375,6 +384,7 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
     // Traces use the same projection and recurrence bindings as timed lists.
     const U mode = is_triple_trace(variant) ? TRIPLE_BASE + (variant-TRACE_BASE3) : variant;
     const int specialized = mode >= TRIPLE_BASE && mode <= TRIPLE_BOTH;
+    const U delta_width = delta16_width(variant);
     const int tiled = mode == TRIPLE_TILE || mode == TRIPLE_BOTH;
     const int folded = mode == TRIPLE_COMPACT || mode == TRIPLE_BOTH;
     U delta_count = 0, dense_count = 0, tile_count = 0, routers[2] = {0};
@@ -394,8 +404,8 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
         ze_kernel_handle_t kernel = NULL;
         if (mtp && op == MTP_PAIR) {
             data = e->frames;
-        } else if (specialized && op == 9) {
-            check_delta16(cmd);
+        } else if (delta_width && op == 9) {
+            check_delta16(cmd, delta_width);
             op = DELTA16;
             delta_count++;
         } else if (op == GROUP) {
@@ -499,7 +509,8 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
         ZE(zeCommandListAppendLaunchKernel(list, kernel, &groups, NULL, 0, NULL));
     }
     if (reuse && projected != LAYERS) fail("Incomplete grouped expert schedule");
-    if (specialized && (delta_count != 30 || dense_count != 415 || tile_count != (tiled ? 123u : 0u) ||
+    if (delta_width && delta_count != 30) fail("Incomplete SIMD16 recurrence schedule");
+    if (specialized && (dense_count != 415 || tile_count != (tiled ? 123u : 0u) ||
                         routers[0] != LAYERS || routers[1] != LAYERS))
         fail("Incomplete triple specialization");
     ZE(zeCommandListAppendBarrier(list, NULL, 0, NULL));
