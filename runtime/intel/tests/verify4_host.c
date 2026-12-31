@@ -1,0 +1,161 @@
+// Compile with the Level Zero headers, -fopenmp -ffunction-sections and
+// -Wl,--gc-sections. No device, model or driver library is needed.
+#include <assert.h>
+#include <sys/wait.h>
+#include "../target.c"
+
+_Static_assert(ARENA == 66u*1024*1024, "Four recurrent state slots must fit");
+
+static Engine engine;
+static float arena[ARENA], hidden[4*HIDDEN+1];
+static unsigned char raw[4*FRAME], frames[4*FRAME];
+static U ids[5], accepted, position, selected, batch, keep, launches;
+enum { OK, BAD_SCORE, BAD_TOKEN, BAD_HIDDEN };
+static int fault;
+
+// Supply deterministic GPU outputs through the actual synchronous queue ABI.
+// Invalid speculative rows must never leak into the returned hidden prefix.
+ze_result_t zeCommandQueueExecuteCommandLists(ze_command_queue_handle_t queue, U count,
+                                              ze_command_list_handle_t *lists,
+                                              ze_fence_handle_t fence) {
+    assert(queue == engine.queue && count == 1 && !fence && *lists == engine.lists[selected]);
+    assert(engine.cursor == position && arena[0] == position && arena[1] == position%4);
+    assert(!memcmp(raw, frames, batch*FRAME));
+    if (batch < 4) assert(frames[batch*FRAME] == 0xff);
+    for (U i=0; i<batch; ++i) {
+        float *winner = arena + engine.winners + i*512;
+        winner[0] = 0.5f;
+        winner[1] = (float)(700+position+i);
+        for (U j=0; j<HIDDEN; ++j)
+            arena[engine.hidden+i*HIDDEN+j] = i < keep ? (float)((position+i)*HIDDEN+j) : NAN;
+    }
+    if (fault == BAD_SCORE) arena[engine.winners+(batch-1)*512] = INFINITY;
+    if (fault == BAD_TOKEN) arena[engine.winners+(batch-1)*512+1] = 1.5f;
+    if (fault == BAD_HIDDEN) arena[engine.hidden+keep*HIDDEN-1] = NAN;
+    launches++;
+    return ZE_RESULT_SUCCESS;
+}
+
+static void prepare(U variant, U width, U committed) {
+    selected = variant;
+    batch = width;
+    keep = committed;
+    launches = 0;
+    memset(frames, 0xff, sizeof(frames));
+    memset(raw, (int)position, sizeof(raw));
+    memset(ids, 0xff, sizeof(ids));
+    accepted = 0;
+    for (U i=0; i<=4*HIDDEN; ++i) hidden[i] = -1;
+}
+
+static void check(int copied) {
+    assert(launches == 1 && engine.cursor == position+keep);
+    for (U i=0; i<batch; ++i) assert(ids[i] == 700+position+i);
+    assert(ids[batch] == UINT32_MAX);
+    for (U i=0; i<=4*HIDDEN; ++i)
+        assert(hidden[i] == (copied && i<keep*HIDDEN ? (float)(position*HIDDEN+i) : -1.f));
+    position += keep;
+}
+
+static void seed(U variant) {
+    const float initial[] = {0, 0, 1};
+    bs_reset(&engine, initial, 3, variant);
+    assert(!engine.verifying && !engine.cursor && arena[2] == 1 && arena[ARENA-1] == 0);
+    position = 0;
+    prepare(is_quad(variant) ? KV16 : BASELINE, 1, 1);
+    bs_step(&engine, 1, UINT32_MAX, raw, ids, hidden);
+    check(1);
+}
+
+static void verify(U width, U committed) {
+    prepare(width == 1 ? KV16 : engine.chosen, width, committed);
+    U drafts[] = {700+position, 701+position, 702+position};
+    if (committed < width) drafts[committed-1] = VOCAB-1; // Later matches cannot reopen the prefix.
+    int copy = position % 7 != 0;
+    bs_verify4(&engine, width, width == 1 ? NULL : drafts, raw, ids, copy ? hidden : NULL, &accepted);
+    assert(accepted == committed);
+    check(copy);
+}
+
+// The worker deliberately exits on malformed input. Distinguish that exit
+// from a failed assertion or invalid memory access in the child process.
+#define MUST_FAIL(...) do { \
+    pid_t child = fork(); \
+    assert(child >= 0); \
+    if (!child) { \
+        assert(freopen("/dev/null", "w", stderr)); \
+        __VA_ARGS__; \
+        _Exit(0); \
+    } \
+    int status; \
+    assert(waitpid(child, &status, 0) == child); \
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == EXIT_FAILURE); \
+} while (0)
+
+static void invalid_calls(void) {
+    seed(ORACLE4);
+    prepare(ORACLE4, 4, 1);
+    U drafts[] = {10, 11, 12};
+    #define VERIFY bs_verify4(&engine, 4, drafts, raw, ids, NULL, &accepted)
+    MUST_FAIL(engine.cursor = 0; VERIFY);
+    MUST_FAIL(engine.chosen = KV16; VERIFY);
+    MUST_FAIL(engine.chosen = TRACE_ORACLE4; VERIFY);
+    MUST_FAIL(engine.chosen = TRACE_REUSE; VERIFY);
+    MUST_FAIL(bs_verify4(&engine, 2, drafts, raw, ids, NULL, &accepted));
+    MUST_FAIL(bs_verify4(&engine, 1, drafts, raw, ids, NULL, &accepted));
+    MUST_FAIL(bs_verify4(&engine, 4, NULL, raw, ids, NULL, &accepted));
+    MUST_FAIL(bs_verify4(&engine, 4, drafts, NULL, ids, NULL, &accepted));
+    MUST_FAIL(bs_verify4(&engine, 4, drafts, raw, NULL, NULL, &accepted));
+    MUST_FAIL(bs_verify4(&engine, 4, drafts, raw, ids, NULL, NULL));
+    MUST_FAIL(drafts[2] = VOCAB; VERIFY);
+    MUST_FAIL(fault = BAD_SCORE; VERIFY);
+    MUST_FAIL(fault = BAD_TOKEN; VERIFY);
+    MUST_FAIL(fault = BAD_HIDDEN; VERIFY);
+    MUST_FAIL(bs_step(&engine, 1, UINT32_MAX, raw, ids, hidden));
+    MUST_FAIL(bs_step(&engine, 4, 0, raw, ids, hidden));
+    VERIFY;
+    MUST_FAIL(bs_state(&engine, 2, 1));
+    MUST_FAIL(bs_step(&engine, 4, UINT32_MAX, raw, ids, NULL));
+    MUST_FAIL(engine.cursor = 62; VERIFY);
+    #undef VERIFY
+}
+
+int main(void) {
+    engine.arena = arena;
+    engine.frames = frames;
+    engine.hidden = 2;
+    engine.winners = 2+4*HIDDEN;
+    for (U i=0; i<LISTS; ++i) engine.lists[i] = (ze_command_list_handle_t)(uintptr_t)(i+1);
+    invalid_calls();
+    const U variants[] = {ORACLE4, REUSE_DOWN, REUSE_GU, REUSE_BOTH};
+    for (U v=0; v<4; ++v) {
+        seed(variants[v]);
+        for (U round=0; round<6; ++round)
+            for (U n=1; n<=4; ++n) verify(4, n);
+        verify(4, 1); // Last legal quartet at position 61, followed by the serial tail.
+        while (position < 65) verify(1, 1);
+        assert(bs_state(&engine, ARENA-1, 1) == arena+ARENA-1);
+    }
+    MUST_FAIL(bs_verify4(&engine, 1, NULL, raw, ids, NULL, &accepted));
+    MUST_FAIL(bs_state(&engine, ARENA-1, 2));
+    MUST_FAIL(bs_state(&engine, 1, 1));
+    MUST_FAIL(bs_state(&engine, 2, 0));
+
+    // Legacy replay and paired rejection retain their original schedules.
+    seed(ORACLE4);
+    while (position < 65) {
+        prepare(ORACLE4, 4, 4);
+        bs_step(&engine, 4, UINT32_MAX, raw, ids, hidden);
+        check(1);
+        if (position == 5) MUST_FAIL(bs_verify4(&engine, 1, NULL, raw, ids, NULL, &accepted));
+    }
+    MUST_FAIL(bs_state(&engine, 2, 1));
+    seed(PAIRED);
+    for (U n=1; n<=2; ++n) {
+        prepare(PAIRED, 2, n);
+        bs_step(&engine, 2, n == 1 ? 0 : 700+position, raw, ids, hidden);
+        check(1);
+    }
+    puts("Verified four-position acceptance, serial tails, malformed inputs and legacy replays.");
+    return 0;
+}

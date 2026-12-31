@@ -1,4 +1,4 @@
-"""Check four-position execution against four independent serial submissions."""
+"""Compare quad execution and recovery after rejected drafts to serial steps."""
 from array import array
 import ctypes as ct
 import math
@@ -25,7 +25,21 @@ class QuadGraph(unittest.TestCase):
         cls.addClassCleanup(folder.cleanup)
         path = Path(folder.name)
         core = path / "core.gguf"
-        fixture.checkpoint(core, path / "table.gguf")
+        # Exercise the production six-slot history on a small fixture.
+        writer = fixture.write_gguf
+
+        def four_taps(filename, metadata, tensors):
+            if filename == core:
+                key = fixture.text("qwen4exp.ssm.conv_kernel")
+                metadata = [key + struct.pack("<II", 4, 4) if item.startswith(key) else item
+                            for item in metadata]
+                for i, (name, shape, kind, data) in enumerate(tensors):
+                    if name == "blk.0.ssm_conv1d.weight":
+                        tensors[i] = (name, (4, 64), kind, data + data[:64*4])
+            writer(filename, metadata, tensors)
+
+        with patch.object(fixture, "write_gguf", four_taps):
+            fixture.checkpoint(core, path / "table.gguf")
         with patch.object(g, "ARENA_FLOATS", ARENA):
             cls.graph = g.build(core)
 
@@ -42,8 +56,8 @@ class QuadGraph(unittest.TestCase):
             self.assertEqual(args[g.DELTA][11], batch)
             self.assertEqual(graph.state_spans, (
                 (args[g.PLE_GATE][6], 65 * 256),
-                (args[g.CONVOLVE][3], 4 * 64),
-                (args[g.DELTA][6], 3 * 32 * 8),
+                (args[g.CONVOLVE][3], 6 * 64),
+                (args[g.DELTA][6], 4 * 32 * 8),
                 (args[g.ROTATE][6], 65 * 64),
                 (args[g.ROTATE][7], 65 * 64),
             ))
@@ -90,19 +104,22 @@ class QuadGraph(unittest.TestCase):
         run = ct.CDLL(str(lib)).execute
         run.argtypes = [ct.c_uint32] * 3 + [ct.c_void_p] * 2
         run.restype = None
-        for pos, packed in ((1, False), (61, True)):
-            with self.subTest(pos=pos, packed=packed):
-                serial = self.replay(run, 1, pos, packed)
-                quad = self.replay(run, 4, pos, packed)
+        # Each entry is (submitted, committed). Repeated partial acceptance
+        # wraps both rings and includes all four starting recurrent slots.
+        partial = [(4, 1), (4, 2), (4, 3), (4, 4), (4, 1), (1, 1), (1, 1), (1, 1)]
+        for pos, packed, schedule in ((1, False, [(4, 4)]), (61, True, [(4, 4)]), (51, True, partial)):
+            with self.subTest(pos=pos, packed=packed, schedule=schedule):
+                n = sum(committed for _, committed in schedule)
+                serial = self.replay(run, [(1, 1)] * n, pos, packed)
+                quad = self.replay(run, schedule, pos, packed)
                 for key in serial:
                     self.assertTrue(serial[key] == quad[key], f"Mismatch at {key}")
 
-    def replay(self, run, batch, pos, packed):
-        # Inject identical nonzero projected rows in both recordings, isolating
-        # the causal kernels from any differences between matrix kernels.
+    def replay(self, run, schedule, pos, packed):
+        # Keep only committed rows identical. Corrupt all rejected inputs so
+        # accidentally consuming a stale future row will change later outputs.
         rng = Random(940)
         graph = self.graph
-        ops = graph.programs[g.BATCHES.index(batch)]
         a = graph.arena[:] + array("f", [0]) * (ARENA - len(graph.arena))
 
         def values(n):
@@ -111,32 +128,42 @@ class QuadGraph(unittest.TestCase):
         for start, size in graph.state_spans:
             a[start:start+size] = values(size)
         if packed:
-            key, size = graph.state_spans[-2]
-            a[key:key+size] = array("f", struct.pack(f"<{2*size}e", *values(2*size)))
+            key, kv_size = graph.state_spans[-2]
+            a[key:key+kv_size] = array("f", struct.pack(f"<{2*kv_size}e", *values(2*kv_size)))
         initial = a[:len(graph.arena)].tobytes()
-        hidden = values(4 * 256)
-        data = {name: values(4 * p[3]) for op, _, _, _, p, name in ops if op == g.MAT and not p[7]}
+        n = sum(committed for _, committed in schedule)
+        hidden = values(n * 256)
+        data = {name: values(n * p[3]) for op, _, _, _, p, name in graph.programs[0]
+                if op == g.MAT and not p[7]}
         outputs = {g.CONVOLVE: (4, 64), g.DELTA: (7, 32), g.GATE: (4, 32), g.ROTATE: (5, 128),
                    g.ATTENTION: (4, 128), g.PLE_GATE: (5, 256), g.PLE_ADD: (0, 256)}
         result = {op: bytearray() for op in outputs}
-        for step in range(0, 4, batch):
-            a[0], a[1] = pos + step, (pos + step) % 3
-            a[graph.hidden:graph.hidden+batch*256] = hidden[step*256:(step+batch)*256]
+        step = 0
+        for batch, committed in schedule:
+            ops = graph.programs[g.BATCHES.index(batch)]
+            a[0], a[1] = pos + step, (pos + step) % 4
+
+            def supply(start, width, source):
+                a[start:start+committed*width] = source[step*width:(step+committed)*width]
+                a[start+committed*width:start+batch*width] = values((batch-committed)*width)
+
+            supply(graph.hidden, 256, hidden)
             for op, x, y, _, params, name in ops:
                 if op == g.MAT and name in data:
-                    start, width = params[1], params[3]
-                    a[start:start+batch*width] = data[name][step*width:(step+batch)*width]
+                    supply(params[1], params[3], data[name])
                 if op not in outputs:
                     continue
                 p = params.copy()
                 if packed and op in (g.ROTATE, g.ATTENTION):
-                    p[7 if op == g.ROTATE else 3] -= size // 2
+                    p[7 if op == g.ROTATE else 3] -= kv_size // 2
                     p.append(1)
                 run(op, x, y, a.buffer_info()[0], (ct.c_uint32 * 32)(*p))
                 i, width = outputs[op]
-                rows = a[p[i]:p[i]+batch*width]
+                rows = a[p[i]:p[i]+committed*width]
                 self.assertTrue(all(map(math.isfinite, rows)))
                 result[op].extend(rows.tobytes())
+            step += committed
+        # Every rejected position has now been replaced with its true row.
         for start, size in graph.state_spans:
             result["state", start] = a[start:start+size].tobytes()
         # The inactive half of the KV allocation remains untouched.
