@@ -34,6 +34,39 @@ static inline size_t packed_row_bytes(uint32_t kind, uint32_t width) {
     }
 }
 
+// Recode an already packed U27_1 matrix into a separate buffer. Each
+// lane's eight centered digits form a little-endian 40-bit two's-complement
+// stream. The final byte stays in the original high plane.
+static inline int bs_signed_u27_rows(const unsigned char *src, unsigned char *dst,
+                                     uint32_t width, size_t rows) {
+    const size_t stride = packed_row_bytes(66, width);
+    if (!src || !dst || !stride || !rows || rows > SIZE_MAX / stride) return 0;
+    const uintptr_t a = (uintptr_t)src, b = (uintptr_t)dst;
+    if ((a < b ? b-a : a-b) < rows*stride) return 0;
+    const size_t end = width/128*80;
+    for (size_t row = 0; row < rows; ++row, src += stride, dst += stride) {
+        for (size_t block = 0; block < end; block += 80) {
+            for (unsigned lane = 0; lane < 16; ++lane) {
+                uint32_t low;
+                memcpy(&low, src + block + 4*lane, sizeof(low));
+                const unsigned high = src[block + 64 + lane];
+                uint64_t bits = 0;
+                for (unsigned j = 0; j < 8; ++j) {
+                    const unsigned code = ((low >> (4*j)) & 15u) | (((high >> j) & 1u) << 4);
+                    if (code > 26) return 0;
+                    bits |= (uint64_t)((code - 13u) & 31u) << (5*j);
+                }
+                const uint32_t word = (uint32_t)bits;
+                memcpy(dst + block + 4*lane, &word, sizeof(word));
+                dst[block + 64 + lane] = (unsigned char)(bits >> 32);
+            }
+        }
+        // Keep binary16 scales and any row-alignment padding verbatim.
+        memcpy(dst + end, src + end, stride - end);
+    }
+    return 1;
+}
+
 // Build tables once per worker, independent of weight count. For each group
 // of 32 columns, table entry k contributes a disjoint set of bits to the
 // sixteen packed pairs. The two fragments from columns 30..31 share a

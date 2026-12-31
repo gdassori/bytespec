@@ -383,25 +383,40 @@ kernel void wide66(global float *a, global const uint *p, global const uchar *w)
     if (!lane) a[p[1] + row] = result;
 }
 
+// The entry point fixes the layout and the unrolled dot fixes j. Signed
+// lanes store eight consecutive five-bit fields across a dword and byte.
+// Align the sign bit to bit 31. Only field six spans both loads.
+BS_MAT_INLINE float bs_u27_weight3(uint lo, uint hi, uint j, int signed5) {
+    if (!signed5) return bs_u27_weight(lo, hi << 4, j);
+    const uint bits = j < 6 ? lo << (27 - 5*j) :
+                      j == 6 ? ((lo >> 30) | (hi << 2)) << 27 : hi << 24;
+#ifdef BS_MAT_TEST
+    // Unlike OpenCL C, C11 leaves right shifts of negative numbers implementation-defined.
+    return (float)((int)((bits >> 27) ^ 16u) - 16);
+#else
+    return (float)(as_int(bits) >> 27);
+#endif
+}
+
 // Six independent vISA MAD chains share the unpacking of two adjacent
 // U27 blocks across three positions. Keep only the per-lane dots live.
 // Apply the two scales in the same FP32 order as the serial projection.
 BS_MAT_INLINE bs_dense_sums bs_u27_pair3(bs_dense_sums sum, global const float *x,
                                           global const uchar *src, global const uchar *scales,
-                                          uint width, uint lane) {
+                                          uint width, uint lane, int signed5) {
     const uint lo0 = ((global const uint *)src)[lane];
     const uint lo1 = ((global const uint *)(src + 80))[lane];
-    const uint hi0 = (uint)src[64 + lane] << 4;
-    const uint hi1 = (uint)src[144 + lane] << 4;
+    const uint hi0 = src[64 + lane], hi1 = src[144 + lane];
     const float s0 = bs_half_load(scales), s1 = bs_half_load(scales + 2);
-    const float w0 = bs_u27_weight(lo0, hi0, 0), w1 = bs_u27_weight(lo1, hi1, 0);
+    const float w0 = bs_u27_weight3(lo0, hi0, 0, signed5);
+    const float w1 = bs_u27_weight3(lo1, hi1, 0, signed5);
     global const float *a = x + lane, *b = a + 128;
     bs_dense_sums first = {w0*a[0], w0*a[width], w0*a[2*width], 0.0f};
     bs_dense_sums second = {w1*b[0], w1*b[width], w1*b[2*width], 0.0f};
     #pragma unroll 7
     for (uint j = 1; j < 8; ++j) {
-        first = bs_dense_mad(first, bs_u27_weight(lo0, hi0, j), a + 16*j, width, 0);
-        second = bs_dense_mad(second, bs_u27_weight(lo1, hi1, j), b + 16*j, width, 0);
+        first = bs_dense_mad(first, bs_u27_weight3(lo0, hi0, j, signed5), a + 16*j, width, 0);
+        second = bs_dense_mad(second, bs_u27_weight3(lo1, hi1, j, signed5), b + 16*j, width, 0);
     }
     sum.t0 = fma(first.t0, s0, sum.t0);
     sum.t1 = fma(first.t1, s0, sum.t1);
@@ -413,19 +428,19 @@ BS_MAT_INLINE bs_dense_sums bs_u27_pair3(bs_dense_sums sum, global const float *
 }
 
 BS_MAT_INLINE void bs_dense3_row(global float *a, global const uint *p, global const uchar *w,
-                                 uint row, uint lane) {
+                                 uint row, uint lane, int signed5) {
     const uint width = p[2], rows = p[3], blocks = width / 128;
     global const uchar *base = w + row*p[6];
     global const float *x = a + p[0];
     bs_dense_sums sum = {0.0f, 0.0f, 0.0f, 0.0f};
     if (width == 256) {
         // The channel mixer up projection is exactly one pair per row.
-        sum = bs_u27_pair3(sum, x, base, base + 160, 256, lane);
+        sum = bs_u27_pair3(sum, x, base, base + 160, 256, lane, signed5);
     } else {
         global const uchar *scales = base + 80*blocks;
         #pragma unroll 1
         for (uint b = 0; b < blocks; b += 2)
-            sum = bs_u27_pair3(sum, x + 128*b, base + 80*b, scales + 2*b, width, lane);
+            sum = bs_u27_pair3(sum, x + 128*b, base + 80*b, scales + 2*b, width, lane, signed5);
     }
     const float y0 = sub_group_reduce_add(sum.t0);
     const float y1 = sub_group_reduce_add(sum.t1);
@@ -438,21 +453,31 @@ BS_MAT_INLINE void bs_dense3_row(global float *a, global const uint *p, global c
     }
 }
 
-__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(16, 1, 1)))
-kernel void dense3(global float *a, global const uint *p, global const uchar *w) {
+BS_MAT_INLINE void bs_dense3(global float *a, global const uint *p, global const uchar *w,
+                             int signed5) {
     const uint row = get_group_id(0) + get_num_groups(0) * get_group_id(1);
     const uint width = p[2], rows = p[3], blocks = width / 128;
     if (row >= rows || rows > 248320 || get_group_id(2) || p[4] != 3 || p[5] != 66 ||
         p[6] != blocks*82 || p[7] || p[13] ||
         (width != 256 && width != 512 && width != 2048 && width != 4096 && width != 8192)) return;
-    bs_dense3_row(a, p, w, row, get_local_id(0));
+    bs_dense3_row(a, p, w, row, get_local_id(0), signed5);
+}
+
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(16, 1, 1)))
+kernel void dense3(global float *a, global const uint *p, global const uchar *w) {
+    bs_dense3(a, p, w, 0);
+}
+
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(16, 1, 1)))
+kernel void dense3_signed(global float *a, global const uint *p, global const uchar *w) {
+    bs_dense3(a, p, w, 1);
 }
 
 // Two SIMD16 subgroups own four rows. Within each subgroup, a single
 // activation load feeds both adjacent rows and six independent MAD chains.
 // The reductions remain private to each row and preserve FP32 block order.
-__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(32, 1, 1)))
-kernel void tile3(global float *a, global const uint *p, global const uchar *w) {
+BS_MAT_INLINE void bs_tile3(global float *a, global const uint *p, global const uchar *w,
+                            int signed5) {
     const uint tile = get_group_id(0) + get_num_groups(0) * get_group_id(1);
     const uint row = 4*tile + 2*get_sub_group_id(), lane = get_sub_group_local_id();
     const uint width = p[2], rows = p[3], blocks = width / 128;
@@ -462,7 +487,7 @@ kernel void tile3(global float *a, global const uint *p, global const uchar *w) 
         row >= rows || get_group_id(2) || p[4] != 3 || p[5] != 66 ||
         p[6] != blocks*82 || p[7] || p[10] || p[11] != 1 || p[13]) return;
     if (row+1 == rows) {
-        bs_dense3_row(a, p, w, row, lane);
+        bs_dense3_row(a, p, w, row, lane, signed5);
         return;
     }
     global const float *x = a + p[0] + lane;
@@ -473,18 +498,20 @@ kernel void tile3(global float *a, global const uint *p, global const uchar *w) 
     for (uint b = 0; b < blocks; ++b) {
         global const uchar *l = left + 80*b, *r = right + 80*b;
         const uint ll = ((global const uint *)l)[lane], rl = ((global const uint *)r)[lane];
-        const uint lh = (uint)l[64+lane] << 4, rh = (uint)r[64+lane] << 4;
+        const uint lh = l[64+lane], rh = r[64+lane];
         const float ls = bs_half_load(left + 80*blocks + 2*b);
         const float rs = bs_half_load(right + 80*blocks + 2*b);
         global const float *v = x + 128*b;
-        const float wl = bs_u27_weight(ll, lh, 0), wr = bs_u27_weight(rl, rh, 0);
+        const float wl = bs_u27_weight3(ll, lh, 0, signed5);
+        const float wr = bs_u27_weight3(rl, rh, 0, signed5);
         const float a0 = v[0], a1 = v[width], a2 = v[2*width];
         float dl0 = wl*a0, dl1 = wl*a1, dl2 = wl*a2;
         float dr0 = wr*a0, dr1 = wr*a1, dr2 = wr*a2;
         #pragma unroll 7
         for (uint j = 1; j < 8; ++j) {
             const float u0 = v[16*j], u1 = v[width+16*j], u2 = v[2*width+16*j];
-            const float gl = bs_u27_weight(ll, lh, j), gr = bs_u27_weight(rl, rh, j);
+            const float gl = bs_u27_weight3(ll, lh, j, signed5);
+            const float gr = bs_u27_weight3(rl, rh, j, signed5);
             dl0 = bs_mad16(gl, u0, dl0);
             dr0 = bs_mad16(gr, u0, dr0);
             dl1 = bs_mad16(gl, u1, dl1);
@@ -514,6 +541,16 @@ kernel void tile3(global float *a, global const uint *p, global const uchar *w) 
         out[2*rows] = l2;
         out[2*rows+1] = r2;
     }
+}
+
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(32, 1, 1)))
+kernel void tile3(global float *a, global const uint *p, global const uchar *w) {
+    bs_tile3(a, p, w, 0);
+}
+
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(32, 1, 1)))
+kernel void tile3_signed(global float *a, global const uint *p, global const uchar *w) {
+    bs_tile3(a, p, w, 1);
 }
 
 // Gate and up share the routing tables and input vector. Keep their two

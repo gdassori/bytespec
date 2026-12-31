@@ -6,9 +6,9 @@
 
 _Static_assert(ARENA == 66u*1024*1024, "Four recurrent state slots must fit");
 _Static_assert(REUSE_TRIPLE == 22 && REUSE_PAIR == 23, "Verification ABI changed");
-_Static_assert(TRIPLE_BASE == 24 && TRIPLE_TILE == 25 && TRIPLE_EXTENDED == 26 &&
+_Static_assert(TRIPLE_BASE == 24 && TRIPLE_TILE == 25 && TRIPLE_SIGNED == 26 &&
                TRIPLE_BOTH == 27, "Triple ABI changed");
-_Static_assert(TRACE_BASE3 == 28 && TRACE_TILE == 29 && TRACE_EXTENDED == 30 &&
+_Static_assert(TRACE_BASE3 == 28 && TRACE_TILE == 29 && TRACE_SIGNED == 30 &&
                TRACE_TRIPLE_BOTH == 31, "Triple trace ABI changed");
 _Static_assert(QUAD_DELTA == 32 && LISTS == 33 && MTP_FULL == LISTS &&
                MTP_PRIME == LISTS+1 && ALL_LISTS == LISTS+2, "Quad and draft lists overlap");
@@ -138,6 +138,80 @@ static void delta_geometry(U width) {
     }
 }
 
+// Force a short final packing chunk and keep the mock destination distinct
+// from the normal weights. The second list must reuse this allocation.
+enum { SIGNED_ROWS = 65, SIGNED_STRIDE = 164 };
+static _Alignas(64) unsigned char signed_dst[SIGNED_ROWS*SIGNED_STRIDE+1];
+static U allocations;
+
+ze_result_t zeMemAllocShared(ze_context_handle_t ctx, const ze_device_mem_alloc_desc_t *device,
+                             const ze_host_mem_alloc_desc_t *host, size_t bytes, size_t alignment,
+                             ze_device_handle_t dev, void **ptr) {
+    assert(!ctx && !dev && device && host && alignment == 64 && bytes == sizeof(signed_dst)-1);
+    assert(!allocations++);
+    *ptr = signed_dst;
+    return ZE_RESULT_SUCCESS;
+}
+
+static void signed_cache(void) {
+    Engine test = {0};
+    unsigned char src[SIGNED_ROWS*SIGNED_STRIDE], original[sizeof(src)], values[128];
+    for (U row=0; row<SIGNED_ROWS; ++row) {
+        unsigned char *base = src+row*SIGNED_STRIDE;
+        for (U b=0; b<2; ++b) {
+            for (U j=0; j<128; ++j) values[j] = (row+b+j)%27;
+            bs_store_codes(66, values, base+80*b);
+        }
+        memset(base+160, (int)row, 4);
+    }
+    memcpy(original, src, sizeof(src));
+    signed_dst[sizeof(src)] = 0xf1;
+    assert(!bs_signed_u27_rows(src, src, 256, 1));
+    assert(!bs_signed_u27_rows(src, src+1, 256, 1));
+    assert(!bs_signed_u27_rows(src, signed_dst, 255, 1));
+    assert(!bs_signed_u27_rows(src, signed_dst, 256, SIZE_MAX));
+    assert(!bs_signed_u27_rows(src, signed_dst, 256, 0));
+    test.count = 1;
+    test.props.maxMemAllocSize = sizeof(src);
+    test.matrices[0] = (Matrix){src, 66, 256, SIGNED_ROWS, 1, SIGNED_STRIDE};
+    test.resident = sizeof(src);
+    Command c = {.op=16, .x=SIGNED_ROWS, .y=1, .z=1,
+                 .p={2, 770, 256, SIGNED_ROWS, 3, 66}};
+    MUST_FAIL(c.weight = 1; cache_signed(&test, &c));
+    MUST_FAIL(c.p[4] = 4; cache_signed(&test, &c));
+    MUST_FAIL(c.p[7] = 8; cache_signed(&test, &c));
+    MUST_FAIL(test.matrices[0].kind = 68; cache_signed(&test, &c));
+    MUST_FAIL(test.matrices[0].depth++; cache_signed(&test, &c));
+    MUST_FAIL(test.matrices[0].stride++; cache_signed(&test, &c));
+    MUST_FAIL(test.matrices[0].data = NULL; cache_signed(&test, &c));
+    MUST_FAIL(test.props.maxMemAllocSize--; cache_signed(&test, &c));
+    MUST_FAIL(test.signed_bytes = SIGNED_LIMIT-sizeof(src)+1; cache_signed(&test, &c));
+    MUST_FAIL(test.signed_bytes = UINT64_MAX; cache_signed(&test, &c));
+    MUST_FAIL(src[0] = 255; src[64] = 255; cache_signed(&test, &c));
+    assert(bs_signed_bytes(&test) == 0);
+    cache_signed(&test, &c);
+    cache_signed(&test, &c);
+    assert(allocations == 1 && test.signed_weights[0] == signed_dst);
+    assert(test.resident == sizeof(src) && bs_signed_bytes(&test) == sizeof(src));
+    assert(!memcmp(src, original, sizeof(src)) && signed_dst[sizeof(src)] == 0xf1);
+    for (U row=0; row<SIGNED_ROWS; ++row) {
+        const unsigned char *base = signed_dst+row*SIGNED_STRIDE;
+        assert(!memcmp(base+160, src+row*SIGNED_STRIDE+160, 4));
+        for (U b=0; b<2; ++b, base+=80) {
+            for (U lane=0; lane<16; ++lane) {
+                U low;
+                memcpy(&low, base+4*lane, sizeof(low));
+                uint64_t bits = low | ((uint64_t)base[64+lane] << 32);
+                for (U j=0; j<8; ++j, bits>>=5) {
+                    int digit = (int)(bits & 31);
+                    if (digit >= 16) digit -= 32;
+                    assert(digit == (int)((row+b+lane+16*j)%27)-13);
+                }
+            }
+        }
+    }
+}
+
 static void projection_geometry(void) {
     const U widths[] = {256, 512, 2048, 4096, 8192};
     U p[PARAMS] = {2, ARENA-3*8192};
@@ -148,20 +222,18 @@ static void projection_geometry(void) {
         U op = (m.width == 256 || m.width == 2048) ? TILE3 : DENSE3;
         assert(triple_projection(TRIPLE_BASE, m, p) == DENSE3);
         assert(triple_projection(TRIPLE_TILE, m, p) == op);
-        assert(triple_projection(TRIPLE_EXTENDED, m, p) == op);
+        assert(triple_projection(TRIPLE_SIGNED, m, p) == (op == TILE3 ? TILE3_SIGNED : DENSE3_SIGNED));
         assert(triple_projection(TRIPLE_BOTH, m, p) == op);
         for (U rows=2047; rows<=2049; ++rows) {
             m.rows = rows;
-            const U extended = rows == 2048 && (m.width == 512 || m.width == 2048 || m.width == 4096)
-                               ? TILE3 : DENSE3;
             assert(triple_projection(TRIPLE_BASE, m, p) == DENSE3);
             assert(triple_projection(TRIPLE_TILE, m, p) == DENSE3);
             assert(triple_projection(TRIPLE_BOTH, m, p) == DENSE3);
-            assert(triple_projection(TRIPLE_EXTENDED, m, p) == extended);
+            assert(triple_projection(TRIPLE_SIGNED, m, p) == DENSE3_SIGNED);
         }
         m.rows = 8191;
         assert(triple_projection(TRIPLE_BOTH, m, p) == DENSE3);
-        assert(triple_projection(TRIPLE_EXTENDED, m, p) == DENSE3);
+        assert(triple_projection(TRIPLE_SIGNED, m, p) == DENSE3_SIGNED);
         m.rows = 8192;
     }
     MUST_FAIL(m.stride--; triple_projection(TRIPLE_TILE, m, p));
@@ -175,11 +247,11 @@ static void projection_geometry(void) {
         m.rows = m.kind ? 256 : 1;
         assert(triple_projection(TRIPLE_BASE, m, p) == ROUTER3);
         assert(triple_projection(TRIPLE_TILE, m, p) == ROUTER3);
-        assert(triple_projection(TRIPLE_EXTENDED, m, p) == ROUTER3);
+        assert(triple_projection(TRIPLE_SIGNED, m, p) == ROUTER3);
         assert(triple_projection(TRIPLE_BOTH, m, p) == ROUTER3);
-        MUST_FAIL(p[10] = 1; triple_projection(TRIPLE_EXTENDED, m, p));
-        MUST_FAIL(m.rows++; triple_projection(TRIPLE_EXTENDED, m, p));
-        MUST_FAIL(m.width--; triple_projection(TRIPLE_EXTENDED, m, p));
+        MUST_FAIL(p[10] = 1; triple_projection(TRIPLE_SIGNED, m, p));
+        MUST_FAIL(m.rows++; triple_projection(TRIPLE_SIGNED, m, p));
+        MUST_FAIL(m.width--; triple_projection(TRIPLE_SIGNED, m, p));
         MUST_FAIL(p[0] = ARENA-1; triple_projection(TRIPLE_BOTH, m, p));
         MUST_FAIL(p[1] = 1; triple_projection(TRIPLE_BOTH, m, p));
     }
@@ -187,20 +259,19 @@ static void projection_geometry(void) {
     m.stride = packed_row_bytes(m.kind, m.width);
     m.rows = 40960;
     assert(triple_projection(TRIPLE_BOTH, m, p) == TRIPLE_MAT);
+    assert(triple_projection(TRIPLE_SIGNED, m, p) == TRIPLE_MAT);
 }
 
 static void grid_geometry(void) {
-    const U rows[] = {2048, 8192, 8193, 12288, 131072, 131073, 207360, VOCAB};
+    const U rows[] = {8192, 8193, 12288, 131072, 131073, 207360, VOCAB};
     for (U i = 0; i < sizeof(rows)/sizeof(*rows); ++i) {
         ze_group_count_t grid = tile_grid(rows[i]);
         U covered = 4*grid.groupCountX*grid.groupCountY;
         assert(grid.groupCountX <= 32768 && grid.groupCountY <= 2 && grid.groupCountZ == 1);
         assert(covered >= rows[i] && covered < rows[i]+8);
-        if (rows[i] == 2048) assert(grid.groupCountX == 512 && grid.groupCountY == 1);
         if (rows[i] == 207360) assert(covered == rows[i]);
     }
-    MUST_FAIL(tile_grid(2047));
-    MUST_FAIL(tile_grid(2049));
+    MUST_FAIL(tile_grid(2048));
     MUST_FAIL(tile_grid(8191));
     MUST_FAIL(tile_grid(VOCAB+1));
     for (U rows = 512; rows <= 2048; rows *= 4) {
@@ -355,6 +426,7 @@ int main(void) {
     assert(is_quad(QUAD_DELTA) && !is_trace(QUAD_DELTA));
     delta_geometry(3);
     delta_geometry(4);
+    signed_cache();
     projection_geometry();
     grid_geometry();
     invalid_frames();

@@ -58,6 +58,14 @@ void pack(uint kind, uint width, uint rows, const uchar *src, uchar *dst) {
     pack_rows(kind, width, rows, src, dst);
 }
 
+int repack_signed(const uchar *src, uchar *dst, uint width, size_t rows) {
+    return bs_signed_u27_rows(src, dst, width, rows);
+}
+
+void unpack_signed_lane(uint lo, uint hi, float *digits) {
+    for (uint j = 0; j < 8; ++j) digits[j] = bs_u27_weight3(lo, hi, j, 1);
+}
+
 float t3_scale(uint code) {
     return bs_t3_scale(code);
 }
@@ -116,7 +124,11 @@ void simulate_dense3(float *arena, uint *p, const uchar *weights) {
     simulate_groups(arena, p, weights, 0, NULL, NULL, NULL, dense3, NULL);
 }
 
-uint simulate_tile3(float *arena, uint *p, const uchar *weights) {
+void simulate_dense3_signed(float *arena, uint *p, const uchar *weights) {
+    simulate_groups(arena, p, weights, 0, NULL, NULL, NULL, dense3_signed, NULL);
+}
+
+static uint simulate_tiles(float *arena, uint *p, const uchar *weights, Projection project) {
     // Two SIMD16 subgroups each reduce a pair of rows. Count active
     // subgroups to catch duplicate work in the padded X/Y and Z groups.
     uint active = 0;
@@ -129,7 +141,7 @@ uint simulate_tile3(float *arena, uint *p, const uchar *weights) {
                 for (active_lane = 32; active_lane--;) {
                     if (get_sub_group_local_id() == 15) memset(accumulators, 0, sizeof(accumulators));
                     result_index = 0;
-                    tile3(arena, p, weights);
+                    project(arena, p, weights);
                     if (!result_index) continue;
                     const uint row = 4*(group[0] + grid[0]*group[1]) + 2*get_sub_group_id();
                     if (group[2] || row >= p[3] || result_index != (row+1 == p[3] ? 3u : 6u))
@@ -137,6 +149,14 @@ uint simulate_tile3(float *arena, uint *p, const uchar *weights) {
                     if (!get_sub_group_local_id()) ++active;
                 }
     return active;
+}
+
+uint simulate_tile3(float *arena, uint *p, const uchar *weights) {
+    return simulate_tiles(arena, p, weights, tile3);
+}
+
+uint simulate_tile3_signed(float *arena, uint *p, const uchar *weights) {
+    return simulate_tiles(arena, p, weights, tile3_signed);
 }
 
 void simulate_quad(float *arena, uint *p, const uchar *weights) {

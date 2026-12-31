@@ -152,7 +152,7 @@ def _profiles(output, report, data, previous, replay_stats):
     weights = intel_reuse.active_weights(routes, base["tiers"], len(blocks), data["matrix_bytes"])
     if weights["dense_bytes_per_block"] != 1_524_453_376:
         raise ValueError("Unexpected dense matrix footprint")
-    for arm in ("tile", "extended", "both"):
+    for arm in ("tile", "signed", "both"):
         for sample, reference in zip(traces[arm]["samples"], routes, strict=True):
             if sample.get("route_sha256") != _route_digest(reference, arm != "tile"):
                 raise ValueError(f"Changed expert routes for {arm} at cursor {sample['cursor']}")
@@ -160,7 +160,7 @@ def _profiles(output, report, data, previous, replay_stats):
     groups = dict(direct=counts["assignments"]*2560, compact=counts["assignments"]*1280,
                   live_rows=counts["unique"]*2560)
     return dict(median_stage_ns=stages, replay_clocks=clocks, active_weights=weights,
-                expert_workgroups=groups), previous
+                expert_workgroups=groups, signed_bytes=data["signed_bytes"]), previous
 
 
 def _memory(trials, expected, teacher, previous, signature):
@@ -237,7 +237,8 @@ def validate(output, report, replay_stats):
     if (checksum != report["lookup4"]["sha256"] or data["method"] != mtp.METHOD or
             type(data["seed"]) is not int or data["seed"] != SEED or data["backend"] != "level_zero" or
             not positive(data["setup_ns"]) or any(not positive(data[k]) or data[k] != v for k, v in
-                (("weight_bytes", mtp.PACKED_BYTES), ("draft_rows", mtp.DRAFT_ROWS), ("full", mtp.FULL),
+                (("weight_bytes", mtp.PACKED_BYTES), ("signed_bytes", mtp.SIGNED_BYTES),
+                 ("draft_rows", mtp.DRAFT_ROWS), ("full", mtp.FULL),
                  ("prime", mtp.PRIME))) or not isinstance(data["trials"], list) or
             len(data["trials"]) != len(mtp.ORDER) or not intel_kv._tokens(data["mtp"]["teacher"])):
         raise ValueError("Invalid MTP method, geometry or control")
