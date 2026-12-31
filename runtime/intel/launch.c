@@ -69,7 +69,8 @@ static uint32_t compute_ordinal(ze_device_handle_t dev) {
     return 0;
 }
 
-static ze_module_handle_t load_native(ze_context_handle_t ctx, ze_device_handle_t dev) {
+static ze_module_handle_t load_native(ze_driver_handle_t driver, ze_context_handle_t ctx,
+                                      ze_device_handle_t dev) {
     ze_module_handle_t module = NULL;
     ze_module_build_log_handle_t log = NULL;
     ze_module_desc_t desc = {
@@ -78,6 +79,12 @@ static ze_module_handle_t load_native(ze_context_handle_t ctx, ze_device_handle_
         .pInputModule = _binary_u27_bin_start,
     };
     ze_result_t status = zeModuleCreate(ctx, dev, &desc, &module, &log);
+    if (status != ZE_RESULT_SUCCESS) {
+        // Native binary compatibility errors may leave the build log empty.
+        const char *reason = NULL;
+        if (zeDriverGetLastErrorDescription(driver, &reason) == ZE_RESULT_SUCCESS && reason)
+            fprintf(stderr, "zeModuleCreate: %.2048s\n", reason);
+    }
     if (log) {
         if (status != ZE_RESULT_SUCCESS) {
             size_t size = 0;
@@ -107,7 +114,7 @@ int main(int argc, char **argv) {
     ze_context_desc_t cd = {.stype = ZE_STRUCTURE_TYPE_CONTEXT_DESC};
     ze_context_handle_t ctx;
     ZE(zeContextCreate(driver, &cd, &ctx));
-    ze_module_handle_t module = load_native(ctx, dev);
+    ze_module_handle_t module = load_native(driver, ctx, dev);
     ze_command_queue_desc_t qd = {.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC,
         .ordinal = compute_ordinal(dev), .mode = ZE_COMMAND_QUEUE_MODE_SYNCHRONOUS};
     ze_command_list_handle_t list;

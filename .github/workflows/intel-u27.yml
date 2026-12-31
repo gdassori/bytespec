@@ -31,8 +31,8 @@ jobs:
           mkdir "$RUNNER_TEMP/intel-packages"
           cd "$RUNNER_TEMP/intel-packages"
           # Matched Intel releases for Ubuntu 24.04, pinned by package digest.
-          neo=https://github.com/intel/compute-runtime/releases/download/26.27.39122.11
-          igc=https://github.com/intel/intel-graphics-compiler/releases/download/v2.38.2
+          neo=https://github.com/intel/compute-runtime/releases/download/26.05.37020.3
+          igc=https://github.com/intel/intel-graphics-compiler/releases/download/v2.28.4
           packages=()
           fetch_package() {
             local url="$1" name="$2" digest="$3"
@@ -41,10 +41,10 @@ jobs:
             printf '%s  %s\n' "$digest" "$name" | sha256sum --strict --check -
             packages+=("./$name")
           }
-          fetch_package "$neo" intel-ocloc_26.27.39122.11-0_amd64.deb 794a77217b3fd4c3f1381c2bb2c3c11a7f81e338b55b8a11e6c3b5070d138f98
-          fetch_package "$neo" libigdgmm12_22.10.0_amd64.deb 6031a63d6e8a12ce61c14efc15f2c8e727061286e3820b8594e6d00615e04d54
-          fetch_package "$igc" intel-igc-core-2_2.38.2+22051_amd64.deb 3dbcbe4e716d62e9bd43a4a476d724cf772b4581dbcdd096d70df382e7ccad7e
-          fetch_package "$igc" intel-igc-opencl-2_2.38.2+22051_amd64.deb e265d191590efd5491bfbbd148c144fdd40aea51e0b57f8651130d2da20b8186
+          fetch_package "$neo" intel-ocloc_26.05.37020.3-0_amd64.deb 542c204962fe704cbac3a4cc0c0c32c140b91799c349e92123912744e271d78b
+          fetch_package "$neo" libigdgmm12_22.9.0_amd64.deb 9d712f71c18baee076de9961dda71e8089291e1bd0deb5d649ab5ba5de114f97
+          fetch_package "$igc" intel-igc-core-2_2.28.4+20760_amd64.deb 3eea502b74ca57d6050e259838a91f5384805b5bb73c9fcecc055c6f8d32389f
+          fetch_package "$igc" intel-igc-opencl-2_2.28.4+20760_amd64.deb 9fae8175c95def354534e6d322dd1b2661eb92dec96916f50ee1f5d31c7a4f65
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libze-dev "${packages[@]}"
       - name: Compile and inspect native Arrow Lake GPU kernels
@@ -54,10 +54,25 @@ jobs:
           build="$RUNNER_TEMP/intel-u27"
           mkdir "$build"
           cd "$build"
+          # PCI revision 3 is ARL-H B0. A PCI ID alone can silently select A0.
           ocloc compile -file "$GITHUB_WORKSPACE/runtime/intel/u27.cl" \
-            -device 0x7d51 -revision_id 3 -64 --format zebin -exclude_ir \
+            -device 12.74.4 -64 --format zebin -exclude_ir \
             -options '-cl-std=CL2.0' -o u27.bin
           ocloc validate -file u27.bin
+          # The IntelGT productConfig note must identify the hardware IP,
+          # independent of whether the offline compiler accepted the flags.
+          python3 - <<'PY'
+          import struct
+          from pathlib import Path
+          module = Path("u27.bin").read_bytes()
+          note = struct.pack("<III8s", 8, 4, 6, b"IntelGT")
+          if module.count(note) != 1:
+              raise SystemExit("Expected a unique IntelGT product configuration")
+          ip, = struct.unpack_from("<I", module, module.index(note) + len(note))
+          print(f"IntelGT product configuration {ip:#010x}")
+          if ip != 0x03128004:
+              raise SystemExit("Expected ARL-H B0, IP 12.74.4")
+          PY
           readelf -W -S u27.bin | tee sections.txt
           for kernel in control visa; do
             grep -F " .text.$kernel " sections.txt
