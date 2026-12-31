@@ -1,6 +1,15 @@
 #include "bytespec/vocab_binding.hpp"
 #include <exception>
 #include <iostream>
+#include <utility>
+
+template<class T>
+concept CanBind = requires(T&& model) {
+    bytespec::bind_split_vocabulary(std::forward<T>(model), 128, 3);
+};
+static_assert(CanBind<const bytespec::ModelFile&>);
+static_assert(!CanBind<bytespec::ModelFile>);
+static_assert(!CanBind<const bytespec::ModelFile>);
 
 int main(int argc, char** argv) {
     if (argc != 2) return 2;
