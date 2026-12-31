@@ -2,13 +2,14 @@
 
 ## T-Qwen4 target and verification
 
-The hosted build compiles mat.cl, ops.cl and io.cl offline for ARL-H B0
-and embeds the IR-free ZeBin in bytespec-intel-target.so. The C11 launcher
+The hosted build concatenates mat.cl, router.cl, ops.cl and io.cl in
+that order, compiles offline for ARL-H B0 and embeds the IR-free ZeBin
+in bytespec-intel-target.so. The C11 launcher
 initializes Level Zero in GPU-only mode. Python records fixed programs
 for the pinned checkpoint. The active workload submits the single-position
 list containing the embedding, all 40 text blocks, the complete 248,320-row
 head and greedy selection. The paired list remains available for FP32 checks. Separate KV16
-experiments use four positions with perfect or causal proposals.
+experiments use up to four positions with perfect or causal proposals.
 
 The host packs weights once, tracks token history, reads sparse compressed
 inputs and submits the list. The GPU keeps the model, recurrent state and KV
