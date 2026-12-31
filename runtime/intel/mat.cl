@@ -448,17 +448,70 @@ kernel void dense3(global float *a, global const uint *p, global const uchar *w)
     bs_dense3_row(a, p, w, row, get_local_id(0));
 }
 
-// Four independent SIMD16 rows share a workgroup. Each subgroup owns the
-// complete dot and reduction for one row, so no SLM or barriers are needed.
-__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(64, 1, 1)))
+// Two SIMD16 subgroups own four rows. Within each subgroup, a single
+// activation load feeds both adjacent rows and six independent MAD chains.
+// The reductions remain private to each row and preserve FP32 block order.
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(32, 1, 1)))
 kernel void tile3(global float *a, global const uint *p, global const uchar *w) {
     const uint tile = get_group_id(0) + get_num_groups(0) * get_group_id(1);
-    const uint row = 4*tile + get_sub_group_id(), lane = get_sub_group_local_id();
+    const uint row = 4*tile + 2*get_sub_group_id(), lane = get_sub_group_local_id();
     const uint width = p[2], rows = p[3], blocks = width / 128;
     if ((width != 256 && width != 2048) || rows < 8192 || rows > 248320 ||
         row >= rows || get_group_id(2) || p[4] != 3 || p[5] != 66 ||
         p[6] != blocks*82 || p[7] || p[10] || p[11] != 1 || p[13]) return;
-    bs_dense3_row(a, p, w, row, lane);
+    if (row+1 == rows) {
+        bs_dense3_row(a, p, w, row, lane);
+        return;
+    }
+    global const float *x = a + p[0] + lane;
+    global const uchar *left = w + row*p[6], *right = left + p[6];
+    float l0 = 0.0f, l1 = 0.0f, l2 = 0.0f;
+    float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f;
+    #pragma unroll 1
+    for (uint b = 0; b < blocks; ++b) {
+        global const uchar *l = left + 80*b, *r = right + 80*b;
+        const uint ll = ((global const uint *)l)[lane], rl = ((global const uint *)r)[lane];
+        const uint lh = (uint)l[64+lane] << 4, rh = (uint)r[64+lane] << 4;
+        const float ls = bs_half_load(left + 80*blocks + 2*b);
+        const float rs = bs_half_load(right + 80*blocks + 2*b);
+        global const float *v = x + 128*b;
+        const float wl = bs_u27_weight(ll, lh, 0), wr = bs_u27_weight(rl, rh, 0);
+        const float a0 = v[0], a1 = v[width], a2 = v[2*width];
+        float dl0 = wl*a0, dl1 = wl*a1, dl2 = wl*a2;
+        float dr0 = wr*a0, dr1 = wr*a1, dr2 = wr*a2;
+        #pragma unroll 7
+        for (uint j = 1; j < 8; ++j) {
+            const float u0 = v[16*j], u1 = v[width+16*j], u2 = v[2*width+16*j];
+            const float gl = bs_u27_weight(ll, lh, j), gr = bs_u27_weight(rl, rh, j);
+            dl0 = bs_mad16(gl, u0, dl0);
+            dr0 = bs_mad16(gr, u0, dr0);
+            dl1 = bs_mad16(gl, u1, dl1);
+            dr1 = bs_mad16(gr, u1, dr1);
+            dl2 = bs_mad16(gl, u2, dl2);
+            dr2 = bs_mad16(gr, u2, dr2);
+        }
+        l0 = fma(dl0, ls, l0);
+        l1 = fma(dl1, ls, l1);
+        l2 = fma(dl2, ls, l2);
+        r0 = fma(dr0, rs, r0);
+        r1 = fma(dr1, rs, r1);
+        r2 = fma(dr2, rs, r2);
+    }
+    l0 = sub_group_reduce_add(l0);
+    l1 = sub_group_reduce_add(l1);
+    l2 = sub_group_reduce_add(l2);
+    r0 = sub_group_reduce_add(r0);
+    r1 = sub_group_reduce_add(r1);
+    r2 = sub_group_reduce_add(r2);
+    if (!lane) {
+        global float *out = a + p[1] + row;
+        out[0] = l0;
+        out[1] = r0;
+        out[rows] = l1;
+        out[rows+1] = r1;
+        out[2*rows] = l2;
+        out[2*rows+1] = r2;
+    }
 }
 
 // Gate and up share the routing tables and input vector. Keep their two
