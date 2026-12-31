@@ -10,7 +10,7 @@ typedef uint32_t U;
 enum { ARENA = 66u*1024*1024, FRAME = 3456, HIDDEN = 8192, VOCAB = 248320,
        MAX_MAT = 1024, MAX_OP = 4096, PARAMS = 32, ROUTE_GU = 89,
        DENSE66 = 90, WIDE66 = 91, QUAD_MAT = 92, GROUP = 93,
-       GROUP_DOWN = 94, GROUP_GU = 95, KERNELS = GROUP_GU,
+       GROUP_DOWN = 94, GROUP_GU = 95, MTP_PAIR = 96, KERNELS = MTP_PAIR,
        LAYERS = 40, ROUTE_WORDS = 64*LAYERS,
        EMBED = 17, WINNER = 18, CONTROL = 19, MAT_BASE = 20 };
 // Timestamped replays have their own lists. The throughput lists contain
@@ -18,7 +18,9 @@ enum { ARENA = 66u*1024*1024, FRAME = 3456, HIDDEN = 8192, VOCAB = 248320,
 enum { BASELINE, PAIRED, TUNED, HALF_INPUT, KV16, RESTORE_SHARED, RESTORE_MIXER, RESTORE_BOTH,
        TRACE_BASELINE, TRACE_TUNED, TRACE_KV16, TRACE_SHARED, TRACE_MIXER, TRACE_BOTH,
        ORACLE4, TRACE_ORACLE4, REUSE_DOWN, REUSE_GU, REUSE_BOTH,
-       TRACE_DOWN, TRACE_GU, TRACE_REUSE, LISTS };
+       TRACE_DOWN, TRACE_GU, TRACE_REUSE, LISTS,
+       MTP_FULL = LISTS, MTP_PRIME, ALL_LISTS };
+enum { MTP_PREFIX = 12, MTP_COMMANDS = 41, MTP_ROW = 1280, MTP_ROWS = 40960 };
 
 static int is_quad(U variant) {
     return variant >= ORACLE4 && variant < LISTS;
@@ -45,10 +47,12 @@ typedef struct {
     ze_context_handle_t ctx;
     ze_module_handle_t module;
     ze_command_queue_handle_t queue;
-    ze_command_list_handle_t lists[LISTS];
+    ze_command_list_handle_t lists[ALL_LISTS];
     ze_kernel_handle_t kernels[KERNELS+1];
     Matrix matrices[MAX_MAT];
-    U count, ordinal, hidden, winners, cursor, chosen, verifying, dispatches[LISTS];
+    U count, ordinal, hidden, winners, cursor, chosen, verifying, dispatches[ALL_LISTS];
+    U mtp_perm;
+    Command mtp_prefix[MTP_PREFIX];
     uint64_t *timestamps;
     U *params, *routes;
     unsigned char *frames;
@@ -88,7 +92,7 @@ Engine *bs_create(U hidden, U winners, uint64_t *info) {
     ZE(zeCommandQueueCreate(e->ctx, e->dev, &qd, &e->queue));
     e->arena = shared(e, sizeof(float)*ARENA);
     e->frames = shared(e, 4*FRAME);
-    e->params = shared(e, LISTS*MAX_OP*PARAMS*sizeof(U));
+    e->params = shared(e, ALL_LISTS*MAX_OP*PARAMS*sizeof(U));
     e->routes = shared(e, ROUTE_WORDS*sizeof(U));
     e->timestamps = shared(e, (MAX_OP+1)*sizeof(uint64_t));
     e->hidden = hidden;
@@ -151,11 +155,13 @@ static ze_kernel_handle_t get_kernel(Engine *e, U op) {
         else if (op == GROUP) strcpy(name, "expert_groups");
         else if (op == GROUP_DOWN) strcpy(name, "reuse_down");
         else if (op == GROUP_GU) strcpy(name, "reuse_gu");
+        else if (op == MTP_PAIR) strcpy(name, "mtp_pair");
         else if (op >= MAT_BASE) snprintf(name, sizeof(name), "mat%u", op-MAT_BASE);
         else snprintf(name, sizeof(name), "op%u", op);
         ze_kernel_desc_t desc = {.stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName=name};
         ZE(zeKernelCreate(e->module, &desc, &e->kernels[op]));
-        U size = op == WINNER ? 1 : op == GROUP ? 32 : op == WIDE66 || op < CONTROL ? 128 : 16;
+        U size = op == WINNER ? 1 : op == GROUP ? 32 :
+                 op == WIDE66 || op == MTP_PAIR || op < CONTROL ? 128 : 16;
         ZE(zeKernelSetGroupSize(e->kernels[op], size, 1, 1));
         ZE(zeKernelSetArgumentValue(e->kernels[op], 0, sizeof(e->arena), &e->arena));
     }
@@ -190,18 +196,111 @@ static ze_kernel_handle_t bind_gate_up(Engine *e, const Command *cmd, U *p, U ba
     return kernel;
 }
 
-U bs_record(Engine *e, U variant, U count, const Command *commands) {
+// MTP is a separate engine. Only its ingress projects two pairs of HC
+// lanes. All later operations consume exactly one position in its own KV.
+static int span(U start, U length) {
+    return start >= 2 && length <= ARENA && start <= ARENA-length;
+}
+
+static void check_mtp(const Engine *e, const Command *c, U count) {
+    // Either stop after the KV append or continue through the shortlist.
+    // Matrix rows, input width and encoding follow each projection opcode.
+    static const U plan[][4] = {
+        {MTP_PAIR,4}, {16,2048,4096,8}, {16,2048,4096,8},
+        {0,4}, {16,260,8192,8}, {1,2}, {16,8192,256,8}, {2,16},
+        {16,8192,2048,8}, {16,512,2048,8}, {16,512,2048,8}, {11,18},
+        {12,16}, {16,2048,4096,8}, {3,64},
+        {0,4}, {16,260,8192,8}, {1,2}, {16,8192,256,8}, {2,16},
+        {16,256,2048,0}, {5,1}, {16,512,2048,8}, {16,512,2048,8}, {6,4},
+        {16,2048,512,8}, {16,512,2048,8}, {16,512,2048,8}, {6,4},
+        {16,2048,512,8}, {16,1,2048,0}, {7,16}, {3,64},
+        {0,4}, {16,256,8192,8}, {1,2}, {16,8192,256,8}, {2,16},
+        {16,MTP_ROWS,2048,68}, {15,256}, {WINNER,1}
+    };
+    _Static_assert(sizeof(plan)/sizeof(plan[0]) == MTP_COMMANDS, "Incomplete MTP graph");
+    for (U i=0; i<count; ++i) {
+        const U *p = c[i].p;
+        const U slots = i == 22 || i == 23 || i == 25 ? 8 : 1;
+        if (c[i].op != plan[i][0] || c[i].x != plan[i][1] ||
+            c[i].y != (i == 24 ? 8u : 1u) || c[i].z != slots)
+            fail("Invalid MTP schedule");
+        if (c[i].op == 16) {
+            U lanes = i <= 2 ? 2 : 1;
+            if (c[i].weight >= e->count || p[2] != plan[i][2] || p[3] != c[i].x ||
+                p[4] != lanes || p[5] != plan[i][3] || p[7] != (slots == 8 ? 8u : 0u) ||
+                p[10] != (i == 25) || e->matrices[c[i].weight].depth != (slots == 8 ? 256u : 1u) ||
+                (slots == 8 && (p[8] != c[21].p[1] || !span(p[9], 256))) ||
+                !span(p[0], p[2]*lanes*(p[10] ? 8u : 1u)) || !span(p[1], p[3]*lanes*slots))
+                fail("Invalid MTP projection");
+            continue;
+        }
+        int ok = 0;
+        switch (c[i].op) {
+        case MTP_PAIR:
+            ok = p[0] == e->hidden && span(p[1], 4*4096) &&
+                 span(p[2], 2048) && span(p[3], HIDDEN) && p[4] && p[4] < 0x7f800000 &&
+                 c[1].weight == c[2].weight && c[1].p[0] == p[1] && c[2].p[0] == p[1]+8192 &&
+                 c[1].p[1] == p[0] && c[2].p[1] == p[0]+4096;
+            break;
+        case 0:
+            ok = p[0] == e->hidden && span(p[1], HIDDEN) && span(p[2], HIDDEN) &&
+                 p[3] == 2048 && p[4] == 4 && p[5] == c[0].p[4];
+            break;
+        case 1:
+            ok = span(p[0], 256) && span(p[1], 256) && p[2] == 256 &&
+                 p[3] == c[i-1].x && p[4] == 4;
+            break;
+        case 2:
+            ok = span(p[0], HIDDEN) && span(p[1], HIDDEN) && span(p[2], 2048) &&
+                 p[3] == 2048 && p[4] == 4;
+            break;
+        case 3:
+            ok = p[0] == e->hidden && span(p[1], 2048) && span(p[2], 260) &&
+                 p[3] == 2048 && p[4] == 4 && p[5] == 256;
+            break;
+        case 5:
+            ok = span(p[0], 256) && span(p[1], 8) && span(p[2], 8) &&
+                 p[3] == 256 && p[4] == 8;
+            break;
+        case 6:
+            ok = span(p[0], c[i].y*512) && span(p[1], c[i].y*512) &&
+                 span(p[2], c[i].y*512) && p[3] == 512 && p[4] == 512;
+            break;
+        case 7:
+            ok = span(p[0], 8*2048) && p[1] == c[21].p[2] && span(p[2], 2048) &&
+                 span(p[3], 1) && span(p[4], 2048) && p[5] == 2048 && p[6] == 8;
+            break;
+        case 11:
+            ok = span(p[0], 8192) && span(p[1], 512) && span(p[2], 512) &&
+                 span(p[3], 256) && span(p[4], 256) && span(p[5], 4096) &&
+                 span(p[6], 2*65*512) && p[11] == 64 && p[13] == c[0].p[4];
+            break;
+        case 12:
+            ok = p[0] == c[11].p[5] && p[1] == c[11].p[0] &&
+                 p[2] == c[11].p[6] && p[3] == c[11].p[7] && span(p[4], 4096);
+            break;
+        case 15:
+            ok = p[0] == c[i-1].p[1] && !p[1] && span(p[2], VOCAB) &&
+                 p[3] == e->winners && p[4] == VOCAB && p[5] == MTP_ROWS && p[6] == 1;
+            break;
+        case WINNER:
+            ok = p[0] == e->winners;
+            break;
+        }
+        if (!ok) fail("Invalid MTP operands");
+    }
+}
+
+static U record_list(Engine *e, U variant, U count, const Command *commands) {
+    const int mtp = variant >= LISTS;
     U batch = is_quad(variant) ? 4 : variant == PAIRED ? 2 : 1;
     U tracing = is_trace(variant);
-    U compact = (variant >= KV16 && variant <= RESTORE_BOTH) || variant >= TRACE_KV16;
-    const int reuse = variant >= REUSE_DOWN;
+    U compact = !mtp && ((variant >= KV16 && variant <= RESTORE_BOTH) || variant >= TRACE_KV16);
+    const int reuse = !mtp && variant >= REUSE_DOWN;
     const int gu = reuse && variant != REUSE_DOWN && variant != TRACE_DOWN;
     const int down = reuse && variant != REUSE_GU && variant != TRACE_GU;
     U fused = 0, grouped = 0, projected = 0, selection = 0;
     U *members = NULL;
-    if (variant >= LISTS || count < 2 || count > MAX_OP ||
-        commands[0].op != EMBED || commands[count-1].op != WINNER ||
-        e->lists[variant]) fail("Invalid graph");
     ze_command_list_desc_t desc = {.stype=ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC,
                                    .commandQueueGroupOrdinal=e->ordinal};
     ze_command_list_handle_t list;
@@ -214,7 +313,9 @@ U bs_record(Engine *e, U variant, U count, const Command *commands) {
         void *data = NULL;
         ze_group_count_t groups = {cmd->x, cmd->y, cmd->z};
         ze_kernel_handle_t kernel = NULL;
-        if (op == GROUP) {
+        if (mtp && op == MTP_PAIR) {
+            data = e->frames;
+        } else if (op == GROUP) {
             if (!reuse || !i || cmd[-1].op != 5 || cmd[-1].y != 4 || cmd[-1].p[3] != 256 ||
                 cmd[-1].p[4] != 8 || cmd[-1].p[1] != p[0] || p[0] > ARENA-32 ||
                 cmd->x != 1 || cmd->y != 1 || cmd->z != 1 || p[1] != grouped ||
@@ -233,7 +334,8 @@ U bs_record(Engine *e, U variant, U count, const Command *commands) {
         } else if (op == 16 || op == DENSE66 || op == WIDE66) {
             if (cmd->weight >= e->count) fail("Missing matrix");
             Matrix m = e->matrices[cmd->weight];
-            if (m.width != p[2] || m.rows != p[3] || p[4] != batch || m.kind != p[5] ||
+            U positions = mtp && i <= 2 ? 2 : batch;
+            if (m.width != p[2] || m.rows != p[3] || p[4] != positions || m.kind != p[5] ||
                 (p[7] != 0 && p[7] != 8) || cmd->z != (p[7] ? p[7]*batch : 1) ||
                 (!p[7] && m.depth != 1)) fail("Invalid projection binding");
             if (batch == 4) {
@@ -283,7 +385,7 @@ U bs_record(Engine *e, U variant, U count, const Command *commands) {
             if (cmd->y != batch || cmd->z != 1 || cmd->x != (op == EMBED ? 16u : 1u) ||
                 p[0] != (op == EMBED ? e->hidden : e->winners)) fail("Invalid frame geometry");
             if (op == EMBED) data = e->frames;
-        } else if (op > 15) fail("Invalid operation");
+        } else if (op > 15 || (op == 15 && p[6] != (U)mtp)) fail("Invalid operation");
         if (!groups.groupCountX || groups.groupCountX > 65535 ||
             !groups.groupCountY || groups.groupCountY > 65535 ||
             !groups.groupCountZ || groups.groupCountZ > 8*batch) fail("Invalid dispatch");
@@ -306,15 +408,59 @@ U bs_record(Engine *e, U variant, U count, const Command *commands) {
     return fused;
 }
 
-void bs_reset(Engine *e, const float *initial, size_t n, U variant) {
-    if (!e || (n && !initial) || n > ARENA || variant >= LISTS || !e->lists[variant] ||
-        (variant == PAIRED && !e->lists[BASELINE]) ||
-        (is_quad(variant) && !e->lists[KV16])) fail("Invalid initial state");
+U bs_record(Engine *e, U variant, U count, const Command *commands) {
+    if (!e || !commands || variant >= LISTS || count < 2 || count > MAX_OP ||
+        commands[0].op != EMBED || commands[count-1].op != WINNER ||
+        e->lists[variant] || e->lists[MTP_FULL] || e->lists[MTP_PRIME]) fail("Invalid graph");
+    return record_list(e, variant, count, commands);
+}
+
+U bs_mtp_record(Engine *e, U prime, U count, const Command *commands) {
+    if (!e || !commands || prime > 1 || count != (prime ? MTP_PREFIX : MTP_COMMANDS) ||
+        e->lists[MTP_FULL+prime]) fail("Invalid MTP recording");
+    for (U i=0; i<LISTS; ++i) if (e->lists[i]) fail("Target and draft engines must differ");
+    check_mtp(e, commands, count);
+    if (e->lists[MTP_FULL] || e->lists[MTP_PRIME]) {
+        if (memcmp(e->mtp_prefix, commands, sizeof(e->mtp_prefix))) fail("Mismatched MTP prefix");
+    } else {
+        memcpy(e->mtp_prefix, commands, sizeof(e->mtp_prefix));
+    }
+    if (!prime) e->mtp_perm = commands[count-2].p[2];
+    record_list(e, MTP_FULL+prime, count, commands);
+    return count;
+}
+
+static void reset_state(Engine *e, const float *initial, size_t n, U variant) {
     e->chosen = variant;
     if (n) memcpy(e->arena, initial, n*sizeof(float));
     memset(e->arena+n, 0, (ARENA-n)*sizeof(float));
     e->cursor = 0;
     e->verifying = 0;
+}
+
+void bs_reset(Engine *e, const float *initial, size_t n, U variant) {
+    if (!e || (n && !initial) || n > ARENA || variant >= LISTS || !e->lists[variant] ||
+        (variant == PAIRED && !e->lists[BASELINE]) ||
+        (is_quad(variant) && !e->lists[KV16])) fail("Invalid initial state");
+    reset_state(e, initial, n, variant);
+}
+
+void bs_mtp_reset(Engine *e, const float *initial, size_t n) {
+    if (!e || !initial || !e->lists[MTP_FULL] || !e->lists[MTP_PRIME] ||
+        n < e->mtp_perm+VOCAB || n > ARENA) fail("Invalid MTP initial state");
+    reset_state(e, initial, n, MTP_FULL);
+}
+
+static uint64_t submit(Engine *e, U selected) {
+    uint64_t start = now_ns();
+    ZE(zeCommandQueueExecuteCommandLists(e->queue, 1, &e->lists[selected], NULL));
+    return now_ns() - start;
+}
+
+static U winner_id(const float *winner) {
+    if (!isfinite(winner[0]) || !(winner[1] >= 0 && winner[1] < VOCAB) ||
+        (float)(U)winner[1] != winner[1]) fail("Nonfinite prediction or invalid token ID");
+    return (U)winner[1];
 }
 
 static uint64_t predict(Engine *e, U batch, const unsigned char *raw, U *ids) {
@@ -324,15 +470,8 @@ static uint64_t predict(Engine *e, U batch, const unsigned char *raw, U *ids) {
     memcpy(e->frames, raw, batch*FRAME);
     e->arena[0] = (float)e->cursor;
     e->arena[1] = (float)(e->cursor % 4);
-    uint64_t start = now_ns();
-    ZE(zeCommandQueueExecuteCommandLists(e->queue, 1, &e->lists[selected], NULL));
-    uint64_t elapsed = now_ns() - start;
-    for (U i=0; i<batch; i++) {
-        const float *winner = e->arena + e->winners + i*512;
-        if (!isfinite(winner[0]) || !(winner[1] >= 0 && winner[1] < VOCAB) ||
-            (float)(U)winner[1] != winner[1]) fail("Nonfinite prediction or invalid token ID");
-        ids[i] = (U)winner[1];
-    }
+    uint64_t elapsed = submit(e, selected);
+    for (U i=0; i<batch; i++) ids[i] = winner_id(e->arena + e->winners + i*512);
     return elapsed;
 }
 
@@ -342,6 +481,32 @@ static void commit(Engine *e, U committed, float *hidden) {
         if (!isfinite(state[i])) fail("Nonfinite GPU hidden state");
     if (hidden) memcpy(hidden, state, committed*HIDDEN*sizeof(float));
     e->cursor += committed;
+}
+
+// Position is the number of already valid token/HC pairs. A rollback
+// overwrites the current row. Attention never sees rows beyond it.
+uint64_t bs_mtp_step(Engine *e, U position, U prime, const unsigned char *token_row,
+                     const float *hc, U *id, float *out) {
+    if (!e || e->chosen != MTP_FULL || prime > 1 || !e->lists[MTP_FULL+prime] ||
+        position > e->cursor || position >= 64 || !token_row || !hc ||
+        (prime ? id != NULL || out != NULL : !id || !out))
+        fail("Invalid MTP step");
+    for (U i=0; i<HIDDEN; ++i) if (!isfinite(hc[i])) fail("Invalid MTP input residual");
+    memcpy(e->frames, token_row, MTP_ROW);
+    memcpy(e->arena+e->hidden, hc, HIDDEN*sizeof(float));
+    e->arena[0] = (float)position;
+    e->cursor = position;
+    uint64_t elapsed = submit(e, MTP_FULL+prime);
+    if (prime) {
+        ++e->cursor;
+    } else {
+        *id = winner_id(e->arena+e->winners);
+        float row = e->arena[e->mtp_perm+*id];
+        if (!(row >= 0 && row < MTP_ROWS) || (float)(U)row != row)
+            fail("Invalid MTP shortlist prediction");
+        commit(e, 1, out);
+    }
+    return elapsed;
 }
 
 uint64_t bs_step(Engine *e, U batch, U draft, const unsigned char *raw, U *ids, float *hidden) {
@@ -401,7 +566,7 @@ void bs_timestamps(Engine *e, uint64_t *timestamps, U count) {
 }
 
 void bs_destroy(Engine *e) {
-    for (U i=0; i<LISTS; i++) if (e->lists[i]) ZE(zeCommandListDestroy(e->lists[i]));
+    for (U i=0; i<ALL_LISTS; i++) if (e->lists[i]) ZE(zeCommandListDestroy(e->lists[i]));
     ZE(zeCommandQueueDestroy(e->queue));
     for (U i=0; i<=KERNELS; i++) if (e->kernels[i]) ZE(zeKernelDestroy(e->kernels[i]));
     for (U i=0; i<e->count; i++) ZE(zeMemFree(e->ctx, e->matrices[i].data));
@@ -421,7 +586,7 @@ void bs_destroy(Engine *e) {
 enum { PROBE_ROWS = 4096, PROBE_WIDTH = 2048, PROBE_OUT = 2*PROBE_ROWS, SAMPLES = 20 };
 void bs_probe(Engine *e, U id, const void *raw, const float *x, float *outputs,
               uint64_t *ticks, uint64_t *wall) {
-    for (U i=0; i<LISTS; ++i) if (e->lists[i]) fail("Late probe");
+    for (U i=0; i<ALL_LISTS; ++i) if (e->lists[i]) fail("Late probe");
     if (id >= e->count) fail("Invalid probe state");
     const Matrix m = e->matrices[id];
     if (m.kind != 67 || m.width != PROBE_WIDTH || m.rows != 512 || m.depth < 8)

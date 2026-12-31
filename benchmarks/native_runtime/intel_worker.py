@@ -11,7 +11,7 @@ import sys
 from time import perf_counter_ns, sleep
 
 from benchmarks.native_runtime import (
-    intel_factor, intel_graph, intel_imc, intel_kv, intel_lookup, intel_oracle, intel_reuse,
+    intel_factor, intel_graph, intel_imc, intel_kv, intel_lookup, intel_mtp, intel_oracle, intel_reuse,
     intel_reuse_session, intel_session,
 )
 from benchmarks.native_runtime.intel_route import FUSED_GU, optimize
@@ -49,6 +49,9 @@ def bind(path):
         (lib.bs_reset, None, [P, P, ct.c_size_t, U]),
         (lib.bs_step, Q, [P, U, U, ct.c_char_p, P, P]),
         (lib.bs_verify4, Q, [P, U, P, ct.c_char_p, P, P, P]),
+        (lib.bs_mtp_record, U, [P, U, U, P]),
+        (lib.bs_mtp_reset, None, [P, P, ct.c_size_t]),
+        (lib.bs_mtp_step, Q, [P, U, U, ct.c_char_p, P, P, P]),
         (lib.bs_state, P, [P, U, U]),
         (lib.bs_routes, None, [P, P, U]),
         (lib.bs_destroy, None, [P]),
@@ -449,6 +452,7 @@ def run(binary, core_path, table_path, output):
             quad = gpu.oracle(greedy[0], output)
             gpu.reuse(quad, greedy[0], output)
             write(output / intel_lookup.FILE, intel_lookup.run(gpu, greedy[0]))
+            write(output / intel_mtp.FILE, intel_mtp.run(gpu, core_path, core, Command))
             gpu.controls(output)
             write(output / "stream.json", gpu.stream())
         finally:

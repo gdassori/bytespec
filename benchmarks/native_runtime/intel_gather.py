@@ -91,13 +91,19 @@ class Gather:
             if not math.isfinite(self.scale) or self.scale <= 0:
                 raise ValueError("Invalid PLE scale")
 
+    def token_row(self, token):
+        """Read one original token embedding without constructing PLE rows."""
+        if type(token) is not int or not 0 <= token < self.vocab:
+            raise ValueError("Invalid embedding token")
+        return _read(self.core, self.token_offset + token * self.token_stride, self.token_stride)
+
     def rows(self, history_tokens):
         """Pack U27_1 followed by all Q8_0 heads for the final token, in age order."""
         if (not 1 <= len(history_tokens) <= CAPACITY
                 or any(type(t) is not int or not 0 <= t < self.vocab for t in history_tokens)):
             raise ValueError("Invalid token history")
         token = history_tokens[-1]
-        data = [_read(self.core, self.token_offset + token * self.token_stride, self.token_stride)]
+        data = [self.token_row(token)]
         # Match the checkpoint's unsigned 64-bit products and EOS cutoff.
         key = (token * self.multipliers[0]) & MASK64
         cut = False
