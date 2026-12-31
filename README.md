@@ -1,13 +1,18 @@
 # ByteSpec
 
-Bandwidth-aware speculative inference on shared-memory CPU/iGPU/NPU hardware.
+ByteSpec runs T-Qwen4-35B-A3B on the integrated Intel GPU of a Core Ultra 7
+255H under Linux. The current work targets direct GPU execution with Level
+Zero and SIMD16 Intel vISA assembly for the packed ternary projections.
+Intel's offline compiler lowers the inline assembly and the remaining device
+code to a native ARL-H B0 image. The host launcher is C11.
 
-This independent research project starts with a single-stream MoE target and
-an Intel Core Ultra 7 255H laptop. It investigates whether speculative decoding
-reduces total bytes per emitted token enough to justify drafter and
-verification overhead. No dependency on Rang OS.
-
+[GPU implementation and measurement protocol](runtime/intel/README.md) ·
 [Research roadmap and issues](https://linear.app/rangos/project/bytespec-db4bf34e79db/overview)
+
+The active benchmark runs the full greedy target on the iGPU. The NPU and
+OpenVINO experiments remain as historical controls. Neither is required by
+the GPU benchmark. Earlier CPU and Vulkan results are useful for comparison
+only when the checkpoint, input, output sequence and precision agree.
 
 ## M0 — Memory baseline
 
@@ -21,8 +26,7 @@ python3 benchmarks/run_memory.py --sizes 256,1024 --threads 1,2,4,8,16 \
 ```
 
 The runner produces raw JSONL samples and summaries. It measures **logical
-streaming throughput**, not hardware DRAM traffic. No NPU or iGPU results
-are implied; those require subsequent experiments and the physical laptop.
+streaming throughput**, not hardware DRAM traffic. GPU inference is measured separately on the physical laptop.
 See [benchmark protocol](docs/benchmark-protocol.md).
 
 All performance claims require reproducible measurements.

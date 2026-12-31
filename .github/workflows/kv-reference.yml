@@ -1,0 +1,50 @@
+name: Fixed KV Vulkan reference
+on:
+  pull_request:
+    paths:
+      - .github/workflows/kv-reference.yml
+      - benchmarks/tqwen/fixed_kv*
+      - benchmarks/tqwen/build_fixed_kv.sh
+      - tests/test_fixed_kv*.py
+      - benchmarks/legacy/qwen4-ternary/vkspike/ternarynet-llamacpp-vulkan.patch
+  push:
+    branches: [master]
+    paths:
+      - .github/workflows/kv-reference.yml
+      - benchmarks/tqwen/fixed_kv*
+      - benchmarks/tqwen/build_fixed_kv.sh
+      - tests/test_fixed_kv*.py
+      - benchmarks/legacy/qwen4-ternary/vkspike/ternarynet-llamacpp-vulkan.patch
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.repository == 'gdassori/bytespec'
+    runs-on: ubuntu-24.04
+    # Match the original Vulkan toolchain's distribution; the 24.04 glslc
+    # lacks GL_EXT_integer_dot_product. This container runs only on hosted CI.
+    container: ubuntu:26.04
+    timeout-minutes: 60
+    steps:
+      - name: Install build dependencies in the disposable container
+        run: |
+          apt-get update
+          apt-get install -y git ca-certificates python3 cmake ninja-build build-essential glslc libvulkan-dev spirv-headers
+          glslc --version
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Test validation and build the standalone reference
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s tests -p 'test_fixed_kv*.py'
+          bash benchmarks/tqwen/build_fixed_kv.sh "$RUNNER_TEMP/kv-reference"
+          sha256sum "$RUNNER_TEMP/kv-reference/bin/"*
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: kv-reference-build-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/kv-reference/bin/
+          if-no-files-found: error
+          retention-days: 14

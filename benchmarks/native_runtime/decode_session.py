@@ -16,8 +16,6 @@ import time
 
 from benchmarks import maple_session as runner, model_cache, thinkpad_session as hw
 from benchmarks.native_runtime.kernel_session import identity, prepare
-from benchmarks.native_runtime.mtp_npu_session import checked_setup
-from benchmarks.npu_probe import verified_execution
 from benchmarks.tqwen import native_session, session as tqwen, weights
 from speculative.qwen4_mtp_inventory import CORE_BYTES
 
@@ -85,17 +83,20 @@ def watch_cancellation():
     check()
 
 
-def worker(report, python, binary, core, table, output):
-    command = [str(python), "-Es", "-m", "benchmarks.native_runtime.decode_worker",
+def worker(report, python, binary, core, table, output, *, observe=None):
+    intel = report.get("target_backend") == "level_zero"
+    module = "intel_worker" if intel else "decode_worker"
+    command = [str(python), "-Es", "-m", f"benchmarks.native_runtime.{module}",
                str(binary), str(core), str(table), str(output)]
-    env = {"LC_ALL": "C", "PATH": os.defpath, "HOME": str(python.parent.parent),
-           "XDG_RUNTIME_DIR": str(python.parent.parent),
+    home = str(output if intel else python.parent.parent)
+    env = {"LC_ALL": "C", "PATH": os.defpath, "HOME": home, "XDG_RUNTIME_DIR": home,
            "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "6"}
     # Preserve the job's orphan cleanup marker, never its credentials.
     if "RUNNER_TRACKING_ID" in os.environ:
         env["RUNNER_TRACKING_ID"] = os.environ["RUNNER_TRACKING_ID"]
     hw.wait_ready(report)
     deadline = time.monotonic() + 1200
+    next_observation = 0
     with watch_cancellation() as check_cancelled, (output / "decode-worker.stdout").open("xb") as stdout, \
             (output / "decode-worker.stderr").open("xb") as stderr:
         with subprocess.Popen(command, cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
@@ -104,8 +105,12 @@ def worker(report, python, binary, core, table, output):
                 while proc.poll() is None:
                     check_cancelled()
                     hw.check(report)
-                    if time.monotonic() >= deadline:
+                    now = time.monotonic()
+                    if now >= deadline:
                         raise RuntimeError("Decode worker timed out")
+                    if observe is not None and now >= next_observation:
+                        observe()
+                        next_observation = now + 0.25
                     time.sleep(0.1)
                 check_cancelled()
                 hw.check(report)
@@ -254,6 +259,7 @@ def validate(path, wall_ns, *, legacy_cpu=False, report=None):
         expected.update(schema_version=3, target_backend="vulkan")
     if any(type(result[k]) is not type(v) or result[k] != v for k, v in expected.items()):
         raise ValueError("Unexpected decode workload")
+    from benchmarks.npu_probe import verified_execution
     npu = result["npu"]
     devices = npu["execution_devices"]
     if (npu["requested_device"] != "NPU" or devices not in (["NPU"], ["NPU.0"]) or
@@ -312,6 +318,11 @@ def validate(path, wall_ns, *, legacy_cpu=False, report=None):
     if report is not None and not legacy_cpu:
         report["performance"] = performance(result)
     return digest, control_digest
+
+
+def checked_setup(*args):
+    from benchmarks.native_runtime.mtp_npu_session import checked_setup as setup
+    return setup(*args)
 
 
 def session(report, output, binary_path):
@@ -384,4 +395,6 @@ def run(output, binary_path):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) != 3:
+        raise SystemExit("usage: decode_session OUTPUT BINARY")
     raise SystemExit(run(Path(sys.argv[1]), Path(sys.argv[2])))

@@ -1,0 +1,26 @@
+"""Verify the exact offline Intel target ABI before publishing the host library."""
+from pathlib import Path
+import struct
+import subprocess
+import sys
+
+
+def check(path):
+    module = Path(path).read_bytes()
+    note = struct.pack("<III8s", 8, 4, 6, b"IntelGT")
+    if module.count(note) != 1 or struct.unpack_from("<I", module, module.index(note)+len(note))[0] != 0x03128004:
+        raise ValueError("Expected ARL-H B0, IP 12.74.4")
+    sections = subprocess.check_output(["readelf", "-W", "-S", path], text=True).split()
+    required = {"embed", "winner", "control67", "route_gu", "dense66", "wide66", "stream_read",
+                *(f"op{i}" for i in range(16)),
+                *(f"mat{i}" for i in (0, 1, 8, 64, 66, 67, 68))}
+    found = {name[6:] for name in sections if name.startswith(".text.")}
+    # IGC emits this empty symbol-table entry for the constant T3 scale table.
+    found.discard("Intel_Symbol_Table_Void_Program")
+    if required != found or ".spv" in sections:
+        raise ValueError(f"Expected native-only kernels, missing or extra {required ^ found}")
+    print(f"IntelGT B0 0x03128004 with {len(found)} native target kernels")
+
+
+if __name__ == "__main__":
+    check(sys.argv[1])

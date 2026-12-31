@@ -1,0 +1,288 @@
+"""Pinned T-Qwen4 Level Zero target with persistent model allocations."""
+from collections import Counter
+import ctypes as ct
+from hashlib import sha256
+import json
+import math
+from pathlib import Path
+from random import Random
+import struct
+import sys
+from time import perf_counter_ns
+
+from benchmarks.native_runtime import intel_graph, intel_kv, intel_session
+from benchmarks.native_runtime.intel_route import FUSED_GU, optimize
+from benchmarks.native_runtime.intel_schedule import (
+    BASELINE, DENSE66, HALF_INPUT, HALF_ORDER, KV16, ORDER, PAIRED, TRACE_BASELINE,
+    TRACE_STEPS, TRACE_TUNED, TUNED, WIDE66, compact_kv, specialize, stages,
+)
+from benchmarks.native_runtime.decode_worker import COUNT, NO_DRAFT, SEED, VOCAB
+from benchmarks.native_runtime.intel_gather import Gather
+from speculative.qwen4_shared_repack import _slot
+
+U, Q, P = ct.c_uint32, ct.c_uint64, ct.c_void_p
+FRAME = 3456
+ROWS = 4096
+WIDTH = 2048
+
+
+class Command(ct.Structure):
+    _fields_ = [(key, U) for key in ("op", "x", "y", "z", "weight")] + [("params", U*32)]
+
+
+def bind(path):
+    # Only the supervised worker loads the exact, previously hashed artifact.
+    lib = ct.CDLL(str(path))
+    for func, result, args in (
+        (lib.bs_create, P, [U, U, P]),
+        (lib.bs_weight, Q, [P, ct.c_int, Q, Q, U, U, U, U]),
+        (lib.bs_probe, None, [P, U, ct.c_char_p, P, P, P, P]),
+        (lib.bs_stream, None, [P, U, P, P, P]),
+        (lib.bs_record, U, [P, U, U, P]),
+        (lib.bs_timestamps, None, [P, P, U]),
+        (lib.bs_reset, None, [P, P, ct.c_size_t, U]),
+        (lib.bs_step, Q, [P, U, U, ct.c_char_p, P, P]),
+        (lib.bs_destroy, None, [P]),
+    ):
+        func.restype, func.argtypes = result, args
+    return lib
+
+
+def commands(graph, batch, scale, indices, ops=None):
+    bits, = struct.unpack("<I", struct.pack("<f", scale))
+    if ops is None:
+        ops = graph.programs[batch-1]
+    if sum(op == intel_graph.ROUTE for op, *_ in ops) != 40 or ops[-1][0] != intel_graph.ARGMAX:
+        raise ValueError("Expected all 40 target blocks and the full vocabulary")
+    commands = [Command(17, 16, batch, 1, 0, (U*32)(graph.hidden, graph.lookup, bits))]
+    for op, x, y, z, params, name in ops:
+        if op == FUSED_GU:
+            if not isinstance(name, tuple) or len(name) != 4 or len(params) != 17:
+                raise ValueError("Invalid fused gate/up arguments")
+            params = [*params, *(indices[n] for n in name[1:])]
+            name = name[0]
+        if (op in (intel_graph.MAT, FUSED_GU, DENSE66, WIDE66)) != (name is not None) or any(
+                type(p) is not int or not 0 <= p <= 0xffffffff for p in [op, x, y, z, *params]):
+            raise ValueError("Invalid command arguments")
+        commands.append(Command(op, x, y, z, indices[name] if name else 0, (U*32)(*params)))
+    commands.append(Command(18, 1, batch, 1, 0, (U*32)(graph.winners)))
+    return (Command*len(commands))(*commands)
+
+
+def reference(row, x):
+    """Scalar T3_2 projection directly from the original GGUF digits."""
+    terms = []
+    for b in range(16):
+        base, group = 108*(b//4), b%4
+        code = row[base+group]
+        scale = 2**((code-328)/32) if code else 0
+        for col in range(128):
+            byte, digit = _slot(col)
+            pos = 4 + 2*group + byte if byte < 2 else 12 + 24*group + byte-2
+            value = (((row[base+pos] * (3**digit)) & 255)*3 >> 8) - 1
+            terms.append(scale * value * float(x[b*128+col]))
+    return math.fsum(terms)
+
+
+def probe(lib, engine, info, core, graph, indices):
+    """Compare two layouts of the same eight physical experts before decode."""
+    name = next(n for n in indices if graph.tensors[n].kind == 67 and
+                graph.tensors[n].shape[:2] == (WIDTH, 512) and graph.tensors[n].shape[2] >= 8)
+    tensor = graph.tensors[name]
+    core.seek(graph.data_base + tensor.offset)
+    raw = core.read(ROWS * 432)
+    if len(raw) != ROWS * 432:
+        raise ValueError("Truncated T3_2 sample")
+    rng = Random(165)
+    x = (ct.c_float * (2*WIDTH))(*(rng.randrange(-127, 128)/128 for _ in range(2*WIDTH)))
+    y = ((ct.c_float * (2*ROWS)) * 2)()
+    ticks, wall = (Q*20)(), (Q*20)()
+    lib.bs_probe(engine, indices[name], raw, x, y, ticks, wall)
+    if bytes(y[0]) != bytes(y[1]) or not all(map(math.isfinite, y[0])):
+        raise ValueError("Raw and packed T3_2 projections disagree")
+    error = 0.0
+    for i in range(64):
+        row = i*(ROWS-1)//63
+        for slot in range(2):
+            ref = reference(raw[row*432:(row+1)*432], x[slot*WIDTH:(slot+1)*WIDTH])
+            diff = abs(y[0][slot*ROWS+row]-ref)
+            if diff > 2e-5 + 2e-5 * abs(ref):
+                raise ValueError("T3_2 GPU result disagrees with scalar CPU")
+            error = max(error, diff)
+    record = dict(vendor=info[0], device=info[1], frequency_hz=info[2], timestamp_bits=info[3],
+                  samples=[dict(arm=arm, ticks=t, wall_ns=w) for arm, t, w in
+                           zip(intel_session.ORDER, ticks, wall, strict=True)])
+    return dict(raw=record, summary=intel_session.timings(record)["summary"], tensor=name,
+                raw_sha256=sha256(raw).hexdigest(), x_sha256=sha256(x).hexdigest(),
+                y_sha256=[sha256(a).hexdigest() for a in y], compared=2*ROWS, cpu_checked=128,
+                cpu_max_abs_error=error, width=WIDTH, rows=ROWS, batch=2, warmups=16,
+                raw_weight_bytes=len(raw), packed_weight_bytes=ROWS*528)
+
+
+def write(path, record):
+    with path.open("x") as f:
+        json.dump(record, f, allow_nan=False)
+
+
+class Target:
+    def __init__(self, lib, engine, graph, gather, info):
+        self.lib, self.engine, self.graph, self.gather = lib, engine, graph, gather
+        self.info = info
+        self.counts = {}
+
+    def prepare(self, core, output):
+        g = self.graph
+        indices = {}
+        start = perf_counter_ns()
+        self.bytes = 0
+        for op, _, _, _, _, name in g.programs[0]:
+            if op != intel_graph.MAT or name in indices:
+                continue
+            tensor = g.tensors[name]
+            shape = tensor.shape + (1,)*(3-len(tensor.shape))
+            self.bytes = self.lib.bs_weight(self.engine, core.fileno(), g.data_base+tensor.offset,
+                                            tensor.n_bytes, tensor.kind, *shape)
+            indices[name] = len(indices)
+        self.pack_ns = perf_counter_ns()-start
+        trial = probe(self.lib, self.engine, self.info, core, g, indices)
+        write(output / "intel-t3.json", trial)
+        fused, self.routing = optimize(g, 1)
+        self.stream_index = indices["output_lo.weight"]
+        tuned, stats = specialize(fused)
+        half, self.specialization = specialize(fused, half=True)
+        if stats != dict(self.specialization, fp16_inputs=0):
+            raise ValueError("Activation trial changed projection schedule")
+        self.programs = {}
+        self.labels = {BASELINE: stages(fused), TUNED: stages(tuned)}
+        for variant, batch, ops in ((BASELINE, 1, fused), (PAIRED, 2, g.programs[1]),
+                                    (TUNED, 1, tuned), (HALF_INPUT, 1, half),
+                                    (KV16, 1, compact_kv(tuned))):
+            program = commands(g, batch, self.gather.scale, indices, ops)
+            self.programs[variant] = program
+            self.record(variant, program)
+        write(output / "routing.json", self.routing)
+        if not self.routing["fused_layers"]:
+            raise ValueError("No gate/up contractions for this checkpoint")
+
+    def record(self, variant, program):
+        fused = self.lib.bs_record(self.engine, variant, len(program), program)
+        expected = self.routing["fused_layers"] if variant != PAIRED else 0
+        if fused != expected:
+            raise ValueError("Unexpected recorded gate/up count")
+        self.counts[variant] = len(program)
+
+    def step(self, token):
+        self.history.append(token)
+        raw = self.gather.rows(self.history)
+        if len(raw) != FRAME:
+            raise ValueError("Invalid embedding frame")
+        ids = (U*2)()
+        elapsed = self.lib.bs_step(self.engine, 1, NO_DRAFT, raw, ids, None)
+        if ids[0] >= VOCAB:
+            raise ValueError("Invalid Level Zero reply")
+        return ids[0], elapsed
+
+    def reset(self, variant):
+        self.history = []
+        address, length = self.graph.arena.buffer_info()
+        self.lib.bs_reset(self.engine, address, length, variant)
+
+    def measure(self, arm="fp16", inputs=None):
+        variant = {"control": BASELINE, "optimized": TUNED, "half": HALF_INPUT,
+                   "fp32": TUNED, "fp16": KV16}[arm]
+        if inputs is not None and (arm not in ("fp32", "fp16") or len(inputs) != COUNT):
+            raise ValueError("Expected a full KV replay")
+        self.reset(variant)
+        begin = perf_counter_ns()
+        first, _ = self.step(SEED)
+        warm_ns = perf_counter_ns() - begin
+        token, tokens, steps, queue = first, [], [], []
+        start = perf_counter_ns()
+        for i in range(COUNT):
+            before = perf_counter_ns()
+            token, elapsed = self.step(token if inputs is None else inputs[i])
+            steps.append(perf_counter_ns() - before)
+            queue.append(elapsed)
+            tokens.append(token)
+        duration = perf_counter_ns() - start
+        result = dict(arm=arm, first_token=first, tokens=tokens, warm_ns=warm_ns,
+                      start_ns=start, elapsed_ns=duration,
+                      step_ns=steps, queue_ns=queue, submissions=len(queue),
+                      dispatches=len(queue)*self.counts[variant], tok_s=COUNT*1e9/duration)
+
+        if inputs is not None:
+            result["inputs"] = list(inputs)
+        return result
+
+    def stream(self):
+        """Check useful bytes read on the inference queue after all replays."""
+        ticks, wall, digest = (Q*11)(), (Q*11)(), (U*(4096*128))()
+        self.lib.bs_stream(self.engine, self.stream_index, ticks, wall, digest)
+        return dict(frequency_hz=self.info[2], timestamp_bits=self.info[4],
+                    bytes_read=2**28, warmups=4, ticks=list(ticks), wall_ns=list(wall),
+                    checksum_sha256=sha256(digest).hexdigest())
+
+    def trace(self, variant, replay):
+        """Profile the same prefix on a separate list with device clock writes."""
+        self.record(replay, self.programs[variant])
+        self.reset(replay)
+        bits = self.info[4]
+        if not 16 <= bits <= 64:
+            raise ValueError("Invalid GPU timestamp width")
+        mask = (1 << bits) - 1
+        labels = self.labels[variant]
+        stamps = (Q * (len(labels)+1))()
+        first, _ = self.step(SEED)
+        token, samples = first, []
+        started = perf_counter_ns()
+        for _ in range(TRACE_STEPS):
+            token, elapsed = self.step(token)
+            self.lib.bs_timestamps(self.engine, stamps, len(stamps))
+            totals = Counter()
+            for i, label in enumerate(labels):
+                totals[label] += (stamps[i+1]-stamps[i]) & mask
+            samples.append(dict(token=token, queue_ns=elapsed, ticks=dict(totals),
+                                begin_tick=stamps[0] & mask, end_tick=stamps[-1] & mask))
+        return dict(first_token=first, dispatches=dict(Counter(labels)), samples=samples,
+                    wall_ns=perf_counter_ns()-started)
+
+
+def run(binary, core_path, table_path, output):
+    graph = intel_graph.build(core_path)
+    if ((graph.vocab, graph.width, graph.lanes) != (VOCAB, WIDTH, 4) or
+            graph.metadata["qwen4exp.expert_count"] != 256 or graph.metadata["qwen4exp.expert_used_count"] != 8):
+        raise ValueError("Expected the pinned Qwen4 text graph")
+    with core_path.open("rb") as core, table_path.open("rb") as table:
+        gather = Gather(graph, core, table)
+        lib, info = bind(binary), (Q*5)()
+        engine = lib.bs_create(graph.hidden, graph.winners, info)
+        try:
+            gpu = Target(lib, engine, graph, gather, info)
+            gpu.prepare(core, output)
+            trials = []
+            for i, arm in enumerate(ORDER + HALF_ORDER):
+                trial = gpu.measure(arm)
+                write(output / f"target-{i}.json", trial)
+                trials.append(trial)
+            result = dict(schema_version=7, routing=gpu.routing, specialization=gpu.specialization,
+                          seed=SEED, target_backend="level_zero", kv="fp32",
+                          method="greedy", trials=trials, vendor_id=info[0], device_id=info[1],
+                          weight_bytes=gpu.bytes, blocks=40, vocabulary=VOCAB, pack_ns=gpu.pack_ns)
+            write(output / "decode.json", result)
+            # Keep the 64 measured inputs constant even if rounding changes a prediction.
+            prefix = [trials[0]["first_token"], *trials[0]["tokens"][:-1]]
+            fixed = [gpu.measure(arm, prefix) for arm in intel_kv.KV_ORDER]
+            write(output / "kv.json", dict(active_kv_bytes=intel_kv.ACTIVE_KV_BYTES, trials=fixed))
+            write(output / "kv-greedy.json", [gpu.measure(), gpu.measure()])
+            # A separate replay keeps the timestamps out of the throughput trials.
+            profile = dict(frequency_hz=info[2], timestamp_bits=info[4],
+                           control=gpu.trace(BASELINE, TRACE_BASELINE),
+                           optimized=gpu.trace(TUNED, TRACE_TUNED))
+            write(output / "trace.json", profile)
+            write(output / "stream.json", gpu.stream())
+        finally:
+            lib.bs_destroy(engine)
+
+
+if __name__ == "__main__":
+    run(*(Path(arg) for arg in sys.argv[1:]))

@@ -1,0 +1,381 @@
+// Qwen4 non-matrix kernels. All offsets are in float elements of a single
+// arena. The host supplies an immutable 32-word argument slice per dispatch.
+// Workgroup Y selects a token (or an expert slot for the activation pass).
+#define BS_OP __attribute__((reqd_work_group_size(128, 1, 1))) kernel void
+#define BS_LANE ((uint)get_local_id(0))
+#define BS_GROUP ((uint)get_group_id(0))
+#define BS_TOKEN ((uint)get_group_id(1))
+#define BS_INDEX ((uint)get_global_id(0))
+
+static inline float bs_sigmoid(float x) {
+    float z = exp(-fabs(x));
+    return x >= 0.0f ? 1.0f / (1.0f + z) : z / (1.0f + z);
+}
+
+// A fixed reduction tree keeps single and paired requests in the same
+// summation order. The final fence protects a subsequent reuse of scratch.
+static inline float bs_sum(local float *s, float value) {
+    const uint i = BS_LANE;
+    s[i] = value;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint n = 64; n; n >>= 1) {
+        if (i < n) s[i] += s[i + n];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float result = s[0];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    return result;
+}
+
+static inline float bs_rms(global const float *x, local float *s, uint width, float epsilon) {
+    float sum = 0.0f;
+    for (uint j = BS_LANE; j < width; j += 128) sum += x[j] * x[j];
+    return rsqrt(bs_sum(s, sum) / (float)width + epsilon);
+}
+
+// Each group publishes a score and its logical ID. Ties prefer smaller IDs.
+static inline void bs_winner(local float *s, float score, uint id) {
+    uint i = BS_LANE;
+    s[i] = score;
+    s[128 + i] = (float)id;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint n = 64; n; n >>= 1) {
+        if (i < n && (s[i] < s[i + n] ||
+            (s[i] == s[i + n] && s[128 + i] > s[128 + i + n]))) {
+            s[i] = s[i + n];
+            s[128 + i] = s[128 + i + n];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+}
+
+// Hyperconnection normalization, nonlinear rank mixer and gated injection.
+BS_OP op0(global float *a, global const uint *p) {
+    local float s[128];
+    uint d = p[3], offset = (BS_TOKEN * p[4] + BS_GROUP) * d;
+    float scale = bs_rms(a + p[0] + offset, s, d, as_float(p[5]));
+    for (uint j = BS_LANE; j < d; j += 128)
+        a[p[1] + offset + j] = a[p[0] + offset + j] * scale * a[p[2] + BS_GROUP * d + j];
+}
+
+BS_OP op1(global float *a, global const uint *p) {
+    uint i = BS_INDEX, rank = p[2];
+    if (i >= rank) return;
+    float x = a[p[0] + BS_TOKEN * p[3] + i] / (float)p[4];
+    a[p[1] + BS_TOKEN * rank + i] = x * bs_sigmoid(x);
+}
+
+BS_OP op2(global float *a, global const uint *p) {
+    uint i = BS_INDEX, d = p[3], count = p[4];
+    if (i >= d) return;
+    float sum = 0.0f;
+    for (uint k = 0; k < count; ++k) {
+        uint j = (BS_TOKEN * count + k) * d + i;
+        sum += a[p[0] + j] * bs_sigmoid(a[p[1] + j]);
+    }
+    a[p[2] + BS_TOKEN * d + i] = sum / (float)count;
+}
+
+BS_OP op3(global float *a, global const uint *p) {
+    uint i = BS_INDEX, d = p[3], count = p[4], rank = p[5];
+    if (i >= d * count) return;
+    float inject = a[p[2] + BS_TOKEN * (rank + count) + rank + i / d] / (float)count;
+    a[p[0] + BS_TOKEN * d * count + i] += 2.0f * bs_sigmoid(inject) * a[p[1] + BS_TOKEN * d + i % d];
+}
+
+// Signed block Hadamard. Reorder recurrent value heads before applying signs.
+BS_OP op4(global float *a, global const uint *p) {
+    local float s[4096];
+    uint width = p[2], block = p[3], heads = p[5], groups = p[6];
+    uint base = BS_GROUP * block, offset = BS_TOKEN * width;
+    for (uint i = BS_LANE; i < block; i += 128) {
+        uint j = base + i, src = j;
+        if (heads) {
+            uint d = width / heads, h = j / d, ratio = heads / groups;
+            src = ((h % ratio) * groups + h / ratio) * d + j % d;
+        }
+        float sign_value = p[4] ? a[p[4] + j] : 1.0f;
+        s[i] = a[p[0] + offset + src] * sign_value;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint step = 1; step < block; step <<= 1) {
+        for (uint i = BS_LANE; i < block / 2; i += 128) {
+            uint j = i + (i & ~(step - 1u));
+            float x = s[j], y = s[j + step];
+            s[j] = x + y;
+            s[j + step] = x - y;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float factor = rsqrt((float)block);
+    for (uint j = BS_LANE; j < block; j += 128) {
+        const uint out = offset + base + j;
+        const float value = s[j] * factor;
+        // Only an immediately consumed, private projection input can opt in.
+        if (p[7]) vstore_half_rte(value, out, (global half *)(a + p[1]));
+        else a[p[1] + out] = value;
+    }
+}
+
+// Stable top-k routing over at most 256 experts. Only lane zero publishes
+// IDs and normalizes the selected weights.
+BS_OP op5(global float *a, global const uint *p) {
+    local float s[512];
+    uint n = p[3], k = p[4], start = p[0] + BS_TOKEN * n, out = BS_TOKEN * k;
+    for (uint i = BS_LANE; i < n; i += 128) s[256 + i] = a[start + i];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float mass = 0.0f, peak = 0.0f;
+    for (uint rank = 0; rank < k; ++rank) {
+        uint id = BS_LANE;
+        float best = id < n ? s[256 + id] : -INFINITY;
+        if (id + 128 < n && s[384 + id] > best) {
+            best = s[384 + id];
+            id += 128;
+        }
+        bs_winner(s, best, id);
+        if (BS_LANE == 0) {
+            if (rank == 0) peak = s[0];
+            a[p[1] + out + rank] = s[128];
+            s[256 + (uint)s[128]] = -INFINITY;
+            float weight = exp(s[0] - peak);
+            a[p[2] + out + rank] = weight;
+            mass += weight;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (BS_LANE == 0)
+        for (uint j = 0; j < k; ++j) a[p[2] + out + j] *= as_float(p[5]) / mass;
+}
+
+// SwiGLU accepts both separate and concatenated gate/up projections.
+BS_OP op6(global float *a, global const uint *p) {
+    uint i = BS_INDEX, d = p[3];
+    if (i >= d) return;
+    uint j = BS_TOKEN * p[4] + i;
+    float x = a[p[0] + j];
+    a[p[2] + BS_TOKEN * d + i] = x * bs_sigmoid(x) * a[p[1] + j];
+}
+
+BS_OP op7(global float *a, global const uint *p) {
+    uint i = BS_INDEX, d = p[5], k = p[6];
+    if (i >= d) return;
+    float sum = 0.0f;
+    for (uint j = 0; j < k; ++j)
+        sum += a[p[0] + (BS_TOKEN * k + j) * d + i] * a[p[1] + BS_TOKEN * k + j];
+    uint out = BS_TOKEN * d + i;
+    a[p[4] + out] = sum + a[p[2] + out] * bs_sigmoid(a[p[3] + BS_TOKEN]);
+}
+
+// Causal depthwise convolution. A taps+1 ring preserves the prefix on
+// rejection. Read same-batch inputs directly from the QKV projection.
+BS_OP op8(global float *a, global const uint *p) {
+    local float s[128];
+    uint d = p[5], groups = p[6], taps = p[8], channels = (2 * groups + p[7]) * d;
+    uint start = (uint)a[0];
+    for (uint step = 0; step < p[9]; ++step) {
+        uint pos = start + step;
+        float v[2] = {0.0f, 0.0f};
+        for (uint j = BS_LANE; j < d; j += 128) {
+            uint ch = BS_GROUP * d + j;
+            float sum = 0.0f;
+            for (uint lag = min(taps - 1u, pos); ; --lag) {
+                uint at = pos - lag;
+                uint src = at < start ? p[3] + (at % (taps + 1u)) * channels
+                                      : p[0] + (at - start) * p[1];
+                sum += a[src + ch] * a[p[2] + ch * taps + taps - 1u - lag];
+                if (!lag) break;
+            }
+            a[p[3] + (pos % (taps + 1u)) * channels + ch] = a[p[0] + step * p[1] + ch];
+            v[j / 128] = sum * bs_sigmoid(sum);
+        }
+        float scale = 1.0f;
+        if (BS_GROUP < 2 * groups)
+            scale = rsqrt(bs_sum(s, v[0] * v[0] + v[1] * v[1]) + as_float(p[10]));
+        for (uint j = BS_LANE; j < d; j += 128)
+            a[p[4] + step * channels + BS_GROUP * d + j] = scale * v[j / 128];
+    }
+}
+
+// One workgroup updates one value channel. The host publishes the slot of
+// the last accepted step. A speculative pair never overwrites the prior slot.
+BS_OP op9(global float *a, global const uint *p) {
+    local float s[128];
+    uint d = p[8], groups = p[9], inner = p[10] * d;
+    uint head = BS_GROUP / d, group = head % groups;
+    uint previous = (uint)a[1], row = p[6] + BS_GROUP * d;
+    float state[2] = {0.0f, 0.0f};
+    for (uint j = BS_LANE; j < d; j += 128)
+        state[j / 128] = a[row + previous * inner * d + j];
+    for (uint step = 0; step < p[11]; ++step) {
+        uint control = step * p[3] + head;
+        float alpha = a[p[2] + control] + a[p[4] + head];
+        float dt = fmax(alpha, 0.0f) + log(1.0f + exp(-fabs(alpha)));
+        float decay = exp(a[p[5] + head] * dt);
+        float beta = bs_sigmoid(a[p[1] + control]);
+        uint src = p[0] + step * (2 * groups * d + inner);
+        float key[2] = {0.0f, 0.0f}, query[2] = {0.0f, 0.0f};
+        for (uint j = BS_LANE; j < d; j += 128) {
+            query[j / 128] = a[src + group * d + j];
+            key[j / 128] = a[src + (groups + group) * d + j];
+        }
+        state[0] *= decay;
+        state[1] *= decay;
+        float predicted = bs_sum(s, state[0] * key[0] + state[1] * key[1]);
+        float residual = beta * (a[src + 2 * groups * d + BS_GROUP] - predicted);
+        state[0] += residual * key[0];
+        state[1] += residual * key[1];
+        float value = bs_sum(s, state[0] * query[0] + state[1] * query[1]) * rsqrt((float)d);
+        if (BS_LANE == 0) a[p[7] + step * inner + BS_GROUP] = value;
+        uint next = (previous + step + 1u) % 3u;
+        for (uint j = BS_LANE; j < d; j += 128)
+            a[row + next * inner * d + j] = state[j / 128];
+    }
+}
+
+BS_OP op10(global float *a, global const uint *p) {
+    local float s[128];
+    uint d = p[5], start = (BS_TOKEN * p[6] + BS_GROUP) * d;
+    float inv = bs_rms(a + p[0] + start, s, d, as_float(p[7]));
+    for (uint j = BS_LANE; j < d; j += 128) {
+        float z = a[p[1] + BS_TOKEN * p[2] + BS_GROUP * d + j];
+        a[p[4] + start + j] = a[p[0] + start + j] * inv * a[p[3] + j] * bs_sigmoid(z);
+    }
+}
+
+// Cache base pointers always use FP32 arena offsets. The index counts
+// logical K/V elements, including the time and head dimensions.
+static inline void bs_kv_store(global float *base, uint i, float value, uint compact) {
+    if (compact) vstore_half_rte(value, i, (global half *)base);
+    else base[i] = value;
+}
+
+static inline float bs_kv_load(global const float *base, uint i, uint compact) {
+    return compact ? vload_half(i, (global const half *)base) : base[i];
+}
+
+// Split-half text RoPE and KV append. Each Q projection includes its gate.
+BS_OP op11(global float *a, global const uint *p) {
+    local float s[128];
+    uint d = p[8], heads = p[9], kv = p[10], pairs = p[11] / 2;
+    uint pos = (uint)a[0] + BS_TOKEN, g = BS_GROUP;
+    bool query = g < heads;
+    uint src = query ? p[0] + (BS_TOKEN * heads + g) * 2 * d
+                     : p[1] + (BS_TOKEN * kv + g - heads) * d;
+    uint gain = query ? p[3] : p[4];
+    global float *dest = a + (query ? p[5] : p[6]);
+    uint row = (query ? BS_TOKEN * heads + g : pos * kv + g - heads) * d;
+    uint compact = !query && p[14];
+    float inv = bs_rms(a + src, s, d, as_float(p[13]));
+    for (uint j = BS_LANE; j < pairs; j += 128) {
+        float angle = (float)pos * pow(as_float(p[12]), -(float)j / (float)pairs);
+        float c = cos(angle), sn = sin(angle);
+        float x = a[src + j] * inv * a[gain + j];
+        float y = a[src + j + pairs] * inv * a[gain + j + pairs];
+        bs_kv_store(dest, row + j, x * c - y * sn, compact);
+        bs_kv_store(dest, row + j + pairs, x * sn + y * c, compact);
+    }
+    for (uint j = p[11] + BS_LANE; j < d; j += 128)
+        bs_kv_store(dest, row + j, a[src + j] * inv * a[gain + j], compact);
+    if (!query) {
+        uint vsrc = p[2] + (BS_TOKEN * kv + g - heads) * d;
+        for (uint j = BS_LANE; j < d; j += 128)
+            bs_kv_store(a + p[7], row + j, a[vsrc + j], compact);
+    }
+}
+
+// One lane scores one visible position. The host limits context to 65 slots,
+// so all eligible positions fit within the selection and workgroup budgets.
+BS_OP op12(global float *a, global const uint *p) {
+    local float s[257];
+    uint d = p[5], heads = p[6], kv = p[7];
+    uint group = BS_GROUP / (heads / kv), count = (uint)a[0] + BS_TOKEN + 1u;
+    uint start = (BS_TOKEN * heads + BS_GROUP) * d;
+    if (BS_LANE < count) {
+        uint k = (BS_LANE * kv + group) * d;
+        float score = 0.0f;
+        for (uint j = 0; j < d; ++j)
+            score += a[p[0] + start + j] * bs_kv_load(a + p[2], k + j, p[8]);
+        s[128 + BS_LANE] = score * rsqrt((float)d);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (BS_LANE == 0) {
+        float peak = s[128];
+        for (uint j = 1; j < count; ++j) peak = fmax(peak, s[128 + j]);
+        s[256] = peak;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float weight = BS_LANE < count ? exp(s[128 + BS_LANE] - s[256]) : 0.0f;
+    float mass = bs_sum(s, weight);
+    if (BS_LANE < count) s[128 + BS_LANE] = weight / mass;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint j = BS_LANE; j < d; j += 128) {
+        float value = 0.0f;
+        for (uint i = 0; i < count; ++i)
+            value += s[128 + i] * bs_kv_load(a + p[3], (i * kv + group) * d + j, p[8]);
+        a[p[4] + start + j] = value * bs_sigmoid(a[p[1] + 2 * start + d + j]);
+    }
+}
+
+// PLE gating and time-major history. An uncommitted row is overwritten
+// before any later query can read it.
+BS_OP op13(global float *a, global const uint *p) {
+    local float s[128];
+    uint d = p[7], n = d * p[8], offset = BS_TOKEN * n + BS_GROUP * d;
+    uint key = p[0] + offset, query = p[1] + offset;
+    float eps = as_float(p[9]);
+    float k = bs_rms(a + key, s, d, eps);
+    float q = bs_rms(a + query, s, d, eps);
+    float sum = 0.0f;
+    for (uint j = BS_LANE; j < d; j += 128)
+        sum += a[key + j] * k * a[p[3] + BS_GROUP * d + j] * a[query + j] * q * a[p[4] + BS_GROUP * d + j];
+    float score = bs_sum(s, sum) * rsqrt((float)d);
+    float factor = bs_sigmoid(sign(score) * sqrt(fmax(fabs(score), 1e-6f)));
+    uint gated = p[5] + offset;
+    float squares = 0.0f;
+    for (uint j = BS_LANE; j < d; j += 128) {
+        float v = factor * a[p[2] + BS_TOKEN * d + j];
+        a[gated + j] = v;
+        squares += v * v;
+    }
+    float scale = rsqrt(bs_sum(s, squares) / (float)d + eps);
+    uint row = ((uint)a[0] + BS_TOKEN) * n + BS_GROUP * d;
+    for (uint j = BS_LANE; j < d; j += 128)
+        a[p[6] + row + j] = a[gated + j] * scale * a[p[10] + BS_GROUP * d + j];
+}
+
+BS_OP op14(global float *a, global const uint *p) {
+    uint i = BS_INDEX, n = p[4], taps = p[5], order = p[6], pos = (uint)a[0] + BS_TOKEN;
+    if (i >= n) return;
+    float v = 0.0f;
+    for (uint j = 0; j < taps && j * order <= pos; ++j)
+        v += a[p[2] + (pos - j * order) * n + i] * a[p[3] + i * taps + taps - 1 - j];
+    a[p[0] + BS_TOKEN * n + i] += a[p[1] + BS_TOKEN * n + i] + v * bs_sigmoid(v);
+}
+
+// Scan both tiers in logical ID order. Any nonfinite score invalidates its
+// entire tile, including the case where it would not otherwise win.
+BS_OP op15(global float *a, global const uint *p) {
+    local float s[256];
+    uint count = p[4], hi = p[5], tiles = (uint)get_num_groups(0);
+    float value = -INFINITY;
+    uint id = 0xffffffffu;
+    for (uint i = BS_INDEX; i < count; i += tiles * 128) {
+        uint row = (uint)a[p[2] + i];
+        float score = row < hi ? a[p[0] + BS_TOKEN * hi + row]
+                               : a[p[1] + BS_TOKEN * (count - hi) + row - hi];
+        if (!isfinite(score)) { value = INFINITY; break; }
+        if (score > value) { value = score; id = i; }
+    }
+    bs_winner(s, value, id);
+    if (BS_LANE == 0) {
+        uint j = p[3] + 2 * (BS_TOKEN * tiles + BS_GROUP);
+        a[j] = s[0];
+        a[j + 1] = s[128];
+    }
+}
+
+#undef BS_INDEX
+#undef BS_TOKEN
+#undef BS_GROUP
+#undef BS_LANE
+#undef BS_OP

@@ -1,4 +1,105 @@
-# Intel ARL-H projection experiment
+# Native Intel inference on Linux
+
+## T-Qwen4 target and verification
+
+The hosted build compiles mat.cl, ops.cl and io.cl offline for ARL-H B0
+and embeds the IR-free ZeBin in bytespec-intel-target.so. The C11 launcher
+initializes Level Zero in GPU-only mode. Python records fixed programs
+for the pinned checkpoint. The active workload submits the single-position
+list containing the embedding, all 40 text blocks, the complete 248,320-row
+head and greedy selection. The paired list remains available for future GPU
+verification experiments. No drafts are generated or timed.
+
+The host packs weights once, tracks token history, reads sparse compressed
+inputs and submits the list. The GPU keeps the model, recurrent state and KV
+cache across all steps. The intel-decode workload uses the standard Python
+library. Both arms use the fused gate/up graph on the same allocations.
+Two ABBA cycles compare the mat66 control with specialized U27_1 kernels
+for SSM, attention, channel mixers and shared experts. Each of eight trials resets
+state, warms once and emits 64 greedy tokens with FP32 KV. All 65 IDs must
+match the six-thread CPU digest. Report the median of four whole-trial rates
+per arm and the ratio of those medians. Queue time includes synchronization.
+
+The tuned path handles 201 products with dense66, interleaving two independent
+SIMD16 vISA dot products per row. For 211 small-row products wide66 spreads
+each row over eight subgroups. The first subgroup combines the partial dots
+in the original FP32 order after a shared-memory barrier. Each path retains
+1,585 commands per token and the original packed matrices.
+
+A separate ABBA diagnostic compares the tuned path with and without binary16
+storage of private, immediately consumed Hadamard outputs. Only eligible
+projection inputs are rounded. Accumulators, KV and recurrent state remain
+FP32. Require repeatable token sequences and publish a speed ratio only on
+a match with the CPU digest. Equality on this prefix is not a quality study.
+
+The supervisor samples GT clocks and memory availability outside the worker
+and reports which IMC events are advertised. After the replays a streaming
+kernel reads 256 MiB of packed output weights four times for warmup and
+eleven times for measurement. Check all 524,288 output words against the
+CPU after the last launch. Divide input bytes by median device or synchronous
+host duration to report logical GB/s. No physical DRAM counters are sampled.
+
+The optimizer checks that maps, transforms, inputs and live scratch ranges
+allow one shared computation. A SIMD16 group selects one physical tier,
+loads each activation once and accumulates gate and up along independent
+vISA MAD chains before the existing SwiGLU. Other layouts keep their split
+commands. The skipped group count covers unmapped work in the previous
+gate and up projections only. It is calculated from dispatch geometry.
+The additional saving from computing two outputs per group is separate.
+
+After all throughput trials, replay the first eight positions in each arm
+on dedicated command lists with GPU timestamps surrounding every dispatch.
+Each stage sample sums timestamp deltas, including synchronization overhead.
+The gate/up stage begins after selection and ends before SwiGLU, including
+its input transforms. Replay times help locate costs and are excluded from
+token rates. The single-position lists share the same model allocations.
+
+Keep the raw first and last GPU ticks of each replay step. Stage ticks must
+sum exactly to that device interval, accounting for wrap. Check chronological
+ordering and the host and device budgets over each eight-step replay.
+The nominal GPU clock conversion can exceed one host queue sample. Preserve
+those indices in replay_clocks instead of treating the clocks as identical.
+Reject a replay if cumulative device time exceeds cumulative host queue time
+or if its first-to-last GPU span exceeds the enclosing host interval.
+
+The T3_2 probe compares a direct unpack with a lossless 2-bit layout and
+inline SIMD16 vISA multiply-adds for two positions over 4,096 expert rows.
+It verifies every output bit across arms, checks 128 values against a scalar
+reference and times five ABBA cycles after 16 warmups. Its ratio includes
+both layout and arithmetic changes. Physical register allocation and final
+instruction selection are handled by Intel's compiler.
+
+## FP16 key and value storage
+
+The single-position decoder defaults to KV16. After normalization and
+RoPE, op11 rounds K and V into contiguous binary16 arrays using ties-to-even.
+Op12 expands on load and retains FP32 score, softmax and value accumulation.
+The 30 recurrent layers and every projection input stay FP32. Ten attention
+layers with two KV heads of width 256 use 1,331,200 active bytes at 65 slots
+instead of 2,662,400. The shared arena still reserves room for the control.
+The paired command list and its bootstrap remain FP32.
+
+The version 8 receipt preserves the earlier version 7 FP32 controls and
+adds two tests. First, reset state for each arm of two FP32/FP16 ABBA cycles.
+Process seed 248044 outside the timer. Feed exactly the first 64 predictions
+from the CPU-matched control, computing all logits and a winner at each step.
+This measures the same workload even if outputs change. Record every
+prediction and the first difference with the seed prediction at index zero.
+Then measure two independent FP16 greedy trials with actual feedback.
+
+The optional kv-match controller runs a separate pinned Vulkan reference
+after the Intel process exits. Its build changes only the llama-bench
+generation routine on top of the existing Qwen4 Vulkan patch. Both
+implementations evaluate exactly the same seed and 64 inputs from the
+same two GGUF files, one position per submission. Both time the full
+vocabulary and selection. The reference selects on the host and the Intel
+target selects on device. Only the inner 64-step interval is compared.
+The outer llama-bench timing includes setup for the seed and logging.
+The four fixed-prefix trials per implementation run sequentially on the
+same machine. The previous random-input tg64 figure is historical only.
+The Intel library has no link to the reference executable or its runtime.
+
+## U27_1 projection experiment
 
 This is a single GPU kernel experiment, not a decoder. The test uses all 207,360
 physical rows of the pinned Qwen4 low vocabulary shard, one fixed nonzero

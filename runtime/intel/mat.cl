@@ -1,0 +1,342 @@
+#ifndef BS_MAT_TEST
+#pragma OPENCL EXTENSION cl_khr_subgroups : enable
+#endif
+
+// One SIMD16 subgroup owns a complete row. A lane consumes columns
+// lane + 16*j. Two dense positions reuse every coefficient and scale.
+// The parameters are x, y, width, rows, batch, kind, packed row bytes,
+// active count, selection, tier map, per-slot flag, depth and expert count.
+#define BS_MAT_INLINE static inline __attribute__((always_inline))
+
+BS_MAT_INLINE float bs_half_load(global const uchar *addr) {
+    const uint h = *(global const ushort *)addr;
+    const uint sign = (h & 0x8000u) << 16;
+    const uint magnitude = h & 0x7fffu;
+    // Binary16 subnormals are normal in FP32. Keep all arithmetic in FP32
+    // so that a device with half-subnormal flushing still preserves them.
+    if (magnitude < 1024u)
+        return as_float(sign | as_uint((float)magnitude * 0x1p-24f));
+    const uint bias = magnitude < 0x7c00u ? 112u : 224u;
+    return as_float(sign | ((magnitude << 13) + (bias << 23)));
+}
+
+// Nearest binary32 of 2^((i-328)/32) for i=0..31. Scale by an exact
+// power of two via the exponent field. The stored zero is a sentinel.
+constant uint bs_t3_base[32] = {
+    0x3a5744fdu, 0x3a5bfbb8u, 0x3a60ccdfu, 0x3a65b907u,
+    0x3a6ac0c7u, 0x3a6fe4bau, 0x3a75257du, 0x3a7a83b3u,
+    0x3a800000u, 0x3a82cd87u, 0x3a85aac3u, 0x3a88980fu,
+    0x3a8b95c2u, 0x3a8ea43au, 0x3a91c3d3u, 0x3a94f4f0u,
+    0x3a9837f0u, 0x3a9b8d3au, 0x3a9ef532u, 0x3aa27043u,
+    0x3aa5fed7u, 0x3aa9a15bu, 0x3aad583fu, 0x3ab123f6u,
+    0x3ab504f3u, 0x3ab8fbafu, 0x3abd08a4u, 0x3ac12c4du,
+    0x3ac5672au, 0x3ac9b9beu, 0x3ace248cu, 0x3ad2a81eu
+};
+
+BS_MAT_INLINE float bs_t3_scale(uint code) {
+    const uint bits = bs_t3_base[code & 31u] + ((code >> 5) << 23);
+    return as_float(code ? bits : 0u);
+}
+
+// Independent raw T3_2 control. The original block stores four scale codes,
+// eight high bytes and four sets of twenty-four low bytes.
+BS_MAT_INLINE int bs_raw_digit(global const uchar *src, uint sub, uint col) {
+    const uint group = col / 32, j = (col % 32) / 4, k = col % 4;
+    const uint offset = j < 5 ? 2 + 4*group + k : j < 7 ? 18 + 2*group + j-5 :
+                        k < 2 ? 18 + 2*group + k : group/2;
+    const uint digit = j < 5 ? j : j < 7 ? k : k < 2 ? 4 : 2*(group%2) + k-2;
+    const uint power = digit == 0 ? 1 : digit == 1 ? 3 : digit == 2 ? 9 : digit == 3 ? 27 : 81;
+    const uint index = offset < 2 ? 4 + 2*sub + offset : 10 + 24*sub + offset;
+    return (int)((((uint)src[index] * power) & 255u) * 3u >> 8) - 1;
+}
+
+BS_MAT_INLINE float bs_mad16(float x, float y, float sum) {
+#ifdef BS_MAT_TEST
+    return fma(x, y, sum);
+#else
+    float next;
+    __asm__ volatile("mad (M1, 16) %0(0,0)<1> %1(0,0)<1;1,0> "
+                     "%2(0,0)<1;1,0> %3(0,0)<1;1,0>"
+                     : "=rw"(next) : "rw"(x), "rw"(y), "rw"(sum));
+    return next;
+#endif
+}
+
+BS_MAT_INLINE void bs_project(global float *a, global const uint *p,
+                              global const uchar *w, uint kind, int raw) {
+    const uint lane = get_local_id(0);
+    uint row = get_group_id(0) + get_num_groups(0) * get_group_id(1);
+    const uint slot = get_group_id(2);
+    const uint width = p[2], rows = p[3], batch = p[4], active = p[7];
+    if (row >= rows || (batch != 1 && batch != 2) ||
+        slot >= (active ? active * batch : 1u)) return;
+    uint x = p[0], y = p[1] + row;
+    const int paired = batch == 2 && !active;
+    if (active) {
+        const float id = a[p[8] + slot];
+        if (!(id >= 0.0f && id < (float)p[12]) || (float)(uint)id != id) return;
+        const float local_id = a[p[9] + (uint)id];
+        // The other quantization tier owns an unmapped (-1) slot.
+        if (!(local_id >= 0.0f && local_id < (float)p[11]) || (float)(uint)local_id != local_id) return;
+        row += (uint)local_id * rows;
+        x += (p[10] ? slot : slot / active) * width;
+        y += slot * rows;
+    }
+    global const uchar *base = w + row * p[6];
+    float sum = 0.0f, second = 0.0f;
+    if (kind < 64) {
+        for (uint i = lane; i < width; i += 16) {
+            float value;
+            if (kind == 0) value = ((global const float *)base)[i];
+            else if (kind == 1) value = bs_half_load(base + 2*i);
+            else {
+                global const uchar *q = base + (i / 32) * 34;
+                value = (float)as_char(q[2 + i % 32]) * bs_half_load(q);
+            }
+            sum = fma(value, a[x + i], sum);
+            if (paired) second = fma(value, a[x + width + i], second);
+        }
+    } else {
+        const uint blocks = width / 128;
+        const uint bytes = kind == 67 ? 32 : kind == 64 ? 48 : kind == 66 ? 80 : 112;
+        for (uint b = 0; b < blocks; ++b) {
+            global const uchar *src = raw ? base + (b / 4) * 108 : base + b * bytes;
+            uint lo = 0, mid = 0, hi = 0;
+            float scale;
+            if (raw) {
+                scale = bs_t3_scale(src[b % 4]);
+            } else {
+                global const uchar *scales = base + blocks * bytes;
+                if (kind == 67 || kind == 64) {
+                    lo = src[lane] | ((uint)src[16 + lane] << 8);
+                    if (kind == 64) hi = src[32 + lane];
+                } else {
+                    lo = ((global const uint *)src)[lane];
+                    if (kind == 68) mid = ((global const ushort *)(src + 64))[lane];
+                    hi = src[(kind == 68 ? 96 : 64) + lane];
+                }
+                scale = kind == 67 ? bs_t3_scale(scales[b]) : bs_half_load(scales + 2*b);
+            }
+
+            float part = 0.0f, other = 0.0f;
+            #pragma unroll 8
+            for (uint j = 0; j < 8; ++j) {
+                int q;
+                if (raw) q = bs_raw_digit(src, b % 4, lane + 16*j);
+                else if (kind == 67) q = (int)((lo >> (2*j)) & 3u) - 1;
+                else if (kind == 64)
+                    q = (int)(((lo >> (2*j)) & 3u) | (((hi >> j) & 1u) << 2)) - 2;
+                else if (kind == 66)
+                    q = (int)(((lo >> (4*j)) & 15u) | (((hi >> j) & 1u) << 4)) - 13;
+                else
+                    q = (int)(((lo >> (4*j)) & 15u) | (((mid >> (2*j)) & 3u) << 4)
+                              | (((hi >> j) & 1u) << 6)) - 40;
+                const float weight = (float)q;
+                const uint pos = x + b*128 + lane + 16*j;
+                // Seed with a varying value before passing registers to vISA.
+                part = !j ? weight * a[pos] : raw ? fma(weight, a[pos], part)
+                                                  : bs_mad16(weight, a[pos], part);
+                if (paired) {
+                    float v = a[pos + width];
+                    other = !j ? weight * v : raw ? fma(weight, v, other) : bs_mad16(weight, v, other);
+                }
+            }
+            sum = fma(part, scale, sum);
+            if (paired) second = fma(other, scale, second);
+        }
+    }
+    float result = sub_group_reduce_add(sum);
+    if (lane == 0) a[y] = result;
+    if (paired) {
+        float other = sub_group_reduce_add(second);
+        if (lane == 0) a[y + rows] = other;
+    }
+}
+
+#define BS_MAT(name, kind, raw) \
+    __attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(16, 1, 1))) \
+    kernel void name(global float *a, global const uint *p, global const uchar *w) { \
+        bs_project(a, p, w, kind, raw); \
+    }
+BS_MAT(mat0, 0, 0)
+BS_MAT(mat1, 1, 0)
+BS_MAT(mat8, 8, 0)
+BS_MAT(mat64, 64, 0)
+BS_MAT(mat66, 66, 0)
+BS_MAT(mat67, 67, 0)
+BS_MAT(mat68, 68, 0)
+BS_MAT(control67, 67, 1)
+#undef BS_MAT
+
+// A U27 lane consumes eight low nibbles and the corresponding eight
+// fifth bits. Shift the entire high plane once before extracting digits.
+BS_MAT_INLINE float bs_u27_weight(uint lo, uint hi, uint j) {
+    return (float)((int)(((lo >> (4*j)) & 15u) | ((hi >> j) & 16u)) - 13);
+}
+
+typedef struct { float first, second; } bs_u27_pair;
+
+BS_MAT_INLINE float bs_u27_input(global const float *x, uint i, int packed) {
+    return packed ? vload_half(i, (global const half *)x) : x[i];
+}
+
+// Interleave two independent blocks to expose work between dependent
+// MADs. Scaling and accumulation across blocks remain ordered as in mat66.
+BS_MAT_INLINE bs_u27_pair bs_u27_dots(global const float *x, global const uchar *w,
+                                      uint lane, uint step, int packed) {
+    const uint lo0 = ((global const uint *)w)[lane];
+    const uint lo1 = ((global const uint *)(w + 80*step))[lane];
+    const uint hi0 = (uint)w[64 + lane] << 4;
+    const uint hi1 = (uint)w[80*step + 64 + lane] << 4;
+    bs_u27_pair dots;
+    dots.first = bs_u27_weight(lo0, hi0, 0) * bs_u27_input(x, lane, packed);
+    dots.second = bs_u27_weight(lo1, hi1, 0) * bs_u27_input(x, 128*step + lane, packed);
+    #pragma unroll 7
+    for (uint j = 1; j < 8; ++j) {
+        const uint i = lane + 16*j;
+        const float x0 = bs_u27_input(x, i, packed);
+        const float x1 = bs_u27_input(x, 128*step + i, packed);
+        dots.first = bs_mad16(bs_u27_weight(lo0, hi0, j), x0, dots.first);
+        dots.second = bs_mad16(bs_u27_weight(lo1, hi1, j), x1, dots.second);
+    }
+    return dots;
+}
+
+// p[0] is always an arena offset in floats. With p[13] set, each input
+// block occupies 64 float slots and is widened to FP32 on load.
+BS_MAT_INLINE bs_u27_pair bs_u27_blocks(global const float *x, global const uchar *base,
+                                        uint b, uint lane, uint step, uint packed) {
+    if (packed) return bs_u27_dots(x + b*64, base + b*80, lane, step, 1);
+    return bs_u27_dots(x + b*128, base + b*80, lane, step, 0);
+}
+
+BS_MAT_INLINE int bs_u27_single(global const uint *p, uint row) {
+    return !get_group_id(2) && row < p[3] && p[4] == 1 && p[5] == 66 && !p[7] && p[13] <= 1;
+}
+
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(16, 1, 1)))
+kernel void dense66(global float *a, global const uint *p, global const uchar *w) {
+    const uint row = get_group_id(0) + get_num_groups(0) * get_group_id(1);
+    const uint width = p[2], lane = get_local_id(0);
+    if (!bs_u27_single(p, row) || !width || width % 256) return;
+    const uint blocks = width / 128;
+    global const uchar *base = w + row * p[6], *scales = base + blocks*80;
+    global const float *x = a + p[0];
+    float sum = 0.0f;
+    for (uint b = 0; b < blocks; b += 2) {
+        const float s0 = bs_half_load(scales + 2*b);
+        const float s1 = bs_half_load(scales + 2*b + 2);
+        const bs_u27_pair dots = bs_u27_blocks(x, base, b, lane, 1, p[13]);
+        sum = fma(dots.first, s0, sum);
+        sum = fma(dots.second, s1, sum);
+    }
+    const float result = sub_group_reduce_add(sum);
+    if (!lane) a[p[1] + row] = result;
+}
+
+// Small row counts benefit from parallel work within the row. Each of
+// eight subgroups owns every eighth block, with one SLM slot per lane.
+// The first subgroup replays mat66's FP32 chain without reassociation.
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(128, 1, 1)))
+kernel void wide66(global float *a, global const uint *p, global const uchar *w) {
+    local float parts[64*16], scales[64];
+    const uint row = get_group_id(0) + get_num_groups(0) * get_group_id(1);
+    const uint width = p[2];
+    if (!bs_u27_single(p, row) || (width != 2048 && width != 8192)) return;
+    const uint lane = get_sub_group_local_id(), subgroup = get_sub_group_id();
+    const uint blocks = width / 128, i = get_local_id(0);
+    global const uchar *base = w + row * p[6];
+    global const float *x = a + p[0];
+    if (i < blocks) scales[i] = bs_half_load(base + blocks*80 + 2*i);
+    for (uint b = subgroup; b < blocks; b += 16) {
+        const bs_u27_pair dots = bs_u27_blocks(x, base, b, lane, 8, p[13]);
+        parts[b*16 + lane] = dots.first;
+        parts[(b+8)*16 + lane] = dots.second;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (subgroup) return;
+    float sum = 0.0f;
+    #pragma unroll 8
+    for (uint b = 0; b < blocks; ++b) sum = fma(parts[b*16 + lane], scales[b], sum);
+    const float result = sub_group_reduce_add(sum);
+    if (!lane) a[p[1] + row] = result;
+}
+
+// Gate and up share the routing tables and input vector. Keep their two
+// independent FP32 chains in the exact order used by mat67 and mat64.
+typedef struct { float gate, up; } bs_gu_pair;
+
+BS_MAT_INLINE uint bs_gu_codes(global const uchar *src, uint lane, int pentary) {
+    uint bits = src[lane] | ((uint)src[16 + lane] << 8);
+    if (pentary) bits |= (uint)src[32 + lane] << 16;
+    return bits;
+}
+
+BS_MAT_INLINE float bs_gu_weight(uint bits, uint j, int pentary) {
+    uint value = (bits >> (2*j)) & 3u;
+    if (pentary) value |= ((bits >> (16+j)) & 1u) << 2;
+    return (float)((int)value - (pentary ? 2 : 1));
+}
+
+// The caller specializes the format once per subgroup, outside both loops.
+BS_MAT_INLINE bs_gu_pair bs_gu_dot(global const float *x, global const uchar *gate,
+                                   global const uchar *up, uint blocks, int pentary) {
+    const uint lane = get_local_id(0), bytes = pentary ? 48 : 32;
+    global const uchar *gs = gate + bytes * blocks;
+    global const uchar *us = up + bytes * blocks;
+    bs_gu_pair sum = {0.0f, 0.0f};
+    for (uint b = 0; b < blocks; ++b) {
+        const uint g = bs_gu_codes(gate + bytes*b, lane, pentary);
+        const uint u = bs_gu_codes(up + bytes*b, lane, pentary);
+        const float gate_scale = pentary ? bs_half_load(gs + 2*b) : bs_t3_scale(gs[b]);
+        const float up_scale = pentary ? bs_half_load(us + 2*b) : bs_t3_scale(us[b]);
+        const float first = x[128*b + lane];
+        float gp = bs_gu_weight(g, 0, pentary) * first;
+        float upart = bs_gu_weight(u, 0, pentary) * first;
+        #pragma unroll 7
+        for (uint j = 1; j < 8; ++j) {
+            const float v = x[128*b + lane + 16*j];
+            gp = bs_mad16(bs_gu_weight(g, j, pentary), v, gp);
+            upart = bs_mad16(bs_gu_weight(u, j, pentary), v, upart);
+        }
+        sum.gate = fma(gp, gate_scale, sum.gate);
+        sum.up = fma(upart, up_scale, sum.up);
+    }
+    return sum;
+}
+
+// p[0..12] describes the low gate. The remaining fields are the high
+// map, high stride, high depth and the output offset for up, respectively.
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(16, 1, 1)))
+kernel void route_gu(global float *a, global const uint *p,
+                     global const uchar *gate_lo, global const uchar *gate_hi,
+                     global const uchar *up_lo, global const uchar *up_hi) {
+    const uint row = get_group_id(0) + get_num_groups(0) * get_group_id(1);
+    const uint slot = get_group_id(2);
+    const uint width = p[2], rows = p[3], batch = p[4], active = p[7];
+    if (row >= rows || (batch != 1 && batch != 2) || !active || slot >= active*batch ||
+        !width || width % 512 || p[5] != 67 || p[10]) return;
+    const float id = a[p[8] + slot];
+    if (!(id >= 0.0f && id < (float)p[12]) || (float)(uint)id != id) return;
+    const float low = a[p[9] + (uint)id];
+    global const float *x = a + p[0] + (slot >= active ? width : 0u);
+    bs_gu_pair sum;
+    if (low == -1.0f) {
+        const float high = a[p[13] + (uint)id];
+        if (!(high >= 0.0f && high < (float)p[15]) || (float)(uint)high != high) return;
+        const uint offset = ((uint)high * rows + row) * p[14];
+        sum = bs_gu_dot(x, gate_hi + offset, up_hi + offset, width / 128, 1);
+    } else {
+        if (!(low >= 0.0f && low < (float)p[11]) || (float)(uint)low != low) return;
+        const uint offset = ((uint)low * rows + row) * p[6];
+        sum = bs_gu_dot(x, gate_lo + offset, up_lo + offset, width / 128, 0);
+    }
+    const float gate = sub_group_reduce_add(sum.gate);
+    const float up = sub_group_reduce_add(sum.up);
+    if (get_local_id(0) == 0) {
+        const uint out = slot * rows + row;
+        a[p[1] + out] = gate;
+        a[p[16] + out] = up;
+    }
+}
+#undef BS_MAT_INLINE

@@ -1,0 +1,139 @@
+"""Execute the actual Intel attention math on 128 cooperative CPU lanes."""
+from array import array
+import ctypes as ct
+import math
+from pathlib import Path
+import random
+import struct
+import subprocess
+import tempfile
+import unittest
+
+
+def bits(value):
+    return struct.unpack("<I", struct.pack("<f", value))[0]
+
+
+def encode(values, compact):
+    return struct.pack(f"<{len(values)}" + ("e" if compact else "f"), *values)
+
+
+def rotated(values, gains, pos):
+    inv = 1 / math.sqrt(sum(x*x for x in values) / len(values) + 1e-5)
+    y = [v*inv*g for v, g in zip(values, gains)]
+    for j in range(32):
+        angle = pos * 1e6**(-j / 32)
+        x0, x1 = y[j], y[j+32]
+        c, s = math.cos(angle), math.sin(angle)
+        y[j], y[j+32] = x0*c - x1*s, x0*s + x1*c
+    return y
+
+
+class IntelKV(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        root = Path(__file__).resolve().parents[1] / "runtime/intel"
+        folder = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(folder.cleanup)
+        path = Path(folder.name)
+        # OpenCL local arrays are shared by the entire workgroup. The C
+        # harness executes one group at a time, so static storage suffices.
+        source = (root / "ops.cl").read_text().replace("local float s[", "static float s[")
+        (path / "ops_host.inc").write_text(source)
+        lib = path / "kv.so"
+        subprocess.run(["cc", "-std=c11", "-O2", "-fPIC", "-shared", "-fno-strict-aliasing",
+                        "-Wall", "-Wextra", "-Werror", "-Wno-attributes", "-I", str(path),
+                        str(root / "tests/kv_host.c"), "-lm", "-o", str(lib)], check=True, timeout=30)
+        cls.execute = ct.CDLL(str(lib)).execute
+        cls.execute.argtypes = [ct.c_uint32]*3 + [ct.c_void_p]*2
+        cls.execute.restype = None
+
+    def check_attention(self, pos, batch):
+        rng = random.Random(41 + pos)
+        d, heads, kv = 256, 4, 2
+        stride = kv*d
+        width = heads*d
+        arena = array("f", [pos, 0])
+
+        def alloc(n, randomize=True):
+            index = len(arena)
+            arena.extend((rng.uniform(-1, 1) for _ in range(n)) if randomize else [12345.]*n)
+            return index
+
+        q, k, v = alloc(batch*2*width), alloc(batch*stride), alloc(batch*stride)
+        qg, kg = alloc(d), alloc(d)
+        # Ties, signed zero and a binary16 subnormal at the end of a vector.
+        arena[v+d-4:v+d] = array("f", [1+2**-11, 1+3*2**-11, -0., 2**-24])
+        rotated_q = alloc(batch*width, False)
+        y = alloc(batch*width, False)
+        prefix = [array("f", (rng.uniform(-1, 1) for _ in range(pos*stride))) for _ in range(2)]
+        cached = []
+        for compact in (0, 1):
+            with self.subTest(compact=compact, pos=pos, batch=batch):
+                a = arena[:]
+                size = 65*stride*(2 if compact else 4)
+                caches = []
+                for history in prefix:
+                    a.extend([12345.]*9)
+                    caches.append(len(a))
+                    data = encode(history, compact)
+                    a.frombytes(data + b"\xa5"*(size-len(data)))
+                a.extend([12345.]*19)
+                kc, vc = caches
+                before = a.tobytes()
+                def run(op, groups, *params):
+                    p = (ct.c_uint32 * 32)(*params)
+                    self.execute(op, groups, batch, a.buffer_info()[0], p)
+
+                run(11, heads+kv, q, k, v, qg, kg, rotated_q, kc, vc, d, heads, kv, 64,
+                    bits(1e6), bits(1e-5), compact)
+                for t in range(batch):
+                    for h in range(heads):
+                        i = q + (t*heads+h)*2*d
+                        start = rotated_q + (t*heads+h)*d
+                        target = rotated(arena[i:i+d], arena[qg:qg+d], pos+t)
+                        self.assertLess(max(abs(x-z) for x, z in zip(a[start:start+d], target)), 2e-5)
+
+                # Compare every cache byte with the independently rounded
+                # FP32 path. Check all padding, previous and future slots.
+                expected = bytearray(before)
+                begin, end = 4*rotated_q, 4*(rotated_q + batch*width)
+                expected[begin:end] = a.tobytes()[begin:end]
+                if not compact:
+                    key = a[kc+pos*stride:kc+(pos+batch)*stride]
+                    for i in range(batch*kv):
+                        start = k + i*d
+                        target = rotated(arena[start:start+d], arena[kg:kg+d], pos+i//kv)
+                        self.assertLess(max(abs(x-z) for x, z in zip(key[i*d:(i+1)*d], target)), 2e-5)
+                    cached = [key, arena[v:v+batch*stride]]
+                histories = []
+                for base, new in zip(caches, cached):
+                    new_bytes = encode(new, compact)
+                    start = 4*base + pos*stride*(2 if compact else 4)
+                    expected[start:start+len(new_bytes)] = new_bytes
+                    fmt = "e" if compact else "f"
+                    histories.append(struct.unpack_from(f"<{(pos+batch)*stride}{fmt}", expected, 4*base))
+                self.assertTrue(a.tobytes() == expected, "Unexpected cache bytes or overwritten guard")
+                run(12, heads, rotated_q, q, kc, vc, y, d, heads, kv, compact)
+                expected[4*y:4*(y+batch*width)] = a.tobytes()[4*y:4*(y+batch*width)]
+                self.assertTrue(a.tobytes() == expected, "Attention changed data outside its output")
+                keys, values = histories
+                for t in range(batch):
+                    for h in range(heads):
+                        start = (t*heads+h)*d
+                        query = a[rotated_q+start:rotated_q+start+d]
+                        # Only positions through this token are visible.
+                        offsets = [i*stride + (h//(heads//kv))*d for i in range(pos+t+1)]
+                        scores = [sum(x*z for x,z in zip(query, keys[i:i+d])) / math.sqrt(d)
+                                  for i in offsets]
+                        peak = max(scores)
+                        weights = [math.exp(s-peak) for s in scores]
+                        mass = sum(weights)
+                        for j in range(d):
+                            value = sum(w*values[i+j] for w,i in zip(weights, offsets)) / mass
+                            gate = arena[q+2*start+d+j]
+                            self.assertAlmostEqual(a[y+start+j], value/(1+math.exp(-gate)), delta=2e-6)
+
+    def test_first_position_and_final_pair(self):
+        for pos, batch in ((0, 1), (63, 2)):
+            self.check_attention(pos, batch)
