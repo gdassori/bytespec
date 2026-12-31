@@ -9,14 +9,15 @@ from benchmarks.native_runtime import intel_graph, intel_lookup, intel_reuse
 from benchmarks.native_runtime.decode_session import valid_token
 from benchmarks.native_runtime.decode_worker import COUNT, NO_DRAFT, SEED
 from benchmarks.native_runtime.intel_schedule import (
-    KV16, QUAD_DELTA, REUSE_BOTH, REUSE_PAIR, TRIPLE_BASE, TRIPLE_TILE, TRIPLE_COMPACT, TRIPLE_BOTH,
-    TRACE_BASE3, TRACE_TILE, TRACE_COMPACT, TRACE_TRIPLE_BOTH,
+    KV16, QUAD_DELTA, REUSE_BOTH, REUSE_PAIR, TRIPLE_BASE, TRIPLE_TILE, TRIPLE_EXTENDED, TRIPLE_BOTH,
+    TRACE_BASE3, TRACE_TILE, TRACE_EXTENDED, TRACE_TRIPLE_BOTH,
 )
 
 U, Q = ct.c_uint32, ct.c_uint64
 HIDDEN = 8192
 ROW_BYTES = 1280
 FRAME = 3456
+DRAFT_ROWS = 40960
 HC = ct.c_float * HIDDEN
 
 
@@ -45,8 +46,8 @@ ORDER = tuple(ARMS[(i+j) % 4] for i in range(4) for j in (0, 1, 3, 2))
 WIDTHS = {"mtp2": 2, "mtp3": 3, "mtp4": 4}
 VARIANTS = {2: REUSE_PAIR, 3: TRIPLE_BASE, 4: REUSE_BOTH}
 DEPTH_ARMS = ("fp16", *WIDTHS)
-TRIPLES = {"base": TRIPLE_BASE, "tile": TRIPLE_TILE, "compact": TRIPLE_COMPACT, "both": TRIPLE_BOTH}
-TRACES = {"base": TRACE_BASE3, "tile": TRACE_TILE, "compact": TRACE_COMPACT, "both": TRACE_TRIPLE_BOTH}
+TRIPLES = {"base": TRIPLE_BASE, "tile": TRIPLE_TILE, "extended": TRIPLE_EXTENDED, "both": TRIPLE_BOTH}
+TRACES = {"base": TRACE_BASE3, "tile": TRACE_TILE, "extended": TRACE_EXTENDED, "both": TRACE_TRIPLE_BOTH}
 QUADS = {"op9": REUSE_BOTH, "delta16": QUAD_DELTA}
 QUAD_ORDER = ("op9", "delta16", "delta16", "op9") * 4
 
@@ -138,7 +139,32 @@ def _rebuild(draft, inputs, residuals):
     return [draft.step(i, token, residuals[i], out)[0] for i, token in enumerate(inputs)]
 
 
-def decode(target, draft, *, arm="mtp", replay=False):
+def _rank_replay(draft, replay, states):
+    """Replay a causal rollout after timing, querying scores only after prediction."""
+    draft.reset()
+    inputs = [replay["first_token"], *replay["tokens"][:-1]]
+    rows = []
+    for block in replay["blocks"]:
+        pos = block["cursor"]
+        token, residual = inputs[pos], states[pos]
+        ranks = []
+        for j, expected in enumerate(block["proposals"]):
+            out = HC()
+            token, _ = draft.step(pos+j, token, residual, out)
+            if token != expected:
+                raise ValueError("Rank replay changed a draft prediction")
+            # Predictions past the first rejection have a different context.
+            if j < block["committed"]:
+                winner = replay["tokens"][pos+j]
+                ranks.append(draft.lib.bs_mtp_rank(draft.engine, pos+j, token, winner))
+            residual = out
+        rows.append(dict(cursor=pos, ranks=ranks))
+        for j in range(1, block["committed"]):
+            draft.step(pos+j, inputs[pos+j], states[pos+j])
+    return rows
+
+
+def decode(target, draft, *, arm="mtp", replay=False, capture_states=None):
     """Generate from the seed. Only target winners may extend the committed prefix."""
     if arm in TRIPLES:
         width, variant = 3, TRIPLES[arm]
@@ -208,6 +234,8 @@ def decode(target, draft, *, arm="mtp", replay=False):
     elapsed = perf_counter_ns()-start
     result = dict(first_token=first, tokens=emitted, blocks=blocks, start_ns=start, elapsed_ns=elapsed)
     if replay:
+        if capture_states is not None:
+            capture_states.extend(states)
         return dict(result, state_sha256=intel_lookup._state(target), hidden_sha256=digest.hexdigest(),
                     teacher=_rebuild(draft, [first, *emitted[:-1]], states))
     passes = len(blocks)
@@ -318,7 +346,8 @@ def run(target, core_path, core, command_type):
                 trial = intel_lookup.decode(target, grouped=arm == "grouped")
             trials.append(trial)
         grouped = intel_lookup.decode(target, grouped=True, replay=True)
-        mtp = decode(target, draft, replay=True)
+        states = []
+        mtp = decode(target, draft, replay=True, capture_states=states)
         depth_trials = [target.measure() if arm == "fp16" else decode(target, draft, arm=arm)
                         for arm in DEPTH_ORDER]
         replays = {arm: decode(target, draft, arm=arm, replay=True) for arm in WIDTHS}
@@ -329,8 +358,11 @@ def run(target, core_path, core, command_type):
         memory_trials = [decode(target, draft, arm=arm) for arm in MEMORY_ORDER]
         profiles = {arm: _profile(target, variant, triple_replays["base"])
                     for arm, variant in TRACES.items()}
-        return dict(method=METHOD, profiles=profiles, memory_trials=memory_trials,
-                    matrix_bytes=target.bytes, seed=SEED, backend="level_zero", draft_rows=40960,
+        begin = perf_counter_ns()
+        ranks = {arm: _rank_replay(draft, replays[arm], states) for arm in ("mtp3", "mtp4")}
+        ranking = dict(start_ns=begin, elapsed_ns=perf_counter_ns()-begin, rows=ranks)
+        return dict(method=METHOD, profiles=profiles, memory_trials=memory_trials, ranking=ranking,
+                    matrix_bytes=target.bytes, seed=SEED, backend="level_zero", draft_rows=DRAFT_ROWS,
                     weight_bytes=resident, full=FULL, prime=PRIME, setup_ns=setup,
                     trials=trials, grouped=grouped, mtp=mtp,
                     depth=dict(trials=depth_trials, replays=replays),

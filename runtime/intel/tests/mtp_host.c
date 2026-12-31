@@ -105,6 +105,9 @@ ze_result_t zeCommandQueueExecuteCommandLists(ze_command_queue_handle_t queue, U
     assert(!memcmp(hc, arena+engine.hidden, sizeof(hc)));
     assert(!memcmp(token, frames, MTP_ROW) && frames[MTP_ROW] == 0xff);
     if (!prime) {
+        float *scores = arena+commands[MTP_COMMANDS-2].p[0];
+        memset(scores, 0, MTP_ROWS*sizeof(float));
+        scores[position] = 3;
         float *winner = arena+engine.winners;
         winner[0] = fault == BAD_SCORE ? INFINITY : 3;
         winner[1] = fault == BAD_TOKEN ? 0.5f : fault == LOW_TIER ? 0 : VOCAB-1-position;
@@ -148,6 +151,44 @@ static void step(U pos, U warm) {
         assert(id == VOCAB-1-position);
         for (U i=0; i<HIDDEN; ++i) assert(out[i] == position*HIDDEN+i);
     }
+}
+
+static void check_ranks(void) {
+    float *scores = arena+engine.mtp_scores, *perm = arena+engine.mtp_perm;
+    // The fixture uses a reversed permutation. Physical row zero loses
+    // the tie with row one because its logical ID is larger.
+    assert(position == 1 && id == VOCAB-2);
+    scores[0] = 3;
+    scores[2] = scores[MTP_ROWS-1] = 2;
+    scores[3] = -1;
+    assert(bs_mtp_rank(&engine, 1, id, id) == 1);
+    assert(bs_mtp_rank(&engine, 1, id, VOCAB-1) == 2);
+    assert(bs_mtp_rank(&engine, 1, id, VOCAB-MTP_ROWS) == 3);
+    assert(bs_mtp_rank(&engine, 1, id, VOCAB-3) == 4);
+    assert(bs_mtp_rank(&engine, 1, id, VOCAB-4) == MTP_ROWS);
+    assert(bs_mtp_rank(&engine, 1, id, VOCAB-MTP_ROWS-1) == 0);
+    assert(bs_mtp_rank(&engine, 1, id, 0) == 0);
+    MUST_FAIL(bs_mtp_rank(NULL, 1, id, id));
+    MUST_FAIL(bs_mtp_rank(&engine, 0, id, id));
+    MUST_FAIL(bs_mtp_rank(&engine, 2, id, id));
+    MUST_FAIL(bs_mtp_rank(&engine, 64, id, id));
+    MUST_FAIL(bs_mtp_rank(&engine, 1, id, VOCAB));
+    MUST_FAIL(bs_mtp_rank(&engine, 1, VOCAB, id));
+    MUST_FAIL(bs_mtp_rank(&engine, 1, VOCAB-1, id));
+    MUST_FAIL(engine.chosen = KV16; bs_mtp_rank(&engine, 1, id, id));
+    MUST_FAIL(engine.mtp_scores = ARENA-MTP_ROWS+1; bs_mtp_rank(&engine, 1, id, id));
+    MUST_FAIL(engine.mtp_perm = ARENA-VOCAB+1; bs_mtp_rank(&engine, 1, id, id));
+    MUST_FAIL(perm[id] = NAN; bs_mtp_rank(&engine, 1, id, id));
+    MUST_FAIL(perm[1] = -1; bs_mtp_rank(&engine, 1, id, id));
+    MUST_FAIL(perm[1] = VOCAB; bs_mtp_rank(&engine, 1, id, id));
+    MUST_FAIL(perm[1] = 0.5f; bs_mtp_rank(&engine, 1, id, id));
+    MUST_FAIL(perm[1] = perm[0]; bs_mtp_rank(&engine, 1, id, 0));
+    MUST_FAIL(scores[7] = NAN; bs_mtp_rank(&engine, 1, id, 0));
+    MUST_FAIL(scores[8] = INFINITY; bs_mtp_rank(&engine, 1, id, id));
+    MUST_FAIL(scores[9] = 3; bs_mtp_rank(&engine, 1, id, id));
+    MUST_FAIL(scores[2] = 4; bs_mtp_rank(&engine, 1, id, id));
+    MUST_FAIL(arena[engine.winners] = 2; bs_mtp_rank(&engine, 1, id, id));
+    MUST_FAIL(arena[engine.winners+1] = 0; bs_mtp_rank(&engine, 1, id, id));
 }
 
 int main(void) {
@@ -207,12 +248,23 @@ int main(void) {
     MUST_FAIL(fault = BAD_HIDDEN; step(0, 0));
     MUST_FAIL(fault = LOW_TIER; step(0, 0));
     step(0, 0);
+    assert(bs_mtp_rank(&engine, 0, id, id) == 1);
     step(1, 0);
+    check_ranks();
+    // Even if the cursor, logits and winner still agree, a KV-only
+    // submission at the same position must invalidate the snapshot.
+    step(1, 1);
+    MUST_FAIL(bs_mtp_rank(&engine, 1, VOCAB-2, VOCAB-2));
     step(2, 0);
     step(1, 1);
+    MUST_FAIL(bs_mtp_rank(&engine, 1, VOCAB-2, VOCAB-2));
     MUST_FAIL(step(3, 0));
     for (U i=2; i<64; ++i) step(i, i%2);
     MUST_FAIL(step(64, 0));
-    puts("Verified the native MTP graph, high-tier winners, priming and rollback.");
+    step(63, 0);
+    assert(bs_mtp_rank(&engine, 63, id, id) == 1);
+    bs_mtp_reset(&engine, initial, sizeof(initial)/sizeof(*initial));
+    MUST_FAIL(bs_mtp_rank(&engine, 63, id, id));
+    puts("Verified the native MTP graph, high-tier ranks, priming and rollback.");
     return 0;
 }
