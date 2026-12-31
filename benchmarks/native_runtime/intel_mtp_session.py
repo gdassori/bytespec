@@ -107,17 +107,16 @@ def _crossover(data, expected, teacher, previous, oracle, *, order, widths, sign
     return result, previous, signatures
 
 
-def _route_digest(routes, indirect):
+def _route_digest(routes, compact):
     """Rebuild the device record from validated sparse B3 descriptors."""
     words = []
     for i in range(0, len(routes), 48):
         ids, descriptors = routes[i:i+24], routes[i+24:i+48]
         words.extend(ids)
-        if indirect:
+        if compact:
             live = [v for v in descriptors if v]
             n = len(live)
             words.extend(live + [0]*(24-n))
-            words.extend((512, 1, n, 2048, 1, n))
         else:
             words.extend(descriptors)
     return sha256(struct.pack(f"<{len(words)}I", *words)).hexdigest()
@@ -157,9 +156,10 @@ def _profiles(output, report, data, previous, replay_stats):
     for arm in ("tile", "compact", "both"):
         for sample, reference in zip(traces[arm]["samples"], routes, strict=True):
             if sample.get("route_sha256") != _route_digest(reference, arm != "tile"):
-                raise ValueError("Changed expert routes or indirect grid")
+                raise ValueError(f"Changed expert routes for {arm} at cursor {sample['cursor']}")
     counts = weights["routes"]
-    groups = dict(direct=counts["assignments"]*2560, indirect=counts["unique"]*2560)
+    groups = dict(direct=counts["assignments"]*2560, compact=counts["assignments"]*1280,
+                  live_rows=counts["unique"]*2560)
     return dict(median_stage_ns=stages, replay_clocks=clocks, active_weights=weights,
                 expert_workgroups=groups), previous
 

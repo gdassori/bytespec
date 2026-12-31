@@ -388,8 +388,7 @@ kernel void wide66(global float *a, global const uint *p, global const uchar *w)
 // Apply the two scales in the same FP32 order as the serial projection.
 BS_MAT_INLINE bs_dense_sums bs_u27_pair3(bs_dense_sums sum, global const float *x,
                                           global const uchar *src, global const uchar *scales,
-                                          uint width) {
-    const uint lane = get_local_id(0);
+                                          uint width, uint lane) {
     const uint lo0 = ((global const uint *)src)[lane];
     const uint lo1 = ((global const uint *)(src + 80))[lane];
     const uint hi0 = (uint)src[64 + lane] << 4;
@@ -413,6 +412,32 @@ BS_MAT_INLINE bs_dense_sums bs_u27_pair3(bs_dense_sums sum, global const float *
     return sum;
 }
 
+BS_MAT_INLINE void bs_dense3_row(global float *a, global const uint *p, global const uchar *w,
+                                 uint row, uint lane) {
+    const uint width = p[2], rows = p[3], blocks = width / 128;
+    global const uchar *base = w + row*p[6];
+    global const float *x = a + p[0];
+    bs_dense_sums sum = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (width == 256) {
+        // The channel mixer up projection is exactly one pair per row.
+        sum = bs_u27_pair3(sum, x, base, base + 160, 256, lane);
+    } else {
+        global const uchar *scales = base + 80*blocks;
+        #pragma unroll 1
+        for (uint b = 0; b < blocks; b += 2)
+            sum = bs_u27_pair3(sum, x + 128*b, base + 80*b, scales + 2*b, width, lane);
+    }
+    const float y0 = sub_group_reduce_add(sum.t0);
+    const float y1 = sub_group_reduce_add(sum.t1);
+    const float y2 = sub_group_reduce_add(sum.t2);
+    if (!lane) {
+        global float *y = a + p[1] + row;
+        y[0] = y0;
+        y[rows] = y1;
+        y[2*rows] = y2;
+    }
+}
+
 __attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(16, 1, 1)))
 kernel void dense3(global float *a, global const uint *p, global const uchar *w) {
     const uint row = get_group_id(0) + get_num_groups(0) * get_group_id(1);
@@ -420,27 +445,7 @@ kernel void dense3(global float *a, global const uint *p, global const uchar *w)
     if (row >= rows || rows > 248320 || get_group_id(2) || p[4] != 3 || p[5] != 66 ||
         p[6] != blocks*82 || p[7] || p[13] ||
         (width != 256 && width != 512 && width != 2048 && width != 4096 && width != 8192)) return;
-    global const uchar *base = w + row*p[6];
-    global const float *x = a + p[0];
-    bs_dense_sums sum = {0.0f, 0.0f, 0.0f, 0.0f};
-    if (width == 256) {
-        // The channel mixer up projection is exactly one pair per row.
-        sum = bs_u27_pair3(sum, x, base, base + 160, 256);
-    } else {
-        global const uchar *scales = base + 80*blocks;
-        #pragma unroll 1
-        for (uint b = 0; b < blocks; b += 2)
-            sum = bs_u27_pair3(sum, x + 128*b, base + 80*b, scales + 2*b, width);
-    }
-    const float y0 = sub_group_reduce_add(sum.t0);
-    const float y1 = sub_group_reduce_add(sum.t1);
-    const float y2 = sub_group_reduce_add(sum.t2);
-    if (!get_local_id(0)) {
-        global float *y = a + p[1] + row;
-        y[0] = y0;
-        y[rows] = y1;
-        y[2*rows] = y2;
-    }
+    bs_dense3_row(a, p, w, row, get_local_id(0));
 }
 
 // Four independent SIMD16 rows share a workgroup. Each subgroup owns the
@@ -453,44 +458,7 @@ kernel void tile3(global float *a, global const uint *p, global const uchar *w) 
     if ((width != 256 && width != 2048) || rows < 8192 || rows > 248320 ||
         row >= rows || get_group_id(2) || p[4] != 3 || p[5] != 66 ||
         p[6] != blocks*82 || p[7] || p[10] || p[11] != 1 || p[13]) return;
-    global const uint *x = (global const uint *)(a + p[0]);
-    global const uchar *base = w + row*p[6], *scales = base + 80*blocks;
-    float y0 = 0.0f, y1 = 0.0f, y2 = 0.0f;
-    // Keep just one 128-column block of activations live. Each block read
-    // yields lane + 16*j, preserving the original ordered vISA MAD chain.
-    #pragma unroll 1
-    for (uint b = 0; b < blocks; ++b) {
-        global const uchar *src = base + 80*b;
-        const uint lo = ((global const uint *)src)[lane];
-        const uint hi = (uint)src[64 + lane] << 4;
-        const float scale = bs_half_load(scales + 2*b);
-        const uint8 x0 = intel_sub_group_block_read8(x + 128*b);
-        const uint8 x1 = intel_sub_group_block_read8(x + 128*b + width);
-        const uint8 x2 = intel_sub_group_block_read8(x + 128*b + 2*width);
-        const float first = bs_u27_weight(lo, hi, 0);
-        float d0 = first * as_float(x0[0]);
-        float d1 = first * as_float(x1[0]);
-        float d2 = first * as_float(x2[0]);
-        #pragma unroll 7
-        for (uint j = 1; j < 8; ++j) {
-            const float weight = bs_u27_weight(lo, hi, j);
-            d0 = bs_mad16(weight, as_float(x0[j]), d0);
-            d1 = bs_mad16(weight, as_float(x1[j]), d1);
-            d2 = bs_mad16(weight, as_float(x2[j]), d2);
-        }
-        y0 = fma(d0, scale, y0);
-        y1 = fma(d1, scale, y1);
-        y2 = fma(d2, scale, y2);
-    }
-    const float r0 = sub_group_reduce_add(y0);
-    const float r1 = sub_group_reduce_add(y1);
-    const float r2 = sub_group_reduce_add(y2);
-    if (!lane) {
-        global float *y = a + p[1] + row;
-        y[0] = r0;
-        y[rows] = r1;
-        y[2*rows] = r2;
-    }
+    bs_dense3_row(a, p, w, row, lane);
 }
 
 // Gate and up share the routing tables and input vector. Keep their two
@@ -573,10 +541,9 @@ kernel void route_gu(global float *a, global const uint *p,
     }
 }
 
-// Each byte is one plus the original slot. Only the first slot of a
-// group has a nonzero word. At most one slot per token can be present.
-// A compact B3 grid indexes only live words. Its Z index is a rank, so
-// recover the original leader from byte zero before reading the selector.
+// Each byte is one plus the original slot. At most one slot per token
+// can be present. Compact B3 words are indexed by rank, so recover the
+// original leader from byte zero before reading the selector.
 BS_MAT_INLINE uint bs_member_count(uint word, uint z, uint slots, uint compact) {
     const uint leader = (word & 255u) - 1u;
     if (leader >= slots || (compact ? (compact != 1 || slots != 24 || leader < z)
@@ -654,24 +621,35 @@ BS_MAT_INLINE void bs_reuse_dispatch(global float *a, global const uint *p,
     else bs_reuse_row(a, p, g, u, row, word, 4, dual, pentary);
 }
 
+// A compact B3 launch pairs ranks Z and Z+12. Sparse launches still
+// assign one workgroup to every original slot.
+BS_MAT_INLINE uint bs_reuse_stride(uint batch, uint compact) {
+    if (compact) return compact == 1 && batch == 3 && get_num_groups(2) == 12 ? 12 : 0;
+    return batch >= 2 && batch <= 4 ? 8*batch : 0;
+}
+
 __attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(16, 1, 1)))
 kernel void reuse_down(global float *a, global const uint *p, global const uchar *w,
                        global const uint *members) {
     const uint row = get_group_id(0) + get_num_groups(0) * get_group_id(1);
-    const uint slot = get_group_id(2), batch = p[4];
-    if (batch < 2 || batch > 4 || slot >= 8*batch || row >= 2048) return;
-    const uint word = members[slot];
-    if (!word || p[2] != 512 || p[3] != 2048 || p[5] != 64 ||
+    const uint z = get_group_id(2), batch = p[4], compact = p[20];
+    const uint stride = bs_reuse_stride(batch, compact);
+    if (z >= stride || row >= 2048 || p[2] != 512 || p[3] != 2048 || p[5] != 64 ||
         p[7] != 8 || p[10] != 1 || p[11] != 256 || p[12] != 256) return;
-    const uint count = bs_member_count(word, slot, 8*batch, p[20]);
-    if (!count) return;
-    const uint leader = (word & 255u) - 1u;
-    const float id = a[p[8] + leader];
-    if (!(id >= 0.0f && id < 256.0f) || (float)(uint)id != id) return;
-    const float index = a[p[9] + (uint)id];
-    if (!(index >= 0.0f && index < 256.0f) || (float)(uint)index != index) return;
-    global const uchar *base = w + ((uint)index * 2048 + row) * p[6];
-    bs_reuse_dispatch(a, p, base, base, row, word, count, 0, 1);
+    #pragma unroll 1
+    for (uint slot = z; slot < 8*batch; slot += stride) {
+        const uint word = members[slot];
+        if (!word) continue;
+        const uint count = bs_member_count(word, slot, 8*batch, compact);
+        if (!count) continue;
+        const uint leader = (word & 255u) - 1u;
+        const float id = a[p[8] + leader];
+        if (!(id >= 0.0f && id < 256.0f) || (float)(uint)id != id) continue;
+        const float index = a[p[9] + (uint)id];
+        if (!(index >= 0.0f && index < 256.0f) || (float)(uint)index != index) continue;
+        global const uchar *base = w + ((uint)index * 2048 + row) * p[6];
+        bs_reuse_dispatch(a, p, base, base, row, word, count, 0, 1);
+    }
 }
 
 __attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(16, 1, 1)))
@@ -680,26 +658,30 @@ kernel void reuse_gu(global float *a, global const uint *p,
                      global const uchar *up_lo, global const uchar *up_hi,
                      global const uint *members) {
     const uint row = get_group_id(0) + get_num_groups(0) * get_group_id(1);
-    const uint slot = get_group_id(2), batch = p[4];
-    if (batch < 2 || batch > 4 || slot >= 8*batch || row >= 512) return;
-    const uint word = members[slot];
-    if (!word || p[2] != 2048 || p[3] != 512 || p[5] != 67 ||
+    const uint z = get_group_id(2), batch = p[4], compact = p[20];
+    const uint stride = bs_reuse_stride(batch, compact);
+    if (z >= stride || row >= 512 || p[2] != 2048 || p[3] != 512 || p[5] != 67 ||
         p[7] != 8 || p[10] || p[12] != 256 || !p[11] || p[11] >= 256 || p[15] != 256-p[11]) return;
-    const uint count = bs_member_count(word, slot, 8*batch, p[20]);
-    if (!count) return;
-    const uint leader = (word & 255u) - 1u;
-    const float id = a[p[8] + leader];
-    if (!(id >= 0.0f && id < 256.0f) || (float)(uint)id != id) return;
-    const float low = a[p[9] + (uint)id];
-    if (low == -1.0f) {
-        const float high = a[p[13] + (uint)id];
-        if (!(high >= 0.0f && high < (float)p[15]) || (float)(uint)high != high) return;
-        const uint offset = ((uint)high * 512 + row) * p[14];
-        bs_reuse_dispatch(a, p, gate_hi + offset, up_hi + offset, row, word, count, 1, 1);
-    } else {
-        if (!(low >= 0.0f && low < (float)p[11]) || (float)(uint)low != low) return;
-        const uint offset = ((uint)low * 512 + row) * p[6];
-        bs_reuse_dispatch(a, p, gate_lo + offset, up_lo + offset, row, word, count, 1, 0);
+    #pragma unroll 1
+    for (uint slot = z; slot < 8*batch; slot += stride) {
+        const uint word = members[slot];
+        if (!word) continue;
+        const uint count = bs_member_count(word, slot, 8*batch, compact);
+        if (!count) continue;
+        const uint leader = (word & 255u) - 1u;
+        const float id = a[p[8] + leader];
+        if (!(id >= 0.0f && id < 256.0f) || (float)(uint)id != id) continue;
+        const float low = a[p[9] + (uint)id];
+        if (low == -1.0f) {
+            const float high = a[p[13] + (uint)id];
+            if (!(high >= 0.0f && high < (float)p[15]) || (float)(uint)high != high) continue;
+            const uint offset = ((uint)high * 512 + row) * p[14];
+            bs_reuse_dispatch(a, p, gate_hi + offset, up_hi + offset, row, word, count, 1, 1);
+        } else {
+            if (!(low >= 0.0f && low < (float)p[11]) || (float)(uint)low != low) continue;
+            const uint offset = ((uint)low * 512 + row) * p[6];
+            bs_reuse_dispatch(a, p, gate_lo + offset, up_lo + offset, row, word, count, 1, 0);
+        }
     }
 }
 #undef BS_MAT_INLINE

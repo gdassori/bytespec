@@ -173,14 +173,16 @@ static void grid_geometry(void) {
     }
     MUST_FAIL(tile_grid(8191));
     MUST_FAIL(tile_grid(VOCAB+1));
-    U records[ROUTE_WORDS];
-    for (U layer = 0; layer < LAYERS; ++layer) {
-        U *members = records + layer*64 + 32;
-        assert((const void *)expert_grid(members, 512) == members+24);
-        assert((const void *)expert_grid(members, 2048) == members+28);
+    for (U rows = 512; rows <= 2048; rows *= 4) {
+        ze_group_count_t grid = {rows, 1, 24};
+        MUST_FAIL(grid.groupCountX++; fold_experts(&grid, rows));
+        MUST_FAIL(grid.groupCountY++; fold_experts(&grid, rows));
+        MUST_FAIL(grid.groupCountZ--; fold_experts(&grid, rows));
+        MUST_FAIL(grid.groupCountX = 1024; fold_experts(&grid, 1024));
+        fold_experts(&grid, rows);
+        assert(grid.groupCountX == rows && grid.groupCountY == 1 && grid.groupCountZ == 12);
+        MUST_FAIL(fold_experts(&grid, rows));
     }
-    MUST_FAIL(expert_grid(NULL, 512));
-    MUST_FAIL(expert_grid(records, 1024));
 }
 
 static void invalid_frames(void) {

@@ -63,14 +63,6 @@ ze_result_t zeCommandListAppendWriteGlobalTimestamp(ze_command_list_handle_t lis
     abort();
 }
 
-// The draft must never launch an expert grid from the target engine.
-ze_result_t zeCommandListAppendLaunchKernelIndirect(ze_command_list_handle_t list,
-                  ze_kernel_handle_t handle, const ze_group_count_t *groups, ze_event_handle_t event,
-                  U count, ze_event_handle_t *wait) {
-    (void)list; (void)handle; (void)groups; (void)event; (void)count; (void)wait;
-    abort();
-}
-
 ze_result_t zeCommandListAppendLaunchKernel(ze_command_list_handle_t list, ze_kernel_handle_t handle,
                   const ze_group_count_t *groups, ze_event_handle_t event, U count, ze_event_handle_t *wait) {
     assert((uintptr_t)list == recording && !event && !count && !wait && barriers == dispatch+1);

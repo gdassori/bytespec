@@ -472,6 +472,7 @@ def run(binary, core_path, table_path, output):
             gpu.reuse(quad, greedy[0], output)
             write(output / intel_lookup.FILE, intel_lookup.run(gpu, greedy[0]))
             gpu.record_widths()
+            intel_mtp.check_prefix(gpu, greedy[0])
             write(output / intel_mtp.FILE, intel_mtp.run(gpu, core_path, core, Command))
             gpu.controls(output)
             write(output / "stream.json", gpu.stream())

@@ -243,27 +243,29 @@ order. The shared-input crossover has these arms.
 
 | Arm | Dense projections | Expert grids |
 | --- | --- | --- |
-| base | dense3 | 24 possible groups per layer |
-| tile | tile3 on 123 large products | 24 possible groups per layer |
-| compact | dense3 | one group per distinct expert |
-| both | tile3 on 123 large products | one group per distinct expert |
+| base | dense3 | 24 Z groups per row |
+| tile | tile3 on 123 large products | 24 Z groups per row |
+| compact | dense3 | 12 Z groups per row |
+| both | tile3 on 123 large products | 12 Z groups per row |
 
 The tile3 kernel assigns a complete row to each of four SIMD16 subgroups
-in a 64-lane workgroup. Each subgroup reads three 128-element activation
-blocks using Intel block reads, then reuses the decoded coefficients
-across three positions. No inter-row synchronization is needed. Only
-matrices with 256 or 2,048 input columns and at least 8,192 output rows
-use this mapping. One subgroup per row remains active in every variant.
+in a 64-lane workgroup. Both layouts use the same inlined dense3 row
+function, paired U27 input loads, SIMD16 MADs and FP32 reduction order.
+No inter-row synchronization is needed. Only matrices with 256 or
+2,048 input columns and at least 8,192 output rows use this mapping.
 
-The compact variants reuse the grouping kernel to scan the 24 candidate
-slots and produce a dense prefix of membership words. The original
-leader slot is preserved in the low byte. Within each 32-word membership
-record, offsets 24 and 28 hold the GPU-written gate/up and down grids.
-The X sizes are 512 and 2,048, Y is one and Z counts the distinct experts
-in this layer. Existing barriers make the grids visible before the two
-indirect launches. No CPU readback occurs in throughput trials. Empty
-groups on the baseline already return before the projection arithmetic,
-so the reduction in workgroups does not predict a proportional speedup.
+The compact variants scan the 24 candidate slots into a dense prefix
+of membership words. The low byte holds the original leader slot.
+A fixed grid has 512 gate/up rows or 2,048 down rows and twelve Z
+groups. Each group checks ranks Z and Z+12 independently. Zero entries
+skip only their own rank. This halves the expert workgroup count and
+preserves the number of live dot products. Command counts stay fixed.
+
+Before the MTP study the worker runs a known three-token prefix on
+all four timed and all four timestamped lists. Require matching greedy
+winners and bitwise agreement across all three hidden rows. Reset the
+engine before each replay or trial. No timed trial uses these test inputs
+as proposals.
 
 Each arm has eight timed continuations with two MTP proposals, followed
 by a separate correctness replay. Compare every proposed token, winner
@@ -285,8 +287,8 @@ same baseline list with buffered inputs (mtp3) and shared inputs (base).
 
 The base profile records selected expert IDs and membership words for
 all 40 layers. For every block the supervisor checks the other profiles
-against a digest reconstructed from these records, including the two
-launch grids per layer on compact variants. It counts packed
+against a digest reconstructed from these records, including zero-filled
+tails on compact variants. It counts packed
 matrix bytes once per unique expert per layer plus the resident dense
 matrices. This estimate excludes activation traffic, cache effects and
 the drafter. Only hardware counters can establish actual DRAM traffic.

@@ -27,7 +27,9 @@ typedef uint uint8 __attribute__((vector_size(32)));
 #define barrier(flags) do { if (filling) return; } while (0)
 static uint active_lane, group[3], grid[3], result_index;
 static int filling;
-static float accumulators[8];
+// A compact B3 workgroup can visit two gate/up descriptors, each
+// accumulating one pair per token. Reductions remain separate by rank.
+static float accumulators[12];
 static float vload_half(uint i, const half *x);
 static float as_float(uint bits) {
     float value;
@@ -65,12 +67,14 @@ typedef void (*Projection)(float *, const uint *, const uchar *);
 static void simulate_groups(float *arena, uint *p, const uchar *gate_lo, uint raw,
                             const uchar *gate_hi, const uchar *up_lo, const uchar *up_hi,
                             Projection dense, const uint *members) {
-    grid[0] = 2;
-    grid[1] = (p[3] + 1) / 2;
-    grid[2] = p[7] ? p[7] * p[4] : 1;
-    // Extra X, Y and Z groups exercise the out-of-range guards.
-    for (group[2] = 0; group[2] <= grid[2]; ++group[2])
-        for (group[1] = 0; group[1] <= grid[1]; ++group[1])
+    // Reproduce the fixed compact launch exactly. Other tests add
+    // excess groups to exercise the out-of-range guards.
+    const uint compact = members && p[20] == 1;
+    grid[0] = compact ? p[3] : 2;
+    grid[1] = compact ? 1 : (p[3] + 1) / 2;
+    grid[2] = compact ? 12 : p[7] ? p[7] * p[4] : 1;
+    for (group[2] = 0; group[2] < grid[2] + !compact; ++group[2])
+        for (group[1] = 0; group[1] < grid[1] + !compact; ++group[1])
             for (group[0] = 0; group[0] < grid[0]; ++group[0]) {
                 memset(accumulators, 0, sizeof(accumulators));
                 if (dense == wide66) {
@@ -139,6 +143,11 @@ void simulate_gu(float *arena, uint *p, const uchar *gate_lo, const uchar *gate_
 
 void simulate_reuse_down(float *arena, uint *p, const uchar *weights, const uint *members) {
     simulate_groups(arena, p, weights, 0, NULL, NULL, NULL, NULL, members);
+}
+
+uint reuse_stride(uint batch, uint compact, uint groups_z) {
+    grid[2] = groups_z;
+    return bs_reuse_stride(batch, compact);
 }
 
 void simulate_reuse_gu(float *arena, uint *p, const uchar *gate_lo, const uchar *gate_hi,

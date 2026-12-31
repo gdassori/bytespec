@@ -214,6 +214,32 @@ def decode(target, draft, *, arm="mtp", replay=False):
                 tok_s=COUNT*1e9/elapsed)
 
 
+def check_prefix(target, greedy):
+    """Check both timed and timestamped lists before measuring real speculation."""
+    ids, keep, states = (U*3)(), U(), (HC*3)()
+    tokens = [greedy["first_token"], *greedy["tokens"][:2]]
+    proposals = (U*2)(*tokens[1:])
+    reference = None
+    for name, variant in (*TRIPLES.items(), *TRACES.items()):
+        target.reset(variant)
+        frames = _shared(target, 3*FRAME)
+        target.lib.bs_step(target.engine, 1, NO_DRAFT, _frames(target, [SEED], frames), ids, None)
+        label = f"{name} list {variant}"
+        if ids[0] != tokens[0]:
+            raise ValueError(f"B3 prefix seed changed for {label}")
+        target.lib.bs_verify4(target.engine, 3, proposals, _frames(target, tokens, frames),
+                              ids, states, ct.byref(keep))
+        if keep.value != 3 or list(ids) != greedy["tokens"][:3]:
+            raise ValueError(f"B3 prefix winners for {label} at cursor 0: "
+                             f"{list(ids)} vs {greedy['tokens'][:3]}, committed={keep.value}")
+        current = [sha256(row).digest() for row in states]
+        if reference is None:
+            reference = current
+        for pos, (got, expected) in enumerate(zip(current, reference, strict=True)):
+            if got != expected:
+                raise ValueError(f"B3 prefix hidden state changed for {label} at position {pos}")
+
+
 def _profile(target, variant, reference):
     """Replay the same real proposal blocks on a separate timestamped list."""
     labels = target.labels[variant]
@@ -229,7 +255,6 @@ def _profile(target, variant, reference):
     ids, committed = (U*3)(), U()
     samples = []
     record = (U*intel_reuse.WORDS)()
-    indirect = variant in (TRACE_COMPACT, TRACE_TRIPLE_BOTH)
     start = perf_counter_ns()
     for block in reference["blocks"]:
         pos = block["cursor"]
@@ -240,7 +265,9 @@ def _profile(target, variant, reference):
         raw = _frames(target, (token, *proposals), shared)
         duration = target.lib.bs_verify4(target.engine, 3, proposals, raw, ids, None, ct.byref(committed))
         if committed.value != block["committed"] or list(ids) != block["winners"]:
-            raise ValueError("Profiled B3 winners changed")
+            raise ValueError(f"Profiled B3 winners changed on list {variant} at cursor {pos}: "
+                             f"{list(ids)} vs {block['winners']}, "
+                             f"committed={committed.value} vs {block['committed']}")
         del target.history[pos+1+committed.value:]
         target.lib.bs_timestamps(target.engine, stamps, len(stamps))
         totals = Counter()
@@ -250,15 +277,12 @@ def _profile(target, variant, reference):
                             queue_ns=duration, ticks=dict(totals),
                             begin_tick=stamps[0] & mask, end_tick=stamps[-1] & mask))
         target.lib.bs_routes(target.engine, record, len(record))
-        # Skip unused padding. Compact replays also attest both actual
-        # device-written launch grids. Keep a single full reference trace.
+        # Keep a single full reference trace. Other arms attest all
+        # 24 original IDs and all 24 descriptor words, excluding padding.
         words = []
         for i in range(0, len(record), 64):
             words.extend(record[i:i+24])
             words.extend(record[i+32:i+56])
-            if indirect:
-                words.extend(record[i+56:i+59])
-                words.extend(record[i+60:i+63])
         if variant == TRACE_BASE3:
             samples[-1]["routes"] = words
         else:

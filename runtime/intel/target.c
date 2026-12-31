@@ -354,12 +354,13 @@ static ze_group_count_t tile_grid(U rows) {
     return (ze_group_count_t){(groups+y-1)/y, y, 1};
 }
 
-// Each layer owns 32 expert IDs and 32 membership words. In B3, the
-// last eight membership words are free for two device-written grids.
-_Static_assert(sizeof(ze_group_count_t) == 3*sizeof(U), "Unexpected indirect grid ABI");
-static const ze_group_count_t *expert_grid(U *members, U rows) {
-    if (!members || (rows != 512 && rows != 2048)) fail("Invalid expert grid");
-    return (const ze_group_count_t *)(members + (rows == 512 ? 24 : 28));
+// Compact B3 maps two possible descriptors onto each of twelve Z groups.
+// Keep the rest of the launch geometry and the packed row strides intact.
+static void fold_experts(ze_group_count_t *groups, U rows) {
+    if ((rows != 512 && rows != 2048) || groups->groupCountX != rows ||
+        groups->groupCountY != 1 || groups->groupCountZ != 24)
+        fail("Invalid compact expert grid");
+    groups->groupCountZ = 12;
 }
 
 static U record_list(Engine *e, U variant, U count, const Command *commands) {
@@ -375,7 +376,7 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
     const U mode = is_triple_trace(variant) ? TRIPLE_BASE + (variant-TRACE_BASE3) : variant;
     const int specialized = mode >= TRIPLE_BASE && mode <= TRIPLE_BOTH;
     const int tiled = mode == TRIPLE_TILE || mode == TRIPLE_BOTH;
-    const int indirect = mode == TRIPLE_COMPACT || mode == TRIPLE_BOTH;
+    const int folded = mode == TRIPLE_COMPACT || mode == TRIPLE_BOTH;
     U delta_count = 0, dense_count = 0, tile_count = 0, routers[2] = {0};
     U fused = 0, grouped = 0, projected = 0, selection = 0;
     U *members = NULL;
@@ -388,7 +389,6 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
         U *p = e->params + (variant*MAX_OP+i)*PARAMS;
         memcpy(p, cmd->p, PARAMS*sizeof(U));
         U op = cmd->op;
-        const ze_group_count_t *grid = NULL;
         void *data = NULL;
         ze_group_count_t groups = {cmd->x, cmd->y, cmd->z};
         ze_kernel_handle_t kernel = NULL;
@@ -405,7 +405,7 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
                 grouped >= LAYERS || grouped != projected || grouped != fused)
                 fail("Invalid route grouping");
             if (p[20]) fail("Unexpected grouping mode");
-            p[20] = indirect;
+            p[20] = folded;
             U *record = e->routes + 64*grouped++;
             data = record;
             members = record + 32;
@@ -415,8 +415,8 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
             if (reuse && (grouped != fused+1 || p[8] != selection || p[2] != 2048 || p[3] != 512))
                 fail("Missing gate/up route group");
             if (p[20]) fail("Unexpected gate/up mode");
-            p[20] = indirect;
-            if (indirect) grid = expert_grid(members, p[3]);
+            p[20] = folded;
+            if (folded) fold_experts(&groups, 512);
             kernel = bind_gate_up(e, cmd, p, batch, gu ? members : NULL);
             fused++;
         } else if (op == 16 || op == DENSE66 || op == WIDE66) {
@@ -444,8 +444,8 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
                         m.width != 512 || m.rows != 2048)
                         fail("Missing down route group");
                     if (p[20]) fail("Unexpected down mode");
-                    p[20] = indirect;
-                    if (indirect) grid = expert_grid(members, m.rows);
+                    p[20] = folded;
+                    if (folded) fold_experts(&groups, 2048);
                     if (down) op = GROUP_DOWN;
                     projected++;
                 }
@@ -496,11 +496,7 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
             ZE(zeCommandListAppendWriteGlobalTimestamp(list, e->timestamps+i, NULL, 0, NULL));
             ZE(zeCommandListAppendBarrier(list, NULL, 0, NULL));
         }
-        if (grid) {
-            ZE(zeCommandListAppendLaunchKernelIndirect(list, kernel, grid, NULL, 0, NULL));
-        } else {
-            ZE(zeCommandListAppendLaunchKernel(list, kernel, &groups, NULL, 0, NULL));
-        }
+        ZE(zeCommandListAppendLaunchKernel(list, kernel, &groups, NULL, 0, NULL));
     }
     if (reuse && projected != LAYERS) fail("Incomplete grouped expert schedule");
     if (specialized && (delta_count != 30 || dense_count != 415 || tile_count != (tiled ? 123u : 0u) ||
