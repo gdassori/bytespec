@@ -15,7 +15,8 @@ still generates the physical EU instructions and allocates registers.
 The two arms may compile to equivalent machine code.
 
 The hosted workflow builds a device-specific, IR-free zebin for 8086:7d51
-revision 3 using Intel's offline compiler. It embeds this binary in a C11
+PCI revision 3 using Intel's offline compiler. It checks the embedded product
+configuration against ARL-H B0 (IP 12.74.4) before embedding the binary in a C11
 Linux executable. Level Zero loads the native module and handles memory,
 submission and timestamps. There is no OpenCL runtime call, Vulkan, CUDA,
 llama.cpp or CPU fallback. The private controller checks the master revision,
