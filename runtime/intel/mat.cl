@@ -1,5 +1,6 @@
 #ifndef BS_MAT_TEST
 #pragma OPENCL EXTENSION cl_khr_subgroups : enable
+#pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #endif
 
 // One SIMD16 subgroup owns a complete row. A lane consumes columns
@@ -442,6 +443,56 @@ kernel void dense3(global float *a, global const uint *p, global const uchar *w)
     }
 }
 
+// Four independent SIMD16 rows share a workgroup. Each subgroup owns the
+// complete dot and reduction for one row, so no SLM or barriers are needed.
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(64, 1, 1)))
+kernel void tile3(global float *a, global const uint *p, global const uchar *w) {
+    const uint tile = get_group_id(0) + get_num_groups(0) * get_group_id(1);
+    const uint row = 4*tile + get_sub_group_id(), lane = get_sub_group_local_id();
+    const uint width = p[2], rows = p[3], blocks = width / 128;
+    if ((width != 256 && width != 2048) || rows < 8192 || rows > 248320 ||
+        row >= rows || get_group_id(2) || p[4] != 3 || p[5] != 66 ||
+        p[6] != blocks*82 || p[7] || p[10] || p[11] != 1 || p[13]) return;
+    global const uint *x = (global const uint *)(a + p[0]);
+    global const uchar *base = w + row*p[6], *scales = base + 80*blocks;
+    float y0 = 0.0f, y1 = 0.0f, y2 = 0.0f;
+    // Keep just one 128-column block of activations live. Each block read
+    // yields lane + 16*j, preserving the original ordered vISA MAD chain.
+    #pragma unroll 1
+    for (uint b = 0; b < blocks; ++b) {
+        global const uchar *src = base + 80*b;
+        const uint lo = ((global const uint *)src)[lane];
+        const uint hi = (uint)src[64 + lane] << 4;
+        const float scale = bs_half_load(scales + 2*b);
+        const uint8 x0 = intel_sub_group_block_read8(x + 128*b);
+        const uint8 x1 = intel_sub_group_block_read8(x + 128*b + width);
+        const uint8 x2 = intel_sub_group_block_read8(x + 128*b + 2*width);
+        const float first = bs_u27_weight(lo, hi, 0);
+        float d0 = first * as_float(x0[0]);
+        float d1 = first * as_float(x1[0]);
+        float d2 = first * as_float(x2[0]);
+        #pragma unroll 7
+        for (uint j = 1; j < 8; ++j) {
+            const float weight = bs_u27_weight(lo, hi, j);
+            d0 = bs_mad16(weight, as_float(x0[j]), d0);
+            d1 = bs_mad16(weight, as_float(x1[j]), d1);
+            d2 = bs_mad16(weight, as_float(x2[j]), d2);
+        }
+        y0 = fma(d0, scale, y0);
+        y1 = fma(d1, scale, y1);
+        y2 = fma(d2, scale, y2);
+    }
+    const float r0 = sub_group_reduce_add(y0);
+    const float r1 = sub_group_reduce_add(y1);
+    const float r2 = sub_group_reduce_add(y2);
+    if (!lane) {
+        global float *y = a + p[1] + row;
+        y[0] = r0;
+        y[rows] = r1;
+        y[2*rows] = r2;
+    }
+}
+
 // Gate and up share the routing tables and input vector. Keep their two
 // independent FP32 chains in the exact order used by mat67 and mat64.
 typedef struct { float gate, up; } bs_gu_pair;
@@ -524,8 +575,12 @@ kernel void route_gu(global float *a, global const uint *p,
 
 // Each byte is one plus the original slot. Only the first slot of a
 // group has a nonzero word. At most one slot per token can be present.
-BS_MAT_INLINE uint bs_member_count(uint word, uint leader, uint slots) {
-    if ((word & 255u) != leader + 1u) return 0;
+// A compact B3 grid indexes only live words. Its Z index is a rank, so
+// recover the original leader from byte zero before reading the selector.
+BS_MAT_INLINE uint bs_member_count(uint word, uint z, uint slots, uint compact) {
+    const uint leader = (word & 255u) - 1u;
+    if (leader >= slots || (compact ? (compact != 1 || slots != 24 || leader < z)
+                                   : leader != z)) return 0;
     uint previous = leader / 8;
     #pragma unroll 3
     for (uint t = 1; t < 4; ++t) {
@@ -608,9 +663,10 @@ kernel void reuse_down(global float *a, global const uint *p, global const uchar
     const uint word = members[slot];
     if (!word || p[2] != 512 || p[3] != 2048 || p[5] != 64 ||
         p[7] != 8 || p[10] != 1 || p[11] != 256 || p[12] != 256) return;
-    const uint count = bs_member_count(word, slot, 8*batch);
+    const uint count = bs_member_count(word, slot, 8*batch, p[20]);
     if (!count) return;
-    const float id = a[p[8] + slot];
+    const uint leader = (word & 255u) - 1u;
+    const float id = a[p[8] + leader];
     if (!(id >= 0.0f && id < 256.0f) || (float)(uint)id != id) return;
     const float index = a[p[9] + (uint)id];
     if (!(index >= 0.0f && index < 256.0f) || (float)(uint)index != index) return;
@@ -629,9 +685,10 @@ kernel void reuse_gu(global float *a, global const uint *p,
     const uint word = members[slot];
     if (!word || p[2] != 2048 || p[3] != 512 || p[5] != 67 ||
         p[7] != 8 || p[10] || p[12] != 256 || !p[11] || p[11] >= 256 || p[15] != 256-p[11]) return;
-    const uint count = bs_member_count(word, slot, 8*batch);
+    const uint count = bs_member_count(word, slot, 8*batch, p[20]);
     if (!count) return;
-    const float id = a[p[8] + slot];
+    const uint leader = (word & 255u) - 1u;
+    const float id = a[p[8] + leader];
     if (!(id >= 0.0f && id < 256.0f) || (float)(uint)id != id) return;
     const float low = a[p[9] + (uint)id];
     if (low == -1.0f) {

@@ -97,10 +97,12 @@ kernel void dispatch_marker(global uint *counter) {
 __attribute__((reqd_work_group_size(32, 1, 1)))
 kernel void expert_groups(global const float *a, global const uint *p, global uint *record) {
     const uint slot = get_local_id(0);
-    const uint slots = p[2];
-    if ((slots != 16 && slots != 24 && slots != 32) || slot >= slots) return;
+    const uint slots = p[2], compact = p[20];
+    if (slots != 16 && slots != 24 && slots != 32) return;
+    if (compact && (compact != 1 || slots != 24)) return;
+    // Even inactive lanes must participate in the compact workgroup scan.
     global const float *ids = a + p[0];
-    const float id = ids[slot];
+    const float id = slot < slots ? ids[slot] : -1.0f;
     uint members = 0, shift = 0;
     if (id >= 0.0f && id < 256.0f && (float)(uint)id == id) {
         for (uint i = 0; i < slots; ++i) {
@@ -113,8 +115,29 @@ kernel void expert_groups(global const float *a, global const uint *p, global ui
             shift += 8;
         }
         record[slot] = (uint)id;
-    } else {
+    } else if (slot < slots) {
         record[slot] = 256;
     }
-    record[32+slot] = members;
+    global uint *words = record + 32;
+    if (!compact) {
+        if (slot < slots) words[slot] = members;
+        return;
+    }
+
+    // Stable compaction keeps the original slot numbers in each word.
+    // Nonleaders fill the unused tail in reverse, disjoint from the prefix.
+    const uint rank = work_group_scan_exclusive_add((uint)(members != 0));
+    if (members) words[rank] = members;
+    else if (slot < slots) words[slots-1-(slot-rank)] = 0;
+    if (slot == 31) {
+        // Lane 31 is inactive, so its exclusive prefix is the total. Keep
+        // one inert Z group for malformed inputs with no valid experts.
+        const uint groups = rank ? rank : 1;
+        words[24] = 512;
+        words[25] = 1;
+        words[26] = groups;
+        words[28] = 2048;
+        words[29] = 1;
+        words[30] = groups;
+    }
 }

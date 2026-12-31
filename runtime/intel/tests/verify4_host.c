@@ -6,9 +6,9 @@
 
 _Static_assert(ARENA == 66u*1024*1024, "Four recurrent state slots must fit");
 _Static_assert(REUSE_TRIPLE == 22 && REUSE_PAIR == 23, "Verification ABI changed");
-_Static_assert(TRIPLE_DELTA == 24 && TRIPLE_DENSE == 25 && TRIPLE_ROUTER == 26 &&
+_Static_assert(TRIPLE_BASE == 24 && TRIPLE_TILE == 25 && TRIPLE_COMPACT == 26 &&
                TRIPLE_BOTH == 27, "Triple ABI changed");
-_Static_assert(TRACE_DELTA == 28 && TRACE_DENSE == 29 && TRACE_ROUTER == 30 &&
+_Static_assert(TRACE_BASE3 == 28 && TRACE_TILE == 29 && TRACE_COMPACT == 30 &&
                TRACE_TRIPLE_BOTH == 31, "Triple trace ABI changed");
 
 static Engine engine;
@@ -63,7 +63,7 @@ static void check(int copied) {
 }
 
 static const unsigned char *upload(void) {
-    if (engine.chosen < TRIPLE_DELTA || engine.chosen > TRACE_TRIPLE_BOTH) return raw;
+    if (engine.chosen < TRIPLE_BASE || engine.chosen > TRACE_TRIPLE_BOTH) return raw;
     unsigned char *direct = bs_frames(&engine, 3*FRAME);
     assert(direct == frames);
     memcpy(direct, raw, batch*FRAME);
@@ -128,27 +128,31 @@ static void projection_geometry(void) {
     for (U i=0; i<sizeof(widths)/sizeof(*widths); ++i) {
         m.width = widths[i];
         m.stride = packed_row_bytes(m.kind, m.width);
-        assert(triple_projection(TRIPLE_DELTA, m, p) == TRIPLE_MAT);
-        assert(triple_projection(TRIPLE_DENSE, m, p) == DENSE3);
-        assert(triple_projection(TRIPLE_ROUTER, m, p) == TRIPLE_MAT);
+        U op = (m.width == 256 || m.width == 2048) ? TILE3 : DENSE3;
+        assert(triple_projection(TRIPLE_BASE, m, p) == DENSE3);
+        assert(triple_projection(TRIPLE_TILE, m, p) == op);
+        assert(triple_projection(TRIPLE_COMPACT, m, p) == DENSE3);
+        assert(triple_projection(TRIPLE_BOTH, m, p) == op);
+        m.rows--;
         assert(triple_projection(TRIPLE_BOTH, m, p) == DENSE3);
+        m.rows++;
     }
-    MUST_FAIL(m.stride--; triple_projection(TRIPLE_DENSE, m, p));
-    MUST_FAIL(p[1]++; triple_projection(TRIPLE_DENSE, m, p));
-    MUST_FAIL(p[0] = p[1]-1; triple_projection(TRIPLE_DENSE, m, p));
+    MUST_FAIL(m.stride--; triple_projection(TRIPLE_TILE, m, p));
+    MUST_FAIL(p[1]++; triple_projection(TRIPLE_TILE, m, p));
+    MUST_FAIL(p[0] = p[1]-1; triple_projection(TRIPLE_TILE, m, p));
     MUST_FAIL(m.width = 1024; m.stride = packed_row_bytes(66, 1024);
               triple_projection(TRIPLE_BOTH, m, p));
     m.width = 2048;
     for (m.kind=0; m.kind<=1; ++m.kind) {
         m.stride = packed_row_bytes(m.kind, m.width);
         m.rows = m.kind ? 256 : 1;
-        assert(triple_projection(TRIPLE_DELTA, m, p) == TRIPLE_MAT);
-        assert(triple_projection(TRIPLE_DENSE, m, p) == TRIPLE_MAT);
-        assert(triple_projection(TRIPLE_ROUTER, m, p) == ROUTER3);
+        assert(triple_projection(TRIPLE_BASE, m, p) == ROUTER3);
+        assert(triple_projection(TRIPLE_TILE, m, p) == ROUTER3);
+        assert(triple_projection(TRIPLE_COMPACT, m, p) == ROUTER3);
         assert(triple_projection(TRIPLE_BOTH, m, p) == ROUTER3);
-        MUST_FAIL(p[10] = 1; triple_projection(TRIPLE_ROUTER, m, p));
-        MUST_FAIL(m.rows++; triple_projection(TRIPLE_ROUTER, m, p));
-        MUST_FAIL(m.width--; triple_projection(TRIPLE_ROUTER, m, p));
+        MUST_FAIL(p[10] = 1; triple_projection(TRIPLE_COMPACT, m, p));
+        MUST_FAIL(m.rows++; triple_projection(TRIPLE_COMPACT, m, p));
+        MUST_FAIL(m.width--; triple_projection(TRIPLE_COMPACT, m, p));
         MUST_FAIL(p[0] = ARENA-1; triple_projection(TRIPLE_BOTH, m, p));
         MUST_FAIL(p[1] = 1; triple_projection(TRIPLE_BOTH, m, p));
     }
@@ -158,16 +162,37 @@ static void projection_geometry(void) {
     assert(triple_projection(TRIPLE_BOTH, m, p) == TRIPLE_MAT);
 }
 
+static void grid_geometry(void) {
+    const U rows[] = {8192, 8193, 12288, 131072, 131073, 207360, VOCAB};
+    for (U i = 0; i < sizeof(rows)/sizeof(*rows); ++i) {
+        ze_group_count_t grid = tile_grid(rows[i]);
+        U covered = 4*grid.groupCountX*grid.groupCountY;
+        assert(grid.groupCountX <= 32768 && grid.groupCountY <= 2 && grid.groupCountZ == 1);
+        assert(covered >= rows[i] && covered < rows[i]+8);
+        if (rows[i] == 207360) assert(covered == rows[i]);
+    }
+    MUST_FAIL(tile_grid(8191));
+    MUST_FAIL(tile_grid(VOCAB+1));
+    U records[ROUTE_WORDS];
+    for (U layer = 0; layer < LAYERS; ++layer) {
+        U *members = records + layer*64 + 32;
+        assert((const void *)expert_grid(members, 512) == members+24);
+        assert((const void *)expert_grid(members, 2048) == members+28);
+    }
+    MUST_FAIL(expert_grid(NULL, 512));
+    MUST_FAIL(expert_grid(records, 1024));
+}
+
 static void invalid_frames(void) {
     MUST_FAIL(bs_frames(NULL, 3*FRAME));
     MUST_FAIL(bs_frames(&engine, 3*FRAME));
-    seed(TRIPLE_DELTA);
+    seed(TRIPLE_BASE);
     MUST_FAIL(bs_frames(&engine, 3*FRAME-1));
     MUST_FAIL(bs_frames(&engine, 3*FRAME+1));
     MUST_FAIL(bs_frames(&engine, MTP_ROW));
     MUST_FAIL(engine.frames = NULL; bs_frames(&engine, 3*FRAME));
     MUST_FAIL(engine.lists[KV16] = NULL; bs_frames(&engine, 3*FRAME));
-    MUST_FAIL(engine.lists[TRIPLE_DELTA] = NULL; bs_frames(&engine, 3*FRAME));
+    MUST_FAIL(engine.lists[TRIPLE_BASE] = NULL; bs_frames(&engine, 3*FRAME));
     MUST_FAIL(engine.chosen = REUSE_TRIPLE; bs_frames(&engine, 3*FRAME));
     MUST_FAIL(engine.chosen = REUSE_PAIR; bs_frames(&engine, 3*FRAME));
     MUST_FAIL(engine.chosen = TRACE_REUSE; bs_frames(&engine, 3*FRAME));
@@ -183,21 +208,17 @@ static void trace_reads(void) {
     U routes[ROUTE_WORDS], records[ROUTE_WORDS];
     engine.routes = routes;
     for (U i=0; i<ROUTE_WORDS; ++i) routes[i] = i;
-    for (U v=TRACE_DELTA; v<=TRACE_TRIPLE_BOTH; ++v) {
+    for (U v=TRACE_BASE3; v<=TRACE_TRIPLE_BOTH; ++v) {
         engine.dispatches[v] = 2;
         seed(v);
         MUST_FAIL(bs_timestamps(&engine, out, 3));
         MUST_FAIL(bs_routes(&engine, records, ROUTE_WORDS));
         verify(3, 1);
-        if (v == TRACE_DELTA) {
-            bs_routes(&engine, records, ROUTE_WORDS);
-            assert(!memcmp(records, routes, sizeof(routes)));
-            MUST_FAIL(bs_routes(&engine, records, ROUTE_WORDS-1));
-            MUST_FAIL(bs_routes(&engine, records, ROUTE_WORDS+1));
-            MUST_FAIL(bs_routes(&engine, NULL, ROUTE_WORDS));
-        } else {
-            MUST_FAIL(bs_routes(&engine, records, ROUTE_WORDS));
-        }
+        bs_routes(&engine, records, ROUTE_WORDS);
+        assert(!memcmp(records, routes, sizeof(routes)));
+        MUST_FAIL(bs_routes(&engine, records, ROUTE_WORDS-1));
+        MUST_FAIL(bs_routes(&engine, records, ROUTE_WORDS+1));
+        MUST_FAIL(bs_routes(&engine, NULL, ROUTE_WORDS));
         bs_timestamps(&engine, out, 3);
         assert(!memcmp(ticks, out, sizeof(ticks)));
         MUST_FAIL(bs_timestamps(&engine, out, 2));
@@ -209,7 +230,7 @@ static void trace_reads(void) {
         bs_reset(&engine, NULL, 0, v);
         MUST_FAIL(bs_timestamps(&engine, out, 3));
     }
-    seed(TRIPLE_DELTA);
+    seed(TRIPLE_BASE);
     verify(3, 3);
     MUST_FAIL(bs_timestamps(&engine, out, 1));
     MUST_FAIL(bs_routes(&engine, records, ROUTE_WORDS));
@@ -292,13 +313,14 @@ int main(void) {
     for (U i=0; i<LISTS; ++i) engine.lists[i] = (ze_command_list_handle_t)(uintptr_t)(i+1);
     delta_geometry();
     projection_geometry();
+    grid_geometry();
     invalid_frames();
     trace_reads();
     invalid_calls();
     const U variants[] = {ORACLE4, REUSE_DOWN, REUSE_GU, REUSE_BOTH};
     for (U v=0; v<4; ++v) mixed_rejections(variants[v], 4);
     mixed_rejections(REUSE_TRIPLE, 3);
-    for (U v=TRIPLE_DELTA; v<=TRACE_TRIPLE_BOTH; ++v) mixed_rejections(v, 3);
+    for (U v=TRIPLE_BASE; v<=TRACE_TRIPLE_BOTH; ++v) mixed_rejections(v, 3);
     mixed_rejections(REUSE_PAIR, 2);
     MUST_FAIL(bs_verify4(&engine, 1, NULL, raw, ids, NULL, &accepted));
     MUST_FAIL(bs_state(&engine, ARENA-1, 2));

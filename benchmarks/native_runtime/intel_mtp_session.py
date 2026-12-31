@@ -1,5 +1,7 @@
 """Validate causal MTP evidence against full-vocabulary KV16 greedy decoding."""
+from hashlib import sha256
 from statistics import median
+import struct
 
 from benchmarks.native_runtime import intel_kv, intel_lookup, intel_mtp as mtp, intel_reuse, intel_reuse_session
 from benchmarks.native_runtime.decode_session import EMISSIONS, positive, read_result, valid_token
@@ -99,10 +101,26 @@ def _crossover(data, expected, teacher, previous, oracle, *, order, widths, sign
         previous = replay["start_ns"] + replay["elapsed_ns"]
     medians = {arm: median(samples) for arm, samples in rates.items()}
     result = dict(tok_s=rates, median_tok_s=medians, stats=stats, times=times)
-    controls = {"serial": "fp16", "quad": "mtp4"} if "fp16" in rates else {"delta": "delta"}
+    controls = {"serial": "fp16", "quad": "mtp4"} if "fp16" in rates else {"base": "base"}
     for name, control in controls.items():
         result["speedup_vs_"+name] = {arm: rate/medians[control] for arm, rate in medians.items()}
     return result, previous, signatures
+
+
+def _route_digest(routes, indirect):
+    """Rebuild the device record from validated sparse B3 descriptors."""
+    words = []
+    for i in range(0, len(routes), 48):
+        ids, descriptors = routes[i:i+24], routes[i+24:i+48]
+        words.extend(ids)
+        if indirect:
+            live = [v for v in descriptors if v]
+            n = len(live)
+            words.extend(live + [0]*(24-n))
+            words.extend((512, 1, n, 2048, 1, n))
+        else:
+            words.extend(descriptors)
+    return sha256(struct.pack(f"<{len(words)}I", *words)).hexdigest()
 
 
 def _profiles(output, report, data, previous, replay_stats):
@@ -113,7 +131,7 @@ def _profiles(output, report, data, previous, replay_stats):
     if checksum != report["reuse4"]["sha256"] or set(traces) != set(mtp.TRACES):
         raise ValueError("Changed B3 profile controls")
     calls = base["replays"]["both"]["dispatches"]
-    reference = data["triple"]["replays"]["delta"]
+    reference = data["triple"]["replays"]["base"]
     blocks = reference["blocks"]
     control = dict(first_token=reference["first_token"],
                    tokens=[b["winners"][b["committed"]-1] for b in blocks])
@@ -132,18 +150,25 @@ def _profiles(output, report, data, previous, replay_stats):
         previous = trace["start_ns"] + wall
         stages.update(stage)
         clocks.update(clock)
-    routes = [sample["routes"] for sample in traces["delta"]["samples"]]
+    routes = [sample["routes"] for sample in traces["base"]["samples"]]
     weights = intel_reuse.active_weights(routes, base["tiers"], len(blocks), data["matrix_bytes"])
     if weights["dense_bytes_per_block"] != 1_524_453_376:
         raise ValueError("Unexpected dense matrix footprint")
-    return dict(median_stage_ns=stages, replay_clocks=clocks, active_weights=weights), previous
+    for arm in ("tile", "compact", "both"):
+        for sample, reference in zip(traces[arm]["samples"], routes, strict=True):
+            if sample.get("route_sha256") != _route_digest(reference, arm != "tile"):
+                raise ValueError("Changed expert routes or indirect grid")
+    counts = weights["routes"]
+    groups = dict(direct=counts["assignments"]*2560, indirect=counts["unique"]*2560)
+    return dict(median_stage_ns=stages, replay_clocks=clocks, active_weights=weights,
+                expert_workgroups=groups), previous
 
 
 def _memory(trials, expected, teacher, previous, signature):
-    """Only the gather destination changes between these two delta16 arms."""
+    """Only the gather destination changes between these two baseline arms."""
     if not isinstance(trials, list) or len(trials) != len(mtp.MEMORY_ORDER):
         raise ValueError("Invalid memory comparison")
-    rates, costs = {"mtp3": [], "delta": []}, {"mtp3": [], "delta": []}
+    rates, costs = {"mtp3": [], "base": []}, {"mtp3": [], "base": []}
     for arm, trial in zip(mtp.MEMORY_ORDER, trials, strict=True):
         if (set(trial) != _TIMED | {"blocks", "draft_dispatches"} or trial["arm"] != arm or
                 intel_kv._predictions(trial) != expected):
@@ -157,7 +182,7 @@ def _memory(trials, expected, teacher, previous, signature):
         costs[arm].append(times["gather_ns"])
     medians = {arm: median(samples) for arm, samples in rates.items()}
     return dict(tok_s=rates, median_tok_s=medians, gather_ns=costs,
-                shared_vs_buffered=medians["delta"]/medians["mtp3"]), previous
+                shared_vs_buffered=medians["base"]/medians["mtp3"]), previous
 
 
 def validate(output, report, replay_stats):

@@ -1,6 +1,7 @@
 """Trained Qwen4 block 40 as a private, GPU-only proposer for one to three tokens."""
 from collections import Counter
 import ctypes as ct
+import struct
 from hashlib import sha256
 from time import perf_counter_ns
 
@@ -8,8 +9,8 @@ from benchmarks.native_runtime import intel_graph, intel_lookup, intel_reuse
 from benchmarks.native_runtime.decode_session import valid_token
 from benchmarks.native_runtime.decode_worker import COUNT, NO_DRAFT, SEED
 from benchmarks.native_runtime.intel_schedule import (
-    KV16, REUSE_BOTH, REUSE_PAIR, TRIPLE_DELTA, TRIPLE_DENSE, TRIPLE_ROUTER, TRIPLE_BOTH,
-    TRACE_DELTA, TRACE_DENSE, TRACE_ROUTER, TRACE_TRIPLE_BOTH,
+    KV16, REUSE_BOTH, REUSE_PAIR, TRIPLE_BASE, TRIPLE_TILE, TRIPLE_COMPACT, TRIPLE_BOTH,
+    TRACE_BASE3, TRACE_TILE, TRACE_COMPACT, TRACE_TRIPLE_BOTH,
 )
 
 U, Q = ct.c_uint32, ct.c_uint64
@@ -42,10 +43,10 @@ METHOD = "causal_mtp3_grouped_fp16"
 ARMS = ("fp16", "lookup", "grouped", "mtp")
 ORDER = tuple(ARMS[(i+j) % 4] for i in range(4) for j in (0, 1, 3, 2))
 WIDTHS = {"mtp2": 2, "mtp3": 3, "mtp4": 4}
-VARIANTS = {2: REUSE_PAIR, 3: TRIPLE_DELTA, 4: REUSE_BOTH}
+VARIANTS = {2: REUSE_PAIR, 3: TRIPLE_BASE, 4: REUSE_BOTH}
 DEPTH_ARMS = ("fp16", *WIDTHS)
-TRIPLES = {"delta": TRIPLE_DELTA, "dense": TRIPLE_DENSE, "router": TRIPLE_ROUTER, "both": TRIPLE_BOTH}
-TRACES = {"delta": TRACE_DELTA, "dense": TRACE_DENSE, "router": TRACE_ROUTER, "both": TRACE_TRIPLE_BOTH}
+TRIPLES = {"base": TRIPLE_BASE, "tile": TRIPLE_TILE, "compact": TRIPLE_COMPACT, "both": TRIPLE_BOTH}
+TRACES = {"base": TRACE_BASE3, "tile": TRACE_TILE, "compact": TRACE_COMPACT, "both": TRACE_TRIPLE_BOTH}
 
 
 def _balanced(arms):
@@ -57,8 +58,8 @@ def _balanced(arms):
 DEPTH_ORDER = _balanced(DEPTH_ARMS)
 TRIPLE_ORDER = _balanced(tuple(TRIPLES))
 # Identical kernel lists, different input staging. The comparison uses
-# the original gather in mtp3 and shared input buffers in delta.
-MEMORY_ORDER = ("mtp3", "delta", "delta", "mtp3") * 4
+# the original gather in mtp3 and shared input buffers in base.
+MEMORY_ORDER = ("mtp3", "base", "base", "mtp3") * 4
 PACKED_BYTES = 987_115_520
 FULL, PRIME = 41, 12
 
@@ -227,7 +228,8 @@ def _profile(target, variant, reference):
         raise ValueError("Changed B3 profiling seed")
     ids, committed = (U*3)(), U()
     samples = []
-    record = (U*intel_reuse.WORDS)() if variant == TRACE_DELTA else None
+    record = (U*intel_reuse.WORDS)()
+    indirect = variant in (TRACE_COMPACT, TRACE_TRIPLE_BOTH)
     start = perf_counter_ns()
     for block in reference["blocks"]:
         pos = block["cursor"]
@@ -247,10 +249,20 @@ def _profile(target, variant, reference):
         samples.append(dict(token=ids[committed.value-1], cursor=pos, winners=list(ids),
                             queue_ns=duration, ticks=dict(totals),
                             begin_tick=stamps[0] & mask, end_tick=stamps[-1] & mask))
-        if record is not None:
-            target.lib.bs_routes(target.engine, record, len(record))
-            # Only the first 24 IDs and descriptors belong to this B3 pass.
-            samples[-1]["routes"] = [v for i in range(0, len(record), 32) for v in record[i:i+24]]
+        target.lib.bs_routes(target.engine, record, len(record))
+        # Skip unused padding. Compact replays also attest both actual
+        # device-written launch grids. Keep a single full reference trace.
+        words = []
+        for i in range(0, len(record), 64):
+            words.extend(record[i:i+24])
+            words.extend(record[i+32:i+56])
+            if indirect:
+                words.extend(record[i+56:i+59])
+                words.extend(record[i+60:i+63])
+        if variant == TRACE_BASE3:
+            samples[-1]["routes"] = words
+        else:
+            samples[-1]["route_sha256"] = sha256(struct.pack(f"<{len(words)}I", *words)).hexdigest()
     return dict(first_token=first, dispatches=dict(Counter(labels)), samples=samples,
                 start_ns=start, wall_ns=perf_counter_ns()-start)
 
@@ -285,7 +297,7 @@ def run(target, core_path, core, command_type):
         triple_trials = [decode(target, draft, arm=arm) for arm in TRIPLE_ORDER]
         triple_replays = {arm: decode(target, draft, arm=arm, replay=True) for arm in TRIPLES}
         memory_trials = [decode(target, draft, arm=arm) for arm in MEMORY_ORDER]
-        profiles = {arm: _profile(target, variant, triple_replays["delta"])
+        profiles = {arm: _profile(target, variant, triple_replays["base"])
                     for arm, variant in TRACES.items()}
         return dict(method=METHOD, profiles=profiles, memory_trials=memory_trials,
                     matrix_bytes=target.bytes, seed=SEED, backend="level_zero", draft_rows=40960,

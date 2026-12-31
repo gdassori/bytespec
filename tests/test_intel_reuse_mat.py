@@ -115,6 +115,28 @@ class ReuseMatrixTests(unittest.TestCase):
                 self.host.simulate_reuse_gu(result, self.gu, *gate_up, members)
                 self.host.simulate_reuse_down(result, self.down, down, members)
                 self.assertTrue(bytes(expected) == bytes(result))
+                if batch == 3:
+                    words = [w for w in members if w]
+                    count = len(words)
+                    compact = (U*32)(*words)
+                    compact[24:27] = [512, 1, count]
+                    compact[28:31] = [2048, 1, count]
+                    gu3 = type(self.gu).from_buffer_copy(self.gu)
+                    down3 = type(self.down).from_buffer_copy(self.down)
+                    gu3[20] = down3[20] = 1
+                    result = type(self.arena).from_buffer_copy(self.arena)
+                    self.host.simulate_reuse_gu(result, gu3, *gate_up, compact)
+                    self.host.simulate_reuse_down(result, down3, down, compact)
+                    self.assertTrue(bytes(expected) == bytes(result))
+
+    def test_invalid_compact_leaders_are_rejected_before_any_reads(self):
+        self.gu[4] = self.down[4] = 3
+        self.gu[20] = self.down[20] = 1
+        for z, word in ((0, 25), (0, 256), (2, 1), (0, 0x1901), (0, 0x1a110901)):
+            members = (U*32)()
+            members[z] = word
+            self.host.simulate_reuse_gu(None, self.gu, *([None]*4), members)
+            self.host.simulate_reuse_down(None, self.down, None, members)
 
     def test_stale_member_beyond_short_batch_rejects_whole_group(self):
         before = bytes(self.arena)
