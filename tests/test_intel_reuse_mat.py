@@ -177,8 +177,8 @@ class ReuseMatrixTests(unittest.TestCase):
             self.host.simulate_reuse_down(None, self.down, None, members)
 
     def test_b4_compact_second_rank_and_four_member_prefix(self):
-        # One four-member group and twenty-eight distinct experts would
-        # exceed 32 slots. Use one repeated expert and 28 singletons instead.
+        # One four-member group and 28 singletons fill all 32 slots,
+        # exercising both halves of the compact 16-group launch.
         selection = list(range(32))
         for slot in (8, 16, 24):
             selection[slot] = selection[0]
