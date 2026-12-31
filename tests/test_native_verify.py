@@ -113,14 +113,13 @@ def check_stream(case, exe, folder):
     def invoke(mode, data):
         run = subprocess.run([exe, core, table, mode], input=b"".join(data), capture_output=True, timeout=30)
         if run.returncode == 77:
-            return None, None
+            case.skipTest("The native verifier requires AVX2, FMA and F16C")
         case.assertEqual(run.returncode, 0, run.stderr)
         case.assertEqual(len(run.stdout) % frame, 0)
         return [run.stdout[i:i+frame] for i in range(0, len(run.stdout), frame)], json.loads(run.stderr)
 
     serial, profile = invoke("serial", single)
-    if serial is None:
-        return
+    case.assertEqual(len(serial), len(tokens))
     case.assertEqual(profile["positions"], len(tokens)-1)
     # Feed non-greedy committed tokens too. Compare the complete residual bytes,
     # especially the response immediately after an incorrect proposal.

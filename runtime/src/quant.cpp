@@ -297,6 +297,15 @@ bool ternary_avx2_available() noexcept {
 #endif
 }
 
+bool fused_pair_available(std::uint32_t type) noexcept {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    return kernel(type,true)!=nullptr;
+#else
+    (void)type;
+    return false;
+#endif
+}
+
 double dot_row_optimized(std::uint32_t type,std::span<const std::byte> packed,
                          std::span<const float> activation) {
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))

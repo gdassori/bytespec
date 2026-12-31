@@ -162,7 +162,8 @@ void dispatch(std::uint32_t type, std::span<const std::byte> data,
     ProfileScope scope(stats.ns);
     ++stats.calls;
     if constexpr(Pair) ++stats.pairs;
-    stats.packed_bytes+=data.size();
+    // A scalar pair traverses the matrix twice, even for one logical call.
+    stats.packed_bytes+=data.size()*(Pair && !fused_pair_available(type) ? 2u : 1u);
     const auto stride=data.size()/y.size();
     const auto evaluate=[&](std::size_t begin,std::size_t end) {
         if(begin==end) return;

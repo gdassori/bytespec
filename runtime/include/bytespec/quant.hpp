@@ -22,6 +22,8 @@ double dot_row(std::uint32_t type, std::span<const std::byte> packed,
 // The reference is used on unsupported architectures and for other formats.
 // Parallel summation may differ slightly from the sequential FP64 reference.
 bool ternary_avx2_available() noexcept;
+// True when a pair unpacks the matrix once for both dot products.
+bool fused_pair_available(std::uint32_t type) noexcept;
 double dot_row_optimized(std::uint32_t type, std::span<const std::byte> packed,
                          std::span<const float> activation);
 

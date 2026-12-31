@@ -240,6 +240,17 @@ class DecodeSessionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "NPU samples"):
             self.validate_result(result)
 
+    def test_missing_vocabulary_calls(self):
+        for kind in ("66", "68"):
+            for pairs in (0, 63):
+                profile = evidence()["target"]["profile"]
+                profile.update(positions=64+pairs, pairs=pairs)
+                for entry in profile["matrices"].values():
+                    entry["pairs"] = pairs
+                profile["matrices"][kind]["calls"] = 63
+                with self.assertRaisesRegex(ValueError, "matrix profile"):
+                    session.validate_profile(profile, 64, pairs, 8_000_000_000)
+
     def test_native_profiles(self):
         for keys, value in (
                 (("positions",), 64), (("pairs",), 60), (("pairs",), 61.0),

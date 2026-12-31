@@ -148,7 +148,12 @@ def validate_profile(profile, rounds, pairs, budget_ns):
         if (not isinstance(entry, dict) or set(entry) != {"calls", "pairs", "ns", "packed_bytes"} or
                 not all(positive(entry[k]) for k in ("calls", "ns", "packed_bytes")) or
                 type(entry["pairs"]) is not int or not 0 <= entry["pairs"] <= entry["calls"] or
-                (not pairs and entry["pairs"]) or (kind in ("66", "68") and entry["pairs"] < pairs)):
+                (not pairs and entry["pairs"])):
+            raise ValueError("Invalid native matrix profile")
+        # Both vocabulary shards are read on every native round. Other
+        # projections may add further reads in either execution mode.
+        if kind in ("66", "68") and (entry["pairs"] < pairs or
+                                    entry["calls"] - entry["pairs"] < rounds - pairs):
             raise ValueError("Invalid native matrix profile")
         total += entry["ns"]
     if total > budget_ns:
