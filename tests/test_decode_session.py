@@ -186,6 +186,29 @@ class DecodeSessionTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     session.validate(self.path, 20_000_000_000)
 
+    def test_cancellation_during_launch_still_cleans_up(self):
+        previous = signal.getsignal(signal.SIGTERM)
+        with patch.object(session.subprocess, "Popen") as popen, patch.object(os, "killpg") as kill:
+            proc = popen.return_value
+            proc.__enter__.return_value = proc
+            proc.poll.return_value = None
+
+            def cancel(*args, **kwargs):
+                self.assertEqual(kwargs["env"]["RUNNER_TRACKING_ID"], "job-marker")
+                self.assertNotIn("EXPECTED_BINARY", kwargs["env"])
+                signal.raise_signal(signal.SIGTERM)
+                return proc
+
+            popen.side_effect = cancel
+            report = {"phase": "decode", "conditions": []}
+            with patch.dict(os.environ, RUNNER_TRACKING_ID="job-marker"):
+                with self.assertRaisesRegex(RuntimeError, "cancelled"):
+                    session.worker(report, self.out / "bin/python", self.binary,
+                                   self.core, self.table, self.out)
+            kill.assert_called_once_with(proc.pid, signal.SIGKILL)
+            proc.wait.assert_called_once()
+            self.assertEqual(signal.getsignal(signal.SIGTERM), previous)
+
     def test_timeout_kills_process_group_and_isolates_environment(self):
         with patch.object(session.subprocess, "Popen") as popen, \
                 patch.object(os, "killpg") as kill, \

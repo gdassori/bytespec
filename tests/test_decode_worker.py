@@ -1,6 +1,10 @@
+import io
+import struct
 import unittest
+from unittest.mock import patch
+from importlib.util import find_spec
 
-from benchmarks.native_runtime.decode_worker import COUNT, SEED, VOCAB, measure
+from benchmarks.native_runtime.decode_worker import COUNT, SEED, VOCAB, measure, native
 
 
 class Draft:
@@ -29,6 +33,22 @@ class DecodeTests(unittest.TestCase):
             self.assertEqual(count, sum(a == b for a, b in zip(result["tokens"], proposals)))
             self.assertLessEqual(sum(result["step_ns"]), result["elapsed_ns"])
             self.assertEqual(result["tok_s"], COUNT * 1e9/result["elapsed_ns"])
+
+    @unittest.skipUnless(find_spec("numpy"), "Framing requires NumPy")
+    def test_native_framing(self):
+        with patch("benchmarks.native_runtime.decode_worker.subprocess.Popen") as launch:
+            proc = launch.return_value.__enter__.return_value
+            proc.stdin = io.BytesIO()
+            proc.stdout = io.BytesIO(struct.pack("<I", 111) + struct.pack("<f", 0.75)*8192)
+            proc.wait.return_value = 0
+            with native("binary", "core", "table") as step:
+                token, hidden = step(248044)
+                self.assertEqual(proc.stdin.getvalue(), struct.pack("<I", 248044))
+                self.assertEqual(token, 111)
+                self.assertEqual(hidden.shape, (4, 2048))
+                self.assertTrue((hidden == 0.75).all())
+                with self.assertRaisesRegex(RuntimeError, "Incomplete"):
+                    step(111)
 
     def test_invalid_proposal(self):
         with self.assertRaises(ValueError):

@@ -1,4 +1,5 @@
 """Supervise one private, cache-only Qwen4 CPU target and NPU draft session."""
+from contextlib import contextmanager
 from hashlib import sha256
 import json
 import math
@@ -45,23 +46,53 @@ def checkpoint(report):
     return {core: before, table: table_before}
 
 
+@contextmanager
+def watch_cancellation():
+    # Mark cancellation even during Popen. Raising from a signal handler in
+    # that window could skip the group cleanup before proc is assigned.
+    cancelled = False
+
+    def mark(signum, frame):
+        nonlocal cancelled
+        cancelled = True
+
+    def check():
+        if cancelled:
+            raise RuntimeError("Decode worker cancelled")
+
+    previous = {}
+    try:
+        for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            previous[signum] = signal.signal(signum, mark)
+        yield check
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+    check()
+
+
 def worker(report, python, binary, core, table, output):
     command = [str(python), "-Es", "-m", "benchmarks.native_runtime.decode_worker",
                str(binary), str(core), str(table), str(output)]
     env = {"LC_ALL": "C", "PATH": os.defpath, "HOME": str(python.parent.parent),
            "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "6"}
+    # Preserve the job's orphan cleanup marker, never its credentials.
+    if "RUNNER_TRACKING_ID" in os.environ:
+        env["RUNNER_TRACKING_ID"] = os.environ["RUNNER_TRACKING_ID"]
     hw.wait_ready(report)
     deadline = time.monotonic() + 1200
-    with (output / "decode-worker.stdout").open("xb") as stdout, \
+    with watch_cancellation() as check_cancelled, (output / "decode-worker.stdout").open("xb") as stdout, \
             (output / "decode-worker.stderr").open("xb") as stderr:
         with subprocess.Popen(command, cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
                               stdout=stdout, stderr=stderr, start_new_session=True) as proc:
             try:
                 while proc.poll() is None:
+                    check_cancelled()
                     hw.check(report)
                     if time.monotonic() >= deadline:
                         raise RuntimeError("Decode worker timed out")
                     time.sleep(0.1)
+                check_cancelled()
                 hw.check(report)
                 if proc.returncode:
                     raise RuntimeError(f"Decode worker exited {proc.returncode}")
