@@ -1,5 +1,7 @@
 #include "bytespec/recurrent.hpp"
 
+#include "bytespec/profile.hpp"
+
 #include <array>
 #include <bit>
 #include <cmath>
@@ -147,6 +149,35 @@ void sequence(bool merged) {
         require(recurrent_step(model, c, 0, tokens[i], state) == y);
     }
 
+    // Compare both checkpoints by resuming from them. Exercise a cold pair,
+    // a rejection with a different successor, and an accepted warm pair.
+    RecurrentState current, proposed, serial;
+    for (std::size_t i = 0; i < tokens.size(); i += 2) {
+        decode_profile = {};
+        const auto pair = recurrent_pair(model, c, 0, tokens[i], tokens[i + 1], current, proposed);
+        const auto stats = decode_profile.matrices[0];
+        require(stats.calls == (merged ? 3U : 5U) && stats.pairs == stats.calls);
+        require(pair[0] == recurrent_step(model, c, 0, tokens[i], serial));
+        auto rejected = serial;
+        require(pair[1] == recurrent_step(model, c, 0, tokens[i + 1], serial));
+        auto accepted = proposed;
+        auto reference = serial;
+        for (const auto& token : tokens) {
+            require(recurrent_step(model, c, 0, token, current) ==
+                    recurrent_step(model, c, 0, token, rejected));
+            require(recurrent_step(model, c, 0, token, accepted) ==
+                    recurrent_step(model, c, 0, token, reference));
+        }
+        current = proposed;
+    }
+    rejects([&] { recurrent_pair(model, c, 0, tokens[0], tokens[1], current, current); });
+    rejects([&] { recurrent_pair(model, c, 0, tokens[0], {}, current, proposed); });
+    rejects([&] { recurrent_pair(model, c, 0, tokens[0],
+                                 Values{0, std::numeric_limits<float>::infinity()}, current, proposed); });
+    const auto resumed = recurrent_step(model, c, 0, tokens[0], serial);
+    require(recurrent_step(model, c, 0, tokens[0], current) == resumed);
+    require(recurrent_step(model, c, 0, tokens[0], proposed) == resumed);
+
     const auto other = fixture(merged);
     rejects([&] { recurrent_step(other, c, 0, tokens[0], state); });
     rejects([&] { recurrent_step(model, c, 1, tokens[0], state); });
@@ -170,7 +201,10 @@ int main() {
         const auto valid = fixture(true);
         RecurrentState state;
         rejects([&] { recurrent_step(model, config(), 0, Values{1, 2}, state); });
-        // Even a final projection error must leave the initial state unbound.
+        RecurrentState proposed;
+        rejects([&] { recurrent_pair(model, config(), 0, Values{1, 2}, Values{2, 1}, state, proposed); });
+        // Even a final projection error must leave both checkpoints unbound.
+        require(recurrent_step(valid, config(), 0, Values{0, 0}, proposed) == Values(2));
         require(recurrent_step(valid, config(), 0, Values{0, 0}, state) == Values(2));
     }
     std::cout << "Recurrent target controls passed\n";

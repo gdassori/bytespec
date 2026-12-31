@@ -1,4 +1,6 @@
 #include "bytespec/infer_mat.hpp"
+#include "bytespec/profile.hpp"
+#include "bytespec/quant.hpp"
 
 #include <array>
 #include <bit>
@@ -185,6 +187,15 @@ void check_parallel() {
     const auto bytes = std::as_bytes(std::span(weights));
     parallel_matvec(0, bytes, x, y);
     for (std::size_t i = 0; i < rows; ++i) near(y[i], 2*static_cast<double>(i) - 3);
+    decode_profile = {};
+    std::vector<float> a(rows), b(rows);
+    parallel_pair(0,bytes,x,x,a,b);
+    require(a==y && b==y);
+    require(decode_profile.matrices[0].packed_bytes==bytes.size()*2);
+    std::vector<std::byte> u27(rows*width/128*80);
+    parallel_pair(66,u27,x,x,a,b);
+    const auto passes=ternary_avx2_available()?1u:2u;
+    require(decode_profile.matrices[66].packed_bytes==u27.size()*passes);
     rejects([&] { parallel_matvec(0, bytes, x, {}); });
     rejects([&] { parallel_matvec(0, bytes.subspan(1), x, y); });
     weights.back() = std::numeric_limits<float>::infinity();

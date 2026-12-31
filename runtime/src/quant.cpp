@@ -7,7 +7,12 @@
 #include <bit>
 #include <cmath>
 #include <limits>
+#include <memory>
 #include <stdexcept>
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <cpuid.h>
+#endif
 
 namespace bytespec {
 namespace {
@@ -81,7 +86,7 @@ int trit(std::span<const std::byte> packed, std::size_t i) {
     return trits[s.digit][byte(packed,s.offset)];
 }
 
-float grid(unsigned code) {
+const std::array<float,256>& grid() {
     // The format defines one positive FP32 scale for each nonzero code.
     static const auto values=[] {
         std::array<float,256> v{};
@@ -89,7 +94,7 @@ float grid(unsigned code) {
             v[i]=static_cast<float>(std::exp2((static_cast<double>(i)-328.0)/32.0));
         return v;
     }();
-    return values[code];
+    return values;
 }
 
 QuantLayout supported(std::uint32_t type) {
@@ -127,7 +132,7 @@ void decode_block(std::uint32_t type, std::span<const std::byte> packed, std::sp
     case 67: {
         // Four sub-blocks: scale codes, all high bytes, then all low bytes.
         for (std::size_t g=0;g<4;++g) {
-            const auto scale=grid(byte(packed,g));
+            const auto scale=grid()[byte(packed,g)];
             for (std::size_t i=0;i<128;++i) {
                 const auto s=slots[i];
                 const auto offset=s.offset<2?4+2*g+s.offset:12+24*g+s.offset-2;
@@ -189,44 +194,68 @@ std::size_t row_bytes(QuantLayout layout,std::size_t width) {
 }
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-struct alignas(32) TritChunk {
-    std::array<std::uint8_t,16> low;
-    std::array<std::uint8_t,16> high;
-    std::array<std::uint32_t,8> power;
-};
-static_assert(sizeof(TritChunk)==64 && offsetof(TritChunk, power)==32);
-
-constexpr auto chunk_table() {
-    std::array<TritChunk,16> table{};
-    constexpr std::array<unsigned,5> powers={1,3,9,27,81};
-    for (std::size_t chunk=0;chunk<table.size();++chunk) {
-        auto& entry=table[chunk];
-        entry.low.fill(0x80);
-        entry.high.fill(0x80);
-        for (std::size_t lane=0;lane<8;++lane) {
-            const auto s=slots[8*chunk+lane];
-            if (s.offset<16) entry.low[lane]=static_cast<std::uint8_t>(s.offset);
-            else entry.high[lane]=static_cast<std::uint8_t>(s.offset-16);
-            entry.power[lane]=powers[s.digit];
+// Cache a permutation of each activation vector once per projection. The
+// registers then consume all 24 low bytes at each digit position, followed
+// by the eight high digits. No weight buffer, padding or row copies needed.
+constexpr auto digit_order(bool pentary) {
+    std::array<std::size_t,128> order{};
+    for (std::size_t i=0;i<order.size();++i) {
+        const auto slot=slots[i];
+        std::size_t index=slot.offset<2 ? 120+4*slot.offset+slot.digit
+                                        : 24*slot.digit+slot.offset-2;
+        if (pentary) {
+            const auto digit=i/4%8;
+            index=digit<6 ? 32*(digit%3)+8*(i/32)+4*(digit/3)+i%4
+                          : 96+16*(digit-6)+4*(i/32)+i%4;
         }
+        order[index]=i;
     }
-    return table;
+    return order;
 }
-constexpr auto chunks=chunk_table();
 
-extern "C" double bytespec_trit_dot_avx2(const std::byte*,const float*,
-                                          const TritChunk*,std::size_t);
+constexpr auto trit_order=digit_order(false);
+constexpr auto p5_order=digit_order(true);
 
-double trit_sum(std::span<const std::byte> raw,std::span<const float> x,
-                std::size_t first_chunk,std::size_t n) {
-    // Stage only the compressed 26-byte payload. No dense weight buffer is
-    // materialized, and SIMD loads never cross the legal source block.
-    std::array<std::byte,32> staged{};
-    std::copy(raw.begin(),raw.end(),staged.begin());
-    return bytespec_trit_dot_avx2(staged.data(),x.data(),chunks.data()+first_chunk,n);
+// Each four-lane FMA now reads a single cache line, even when the caller's
+// original FP32 vector was unaligned. The stride is fixed in the assembly.
+struct alignas(32) InputBlock { double values[128]; };
+static_assert(sizeof(InputBlock)==1024);
+
+std::unique_ptr<InputBlock[]> prepare(std::uint32_t type,std::span<const float> x) {
+    const auto& order=type==64?p5_order:trit_order;
+    const auto count=x.size()/order.size();
+    auto p=std::make_unique_for_overwrite<InputBlock[]>(count);
+    for (std::size_t i=0;i<count;++i)
+        for (std::size_t j=0;j<order.size();++j)
+            p[i].values[j]=finite(x[i*order.size()+order[j]]);
+    return p;
+}
+
+// SysV returns the two independent FP64 sums in xmm0 and xmm1.
+struct Sums { double first, second; };
+using Kernel=Sums(const std::byte*,const InputBlock*,const InputBlock*,std::size_t,const float*);
+extern "C" {
+    Kernel bytespec_t3_1_0, bytespec_t3_1_1;
+    Kernel bytespec_p5_1_0, bytespec_p5_1_1;
+    Kernel bytespec_u27_1_0, bytespec_u27_1_1;
+    Kernel bytespec_t3_2_0, bytespec_t3_2_1;
+    Kernel bytespec_u81_1_0, bytespec_u81_1_1;
+    Kernel bytespec_t3_3_0, bytespec_t3_3_1;
+}
+
+Kernel* kernel(std::uint32_t type,bool pair) noexcept {
+    if (!ternary_avx2_available()) return nullptr;
+    switch (type) {
+    case 63: return pair ? bytespec_t3_1_1 : bytespec_t3_1_0;
+    case 64: return pair ? bytespec_p5_1_1 : bytespec_p5_1_0;
+    case 66: return pair ? bytespec_u27_1_1 : bytespec_u27_1_0;
+    case 67: return pair ? bytespec_t3_2_1 : bytespec_t3_2_0;
+    case 68: return pair ? bytespec_u81_1_1 : bytespec_u81_1_0;
+    case 69: return pair ? bytespec_t3_3_1 : bytespec_t3_3_0;
+    default: return nullptr;
+    }
 }
 #endif
-
 
 } // namespace
 
@@ -255,56 +284,40 @@ double dot_row(std::uint32_t type,std::span<const std::byte> packed,
 
 bool ternary_avx2_available() noexcept {
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-    return __builtin_cpu_supports("avx2");
+    // CPU builtins also check the OS vector state. Clang does not accept
+    // "f16c" in all versions of __builtin_cpu_supports, so check leaf 1.
+    static const bool available=[] {
+        unsigned eax=0, ebx=0, ecx=0, edx=0;
+        return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") &&
+               __get_cpuid(1,&eax,&ebx,&ecx,&edx) && (ecx&bit_F16C)!=0;
+    }();
+    return available;
 #else
     return false;
 #endif
 }
 
-namespace {
-
+bool fused_pair_available(std::uint32_t type) noexcept {
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-bool optimized_type(std::uint32_t type) noexcept {
-    return ternary_avx2_available() && (type==63 || type==67 || type==69);
-}
-
-double trit_dot_validated(std::uint32_t type,QuantLayout layout,
-                          std::span<const std::byte> packed,std::span<const float> activation) {
-    double sum=0;
-    for (std::size_t i=0,j=0;i<activation.size();i+=layout.elements,j+=layout.bytes) {
-        auto block=packed.subspan(j,layout.bytes);
-        auto x=activation.subspan(i,layout.elements);
-        if (type==63) {
-            sum+=trit_sum(block.subspan(2),x,0,16)*half(block,0);
-        } else if (type==69) {
-            auto payload=block.subspan(4);
-            sum+=trit_sum(payload,x.first(64),0,8)*half(block,0);
-            sum+=trit_sum(payload,x.subspan(64),8,8)*half(block,2);
-        } else {
-            for (std::size_t g=0;g<4;++g) {
-                std::array<std::byte,26> payload{};
-                std::copy_n(block.begin()+static_cast<std::ptrdiff_t>(4+2*g),2,payload.begin());
-                std::copy_n(block.begin()+static_cast<std::ptrdiff_t>(12+24*g),24,payload.begin()+2);
-                sum+=trit_sum(payload,x.subspan(128*g,128),0,16)*grid(byte(block,g));
-            }
-        }
-    }
-    if (!std::isfinite(sum)) throw std::runtime_error("Non-finite dot product");
-    return sum;
-}
+    return kernel(type,true)!=nullptr;
+#else
+    (void)type;
+    return false;
 #endif
-
-} // namespace
+}
 
 double dot_row_optimized(std::uint32_t type,std::span<const std::byte> packed,
                          std::span<const float> activation) {
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-    if (optimized_type(type)) {
+    if (const auto fn=kernel(type,false)) {
         const auto layout=supported(type);
         if (packed.size()!=row_bytes(layout,activation.size()))
             throw std::runtime_error("Row storage mismatch");
-        for (float v:activation) (void)finite(v);
-        return trit_dot_validated(type,layout,packed,activation);
+        const auto x=prepare(type,activation);
+        const auto sum=fn(packed.data(),x.get(),nullptr,activation.size()/layout.elements,
+                          type==67?grid().data():nullptr).first;
+        if (!std::isfinite(sum)) throw std::runtime_error("Non-finite dot product");
+        return sum;
     }
 #endif
     return dot_row(type,packed,activation);
@@ -319,23 +332,47 @@ void matvec(std::uint32_t type,std::span<const std::byte> packed,
         result[i]=narrow(dot_row(type,packed.subspan(i*size,size),activation));
 }
 
-void matvec_optimized(std::uint32_t type,std::span<const std::byte> packed,
-                      std::span<const float> activation,std::span<float> result) {
+namespace {
+
+template<bool Pair>
+void project_rows(std::uint32_t type,std::span<const std::byte> data,
+                  std::span<const float> x0,std::span<const float> x1,
+                  std::span<float> y0,std::span<float> y1) {
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-    if (optimized_type(type)) {
+    if (const auto fn=kernel(type,Pair)) {
         const auto layout=supported(type);
-        const auto size=row_bytes(layout,activation.size());
-        if (result.empty() || packed.size()%size || packed.size()/size!=result.size())
+        const auto size=row_bytes(layout,x0.size());
+        if (y0.empty() || data.size()%size || data.size()/size!=y0.size())
             throw std::runtime_error("Matrix storage mismatch");
-        for (float v:activation) (void)finite(v);
-        for (std::size_t i=0;i<result.size();++i) {
-            const auto row=packed.subspan(i*size,size);
-            result[i]=narrow(trit_dot_validated(type,layout,row,activation));
+        const auto first=prepare(type,x0);
+        const auto second=Pair?prepare(type,x1):nullptr;
+        const auto scales=type==67?grid().data():nullptr;
+        const auto blocks=x0.size()/layout.elements;
+        for (std::size_t i=0;i<y0.size();++i) {
+            const auto sums=fn(data.data()+i*size,first.get(),second.get(),blocks,scales);
+            y0[i]=narrow(sums.first);
+            if constexpr (Pair) y1[i]=narrow(sums.second);
         }
         return;
     }
 #endif
-    matvec(type,packed,activation,result);
+    matvec(type,data,x0,y0);
+    if constexpr (Pair) matvec(type,data,x1,y1);
+}
+
+} // namespace
+
+void matvec_optimized(std::uint32_t type,std::span<const std::byte> packed,
+                      std::span<const float> activation,std::span<float> result) {
+    project_rows<false>(type,packed,activation,{},result,{});
+}
+
+void matvec_pair_optimized(std::uint32_t type, std::span<const std::byte> data,
+                           std::span<const float> x0, std::span<const float> x1,
+                           std::span<float> y0, std::span<float> y1) {
+    if (x0.size()!=x1.size() || y0.size()!=y1.size())
+        throw std::runtime_error("Paired projection shape mismatch");
+    project_rows<true>(type,data,x0,x1,y0,y1);
 }
 
 } // namespace bytespec

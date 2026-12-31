@@ -61,3 +61,9 @@ $(BUILD)/mtp-hc-test: src/gguf.cpp src/quant.cpp src/trit_dot_x86_64.S src/hc.cp
 
 $(BUILD)/mtp-qkv-test: src/gguf.cpp src/quant.cpp src/trit_dot_x86_64.S src/mtp_qkv.cpp tests/mtp_qkv_test.cpp include/bytespec/mtp_qkv.hpp include/bytespec/gguf.hpp include/bytespec/quant.hpp include/bytespec/qwen4_config.hpp | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) src/gguf.cpp src/quant.cpp src/trit_dot_x86_64.S src/mtp_qkv.cpp tests/mtp_qkv_test.cpp $(LDFLAGS) -o "$@"
+
+$(BUILD)/projection-profile: $(MATRIX) tools/projection_profile.cpp $(HEADERS) | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -fopenmp -DBYTESPEC_PAIR $(filter %.cpp %.S,$^) $(LDFLAGS) -o "$@"
+
+$(BUILD)/decoder-fixture: $(MODEL) tests/decoder_fixture.cpp $(HEADERS) | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -fopenmp $(filter %.cpp %.S,$^) $(LDFLAGS) -o "$@"

@@ -12,17 +12,35 @@ from unittest.mock import patch
 from benchmarks.native_runtime import decode_session as session, kernel_session
 
 
-def evidence():
-    def arm(seconds):
+def evidence(hits=(0, 2, 62)):
+    """Each accepted position i emits i and i+1. A rejection emits just i."""
+    def arm(seconds, rounds=64, pairs=0):
+        step = seconds * 15_000_000
+        native = [step - 150] * rounds
+        budget = sum(native)
+        stages = ("ple", "mixer", "recurrent", "attention", "ffn", "vocabulary")
+        # Nested measurements can add up to more than the complete wall time.
+        profile = dict(positions=rounds + pairs, pairs=pairs,
+                       stages_ns={k: budget // 8 for k in stages}, layer_ns=[budget // 50] * 40,
+                       matrices={k: dict(calls=rounds, pairs=pairs, ns=budget // 5, packed_bytes=100)
+                                 for k in ("63", "66", "68")})
         return dict(tokens=list(range(64)), elapsed_ns=seconds*10**9, tok_s=64/seconds,
-                    warm_ns=100, first_token=47, step_ns=[seconds*15_000_000]*64)
-    proposed = list(range(63)) + [42]
-    samples = [dict(position=i, token=i-1 if i else 47, proposal=p,
-                    attention_ns=50, experts_ns=20, vocab_ns=9, wall_ns=80)
-               for i, p in enumerate(proposed)]
-    return dict(schema_version=1, seed=248044, cpu_threads=6, kv="fp32",
-                method="sequential-depth-one", setup_ns=9000, target=arm(8),
-                verified=arm(4), proposed=proposed, accepted=63,
+                    warm_ns=100, first_token=47, step_ns=[step]*rounds,
+                    target_ns=native, profile=profile)
+
+    proposed, samples = [], []
+    for i in range(64):
+        sample = dict(position=i, token=i-1 if i else 47, attention_ns=50, wall_ns=51)
+        if i-1 not in hits:
+            if i == 63:
+                break
+            proposed.append(i if i in hits else 99)
+            sample.update(proposal=proposed[-1], experts_ns=20, vocab_ns=9, wall_ns=80)
+        samples.append(sample)
+    return dict(schema_version=2, seed=248044, cpu_threads=6, kv="fp32",
+                method="batch-two-depth-one", setup_ns=9000, target=arm(8),
+                verified=arm(4, 64 - len(hits), len(proposed)), proposed=proposed,
+                accepted=len(hits),
                 npu=dict(requested_device="NPU", execution_devices=["NPU.0"], samples=samples))
 
 
@@ -147,44 +165,122 @@ class DecodeSessionTests(unittest.TestCase):
         self.assertEqual(report["phase"], "verify")
         self.assertNotIn("decode_sha256", report)
 
-    def test_placement_parity_timings_and_acceptance(self):
+    def validate_result(self, result):
+        self.path.write_text(json.dumps(result))
+        self.control.write_text(json.dumps(result["target"]))
+        return session.validate(self.path, 20_000_000_000)
+
+    def test_accept_reject_and_single_tail(self):
+        for hits in ((), range(0, 64, 2), (0, 2, 61), (1, 4, 62)):
+            with self.subTest(hits=hits):
+                result = evidence(hits)
+                digest, control = self.validate_result(result)
+                self.assertEqual(digest, sha256(self.path.read_bytes()).hexdigest())
+                self.assertEqual(control, sha256(self.control.read_bytes()).hexdigest())
+
+    def test_independent_control_mismatch(self):
         self.control.write_text(json.dumps(evidence()["target"]))
+        result = evidence()
+        result["target"]["warm_ns"] += 1
+        self.path.write_text(json.dumps(result))
+        with self.assertRaisesRegex(ValueError, "control mismatch"):
+            session.validate(self.path, 20_000_000_000)
+
+    def test_placement_parity_timings_and_acceptance(self):
+        proposed = evidence()["proposed"]
         for arm, key, value in (
                 ("npu", "execution_devices", ["CPU", "NPU"]),
                 ("target", "elapsed_ns", 0),
+                ("target", "target_ns", [0] * 64),
                 ("verified", "elapsed_ns", True),
                 ("verified", "step_ns", [1] * 63),
-                ("verified", "step_ns", [100_000_000] * 64),
+                ("verified", "step_ns", [100_000_000] * 61),
+                ("verified", "target_ns", [1] * 60),
+                ("verified", "target_ns", [True] * 61),
+                ("verified", "target_ns", [60_000_001] * 61),
+                ("verified", "target_ns", [60_000_000] * 61),
                 ("verified", "first_token", 0),
                 ("npu", "samples", []),
                 (None, "cpu_threads", 1),
+                (None, "method", "sequential-depth-one"),
+                (None, "schema_version", 1),
                 ("verified", "tok_s", float("nan")),
                 ("verified", "tok_s", 8),
+                ("verified", "tok_s", 61 / 4),
                 ("target", "tokens", list(range(63)) + [62]),
                 ("verified", "tokens", list(range(63))),
-                (None, "proposed", list(range(63)) + [248320]),
-                (None, "proposed", [False] + list(range(1, 63)) + [42]),
-                (None, "accepted", 64)):
+                (None, "proposed", [248320] + proposed[1:]),
+                (None, "proposed", [False] + proposed[1:]),
+                (None, "proposed", proposed[:-1]),
+                (None, "proposed", proposed + [99]),
+                (None, "accepted", 64),
+                (None, "accepted", 3.0)):
             with self.subTest(arm=arm, key=key):
                 result = evidence()
                 (result[arm] if arm else result)[key] = value
-                self.path.write_text(json.dumps(result))
                 with self.assertRaises(ValueError):
-                    session.validate(self.path, 20_000_000_000)
-        self.path.write_text(json.dumps(evidence()))
+                    self.validate_result(result)
+        self.validate_result(evidence())
         with self.assertRaises(ValueError):
             session.validate(self.path, 11_999_999_999)
 
     def test_npu_stage_evidence_and_prefix(self):
-        self.control.write_text(json.dumps(evidence()["target"]))
-        for key, value in (("position", 3), ("token", 5), ("proposal", 40),
-                           ("experts_ns", 0), ("wall_ns", 78), ("wall_ns", 90_000_000)):
-            with self.subTest(key=key):
+        for i, key, value in (
+                (10, "position", 3), (10, "token", 5), (10, "proposal", 40),
+                (10, "experts_ns", 0), (10, "wall_ns", 78), (10, "wall_ns", 90_000_000),
+                (1, "token", 1), (1, "proposal", 1), (1, "experts_ns", 1),
+                (1, "attention_ns", False), (1, "wall_ns", 49), (1, "wall_ns", 71)):
+            with self.subTest(i=i, key=key):
                 result = evidence()
-                result["npu"]["samples"][10][key] = value
-                self.path.write_text(json.dumps(result))
+                result["npu"]["samples"][i][key] = value
                 with self.assertRaises(ValueError):
-                    session.validate(self.path, 20_000_000_000)
+                    self.validate_result(result)
+        result = evidence(())
+        result["npu"]["samples"].append(dict(position=63, token=62, attention_ns=50, wall_ns=51))
+        with self.assertRaisesRegex(ValueError, "NPU samples"):
+            self.validate_result(result)
+
+    def test_missing_vocabulary_calls(self):
+        for kind in ("66", "68"):
+            for pairs in (0, 63):
+                profile = evidence()["target"]["profile"]
+                profile.update(positions=64+pairs, pairs=pairs)
+                for entry in profile["matrices"].values():
+                    entry["pairs"] = pairs
+                profile["matrices"][kind]["calls"] = 63
+                with self.assertRaisesRegex(ValueError, "matrix profile"):
+                    session.validate_profile(profile, 64, pairs, 8_000_000_000)
+
+    def test_native_profiles(self):
+        for keys, value in (
+                (("positions",), 64), (("pairs",), 60), (("pairs",), 61.0),
+                (("stages_ns", "mixer"), 0), (("stages_ns", "extra"), 10),
+                (("stages_ns", "attention"), 3_000_000_000),
+                (("layer_ns",), [10] * 39), (("layer_ns", 1), True),
+                (("layer_ns", 2), 3_000_000_000),
+                (("matrices", "70"), {}), (("matrices", "68", "calls"), 0),
+                (("matrices", "66", "pairs"), 60), (("matrices", "68", "pairs"), 60),
+                (("matrices", "63", "pairs"), 62), (("matrices", "63", "pairs"), -1),
+                (("matrices", "63", "pairs"), False),
+                (("matrices", "63", "packed_bytes"), 0), (("matrices", "66", "ns"), 0),
+                (("matrices", "63", "ns"), 3_000_000_000)):
+            with self.subTest(keys=keys, value=value):
+                result = evidence()
+                entry = result["verified"]["profile"]
+                for key in keys[:-1]:
+                    entry = entry[key]
+                entry[keys[-1]] = value
+                with self.assertRaises(ValueError):
+                    self.validate_result(result)
+        for kind in ("66", "68"):
+            result = evidence()
+            del result["verified"]["profile"]["matrices"][kind]
+            with self.assertRaisesRegex(ValueError, "matrix kinds"):
+                self.validate_result(result)
+        result = evidence()
+        result["target"]["profile"]["matrices"]["66"]["pairs"] = 1
+        with self.assertRaisesRegex(ValueError, "matrix profile"):
+            self.validate_result(result)
 
     def test_cancellation_during_launch_still_cleans_up(self):
         previous = signal.getsignal(signal.SIGTERM)

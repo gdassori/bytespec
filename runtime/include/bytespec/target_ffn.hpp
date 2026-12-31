@@ -2,6 +2,7 @@
 
 #include "bytespec/qwen4_config.hpp"
 
+#include <array>
 #include <cstdint>
 #include <span>
 #include <vector>
@@ -12,6 +13,11 @@ namespace bytespec {
 // the NextN block, which has its own routed and shared expert weights.
 std::vector<float> target_ffn(const ModelFile& model, const Qwen4Config& config,
                               std::uint32_t layer, std::span<const float> mixed);
+
+// Route independently and evaluate common experts in a single projection pass.
+std::array<std::vector<float>, 2> target_ffn_pair(
+    const ModelFile& model, const Qwen4Config& config, std::uint32_t layer,
+    std::span<const float> x0, std::span<const float> x1);
 
 struct PleState {
     // Normalized gated values in time-major order, oldest token first.

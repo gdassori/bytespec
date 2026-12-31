@@ -1,5 +1,7 @@
 #include "bytespec/target_ffn.hpp"
 
+#include "bytespec/profile.hpp"
+
 #include <array>
 #include <bit>
 #include <cmath>
@@ -84,7 +86,7 @@ void fixture(const char* path, Layout layout) {
             number(data, integer ? std::bit_cast<std::uint32_t>(static_cast<std::int32_t>(x))
                                  : std::bit_cast<std::uint32_t>(x), 4);
     };
-    weight("ffn_gate_inp", {2, 3}, {100,0, 102,0, 101,0});
+    weight("ffn_gate_inp", {2, 3}, {100,1, 102,-1, 101,0});
     if (layout == Layout::tiers || layout == Layout::invalid_map) {
         weight("ffn_gate_exps", {2,1,2}, {9,0, -1,0});
         weight("ffn_up_exps", {2,1,2}, {9,0, 3,0});
@@ -155,6 +157,7 @@ void test(const char* path, Layout layout) {
     const std::array mixed{1.F, 0.F};
     if (layout == Layout::invalid_map) {
         rejects([&] { target_ffn(model, c, 0, mixed); });
+        rejects([&] { target_ffn_pair(model, c, 0, mixed, mixed); });
         return;
     }
     const auto y = target_ffn(model, c, 0, mixed);
@@ -166,6 +169,28 @@ void test(const char* path, Layout layout) {
     close(y[1], 2*a + b - 4*shared);
     rejects([&] { target_ffn(model, c, 2, mixed); });
     rejects([&] { target_ffn(model, c, 0, std::span(mixed).first(1)); });
+
+    // Same, reversed and tied scores cover disjoint sets, partial overlap and
+    // matching global IDs at different ranks in each expert layout.
+    for (auto second : {std::array{.75F, 0.F}, std::array{-.5F, 0.F}, std::array{.5F, .5F}}) {
+        for (auto active : {1U, 2U, 3U}) {
+            auto config = c;
+            config.active_experts = active;
+            decode_profile = {};
+            const auto pair = target_ffn_pair(model, config, 0, mixed, second);
+            const auto stats = decode_profile.matrices[0];
+            const unsigned overlap = active == 3 || second[0] == .75F ? active : active - 1;
+            const unsigned projections = layout == Layout::fused ? 2 : 3;
+            // Router and four shared projections are paired for every route.
+            require(stats.pairs == 5 + projections * overlap);
+            require(stats.calls == 5 + projections * (2 * active - overlap));
+            require(pair[0] == target_ffn(model, config, 0, mixed));
+            require(pair[1] == target_ffn(model, config, 0, second));
+        }
+    }
+    rejects([&] { target_ffn_pair(model, c, 0, mixed, {}); });
+    rejects([&] { target_ffn_pair(model, c, 0, {}, mixed); });
+    rejects([&] { target_ffn_pair(model, c, 2, mixed, mixed); });
 
     PleState state;
     const std::array tokens{3U, 1U, 2U, 0U, 4U};
