@@ -128,7 +128,7 @@ void simulate_dense3_signed(float *arena, uint *p, const uchar *weights) {
     simulate_groups(arena, p, weights, 0, NULL, NULL, NULL, dense3_signed, NULL);
 }
 
-static uint simulate_tiles(float *arena, uint *p, const uchar *weights, Projection project) {
+static uint simulate_tiles(float *arena, uint *p, const uchar *weights, Projection project, uint batch) {
     // Two SIMD16 subgroups each reduce a pair of rows. Count active
     // subgroups to catch duplicate work in the padded X/Y and Z groups.
     uint active = 0;
@@ -144,7 +144,7 @@ static uint simulate_tiles(float *arena, uint *p, const uchar *weights, Projecti
                     project(arena, p, weights);
                     if (!result_index) continue;
                     const uint row = 4*(group[0] + grid[0]*group[1]) + 2*get_sub_group_id();
-                    if (group[2] || row >= p[3] || result_index != (row+1 == p[3] ? 3u : 6u))
+                    if (group[2] || row >= p[3] || result_index != (row+1 == p[3] ? batch : 2*batch))
                         return UINT32_MAX;
                     if (!get_sub_group_local_id()) ++active;
                 }
@@ -152,11 +152,15 @@ static uint simulate_tiles(float *arena, uint *p, const uchar *weights, Projecti
 }
 
 uint simulate_tile3(float *arena, uint *p, const uchar *weights) {
-    return simulate_tiles(arena, p, weights, tile3);
+    return simulate_tiles(arena, p, weights, tile3, 3);
 }
 
 uint simulate_tile3_signed(float *arena, uint *p, const uchar *weights) {
-    return simulate_tiles(arena, p, weights, tile3_signed);
+    return simulate_tiles(arena, p, weights, tile3_signed, 3);
+}
+
+uint simulate_tile4(float *arena, uint *p, const uchar *weights) {
+    return simulate_tiles(arena, p, weights, tile4, 4);
 }
 
 void simulate_quad(float *arena, uint *p, const uchar *weights) {
