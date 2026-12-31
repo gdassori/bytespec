@@ -4,12 +4,13 @@ from hashlib import sha256
 import json
 import math
 from pathlib import Path
+from random import Random
 import struct
 import sys
 from time import perf_counter_ns
 
 from benchmarks.native_runtime import intel_graph, intel_session
-from benchmarks.native_runtime.decode_worker import NO_DRAFT, SEED, VOCAB, measure
+from benchmarks.native_runtime.decode_worker import COUNT, NO_DRAFT, SEED, VOCAB
 from benchmarks.native_runtime.intel_gather import Gather
 from speculative.qwen4_shared_repack import _slot
 
@@ -17,6 +18,7 @@ U, Q, P = ct.c_uint32, ct.c_uint64, ct.c_void_p
 FRAME = 3456
 ROWS = 4096
 WIDTH = 2048
+TRIALS = 3
 
 
 class Command(ct.Structure):
@@ -71,8 +73,6 @@ def reference(row, x):
 
 def probe(lib, engine, info, core, graph, indices):
     """Compare two layouts of the same eight physical experts before decode."""
-    import numpy as np
-
     name = next(n for n in indices if graph.tensors[n].kind == 67 and
                 graph.tensors[n].shape[:2] == (WIDTH, 512) and graph.tensors[n].shape[2] >= 8)
     tensor = graph.tensors[name]
@@ -80,19 +80,19 @@ def probe(lib, engine, info, core, graph, indices):
     raw = core.read(ROWS * 432)
     if len(raw) != ROWS * 432:
         raise ValueError("Truncated T3_2 sample")
-    rng = np.random.default_rng(165)
-    x = rng.integers(-127, 128, size=(2, WIDTH), dtype=np.int32).astype(np.float32) / 128
-    y = np.empty((2, 2, ROWS), dtype=np.float32)
+    rng = Random(165)
+    x = (ct.c_float * (2*WIDTH))(*(rng.randrange(-127, 128)/128 for _ in range(2*WIDTH)))
+    y = ((ct.c_float * (2*ROWS)) * 2)()
     ticks, wall = (Q*20)(), (Q*20)()
-    lib.bs_probe(engine, indices[name], raw, x.ctypes.data, y.ctypes.data, ticks, wall)
-    if not np.isfinite(y).all() or not np.array_equal(y[0].view(np.uint32), y[1].view(np.uint32)):
+    lib.bs_probe(engine, indices[name], raw, x, y, ticks, wall)
+    if bytes(y[0]) != bytes(y[1]) or not all(map(math.isfinite, y[0])):
         raise ValueError("Raw and packed T3_2 projections disagree")
     error = 0.0
     for i in range(64):
         row = i*(ROWS-1)//63
         for slot in range(2):
-            ref = reference(raw[row*432:(row+1)*432], x[slot])
-            diff = abs(float(y[0,slot,row])-ref)
+            ref = reference(raw[row*432:(row+1)*432], x[slot*WIDTH:(slot+1)*WIDTH])
+            diff = abs(y[0][slot*ROWS+row]-ref)
             if diff > 2e-5 + 2e-5 * abs(ref):
                 raise ValueError("T3_2 GPU result disagrees with scalar CPU")
             error = max(error, diff)
@@ -138,44 +138,36 @@ class Target:
             self.lib.bs_record(self.engine, batch, len(program), program)
             self.counts[batch] = len(program)
 
-    def step(self, token, proposal=None):
-        import numpy as np
-
-        batch = 1 if proposal is None else 2
+    def step(self, token):
         self.history.append(token)
         raw = self.gather.rows(self.history)
-        if batch == 2:
-            self.history.append(proposal)
-            raw += self.gather.rows(self.history)
-        if len(raw) != FRAME*batch:
+        if len(raw) != FRAME:
             raise ValueError("Invalid embedding frame")
         ids = (U*2)()
-        values = np.empty((batch, 4, WIDTH), dtype=np.float32)
-        elapsed = self.lib.bs_step(self.engine, batch, NO_DRAFT if proposal is None else proposal,
-                                   raw, ids, values.ctypes.data)
-        accepted = ids[0] == proposal
-        if batch == 2 and not accepted:
-            self.history.pop()
-        if not np.isfinite(values[:1+accepted]).all() or any(i >= VOCAB for i in ids[:1+accepted]):
+        elapsed = self.lib.bs_step(self.engine, 1, NO_DRAFT, raw, ids, None)
+        if ids[0] >= VOCAB:
             raise ValueError("Invalid Level Zero reply")
-        if len(self.history) > 1:
-            self.queue_ns.append(elapsed)
-            self.dispatches += self.counts[batch]
-            self.pairs += batch-1
-        return (ids[0], values[0]), (ids[1], values[1]) if accepted else None
+        return ids[0], elapsed
 
-    def measure(self, draft=None):
-        self.history, self.queue_ns = [], []
-        self.dispatches = self.pairs = 0
+    def measure(self):
+        self.history = []
         address, length = self.graph.arena.buffer_info()
         self.lib.bs_reset(self.engine, address, length)
-        arm, proposed, accepted = measure(self.step, draft)
-        calls = len(self.queue_ns)
-        placement = dict(vendor_id=self.info[0], device_id=self.info[1], weight_bytes=self.bytes,
-                         submissions=calls, dispatches=self.dispatches, queue_ns=self.queue_ns,
-                         blocks=40, vocabulary=VOCAB)
-        arm["profile"] = dict(positions=calls+self.pairs, pairs=self.pairs, level_zero=placement)
-        return arm, proposed, accepted
+        begin = perf_counter_ns()
+        first, _ = self.step(SEED)
+        warm_ns = perf_counter_ns() - begin
+        token, tokens, steps, queue = first, [], [], []
+        start = perf_counter_ns()
+        for _ in range(COUNT):
+            before = perf_counter_ns()
+            token, elapsed = self.step(token)
+            steps.append(perf_counter_ns() - before)
+            queue.append(elapsed)
+            tokens.append(token)
+        duration = perf_counter_ns() - start
+        return dict(first_token=first, tokens=tokens, warm_ns=warm_ns, elapsed_ns=duration,
+                    step_ns=steps, queue_ns=queue, submissions=len(queue),
+                    dispatches=len(queue)*self.counts[1], tok_s=COUNT*1e9/duration)
 
 
 def run(binary, core_path, table_path, output):
@@ -190,17 +182,14 @@ def run(binary, core_path, table_path, output):
         try:
             gpu = Target(lib, engine, graph, gather, info)
             gpu.prepare(core, output)
-            target, _, _ = gpu.measure()
-            write(output / "target-control.json", target)
-            from speculative.qwen4_mtp_draft import MtpDraft
-            begin = perf_counter_ns()
-            draft = MtpDraft(core_path, device="NPU", high_tier_only=True)
-            setup = perf_counter_ns()-begin
-            verified, proposed, accepted = gpu.measure(draft)
-            result = dict(schema_version=4, seed=SEED, target_backend="level_zero", kv="fp32",
-                          method="batch-two-depth-one", target=target, verified=verified,
-                          proposed=proposed, accepted=accepted, npu=draft.details(),
-                          setup_ns=setup, pack_ns=gpu.pack_ns)
+            trials = []
+            for i in range(TRIALS):
+                trial = gpu.measure()
+                write(output / f"target-{i}.json", trial)
+                trials.append(trial)
+            result = dict(schema_version=5, seed=SEED, target_backend="level_zero", kv="fp32",
+                          method="greedy", trials=trials, vendor_id=info[0], device_id=info[1],
+                          weight_bytes=gpu.bytes, blocks=40, vocabulary=VOCAB, pack_ns=gpu.pack_ns)
             write(output / "decode.json", result)
         finally:
             lib.bs_destroy(engine)

@@ -51,8 +51,7 @@ Engine *bs_create(U hidden, U winners, uint64_t *info) {
         fail("Invalid frame offsets");
     Engine *e = calloc(1, sizeof(*e));
     if (!e) fail("No engine memory");
-    // OpenVINO also needs to discover the NPU driver in this process.
-    ZE(zeInit(0));
+    ZE(zeInit(ZE_INIT_FLAG_GPU_ONLY));
     ze_driver_handle_t driver;
     e->dev = find_gpu(&driver, &e->props);
     info[0] = e->props.vendorId;
@@ -208,7 +207,10 @@ uint64_t bs_step(Engine *e, U batch, U draft, const unsigned char *raw, U *ids, 
         ids[i] = (U)winner[1];
     }
     U committed = ids[0] == draft ? 2 : 1;
-    memcpy(hidden, e->arena+e->hidden, committed*HIDDEN*sizeof(float));
+    const float *state = e->arena + e->hidden;
+    for (U i=0; i<committed*HIDDEN; ++i)
+        if (!isfinite(state[i])) fail("Nonfinite GPU hidden state");
+    if (hidden) memcpy(hidden, state, committed*HIDDEN*sizeof(float));
     e->cursor += committed;
     return elapsed;
 }

@@ -1,10 +1,9 @@
-"""Supervise a cache-only Qwen4 GPU target and an OpenVINO NPU draft."""
+"""Supervise a cache-only Qwen4 Vulkan target and an OpenVINO NPU draft."""
 from contextlib import contextmanager
 from hashlib import sha256
 import json
 import math
 import os
-import re
 from pathlib import Path
 import signal
 import stat
@@ -17,8 +16,6 @@ import time
 
 from benchmarks import maple_session as runner, model_cache, thinkpad_session as hw
 from benchmarks.native_runtime.kernel_session import identity, prepare
-from benchmarks.native_runtime.mtp_npu_session import checked_setup
-from benchmarks.npu_probe import verified_execution
 from benchmarks.tqwen import native_session, session as tqwen, weights
 from speculative.qwen4_mtp_inventory import CORE_BYTES
 
@@ -87,11 +84,12 @@ def watch_cancellation():
 
 
 def worker(report, python, binary, core, table, output):
-    module = "intel_worker" if report.get("target_backend") == "level_zero" else "decode_worker"
+    intel = report.get("target_backend") == "level_zero"
+    module = "intel_worker" if intel else "decode_worker"
     command = [str(python), "-Es", "-m", f"benchmarks.native_runtime.{module}",
                str(binary), str(core), str(table), str(output)]
-    env = {"LC_ALL": "C", "PATH": os.defpath, "HOME": str(python.parent.parent),
-           "XDG_RUNTIME_DIR": str(python.parent.parent),
+    home = str(output if intel else python.parent.parent)
+    env = {"LC_ALL": "C", "PATH": os.defpath, "HOME": home, "XDG_RUNTIME_DIR": home,
            "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "6"}
     # Preserve the job's orphan cleanup marker, never its credentials.
     if "RUNNER_TRACKING_ID" in os.environ:
@@ -190,43 +188,7 @@ def validate_vulkan_profile(profile, rounds, pairs):
         raise ValueError("Invalid Intel integrated Vulkan execution evidence")
 
 
-def validate_level_zero_profile(profile, rounds, pairs, native):
-    """Validate the pinned single-list graph and its enclosing host timings."""
-    if (not isinstance(profile, dict) or set(profile) != {"positions", "pairs", "level_zero"} or
-            type(profile["positions"]) is not int or profile["positions"] != rounds + pairs or
-            type(profile["pairs"]) is not int or profile["pairs"] != pairs):
-        raise ValueError("Invalid Level Zero batch counts")
-    gpu = profile["level_zero"]
-    required = dict(vendor_id=0x8086, device_id=0x7d51, blocks=40, vocabulary=248320,
-                    submissions=rounds, dispatches=1825*rounds)
-    if (not isinstance(gpu, dict) or set(gpu) != set(required) | {"weight_bytes", "queue_ns"} or
-            any(type(gpu[k]) is not int or gpu[k] != v for k, v in required.items()) or
-            type(gpu["weight_bytes"]) is not int or not 7_000_000_000 <= gpu["weight_bytes"] <= 16*1024**3):
-        raise ValueError("Invalid Level Zero target evidence")
-    times = gpu["queue_ns"]
-    if (not isinstance(times, list) or len(times) != rounds or
-            any(not positive(t) or t > n for t, n in zip(times, native))):
-        raise ValueError("Invalid Level Zero queue durations")
-
-
-def validate_probe(path, report):
-    from benchmarks.native_runtime.intel_session import timings
-
-    trial, digest = read_result(path)
-    summary = timings(trial["raw"])["summary"]
-    expected = dict(rows=4096, width=2048, batch=2, warmups=16, compared=8192, cpu_checked=128,
-                    raw_weight_bytes=4096*432, packed_weight_bytes=4096*528)
-    hashes = trial["y_sha256"]
-    if (any(type(trial[k]) is not int or trial[k] != v for k, v in expected.items()) or
-            not isinstance(hashes, list) or len(hashes) != 2 or hashes[0] != hashes[1] or
-            not all(re.fullmatch("[0-9a-f]{64}", h) for h in [*hashes, trial["raw_sha256"], trial["x_sha256"]]) or
-            not trial["tensor"] or summary != trial["summary"] or
-            type(trial["cpu_max_abs_error"]) not in (float, int) or trial["cpu_max_abs_error"] < 0):
-        raise ValueError("Invalid T3_2 projection evidence")
-    report.update(t3_sha256=digest, t3_summary=summary)
-
-
-def validate_arm(arm, rounds, pairs, wall_ns, legacy_cpu, level_zero=False):
+def validate_arm(arm, rounds, pairs, wall_ns, legacy_cpu):
     first, warm = arm["first_token"], arm["warm_ns"]
     if not valid_token(first) or not positive(warm):
         raise ValueError("Invalid decode warm-up")
@@ -241,8 +203,6 @@ def validate_arm(arm, rounds, pairs, wall_ns, legacy_cpu, level_zero=False):
         raise ValueError("Invalid wall time or token rate")
     if legacy_cpu:
         validate_profile(arm["profile"], rounds, pairs, sum(native))
-    elif level_zero:
-        validate_level_zero_profile(arm["profile"], rounds, pairs, native)
     else:
         validate_vulkan_profile(arm["profile"], rounds, pairs)
     return elapsed + warm
@@ -283,21 +243,18 @@ def performance(result):
                                           if "proposal" in s))
 
 
-def validate(path, wall_ns, *, legacy_cpu=False, report=None, level_zero=False):
+def validate(path, wall_ns, *, legacy_cpu=False, report=None):
     """Reconstruct the committed prefix, including bonuses and a possible odd tail."""
     result, digest = read_result(path)
     control, control_digest = read_result(path.with_name("target-control.json"))
     expected = dict(seed=248044, kv="fp32", method="batch-two-depth-one")
     if legacy_cpu:
         expected.update(schema_version=2, cpu_threads=6)
-    elif level_zero:
-        expected.update(schema_version=4, target_backend="level_zero")
-        if not positive(result["pack_ns"]):
-            raise ValueError("Invalid weight packing duration")
     else:
         expected.update(schema_version=3, target_backend="vulkan")
     if any(type(result[k]) is not type(v) or result[k] != v for k, v in expected.items()):
         raise ValueError("Unexpected decode workload")
+    from benchmarks.npu_probe import verified_execution
     npu = result["npu"]
     devices = npu["execution_devices"]
     if (npu["requested_device"] != "NPU" or devices not in (["NPU"], ["NPU.0"]) or
@@ -335,14 +292,11 @@ def validate(path, wall_ns, *, legacy_cpu=False, report=None, level_zero=False):
     measured = result["setup_ns"]
     if not positive(measured):
         raise ValueError("Invalid draft setup duration")
-    if level_zero:
-        measured += result["pack_ns"]
-    measured += validate_arm(target, EMISSIONS, 0, wall_ns, legacy_cpu, level_zero)
-    measured += validate_arm(verified, pairs + tail, pairs, wall_ns, legacy_cpu, level_zero)
-    backend = "level_zero" if level_zero else "vulkan"
-    if not legacy_cpu and any(target["profile"][backend][key] != verified["profile"][backend][key]
+    measured += validate_arm(target, EMISSIONS, 0, wall_ns, legacy_cpu)
+    measured += validate_arm(verified, pairs + tail, pairs, wall_ns, legacy_cpu)
+    if not legacy_cpu and any(target["profile"]["vulkan"][key] != verified["profile"]["vulkan"][key]
                               for key in ("device_id", "weight_bytes")):
-        raise ValueError("GPU device or resident weights changed between arms")
+        raise ValueError("Vulkan device or resident weights changed between arms")
     if measured > wall_ns:
         raise ValueError("Sequential durations exceed supervisor wall time")
 
@@ -358,16 +312,18 @@ def validate(path, wall_ns, *, legacy_cpu=False, report=None, level_zero=False):
             raise ValueError("NPU and target durations exceed the verification round")
     if report is not None and not legacy_cpu:
         report["performance"] = performance(result)
-    if level_zero and not performance(result)["matches_cpu_control"]:
-        raise ValueError("Level Zero output differs from CPU control")
     return digest, control_digest
 
 
+def checked_setup(*args):
+    from benchmarks.native_runtime.mtp_npu_session import checked_setup as setup
+    return setup(*args)
+
+
 def session(report, output, binary_path):
-    level_zero = report.get("target_backend") == "level_zero"
     evidence = output / "decode.json"
     if any(os.path.lexists(output / name)
-           for name in ("decode.json", "target-control.json", "parity-mismatch.json", "intel-t3.json")):
+           for name in ("decode.json", "target-control.json", "parity-mismatch.json")):
         raise ValueError("Existing decode evidence")
     expected = os.environ["EXPECTED_BINARY"]
     binary = Path(native_session.verified_binary(binary_path, expected)).absolute()
@@ -378,11 +334,6 @@ def session(report, output, binary_path):
         raise hw.Deferred("NPU device unavailable")
     if "read_write" not in report["device_access"]["gpu_render_nodes"].values():
         raise hw.Deferred("GPU render node unavailable")
-    if level_zero:
-        pci = Path("/sys/class/drm/renderD128/device")
-        report["pci"] = {k: int((pci / k).read_text().strip(), 16) for k in ("vendor", "device", "revision")}
-        if report["pci"] != dict(vendor=0x8086, device=0x7d51, revision=3):
-            raise hw.Deferred("Expected ARL-H B0 on renderD128")
     inputs = checkpoint(report)
     core, table = inputs
     inputs[binary] = binary_before
@@ -406,21 +357,19 @@ def session(report, output, binary_path):
         report["phase"] = "verify"
         if any(identity(path) != before for path, before in inputs.items()):
             raise ValueError("Decode input changed during execution")
-        if level_zero:
-            validate_probe(output / "intel-t3.json", report)
         report["decode_sha256"], report["control_sha256"] = validate(
-            evidence, report["worker_wall_ns"], report=report, level_zero=level_zero)
+            evidence, report["worker_wall_ns"], report=report)
     hw.check(report)
 
 
-def run(output, binary_path, *, level_zero=False):
+def run(output, binary_path):
     output = output.absolute()
-    report = dict(type="bytespec_native_decode", schema_version=4 if level_zero else 3, status="failed",
+    report = dict(type="bytespec_native_decode", schema_version=3, status="failed",
                   phase="preflight", git_revision=os.environ["GITHUB_SHA"],
                   run_id=os.environ["GITHUB_RUN_ID"], attempt=os.environ["GITHUB_RUN_ATTEMPT"],
                   conditions=[], started_utc=hw.now(), **hw.telemetry_policy(),
                   model=weights.MODEL, packages=hw.PACKAGES, requested_device="NPU",
-                  target_backend="level_zero" if level_zero else "vulkan", draft_vocabulary="high-tier-only")
+                  target_backend="vulkan", draft_vocabulary="high-tier-only")
     # Reserve the receipt before admission so reusing an output directory
     # cannot silently start another measurement.
     with (output / "native-decode.json").open("x") as receipt:
@@ -441,6 +390,6 @@ def run(output, binary_path, *, level_zero=False):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 3 or sys.argv[3:] not in ([], ["--level-zero"]):
-        raise SystemExit("usage: decode_session OUTPUT BINARY [--level-zero]")
-    raise SystemExit(run(Path(sys.argv[1]), Path(sys.argv[2]), level_zero=len(sys.argv) == 4))
+    if len(sys.argv) != 3:
+        raise SystemExit("usage: decode_session OUTPUT BINARY")
+    raise SystemExit(run(Path(sys.argv[1]), Path(sys.argv[2])))
