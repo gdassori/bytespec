@@ -5,10 +5,7 @@ static inline int bs_digit(uchar code, uint power) {
     return (int)((((uint)code * power) & 255u) * 3u >> 8) - 1;
 }
 
-__attribute__((reqd_work_group_size(128, 1, 1)))
-kernel void embed(global float *a, global const uint *p, global const uchar *frames) {
-    const uint t = get_group_id(1), i = get_global_id(0);
-    global const uchar *raw = frames + 3456u * t;
+static inline float bs_token_value(global const uchar *raw, uint i) {
     const uint c = i / 32 % 4, j = i / 4 % 8, k = i % 4;
     const uint b = j < 5 ? 2 + 4*c + k : j < 7 ? 18 + 2*c + j-5 :
                    k < 2 ? 18 + 2*c + k : c/2;
@@ -18,13 +15,44 @@ kernel void embed(global float *a, global const uint *p, global const uchar *fra
     int value = bs_digit(w[b+2], power);
     value = 3*value + bs_digit(w[b < 2 ? 52+b : 26+b], power);
     value = 3*value + bs_digit(w[b+54], power);
-    const float x = (float)value * bs_half_load(w);
+    return (float)value * bs_half_load(w);
+}
+
+__attribute__((reqd_work_group_size(128, 1, 1)))
+kernel void embed(global float *a, global const uint *p, global const uchar *frames) {
+    const uint t = get_group_id(1), i = get_global_id(0);
+    global const uchar *raw = frames + 3456u * t;
+    const float x = bs_token_value(raw, i);
     for (uint lane_id = 0; lane_id < 4; ++lane_id)
         a[p[0] + (t*4 + lane_id)*2048 + i] = x;
 
     global const uchar *q = raw + 1280 + 34*(i/32);
     float v = (float)as_char(q[2 + i%32]) * bs_half_load(q);
     a[p[1] + t*2048 + i] = v * as_float(p[2]);
+}
+
+// Each HC lane pairs the same normalized token with its own normalized
+// residual. The draft frame contains only the 1,280-byte U27_1 token row.
+__attribute__((reqd_work_group_size(128, 1, 1)))
+kernel void mtp_pair(global float *a, global const uint *p, global const uchar *frames) {
+    local float s[128];
+    const uint hc = get_group_id(0), lid = get_local_id(0);
+    const uint hidden = p[0] + hc*2048, out = p[1] + hc*4096;
+    const float eps = as_float(p[4]);
+    float token[16], squares = 0.0f;
+    #pragma unroll
+    for (uint j = 0; j < 16; ++j) {
+        token[j] = bs_token_value(frames, lid + j*128);
+        squares += token[j] * token[j];
+    }
+    const float einv = rsqrt(bs_sum(s, squares) / 2048.0f + eps);
+    const float hinv = bs_rms(a + hidden, s, 2048, eps);
+    #pragma unroll
+    for (uint j = 0; j < 16; ++j) {
+        const uint i = lid + j*128;
+        a[out + i] = token[j] * einv * a[p[2] + i];
+        a[out + 2048 + i] = a[hidden + i] * hinv * a[p[3] + hc*2048 + i];
+    }
 }
 
 // op15 has already applied the vocabulary permutation and reduced each tile.

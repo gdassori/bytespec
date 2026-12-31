@@ -24,12 +24,12 @@ def _predictions(record):
     return [record["first_token"], *record["tokens"]]
 
 
-def _timing(trial, dispatches, previous_end, *, submissions=EMISSIONS):
+def _timing(trial, dispatches, previous_end, *, submissions=EMISSIONS, extra_dispatches=0):
     steps, queue = trial["step_ns"], trial["queue_ns"]
     warm, start, elapsed = trial["warm_ns"], trial["start_ns"], trial["elapsed_ns"]
     rate = trial["tok_s"]
     if (not positive(trial["submissions"]) or trial["submissions"] != submissions
-            or not positive(trial["dispatches"]) or trial["dispatches"] != submissions * dispatches
+            or not positive(trial["dispatches"]) or trial["dispatches"] != submissions * dispatches + extra_dispatches
             or any(not isinstance(v, list) or len(v) != submissions or not all(map(positive, v))
                    for v in (steps, queue))
             or any(q > s for q, s in zip(queue, steps))

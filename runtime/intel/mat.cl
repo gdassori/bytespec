@@ -94,8 +94,17 @@ BS_MAT_INLINE void bs_project(global float *a, global const uint *p,
                 global const uchar *q = base + (i / 32) * 34;
                 value = (float)as_char(q[2 + i % 32]) * bs_half_load(q);
             }
-            sum = fma(value, a[x + i], sum);
-            if (paired) second = fma(value, a[x + width + i], second);
+            // Start each Q8_0 chain with a varying product for the vISA operand.
+            if (kind == 8) {
+                sum = i < 16 ? value * a[x + i] : bs_mad16(value, a[x + i], sum);
+                if (paired) {
+                    const float v = a[x + width + i];
+                    second = i < 16 ? value * v : bs_mad16(value, v, second);
+                }
+            } else {
+                sum = fma(value, a[x + i], sum);
+                if (paired) second = fma(value, a[x + width + i], second);
+            }
         }
     } else {
         const uint blocks = width / 128;

@@ -1,0 +1,206 @@
+// Feed the Python graph fixture to the actual recorder and a mock synchronous
+// Level Zero queue. No checkpoint or GPU is needed for these ABI tests.
+#include <assert.h>
+#include <sys/wait.h>
+#include "../target.c"
+
+static Engine engine;
+static Command commands[MTP_COMMANDS];
+static U params[ALL_LISTS*MAX_OP*PARAMS], recording, dispatch, barriers, position, prime;
+static float arena[ARENA], initial[512*1024], hc[HIDDEN], out[HIDDEN+1];
+static unsigned char token[MTP_ROW], frames[MTP_ROW+1];
+static U id;
+enum { OK, BAD_TOKEN, BAD_SCORE, BAD_HIDDEN, LOW_TIER };
+static int fault;
+
+typedef struct {
+    char name[32];
+    U size;
+    void *args[3];
+} Kernel;
+static Kernel kernels[KERNELS+1];
+static U created;
+
+ze_result_t zeKernelCreate(ze_module_handle_t module, const ze_kernel_desc_t *desc,
+                           ze_kernel_handle_t *handle) {
+    assert(!module && created <= KERNELS && strlen(desc->pKernelName) < sizeof(kernels[0].name));
+    Kernel *k = kernels+created++;
+    strcpy(k->name, desc->pKernelName);
+    *handle = (ze_kernel_handle_t)k;
+    return ZE_RESULT_SUCCESS;
+}
+
+ze_result_t zeKernelSetGroupSize(ze_kernel_handle_t handle, U x, U y, U z) {
+    assert(y == 1 && z == 1);
+    ((Kernel *)handle)->size = x;
+    return ZE_RESULT_SUCCESS;
+}
+
+ze_result_t zeKernelSetArgumentValue(ze_kernel_handle_t handle, U i, size_t size, const void *value) {
+    assert(i < 3 && size == sizeof(void *));
+    memcpy(((Kernel *)handle)->args+i, value, size);
+    return ZE_RESULT_SUCCESS;
+}
+
+ze_result_t zeCommandListCreate(ze_context_handle_t ctx, ze_device_handle_t dev,
+                                const ze_command_list_desc_t *desc, ze_command_list_handle_t *list) {
+    assert(!ctx && !dev && desc->commandQueueGroupOrdinal == engine.ordinal);
+    dispatch = barriers = 0;
+    *list = (ze_command_list_handle_t)(uintptr_t)recording;
+    return ZE_RESULT_SUCCESS;
+}
+
+ze_result_t zeCommandListAppendBarrier(ze_command_list_handle_t list, ze_event_handle_t event,
+                                      U count, ze_event_handle_t *wait) {
+    assert((uintptr_t)list == recording && !event && !count && !wait);
+    ++barriers;
+    return ZE_RESULT_SUCCESS;
+}
+
+ze_result_t zeCommandListAppendWriteGlobalTimestamp(ze_command_list_handle_t list, uint64_t *dst,
+                 ze_event_handle_t event, U count, ze_event_handle_t *wait) {
+    (void)list; (void)dst; (void)event; (void)count; (void)wait;
+    abort();
+}
+
+ze_result_t zeCommandListAppendLaunchKernel(ze_command_list_handle_t list, ze_kernel_handle_t handle,
+                  const ze_group_count_t *groups, ze_event_handle_t event, U count, ze_event_handle_t *wait) {
+    assert((uintptr_t)list == recording && !event && !count && !wait && barriers == dispatch+1);
+    assert(dispatch < MTP_COMMANDS);
+    Kernel *k = (Kernel *)handle;
+    const Command *c = commands+dispatch;
+    U *p = params + (recording*MAX_OP+dispatch)*PARAMS;
+    assert(k->args[0] == arena && k->args[1] == p);
+    assert(groups->groupCountY == (c->x == MTP_ROWS ? 2 : c->y) && groups->groupCountZ == c->z);
+    assert(groups->groupCountX == (c->x == MTP_ROWS ? 32768 : c->x));
+    char name[32];
+    if (c->op == 16) {
+        Matrix m = engine.matrices[c->weight];
+        snprintf(name, sizeof(name), "mat%u", m.kind);
+        assert(k->args[2] == m.data && p[6] == m.stride && p[11] == m.depth && p[12] == 256);
+        assert(k->size == 16 && p[4] == (dispatch <= 2 ? 2u : 1u));
+    } else {
+        if (c->op == MTP_PAIR) {
+            strcpy(name, "mtp_pair");
+            assert(k->args[2] == frames);
+        } else if (c->op == WINNER) strcpy(name, "winner");
+        else snprintf(name, sizeof(name), "op%u", c->op);
+        assert(k->size == (c->op == WINNER ? 1u : 128u) && !memcmp(p, c->p, sizeof(c->p)));
+    }
+    assert(!strcmp(k->name, name));
+    ++dispatch;
+    return ZE_RESULT_SUCCESS;
+}
+
+ze_result_t zeCommandListClose(ze_command_list_handle_t list) {
+    assert((uintptr_t)list == recording && barriers == dispatch+1);
+    assert(dispatch == (recording == MTP_FULL ? MTP_COMMANDS : MTP_PREFIX));
+    return ZE_RESULT_SUCCESS;
+}
+
+ze_result_t zeCommandQueueExecuteCommandLists(ze_command_queue_handle_t queue, U count,
+                                              ze_command_list_handle_t *lists, ze_fence_handle_t fence) {
+    assert(!queue && count == 1 && !fence && *lists == engine.lists[MTP_FULL+prime]);
+    assert(arena[0] == position && engine.cursor == position);
+    assert(!memcmp(hc, arena+engine.hidden, sizeof(hc)));
+    assert(!memcmp(token, frames, MTP_ROW) && frames[MTP_ROW] == 0xff);
+    if (!prime) {
+        float *winner = arena+engine.winners;
+        winner[0] = fault == BAD_SCORE ? INFINITY : 3;
+        winner[1] = fault == BAD_TOKEN ? 0.5f : fault == LOW_TIER ? 0 : VOCAB-1-position;
+        for (U i=0; i<HIDDEN; ++i) arena[engine.hidden+i] = (float)(position*HIDDEN+i);
+        if (fault == BAD_HIDDEN) arena[engine.hidden+HIDDEN-1] = NAN;
+    }
+    return ZE_RESULT_SUCCESS;
+}
+
+// A failed assertion or a driver fault must not pass as a validation error.
+#define MUST_FAIL(...) do { \
+    pid_t child = fork(); \
+    assert(child >= 0); \
+    if (!child) { \
+        assert(freopen("/dev/null", "w", stderr)); \
+        __VA_ARGS__; \
+        _Exit(0); \
+    } \
+    int status; \
+    assert(waitpid(child, &status, 0) == child); \
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == EXIT_FAILURE); \
+} while (0)
+
+static void step(U pos, U warm) {
+    prime = warm;
+    position = pos;
+    for (U i=0; i<HIDDEN; ++i) hc[i] = (float)(i+position);
+    memset(token, (int)position, MTP_ROW);
+    id = UINT32_MAX;
+    out[0] = out[HIDDEN] = -1;
+    bs_mtp_step(&engine, position, prime, token, hc, prime ? NULL : &id, prime ? NULL : out);
+    assert(engine.cursor == position+1 && out[HIDDEN] == -1);
+    if (prime) assert(id == UINT32_MAX && out[0] == -1);
+    else {
+        assert(id == VOCAB-1-position);
+        for (U i=0; i<HIDDEN; ++i) assert(out[i] == position*HIDDEN+i);
+    }
+}
+
+int main(void) {
+    U header[5];
+    assert(fread(header, sizeof(U), 5, stdin) == 5);
+    engine.hidden = header[0];
+    engine.winners = header[1];
+    engine.count = header[4];
+    assert(header[2] == MTP_COMMANDS && header[3] == MTP_PREFIX && engine.count == 20);
+    for (U i=0; i<engine.count; ++i) {
+        U m[4];
+        assert(fread(m, sizeof(U), 4, stdin) == 4);
+        engine.matrices[i] = (Matrix){&engine.matrices[i], m[0], m[1], m[2], m[3],
+                                      (U)packed_row_bytes(m[0], m[1])};
+    }
+    assert(fread(commands, sizeof(Command), MTP_COMMANDS, stdin) == MTP_COMMANDS);
+    assert(fgetc(stdin) == EOF);
+    engine.arena = arena;
+    engine.params = params;
+    engine.frames = frames;
+    frames[MTP_ROW] = 0xff;
+    recording = MTP_FULL;
+    #define RECORD bs_mtp_record(&engine, 0, MTP_COMMANDS, commands)
+    MUST_FAIL(commands[0].x = 8; RECORD);
+    MUST_FAIL(commands[1].weight = engine.count; RECORD);
+    MUST_FAIL(commands[2].p[0] -= 4096; RECORD);
+    MUST_FAIL(commands[2].p[4] = 1; RECORD);
+    MUST_FAIL(commands[11].p[14] = 1; RECORD);
+    MUST_FAIL(commands[12].p[3]++; RECORD);
+    MUST_FAIL(commands[22].p[9] = ARENA; RECORD);
+    MUST_FAIL(commands[24].y = 1; RECORD);
+    MUST_FAIL(commands[39].p[6] = 0; RECORD);
+    MUST_FAIL(bs_mtp_record(&engine, 1, MTP_PREFIX-1, commands));
+    assert(RECORD == MTP_COMMANDS);
+    MUST_FAIL(RECORD);
+    #undef RECORD
+    recording = MTP_PRIME;
+    MUST_FAIL(commands[11].p[3]++; bs_mtp_record(&engine, 1, MTP_PREFIX, commands));
+    assert(bs_mtp_record(&engine, 1, MTP_PREFIX, commands) == MTP_PREFIX);
+    MUST_FAIL(step(0, 0));
+    assert(engine.mtp_perm+VOCAB <= sizeof(initial)/sizeof(*initial));
+    for (U i=0; i<VOCAB; ++i) initial[engine.mtp_perm+i] = (float)(VOCAB-1-i);
+    MUST_FAIL(bs_mtp_reset(&engine, initial, 2));
+    bs_mtp_reset(&engine, initial, sizeof(initial)/sizeof(*initial));
+    MUST_FAIL(step(1, 0));
+    MUST_FAIL(bs_mtp_step(&engine, 0, 1, token, hc, &id, out));
+    MUST_FAIL(bs_mtp_step(&engine, 0, 0, token, hc, NULL, NULL));
+    MUST_FAIL(hc[1] = NAN; bs_mtp_step(&engine, 0, 0, token, hc, &id, out));
+    MUST_FAIL(fault = BAD_SCORE; step(0, 0));
+    MUST_FAIL(fault = BAD_TOKEN; step(0, 0));
+    MUST_FAIL(fault = BAD_HIDDEN; step(0, 0));
+    MUST_FAIL(fault = LOW_TIER; step(0, 0));
+    step(0, 0);
+    step(1, 0);
+    step(2, 0);
+    step(1, 1);
+    MUST_FAIL(step(3, 0));
+    for (U i=2; i<64; ++i) step(i, i%2);
+    MUST_FAIL(step(64, 0));
+    puts("Verified the native MTP graph, high-tier winners, priming and rollback.");
+    return 0;
+}
