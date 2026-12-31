@@ -73,7 +73,7 @@ class OracleTests(unittest.TestCase):
             traces = {a: self.target.oracle_trial(a, self.ids[:-1], trace=True) for a in oracle.WIDTHS}
         spans = []
         at = 50000
-        for size in [65*8192] + [5*8192, 3*4096*128]*30 + [65*512]*20:
+        for size in [65*8192] + [6*8192, 4*4096*128]*30 + [65*512]*20:
             spans.append([at, size])
             at += size+100
         data = dict(method=oracle.METHOD, seed=worker.SEED, trials=trials,
@@ -128,7 +128,7 @@ class OracleTests(unittest.TestCase):
     def test_equal_work_with_four_times_fewer_submissions(self):
         data = self.simulate()
         checked = self.validate(data)
-        self.assertEqual(checked["state_bytes"], 198451200)
+        self.assertEqual(checked["state_bytes"], 262348800)
         for trial in data["trials"]:
             steps = 64 if trial["arm"] == "serial" else 16
             self.assertEqual(trial["submissions"], steps)
@@ -144,6 +144,8 @@ class OracleTests(unittest.TestCase):
                 (("trials", 1, "submissions"), 64), (("trials", 1, "dispatches"), 64*1585),
                 (("trials", 1, "start_ns"), 1), (("trials", 1, "tok_s"), 2.6),
                 (("state_spans", 1, 0), 4), (("state_spans", 2, 1), 20),
+                (("state_spans", 1, 1), 5*8192), (("state_spans", 2, 1), 3*4096*128),
+                (("state_spans", -1, 0), 66*1024**2 - 65*512 + 1),
                 (("replays", "quad", "start_ns"), 2), (("replays", "quad", "state_sha256"), "0"*64),
                 (("replays", "quad", "hidden_sha256"), "0"*64),
                 (("replays", "quad", "tokens", 0), 0),

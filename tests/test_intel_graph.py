@@ -34,16 +34,17 @@ class GraphTests(unittest.TestCase):
 
     def test_command_and_constant_parity(self):
         # Captured independently from the reference C++ recorder with a
-        # 64 Mi-float arena, four I/O frames and recordings for 4, 2, 1.
+        # 66 Mi-float arena, four I/O frames, four recurrent slots,
+        # taps+2 history and recordings for 4, 2, 1.
         # The fixtures differ in recurrent fusions,
         # independent expert tiers and signed PRISM value-head groups.
         for writer, count, dispatches, constants in (
             (fixture.write_gguf, 72,
-             "795b771d6b786393ee9e0449458f89804c0c301be55e6fe2d2d9cd3445f429cd",
-             "aaf32d969bbfebaf27e767ba89ae0a58d2a697df3ad0d89986c7b571cd56ff57"),
+             "bbcdd233f19ab47630a0e39210c196805f08ad2ea8502d595974e93a3412b129",
+             "0061cb7a893bfd315e5614f0259cff148960cda3a777205056c841df33dbafd0"),
             (tiered, 94,
-             "274bfe2c4ba100914bf8e1f3c0d10656d178e5f8c48f0fe5708947967c462b16",
-             "dc464a8ec58ec9f1a43c9606a0231c6d20295c31f795b60d73f768bd43df7eee"),
+             "551c6873d72d54898d6ee673cbb86ce260ca5f6ec96305c9116c5a3e3f16c5ad",
+             "ef5ca7cea39cd4dc226df38be4682a41729c8424bdb82095ac44279196a34d4a"),
         ):
             with self.subTest(writer=writer.__name__), patch.object(fixture, "write_gguf", writer):
                 fixture.checkpoint(self.core, self.table)

@@ -7,7 +7,7 @@
 #include <unistd.h>
 
 typedef uint32_t U;
-enum { ARENA = 64u*1024*1024, FRAME = 3456, HIDDEN = 8192, VOCAB = 248320,
+enum { ARENA = 66u*1024*1024, FRAME = 3456, HIDDEN = 8192, VOCAB = 248320,
        MAX_MAT = 1024, MAX_OP = 4096, PARAMS = 32, ROUTE_GU = 89,
        DENSE66 = 90, WIDE66 = 91, QUAD_MAT = 92, GROUP = 93,
        GROUP_DOWN = 94, GROUP_GU = 95, KERNELS = GROUP_GU,
@@ -48,7 +48,7 @@ typedef struct {
     ze_command_list_handle_t lists[LISTS];
     ze_kernel_handle_t kernels[KERNELS+1];
     Matrix matrices[MAX_MAT];
-    U count, ordinal, hidden, winners, cursor, chosen, dispatches[LISTS];
+    U count, ordinal, hidden, winners, cursor, chosen, verifying, dispatches[LISTS];
     uint64_t *timestamps;
     U *params, *routes;
     unsigned char *frames;
@@ -307,29 +307,24 @@ U bs_record(Engine *e, U variant, U count, const Command *commands) {
 }
 
 void bs_reset(Engine *e, const float *initial, size_t n, U variant) {
-    if (n > ARENA || variant >= LISTS || !e->lists[variant] ||
+    if (!e || (n && !initial) || n > ARENA || variant >= LISTS || !e->lists[variant] ||
         (variant == PAIRED && !e->lists[BASELINE]) ||
         (is_quad(variant) && !e->lists[KV16])) fail("Invalid initial state");
     e->chosen = variant;
-    memcpy(e->arena, initial, n*sizeof(float));
+    if (n) memcpy(e->arena, initial, n*sizeof(float));
     memset(e->arena+n, 0, (ARENA-n)*sizeof(float));
     e->cursor = 0;
+    e->verifying = 0;
 }
 
-uint64_t bs_step(Engine *e, U batch, U draft, const unsigned char *raw, U *ids, float *hidden) {
-    // The oracle has no rejection path. Bootstrap with the production KV16
-    // list and then consume exactly sixteen complete blocks of four.
-    int oracle = is_quad(e->chosen);
-    if ((batch != 1 && batch != 2 && batch != 4) || e->cursor+batch > 65 ||
-        (oracle ? batch != (e->cursor ? 4u : 1u) : batch == 4) ||
-        (batch == 2 && e->chosen != PAIRED) || (!e->cursor && batch != 1) ||
-        (batch == 2 ? draft >= VOCAB : draft != UINT32_MAX)) fail("Invalid decode cursor");
+static uint64_t predict(Engine *e, U batch, const unsigned char *raw, U *ids) {
+    U selected = is_quad(e->chosen) && batch == 1 ? KV16 :
+                 e->chosen == PAIRED && batch == 1 ? BASELINE : e->chosen;
+    if (!raw || !ids || selected >= LISTS || !e->lists[selected]) fail("Invalid decode request");
     memcpy(e->frames, raw, batch*FRAME);
     e->arena[0] = (float)e->cursor;
-    e->arena[1] = (float)(e->cursor % 3);
+    e->arena[1] = (float)(e->cursor % 4);
     uint64_t start = now_ns();
-    U selected = oracle && batch == 1 ? KV16 :
-                 e->chosen == PAIRED && batch == 1 ? BASELINE : e->chosen;
     ZE(zeCommandQueueExecuteCommandLists(e->queue, 1, &e->lists[selected], NULL));
     uint64_t elapsed = now_ns() - start;
     for (U i=0; i<batch; i++) {
@@ -338,19 +333,55 @@ uint64_t bs_step(Engine *e, U batch, U draft, const unsigned char *raw, U *ids, 
             (float)(U)winner[1] != winner[1]) fail("Nonfinite prediction or invalid token ID");
         ids[i] = (U)winner[1];
     }
-    U committed = batch == 2 && ids[0] != draft ? 1 : batch;
+    return elapsed;
+}
+
+static void commit(Engine *e, U committed, float *hidden) {
     const float *state = e->arena + e->hidden;
     for (U i=0; i<committed*HIDDEN; ++i)
         if (!isfinite(state[i])) fail("Nonfinite GPU hidden state");
     if (hidden) memcpy(hidden, state, committed*HIDDEN*sizeof(float));
     e->cursor += committed;
+}
+
+uint64_t bs_step(Engine *e, U batch, U draft, const unsigned char *raw, U *ids, float *hidden) {
+    // Perfect-draft replay accepts only complete quartets after the seed.
+    if (!e || e->verifying || (batch != 1 && batch != 2 && batch != 4) || e->cursor > 65-batch ||
+        (is_quad(e->chosen) ? batch != (e->cursor ? 4u : 1u) : batch == 4) ||
+        (batch == 2 && e->chosen != PAIRED) || (!e->cursor && batch != 1) ||
+        (batch == 2 ? draft >= VOCAB : draft != UINT32_MAX)) fail("Invalid decode cursor");
+    uint64_t elapsed = predict(e, batch, raw, ids);
+    commit(e, batch == 2 && ids[0] != draft ? 1 : batch, hidden);
+    return elapsed;
+}
+
+// Seed once with bs_step(1). The first input is always known. Commit only
+// the matching prefix of the three proposals, but report every prediction.
+uint64_t bs_verify4(Engine *e, U batch, const U *drafts, const unsigned char *raw,
+                    U *ids, float *hidden, U *accepted) {
+    if (!e || !is_quad(e->chosen) || is_trace(e->chosen) || !e->cursor ||
+        (!e->verifying && e->cursor != 1) || (batch != 1 && batch != 4) ||
+        e->cursor > 65-batch || (batch == 1 ? drafts != NULL : drafts == NULL) ||
+        !accepted) fail("Invalid verification request");
+    U proposals[3];
+    for (U i=0; i+1<batch; ++i) {
+        if (drafts[i] >= VOCAB) fail("Invalid proposal ID");
+        proposals[i] = drafts[i];
+    }
+    uint64_t elapsed = predict(e, batch, raw, ids);
+    U committed = 1;
+    while (committed < batch && ids[committed-1] == proposals[committed-1]) ++committed;
+    commit(e, committed, hidden);
+    e->verifying = 1;
+    *accepted = committed;
     return elapsed;
 }
 
 // Read only completed, synchronous validation replays. The worker hashes
 // the logical state spans while the engine is alive and before any reset.
 const float *bs_state(Engine *e, U offset, U count) {
-    if ((e->chosen != TRACE_KV16 && !(is_quad(e->chosen) && is_trace(e->chosen))) || e->cursor != 65 ||
+    if (!e || (e->chosen != TRACE_KV16 && !(is_quad(e->chosen) && (is_trace(e->chosen) || e->verifying))) ||
+        e->cursor != 65 ||
         !count || count > ARENA || offset < 2 || offset > ARENA-count)
         fail("Invalid oracle state range");
     return e->arena + offset;

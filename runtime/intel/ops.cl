@@ -166,13 +166,13 @@ BS_OP op7(global float *a, global const uint *p) {
     a[p[4] + out] = sum + a[p[2] + out] * bs_sigmoid(a[p[3] + BS_TOKEN]);
 }
 
-// Causal depthwise convolution. A taps+1 ring permits pair rejection.
+// Keep taps-1 rows of committed history plus up to three rejected rows.
 // Each lane owns its channels and writes history in chronological order.
 // Read same-batch inputs directly from the QKV projection.
 BS_OP op8(global float *a, global const uint *p) {
     local float s[128];
     uint d = p[5], groups = p[6], taps = p[8], channels = (2 * groups + p[7]) * d;
-    uint start = (uint)a[0];
+    uint start = (uint)a[0], ring = taps + 2u;
     for (uint step = 0; step < p[9]; ++step) {
         uint pos = start + step;
         float v[2] = {0.0f, 0.0f};
@@ -181,12 +181,12 @@ BS_OP op8(global float *a, global const uint *p) {
             float sum = 0.0f;
             for (uint lag = min(taps - 1u, pos); ; --lag) {
                 uint at = pos - lag;
-                uint src = at < start ? p[3] + (at % (taps + 1u)) * channels
+                uint src = at < start ? p[3] + (at % ring) * channels
                                       : p[0] + (at - start) * p[1];
                 sum += a[src + ch] * a[p[2] + ch * taps + taps - 1u - lag];
                 if (!lag) break;
             }
-            a[p[3] + (pos % (taps + 1u)) * channels + ch] = a[p[0] + step * p[1] + ch];
+            a[p[3] + (pos % ring) * channels + ch] = a[p[0] + step * p[1] + ch];
             v[j / 128] = sum * bs_sigmoid(sum);
         }
         float scale = 1.0f;
@@ -197,9 +197,9 @@ BS_OP op8(global float *a, global const uint *p) {
     }
 }
 
-// One workgroup updates one value channel. The host publishes the slot of
-// the last accepted step. A speculative pair never overwrites the prior slot.
-// A four-position oracle wraps the ring and must commit all four steps.
+// One workgroup updates one value channel. Its four outputs occupy distinct
+// slots. The fourth may replace the initial state because the first input
+// always commits. The host selects the last committed slot on resumption.
 BS_OP op9(global float *a, global const uint *p) {
     local float s[128];
     uint d = p[8], groups = p[9], inner = p[10] * d;
@@ -228,7 +228,7 @@ BS_OP op9(global float *a, global const uint *p) {
         state[1] += residual * key[1];
         float value = bs_sum(s, state[0] * query[0] + state[1] * query[1]) * rsqrt((float)d);
         if (BS_LANE == 0) a[p[7] + step * inner + BS_GROUP] = value;
-        uint next = (previous + step + 1u) % 3u;
+        uint next = (previous + step + 1u) % 4u;
         for (uint j = BS_LANE; j < d; j += 128)
             a[row + next * inner * d + j] = state[j / 128];
     }

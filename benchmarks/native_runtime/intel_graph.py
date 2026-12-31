@@ -4,7 +4,8 @@ All offsets in the programs are FP32 element indices in one arena.
 The low end holds persistent state and constants shared between recordings.
 Scratch at the high end is recycled after each residual injection. Only
 constant vectors and routing tables are read here, never the matrix payloads.
-Four positions require unconditional commit because recurrent slots wrap.
+Every submission must commit its known first input. Up to three subsequent
+draft positions can be rejected by advancing only the committed cursor.
 """
 from array import array
 from dataclasses import dataclass
@@ -16,7 +17,7 @@ import sys
 from speculative.qwen4_gguf_header import read_directory
 from speculative.qwen4_shared_repack import repack
 
-ARENA_FLOATS = 64 * 1024 * 1024
+ARENA_FLOATS = 66 * 1024 * 1024
 CAPACITY = 65
 TILES = 256
 BATCHES = (1, 2, 4)
@@ -414,14 +415,16 @@ class _Recorder:
         alpha = beta + heads if fused else self._dense(prefix + "ssm_alpha", x, self.d, heads)
         conv, raw, result = self._scratch(channels), self._scratch(inner), self._scratch(inner)
         coeff = self._vector(prefix + "ssm_conv1d.weight", taps * channels)
-        ring = self._state(prefix + "history", (taps + 1) * channels)
+        # The next convolution needs taps-1 committed rows even when the
+        # previous block left three rejected rows in the circular buffer.
+        ring = self._state(prefix + "history", (taps + 2) * channels)
         self._op(CONVOLVE, 2 * groups + heads, 1, qkv, stride, coeff, ring, conv,
                  width, groups, heads, taps, self.batch, self.eps)
         rates = self._vector(prefix + "ssm_a", heads)
         if any(v > 0 for v in self.arena[rates:rates + heads]):
             raise ValueError("Invalid recurrent decay rate")
         self._op(DELTA, inner, 1, conv, beta, alpha, ba, self._vector(prefix + "ssm_dt.bias", heads), rates,
-                 self._state(prefix + "memory", 3 * inner * width), raw, width, groups, heads, self.batch)
+                 self._state(prefix + "memory", 4 * inner * width), raw, width, groups, heads, self.batch)
         self._op(GATE, heads, self.batch, raw, z, stride if combined else inner,
                  self._vector(prefix + "ssm_norm.weight", width), result, width, heads, self.eps)
         return self._dense(prefix + "ssm_out", result, inner, self.d)

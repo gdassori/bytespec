@@ -3,7 +3,7 @@ from collections import Counter
 import re
 from statistics import median
 
-from benchmarks.native_runtime import intel_kv
+from benchmarks.native_runtime import intel_graph, intel_kv
 from benchmarks.native_runtime.decode_session import EMISSIONS, positive, read_result
 from benchmarks.native_runtime.decode_worker import SEED
 
@@ -14,15 +14,15 @@ ORDER = ("serial", "quad", "quad", "serial") * 2
 
 
 def state_bytes(spans):
-    # Every slot of each three-way recurrent ring, causal convolution
+    # Every slot of each four-way recurrent ring, causal convolution
     # history, PLE history and both KV buffers including reserved capacity.
-    sizes = Counter({3*4096*128: 30, 5*8192: 30, 65*8192: 1, 65*512: 20})
+    sizes = Counter({4*4096*128: 30, 6*8192: 30, 65*8192: 1, 65*512: 20})
     if not isinstance(spans, list) or len(spans) != sum(sizes.values()):
         raise ValueError("Incomplete oracle state")
     end = 2
     for offset, size in spans:
         if (not positive(offset) or not positive(size) or offset < end or
-                offset+size > 64*1024**2 or sizes[size] <= 0):
+                offset+size > intel_graph.ARENA_FLOATS or sizes[size] <= 0):
             raise ValueError("Invalid oracle state range")
         sizes[size] -= 1
         end = offset + size

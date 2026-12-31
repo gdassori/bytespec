@@ -7,8 +7,8 @@ and embeds the IR-free ZeBin in bytespec-intel-target.so. The C11 launcher
 initializes Level Zero in GPU-only mode. Python records fixed programs
 for the pinned checkpoint. The active workload submits the single-position
 list containing the embedding, all 40 text blocks, the complete 248,320-row
-head and greedy selection. The paired list remains available for future GPU
-verification experiments. No drafts are generated or timed.
+head and greedy selection. The paired list remains available for FP32 checks. Separate KV16
+experiments use four positions with perfect or causal proposals.
 
 The host packs weights once, tracks token history, reads sparse compressed
 inputs and submits the list. The GPU keeps the model, recurrent state and KV
@@ -106,9 +106,8 @@ Use the first serial FP16 greedy run to supply perfect predictions. Both
 arms start with one untimed seed and consume the same 64 tokens. Each quad
 contains the current input and three perfect successors. One synchronous
 list computes four outputs, including all logits and four greedy winners.
-All positions commit. Rejection and rollback are deliberately unsupported
-because the recurrent ring wraps within the block. This measures verifier
-throughput at perfect acceptance with zero proposal cost.
+All positions commit in this control. This measures verifier throughput
+at perfect acceptance with zero proposal cost.
 
 For every dense row one SIMD16 subgroup reuses each decoded coefficient
 across four FP32 accumulators with inline vISA MADs. Routed projections
@@ -148,6 +147,33 @@ the recorded IDs and count distinct experts independently within each
 layer and block. The byte counts describe useful packed coefficients
 and scales. They exclude cache effects, activations, descriptors and
 traffic from other parts of the model. They do not measure DRAM bandwidth.
+
+## Exact causal proposals and rollback
+
+The separate lookup4.json benchmark alternates normal KV16 greedy decoding
+and causal prefix lookup in two ABBA cycles. For the latter, match the last
+2 to 8 emitted tokens against earlier text. Prefer the longest match, then
+the most recent one with three known successors. Submit the current token
+and those successors to the original quad list. Without a match or with
+fewer than four positions left, use one KV16 step. The host searches its
+own emitted prefix only. There is no second model or NPU. The 64-token
+wall time includes lookup, gathering, verification, rejection and serial
+fallback. Count only committed outputs. This short fixed seed cannot
+establish acceptance rates on other prompts.
+
+After the seed, bs_verify4 always consumes one known input. Each matching
+proposal extends the committed prefix until the first mismatch. The last
+committed winner supplies the next input. Drop uncommitted tokens from
+the host gather history. KV and PLE rows past the cursor are masked and
+overwritten. Four FP32 recurrent slots preserve every possible committed
+state. Six convolution rows preserve the three needed by the next step
+even when a block writes four and commits only one. The arena grows from
+256 to 264 MiB. No additional GPU copy or dispatch is needed for rollback.
+
+Separate replays check all committed winners, hidden bytes and final state
+against serial KV16. One repeats causal lookup. A second uses the reference
+to force commits of one, two, three and four in rotation. Its inputs and
+times are never used for the throughput comparison.
 
 ## Locating FP16 decode costs
 
