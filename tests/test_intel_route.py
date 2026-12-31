@@ -8,7 +8,7 @@ from benchmarks.native_runtime import intel_graph as ig
 from benchmarks.native_runtime.intel_route import optimize
 
 
-def fixture(rotated=True):
+def fixture(rotated=True, batches=(1, 2)):
     """One split FFN with interleaved experts, distinct maps and recycled scratch."""
     arena = array("f", [0, 0])
     signs = len(arena)
@@ -45,7 +45,7 @@ def fixture(rotated=True):
                                            64, 160, 8, selection, 0, 1], "blk.7.ffn_down_exps.weight"))
         return ops
 
-    return SimpleNamespace(arena=arena, width=2048, tensors=tensors, programs=[program(1), program(2)])
+    return SimpleNamespace(arena=arena, width=2048, tensors=tensors, programs=[program(b) for b in batches])
 
 
 class RouteTests(unittest.TestCase):

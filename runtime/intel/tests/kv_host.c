@@ -62,8 +62,9 @@ static void run_lane(void) {
 }
 
 void execute(uint op, uint count, uint batch, float *a, const uint *p) {
-    assert(op == 11 || op == 12);
-    entry = op == 11 ? op11 : op12;
+    static void (*const stateful[])(float *, const uint *) = {op8, op9, op10, op11, op12, op13, op14};
+    assert(op >= 8 && op <= 14);
+    entry = stateful[op-8];
     arena = a;
     params = p;
     groups = count;

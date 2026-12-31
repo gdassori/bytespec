@@ -16,7 +16,7 @@ def trace(programs):
     """Serialize dispatches in recording order with first-use matrix IDs."""
     digest = sha256()
     ids = {}
-    for index in (1, 0):
+    for index in (2, 1, 0):
         for op, x, y, z, params, name in programs[index]:
             weight = ids.setdefault(name, len(ids) + 1) if name else 0
             line = " ".join(map(str, (index, op, x, y, z, weight, *params)))
@@ -33,24 +33,25 @@ class GraphTests(unittest.TestCase):
         fixture.checkpoint(self.core, self.table)
 
     def test_command_and_constant_parity(self):
-        # Captured independently from the reference target recorder with a
-        # 64 Mi-float arena. The fixtures differ in recurrent fusions,
+        # Captured independently from the reference C++ recorder with a
+        # 64 Mi-float arena, four I/O frames and recordings for 4, 2, 1.
+        # The fixtures differ in recurrent fusions,
         # independent expert tiers and signed PRISM value-head groups.
         for writer, count, dispatches, constants in (
             (fixture.write_gguf, 72,
-             "488c98c205ae5316a7991fad0d298b02722fd44f836c4c8224b4c5672beb7a42",
-             "8e7c54c72bc0ddda3e18bb624734c087e63163b40741ed8486fa78132268cabb"),
+             "795b771d6b786393ee9e0449458f89804c0c301be55e6fe2d2d9cd3445f429cd",
+             "aaf32d969bbfebaf27e767ba89ae0a58d2a697df3ad0d89986c7b571cd56ff57"),
             (tiered, 94,
-             "684f000666ec98279b08119e8ead01375ab27b09a31c559cc6ca3accf654b99e",
-             "77acf00f0b424503fb9825fd3807b77b0e4484f5469ebb95d36473ab68256c71"),
+             "274bfe2c4ba100914bf8e1f3c0d10656d178e5f8c48f0fe5708947967c462b16",
+             "dc464a8ec58ec9f1a43c9606a0231c6d20295c31f795b60d73f768bd43df7eee"),
         ):
             with self.subTest(writer=writer.__name__), patch.object(fixture, "write_gguf", writer):
                 fixture.checkpoint(self.core, self.table)
                 plan = graph.build(self.core)
-                self.assertEqual((plan.hidden, plan.lookup, plan.winners), (2, 514, 770))
+                self.assertEqual((plan.hidden, plan.lookup, plan.winners), (2, 1026, 1538))
                 self.assertEqual(trace(plan.programs), dispatches)
                 self.assertEqual(sha256(plan.arena).hexdigest(), constants)
-                for batch, program in enumerate(plan.programs, start=1):
+                for batch, program in zip((1, 2, 4), plan.programs, strict=True):
                     self.assertEqual(len(program), count)
                     self.assertEqual(program[-1][:4], (graph.ARGMAX, 256, batch, 1))
                     self.assertEqual([cmd[-1] for cmd in program[-3:-1]], ["output_hi.weight", "output_lo.weight"])

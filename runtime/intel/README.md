@@ -99,6 +99,31 @@ The four fixed-prefix trials per implementation run sequentially on the
 same machine. The previous random-input tg64 figure is historical only.
 The Intel library has no link to the reference executable or its runtime.
 
+## Perfect-draft verification with four positions
+
+The intel-decode session writes oracle4.json and a separate oracle4 summary.
+Use the first serial FP16 greedy run to supply perfect predictions. Both
+arms start with one untimed seed and consume the same 64 tokens. Each quad
+contains the current input and three perfect successors. One synchronous
+list computes four outputs, including all logits and four greedy winners.
+All positions commit. Rejection and rollback are deliberately unsupported
+because the recurrent ring wraps within the block. This measures verifier
+throughput at perfect acceptance with zero proposal cost.
+
+For every dense row one SIMD16 subgroup reuses each decoded coefficient
+across four FP32 accumulators with inline vISA MADs. Routed projections
+use 32 position/expert slots. The recurrent and convolution kernels advance
+in causal order. The FP16 attention mask includes only the current position
+and its prefix. Sparse gathers also advance one position at a time.
+
+Measure two ABBA cycles, count full 64-token trials and report the ratio of
+median rates. Check every prediction against the serial greedy run. Separate
+timestamped replays compare the exact bytes of all 64 hidden vectors and
+all final recurrent, convolution, PLE and KV state, including reserved
+padding. Hashes and timestamps stay outside throughput trials. Use the
+sum of stage ticks divided by clock frequency and 64 for seconds per
+position in either replay. A quad sample represents four positions.
+
 ## Locating FP16 decode costs
 
 The Intel session keeps the original throughput results and adds a nested

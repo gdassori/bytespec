@@ -22,7 +22,7 @@ typedef uint16_t half;
 #define barrier(flags) do { if (filling) return; } while (0)
 static uint active_lane, group[3], grid[3], result_index;
 static int filling;
-static float accumulators[2];
+static float accumulators[4];
 static float vload_half(uint i, const half *x);
 static float as_float(uint bits) {
     float value;
@@ -67,7 +67,7 @@ static void simulate_groups(float *arena, uint *p, const uchar *gate_lo, uint ra
     for (group[2] = 0; group[2] <= grid[2]; ++group[2])
         for (group[1] = 0; group[1] <= grid[1]; ++group[1])
             for (group[0] = 0; group[0] < grid[0]; ++group[0]) {
-                accumulators[0] = accumulators[1] = 0;
+                memset(accumulators, 0, sizeof(accumulators));
                 if (dense == wide66) {
                     // Publish all 128 lanes to shared storage before replay.
                     // The first 16 repeat their own writes unchanged.
@@ -91,6 +91,10 @@ void simulate(float *arena, uint *p, const uchar *weights, uint raw) {
 
 void simulate_u27(float *arena, uint *p, const uchar *weights, uint wide) {
     simulate_groups(arena, p, weights, 0, NULL, NULL, NULL, wide ? wide66 : dense66);
+}
+
+void simulate_quad(float *arena, uint *p, const uchar *weights) {
+    simulate_groups(arena, p, weights, 0, NULL, NULL, NULL, quad);
 }
 
 void simulate_gu(float *arena, uint *p, const uchar *gate_lo, const uchar *gate_hi,
