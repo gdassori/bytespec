@@ -7,6 +7,13 @@
 
 namespace bytespec {
 
+// Borrowed transform parameters for backends that keep activations on device.
+struct TransformPlan {
+    std::uint32_t block{}, groups{}, heads{};
+    std::span<const float> signs;
+};
+TransformPlan projection_transform(const ModelFile&, const std::string& name, std::size_t width);
+
 using ProjectionPair = std::array<std::vector<float>,2>;
 std::vector<float> project(const ModelFile&, const std::string& name, std::span<const float> input,
                            std::size_t rows);

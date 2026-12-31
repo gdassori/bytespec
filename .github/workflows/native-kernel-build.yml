@@ -24,12 +24,18 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Compile standalone binary (no hardware benchmark)
+      - name: Install Vulkan toolchain and software ICD
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libvulkan-dev mesa-vulkan-drivers glslang-tools spirv-tools
+      - name: Compile standalone binary and check CPU parity on lavapipe
         shell: bash
         run: |
           set -euo pipefail
           build="$RUNNER_TEMP/bytespec-native-kernel"
-          CXXFLAGS="-O3 -g0" make -C runtime -j2 BUILD="$build" "$build/bytespec-kernel-bench"
+          export VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp*.json' -print -quit)"
+          test -f "$VK_ICD_FILENAMES"
+          CXXFLAGS="-O3 -g0" make -C runtime -j2 BUILD="$build" VULKAN=1 "$build/bytespec-kernel-bench" vulkan-test
           sha256sum "$build/bytespec-kernel-bench"
           ldd "$build/bytespec-kernel-bench"
       - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f

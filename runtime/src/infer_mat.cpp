@@ -119,26 +119,37 @@ const ProjectionBasis& ModelFile::basis() const {
     return *basis_;
 }
 
-// Apply the signed, block-normalized Sylvester transform in activation space.
-std::vector<float> transform_input(const ModelFile& m,const std::string& name,std::span<const float> x) {
+TransformPlan projection_transform(const ModelFile& m,const std::string& name,std::size_t width) {
     const auto& basis=m.basis();
     const auto entry=basis.blocks.find(name);
-    std::vector<float> v(x.begin(),x.end());
-    if(entry==basis.blocks.end()) return v;
-    const auto b=entry->second;
-    if(!x.size() || x.size()%b) throw std::runtime_error("Invalid Hadamard width for "+name);
+    if(entry==basis.blocks.end()) return {};
+    TransformPlan plan;
+    plan.block=entry->second;
+    if(!width || width%plan.block) throw std::runtime_error("Invalid Hadamard width for "+name);
     if(basis.heads && name.ends_with(".ssm_out.weight")) {
-        if(x.size()%basis.heads) throw std::runtime_error("Invalid GDN head width");
-        const auto d=x.size()/basis.heads;
-        for(std::size_t i=0;i<basis.heads;++i) {
-            const auto dest=(i%basis.groups)*(basis.heads/basis.groups)+i/basis.groups;
+        if(width%basis.heads) throw std::runtime_error("Invalid GDN head width");
+        plan.groups=static_cast<std::uint32_t>(basis.groups);
+        plan.heads=static_cast<std::uint32_t>(basis.heads);
+    }
+    if(!basis.signs.empty()) plan.signs=basis.signs.at(width);
+    return plan;
+}
+
+// Apply the signed, block-normalized Sylvester transform in activation space.
+std::vector<float> transform_input(const ModelFile& m,const std::string& name,std::span<const float> x) {
+    const auto plan=projection_transform(m,name,x.size());
+    std::vector<float> v(x.begin(),x.end());
+    const auto b=plan.block;
+    if(!b) return v;
+    if(plan.heads) {
+        const auto d=x.size()/plan.heads;
+        for(std::size_t i=0;i<plan.heads;++i) {
+            const auto dest=(i%plan.groups)*(plan.heads/plan.groups)+i/plan.groups;
             std::copy_n(x.data()+i*d,d,v.data()+dest*d);
         }
     }
-    if(!basis.signs.empty()) {
-        const auto& signs=basis.signs.at(v.size());
-        for(std::size_t i=0;i<v.size();++i) v[i]*=signs[i];
-    }
+    if(!plan.signs.empty())
+        for(std::size_t i=0;i<v.size();++i) v[i]*=plan.signs[i];
     for(std::size_t step=1;step<b;step*=2)
         for(std::size_t start=0;start<v.size();start+=2*step)
             for(std::size_t j=start;j<start+step;++j) {

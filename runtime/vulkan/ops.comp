@@ -1,0 +1,242 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+layout(local_size_x=128) in;
+layout(constant_id=0) const uint op=0;
+layout(set=0,binding=0,std430) buffer Arena { float a[]; };
+layout(push_constant) uniform Params { uint p[32]; };
+
+#define lane gl_LocalInvocationID.x
+#define g gl_WorkGroupID.x
+#define t gl_WorkGroupID.y
+#define index gl_GlobalInvocationID.x
+
+shared float s[op==4 ? 4096 : 512];
+
+float sigmoid(float v) {
+    float z=exp(-abs(v));
+    return v>=0.0 ? 1.0/(1.0+z) : z/(1.0+z);
+}
+
+// Every invocation reads the result before any may reuse the scratch.
+float total(float v) {
+    s[lane]=v;
+    barrier();
+    for (uint n=64;n>0;n>>=1) {
+        if (lane<n) s[lane]+=s[lane+n];
+        barrier();
+    }
+    float result=s[0];
+    barrier();
+    return result;
+}
+
+float rms(uint start,uint width,float eps) {
+    float z=0;
+    for (uint j=lane;j<width;j+=128) {
+        float v=a[start+j];
+        z+=v*v;
+    }
+    return inversesqrt(total(z)/float(width)+eps);
+}
+
+#include "sequence.glsl"
+
+void normalizeHC() {
+    uint d=p[3], offset=(t*p[4]+g)*d;
+    float scale=rms(p[0]+offset,d,uintBitsToFloat(p[5]));
+    for (uint j=lane;j<d;j+=128)
+        a[p[1]+offset+j]=a[p[0]+offset+j]*scale*a[p[2]+g*d+j];
+}
+
+void lowRank() {
+    uint rank=p[2], rows=p[3];
+    if (index>=rank) return;
+    float x=a[p[0]+t*rows+index]/float(p[4]);
+    a[p[1]+t*rank+index]=x*sigmoid(x);
+}
+
+void mixHC() {
+    uint d=p[3], count=p[4];
+    if (index>=d) return;
+    float v=0;
+    for (uint i=0;i<count;++i) {
+        uint j=(t*count+i)*d+index;
+        v+=a[p[0]+j]*sigmoid(a[p[1]+j]);
+    }
+    a[p[2]+t*d+index]=v/float(count);
+}
+
+void scatterHC() {
+    uint d=p[3], count=p[4], rank=p[5];
+    if (index>=d*count) return;
+    float inject=a[p[2]+t*(rank+count)+rank+index/d]/float(count);
+    a[p[0]+t*d*count+index]+=2.0*sigmoid(inject)*a[p[1]+t*d+index%d];
+}
+
+// One independent signed Sylvester block per workgroup. Reorder the
+// recurrent value heads before applying the checkpoint's explicit signs.
+void transform() {
+    uint width=p[2], block=p[3], heads=p[5], groups=p[6];
+    uint base=g*block;
+    for (uint i=lane;i<block;i+=128) {
+        uint j=base+i, src=j;
+        if (heads!=0) {
+            uint d=width/heads, h=j/d, ratio=heads/groups;
+            src=((h%ratio)*groups+h/ratio)*d+j%d;
+        }
+        float signValue=p[4]!=0 ? a[p[4]+j] : 1;
+        s[i]=a[p[0]+t*width+src]*signValue;
+    }
+    barrier();
+    for (uint step=1;step<block;step*=2) {
+        for (uint i=lane;i<block/2;i+=128) {
+            uint j=i+(i/step)*step;
+            float x=s[j], y=s[j+step];
+            s[j]=x+y;
+            s[j+step]=x-y;
+        }
+        barrier();
+    }
+    for (uint i=lane;i<block;i+=128)
+        a[p[1]+t*width+base+i]=s[i]*inversesqrt(float(block));
+}
+
+void selectExperts() {
+    // 256 logits fit in one group. Preserve ascending ID for tied scores.
+    uint n=p[3], k=p[4], start=p[0]+t*n;
+    for (uint j=lane;j<n;j+=128) s[256+j]=a[start+j];
+    barrier();
+    float mass=0, maxScore=0;
+    for (uint rank=0;rank<k;++rank) {
+        uint best=lane;
+        float score=lane<n ? s[256+lane] : -1.0/0.0;
+        for (uint j=lane+128;j<n;j+=128) {
+            float v=s[256+j];
+            if (v>score) { score=v; best=j; }
+        }
+        s[lane]=score;
+        s[128+lane]=float(best);
+        barrier();
+        for (uint step=64;step>0;step/=2) {
+            if (lane<step && (s[lane]<s[lane+step] ||
+                (s[lane]==s[lane+step] && s[128+lane]>s[128+lane+step]))) {
+                s[lane]=s[lane+step];
+                s[128+lane]=s[128+lane+step];
+            }
+            barrier();
+        }
+        if (lane==0) {
+            if (rank==0) maxScore=s[0];
+            uint outIdx=t*k+rank;
+            a[p[1]+outIdx]=s[128];
+            s[256+uint(s[128])]=-1.0/0.0;
+            float weight=exp(s[0]-maxScore);
+            a[p[2]+outIdx]=weight;
+            mass+=weight;
+        }
+        barrier();
+    }
+    if (lane==0)
+        for (uint j=0;j<k;++j) a[p[2]+t*k+j]*=uintBitsToFloat(p[5])/mass;
+}
+
+void activate() {
+    if (index>=p[3]) return;
+    float x=a[p[0]+t*p[4]+index];
+    a[p[2]+t*p[3]+index]=x*sigmoid(x)*a[p[1]+t*p[4]+index];
+}
+
+void mergeExperts() {
+    uint d=p[5], k=p[6];
+    if (index>=d) return;
+    float v=0;
+    for (uint j=0;j<k;++j)
+        v+=a[p[0]+(t*k+j)*d+index]*a[p[1]+t*k+j];
+    a[p[4]+t*d+index]=v+a[p[2]+t*d+index]*sigmoid(a[p[3]+t]);
+}
+
+// PLE history is time-major. A rejected row remains invisible and is
+// overwritten before any later token can use it.
+void pleGate() {
+    uint d=p[7], n=d*p[8], offset=t*n+g*d;
+    uint key=p[0]+offset, query=p[1]+offset;
+    float eps=uintBitsToFloat(p[9]);
+    float k=rms(key,d,eps), q=rms(query,d,eps);
+    float z=0;
+    for (uint j=lane;j<d;j+=128)
+        z+=a[key+j]*k*a[p[3]+g*d+j]*a[query+j]*q*a[p[4]+g*d+j];
+    float score=total(z)*inversesqrt(float(d));
+    float factor=sigmoid(sign(score)*sqrt(max(abs(score),1e-6)));
+    uint gated=p[5]+offset;
+    float squares=0;
+    for (uint j=lane;j<d;j+=128) {
+        float v=factor*a[p[2]+t*d+j];
+        a[gated+j]=v;
+        squares+=v*v;
+    }
+    float scale=inversesqrt(total(squares)/float(d)+eps);
+    uint row=(uint(a[0])+t)*n+g*d;
+    for (uint j=lane;j<d;j+=128)
+        a[p[6]+row+j]=a[gated+j]*scale*a[p[10]+g*d+j];
+}
+
+void pleAdd() {
+    uint n=p[4], kernel=p[5], order=p[6], pos=uint(a[0])+t;
+    if (index>=n) return;
+    float v=0;
+    for (uint i=0;i<kernel && i*order<=pos;++i)
+        v+=a[p[2]+(pos-i*order)*n+index]*a[p[3]+index*kernel+kernel-1-i];
+    a[p[0]+t*n+index]+=a[p[1]+t*n+index]+v*sigmoid(v);
+}
+
+// Two-stage vocabulary reduction in logical ID order. Invalid logit data
+// invalidates the entire reply, including a non-winning row.
+void classify() {
+    uint count=p[4], hi=p[5];
+    float value=-1.0/0.0;
+    uint id=0xffffffffu;
+    for (uint i=index;i<count;i+=gl_NumWorkGroups.x*128) {
+        uint row=uint(a[p[2]+i]);
+        float x=row<hi ? a[p[0]+t*hi+row] : a[p[1]+t*(count-hi)+row-hi];
+        if (isnan(x) || isinf(x)) { value=1.0/0.0; break; }
+        if (x>value) { value=x; id=i; }
+    }
+    s[lane]=value;
+    s[128+lane]=float(id);
+    barrier();
+    for (uint step=64;step>0;step/=2) {
+        if (lane<step && (s[lane]<s[lane+step] ||
+            (s[lane]==s[lane+step] && s[128+lane]>s[128+lane+step]))) {
+            s[lane]=s[lane+step];
+            s[128+lane]=s[128+lane+step];
+        }
+        barrier();
+    }
+    if (lane==0) {
+        uint j=p[3]+2*(t*gl_NumWorkGroups.x+g);
+        a[j]=s[0];
+        a[j+1]=s[128];
+    }
+}
+
+void main() {
+    switch(op) {
+        case 0: normalizeHC(); break;
+        case 1: lowRank(); break;
+        case 2: mixHC(); break;
+        case 3: scatterHC(); break;
+        case 4: transform(); break;
+        case 5: selectExperts(); break;
+        case 6: activate(); break;
+        case 7: mergeExperts(); break;
+        case 8: convolve(); break;
+        case 9: delta(); break;
+        case 10: gate(); break;
+        case 11: rotate(); break;
+        case 12: attention(); break;
+        case 13: pleGate(); break;
+        case 14: pleAdd(); break;
+        case 15: classify(); break;
+    }
+}
