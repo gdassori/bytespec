@@ -134,6 +134,11 @@ void packed_control() {
     const auto down = packed(34, 2), up = packed(32, 5);
     HcWeights w{norm, {8, 32, 34, down}, {8, 32, 32, up}};
     const auto out = hc_mix(c, w, x);
+    const auto other=hc_mix(c,w,norm);
+    const auto pair=hc_pair(c,w,x,norm);
+    require(pair[0].mixed==out.mixed && pair[1].mixed==other.mixed);
+    require(pair[0].injection==out.injection && pair[1].injection==other.injection);
+    rejects([&] { hc_pair(c,w,x,std::span(norm).first(30)); });
     // Independent Python mix_reference using the exact dyadic weights above.
     near(out.mixed, {0.008786112896, 0.037732207042, 0.153865694754, 0.113450326441,
                      0.232940102103, -0.237478928603, 0.336664666638, -0.143693458146,

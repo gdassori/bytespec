@@ -1,5 +1,6 @@
 #include "bytespec/infer_mat.hpp"
 #include "bytespec/quant.hpp"
+#include "bytespec/profile.hpp"
 
 #include <algorithm>
 #include <array>
@@ -150,28 +151,65 @@ std::vector<float> transform_input(const ModelFile& m,const std::string& name,st
     return v;
 }
 
-void parallel_matvec(std::uint32_t type,std::span<const std::byte> data,
-                     std::span<const float> x,std::span<float> y) {
-    if(y.empty() || data.size()%y.size()) throw std::runtime_error("Invalid projection rows");
+namespace {
+template<bool Pair>
+void dispatch(std::uint32_t type, std::span<const std::byte> data,
+              std::span<const float> x, std::span<float> y,
+              std::span<const float> x1={}, std::span<float> y1={}) {
+    if(y.empty() || data.size()%y.size() || (Pair && (x.size()!=x1.size() || y.size()!=y1.size())))
+        throw std::runtime_error("Invalid projection rows");
+    auto& stats=decode_profile.matrices.at(type);
+    ProfileScope scope(stats.ns);
+    ++stats.calls;
+    if constexpr(Pair) ++stats.pairs;
+    stats.packed_bytes+=data.size();
+    const auto stride=data.size()/y.size();
+    const auto evaluate=[&](std::size_t begin,std::size_t end) {
+        if(begin==end) return;
+        const auto bytes=data.subspan(begin*stride,(end-begin)*stride);
+        auto out=y.subspan(begin,end-begin);
+        if constexpr(Pair) matvec_pair_optimized(type,bytes,x,x1,out,y1.subspan(begin,end-begin));
+        else matvec_optimized(type,bytes,x,out);
+    };
 #ifdef _OPENMP
     if(data.size()>=65536) {
-        const auto stride=data.size()/y.size();
         std::array<std::exception_ptr,6> errors{};
 #pragma omp parallel num_threads(6)
         {
             const auto i=static_cast<std::size_t>(omp_get_thread_num());
             const auto n=static_cast<std::size_t>(omp_get_num_threads());
-            const auto begin=y.size()*i/n, end=y.size()*(i+1)/n;
             try {
                 if(n!=6) throw std::runtime_error("Need six projection workers");
-                if(end>begin) matvec_optimized(type,data.subspan(begin*stride,(end-begin)*stride),x,y.subspan(begin,end-begin));
+                evaluate(y.size()*i/n,y.size()*(i+1)/n);
             } catch (...) {errors[i]=std::current_exception();}
         }
         for(const auto& e:errors) if(e) std::rethrow_exception(e);
         return;
     }
 #endif
-    matvec_optimized(type,data,x,y);
+    evaluate(0,y.size());
+}
+
+const Tensor& projection_tensor(const ModelFile& m,const std::string& name,std::size_t width,
+                                std::size_t rows,std::size_t expert,std::size_t count) {
+    const auto& t=m.directory().at(name);
+    const auto& s=t.shape;
+    if(!rows || !width || expert>=count || s.size()>3 || s.at(0)!=width ||
+       (s.size()>1?s[1]:1)!=rows || (s.size()>2?s[2]:1)!=count)
+        throw std::runtime_error("Mismatched projection "+name);
+    return t;
+}
+}
+
+void parallel_matvec(std::uint32_t type,std::span<const std::byte> data,
+                     std::span<const float> x,std::span<float> y) {
+    dispatch<false>(type,data,x,y);
+}
+
+void parallel_pair(std::uint32_t type,std::span<const std::byte> data,
+                   std::span<const float> x,std::span<const float> x1,
+                   std::span<float> y,std::span<float> y1) {
+    dispatch<true>(type,data,x,y,x1,y1);
 }
 
 std::vector<float> read_vector(const ModelFile& m,const std::string& name,std::size_t count) {
@@ -185,11 +223,7 @@ std::vector<float> read_vector(const ModelFile& m,const std::string& name,std::s
 
 std::vector<float> project_expert(const ModelFile& m,const std::string& name,std::span<const float> x,
                                    std::size_t rows,std::size_t expert,std::size_t count) {
-    const auto& t=m.directory().at(name);
-    const auto& s=t.shape;
-    if(!rows || x.empty() || expert>=count || s.size()>3 || s.at(0)!=x.size() ||
-       (s.size()>1?s[1]:1)!=rows || (s.size()>2?s[2]:1)!=count)
-        throw std::runtime_error("Mismatched projection "+name);
+    const auto& t=projection_tensor(m,name,x.size(),rows,expert,count);
     std::vector<float> y(rows);
     const auto bytes=t.bytes/count;
     parallel_matvec(t.layout.id,m.tensor(name).subspan(expert*bytes,bytes),transform_input(m,name,x),y);
@@ -198,5 +232,22 @@ std::vector<float> project_expert(const ModelFile& m,const std::string& name,std
 
 std::vector<float> project(const ModelFile& m,const std::string& name,std::span<const float> x,std::size_t rows) {
     return project_expert(m,name,x,rows,0,1);
+}
+
+ProjectionPair project_expert_pairwise(const ModelFile& m,const std::string& name,
+                                       std::span<const float> x,std::span<const float> z,
+                                       std::size_t rows,std::size_t expert,std::size_t count) {
+    if(x.size()!=z.size()) throw std::runtime_error("Mismatched batch widths");
+    const auto& t=projection_tensor(m,name,x.size(),rows,expert,count);
+    ProjectionPair y{std::vector<float>(rows),std::vector<float>(rows)};
+    const auto bytes=t.bytes/count;
+    parallel_pair(t.layout.id,m.tensor(name).subspan(expert*bytes,bytes),
+                  transform_input(m,name,x),transform_input(m,name,z),y[0],y[1]);
+    return y;
+}
+
+ProjectionPair project_pairwise(const ModelFile& m,const std::string& name,
+                                std::span<const float> x,std::span<const float> z,std::size_t rows) {
+    return project_expert_pairwise(m,name,x,z,rows,0,1);
 }
 }
