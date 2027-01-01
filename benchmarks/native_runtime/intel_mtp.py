@@ -11,8 +11,8 @@ from benchmarks.native_runtime.decode_worker import COUNT, NO_DRAFT, SEED
 from benchmarks.native_runtime.intel_schedule import (
     KV16, QUAD_BOTH, QUAD_DELTA, REUSE_BOTH, REUSE_PAIR,
     TRIPLE_BASE, TRIPLE_BOTH, TRIPLE_FIXED, TRIPLE_DOWN4,
-    TRIPLE_QKV_PLANES, TRIPLE_GU2_BLOCK, TRIPLE_SELECTIVE4,
-    TRACE_BASE3, TRACE_QKV_PLANES, TRACE_GU2_BLOCK, TRACE_SELECTIVE4, TRACE_QUAD_DELTA, TRACE_QUAD_BOTH,
+    TRIPLE_QKV_PLANES, TRIPLE_SELECTIVE4,
+    TRACE_BASE3, TRACE_QKV_PLANES, TRACE_SELECTIVE4, TRACE_QUAD_DELTA, TRACE_QUAD_BOTH,
 )
 
 U, Q = ct.c_uint32, ct.c_uint64
@@ -42,7 +42,7 @@ def commands(graph, indices, command_type):
 
 
 FILE = "mtp4.json"
-METHOD = "causal_mtp3_gu2_block_fp16"
+METHOD = "causal_mtp3_qkv_quad_fp16"
 # Archived final-pair comparison. The active trial uses a serial tail.
 TAIL_LISTS = {"fixed2": TRIPLE_FIXED, "down4_pair": TRIPLE_DOWN4}
 TAIL_ARMS = tuple(TAIL_LISTS)
@@ -53,10 +53,10 @@ WIDTHS = {"mtp2": 2, "mtp3": 3, "mtp4": 4}
 VARIANTS = {2: REUSE_PAIR, 3: TRIPLE_BASE, 4: REUSE_BOTH}
 DEPTH_ARMS = ("fp16", *WIDTHS)
 TRIPLES = {"base": TRIPLE_BASE, "qkv_planes": TRIPLE_QKV_PLANES,
-           "gu2_block": TRIPLE_GU2_BLOCK, "selective4": TRIPLE_SELECTIVE4}
+           "qkv_quad": TRIPLE_QKV_PLANES, "selective4": TRIPLE_SELECTIVE4}
 TRACES = {"base": TRACE_BASE3, "qkv_planes": TRACE_QKV_PLANES,
-          "gu2_block": TRACE_GU2_BLOCK, "selective4": TRACE_SELECTIVE4}
-SHORT_ARMS = ("qkv_planes", "gu2_block", "selective4")
+          "qkv_quad": TRACE_QKV_PLANES, "selective4": TRACE_SELECTIVE4}
+SHORT_ARMS = ("qkv_planes", "qkv_quad", "selective4")
 MIRROR_ORDER = SHORT_ARMS[::-1]
 SHORT_LISTS = frozenset(table[arm] for table in (TRIPLES, TRACES) for arm in SHORT_ARMS)
 QUADS = {"op9": REUSE_BOTH, "delta16": QUAD_DELTA}
@@ -213,7 +213,8 @@ def decode(target, draft, *, arm="mtp", replay=False, capture_states=None):
     target.reset(variant)
     shared = (_shared(target, width*FRAME)
               if variant in (*TRIPLES.values(), *TAIL_LISTS.values(), TRIPLE_BOTH, QUAD_BOTH) else None)
-    draft.reset(direct=shared is not None)
+    quad = arm == "qkv_quad"
+    draft.reset(direct=shared is not None, quad=quad)
     ids, committed = (U*width)(), U()
     history = (HC*width)()
     tentative = (HC*(width-1))()
@@ -290,7 +291,8 @@ def decode(target, draft, *, arm="mtp", replay=False, capture_states=None):
     target_calls = target.counts[variant]*passes + target.counts[KV16]*(len(steps)-passes)
     if arm in TAIL_LISTS and len(blocks[-1]["winners"]) == 2:
         target_calls += target.counts[REUSE_PAIR] - target.counts[variant]
-    draft_calls = sum(FULL*len(b["predict_ns"]) + PRIME*len(b["prime_ns"]) for b in blocks)
+    full, prime = FULL-int(quad), PRIME-int(quad)
+    draft_calls = sum(full*len(b["predict_ns"]) + prime*len(b["prime_ns"]) for b in blocks)
     return dict(result, arm=arm, warm_ns=warm, step_ns=steps, queue_ns=queue,
                 submissions=len(steps), dispatches=target_calls, draft_dispatches=draft_calls,
                 tok_s=COUNT*1e9/elapsed)
@@ -413,7 +415,7 @@ def run(target, core_path, core, command_type):
         if list(info) != list(target.info):
             raise ValueError("MTP and target device properties differ")
         draft = Draft(lib, engine, graph, target.gather)
-        resident = draft.prepare(core, command_type)
+        resident = draft.prepare(core, command_type, quad=True)
         setup = perf_counter_ns()-start
         trials = []
         for arm in ORDER:

@@ -378,7 +378,8 @@ class Target:
 
     def record_widths(self):
         """Record only the candidate positions used by each shorter MTP rollout."""
-        triples = (*intel_mtp.TRIPLES.values(), *intel_mtp.TRACES.values())
+        # Both draft modes share a single recorded QKV target.
+        triples = tuple(dict.fromkeys((*intel_mtp.TRIPLES.values(), *intel_mtp.TRACES.values())))
         for batch, variants in ((2, (REUSE_PAIR,)), (3, triples)):
             ops, routing = optimize(self.graph, batch)
             expected = dict(self.routing, skipped_groups=batch*self.routing["skipped_groups"])
