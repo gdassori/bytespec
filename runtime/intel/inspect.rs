@@ -1,0 +1,28 @@
+//! Native two-shard preflight. No GPU initialization or performance measurement.
+use b3::{model::Model, Gather};
+use std::{env, fs::File, io, process::ExitCode};
+
+fn run() -> io::Result<()> {
+    let paths: Vec<_> = env::args_os().skip(1).collect();
+    if paths.len() != 2 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "usage: b3-inspect CORE.gguf PLE.gguf"));
+    }
+    let core = File::open(&paths[0])?;
+    let table = File::open(&paths[1])?;
+    let mut model = Model::load(&core, &table)?;
+    let mut frame = [0; 3456];
+    model.gather.frame(&[b3::SEED], &mut frame)?;
+    println!("core_tensors={} ple_scale={} seed_frame_bytes={}",
+             model.core.tensors.len(), model.scale, frame.len());
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("b3-inspect: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
