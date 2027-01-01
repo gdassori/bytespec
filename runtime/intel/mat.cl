@@ -644,6 +644,69 @@ kernel void tile3_planes_block(global float *a, global const uint *p, global con
     bs_tile3(a, p, w, 1, 1, 0, 0, 1);
 }
 
+// Four output rows share each activation triplet. Keep block and lane
+// reduction order identical to tile3_planes. Only the row mapping changes.
+BS_MAT_INLINE void bs_qkv4(global float *a, global const uint *p,
+                           global const uchar *w, uint stride) {
+    const uint lane = get_sub_group_local_id();
+    const uint group_index = get_group_id(0) + get_num_groups(0)*get_group_id(1);
+    if (group_index >= 1536 || get_group_id(2) || p[2] != 2048 || p[3] != 12288 ||
+        p[4] != 3 || p[5] != 66 || p[6] != 16*82 || p[7] || p[10] || p[11] != 1 || p[13]) return;
+    const uint quad_index = 2*group_index + get_sub_group_id();
+    const uint first = stride == 1 ? 4*quad_index : quad_index;
+    const uint total = 12288*16;
+    float sum[4][3] = {{0}};
+    #pragma unroll 1
+    for (uint b = 0; b < 16; ++b) {
+        uint lo[4], hi[4];
+        float part[4][3];
+        #pragma unroll
+        for (uint r = 0; r < 4; ++r) {
+            const uint index = (first + r*stride)*16 + b;
+            lo[r] = ((global const uint *)w)[16*index + lane];
+            hi[r] = w[64*total + 16*index + lane];
+        }
+        #pragma unroll
+        for (uint j = 0; j < 8; ++j) {
+            global const float *x = a + p[0] + 128*b + 16*j + lane;
+            const float x0 = x[0], x1 = x[2048], x2 = x[4096];
+            #pragma unroll
+            for (uint r = 0; r < 4; ++r) {
+                const float v = bs_u27_weight3(lo[r], hi[r], j, 1);
+                part[r][0] = j ? bs_mad16(v, x0, part[r][0]) : v*x0;
+                part[r][1] = j ? bs_mad16(v, x1, part[r][1]) : v*x1;
+                part[r][2] = j ? bs_mad16(v, x2, part[r][2]) : v*x2;
+            }
+        }
+        #pragma unroll
+        for (uint r = 0; r < 4; ++r) {
+            const uint index = (first + r*stride)*16 + b;
+            const float scale = bs_half_load(w + 80*total + 2*index);
+            #pragma unroll
+            for (uint t = 0; t < 3; ++t)
+                sum[r][t] = fma(part[r][t], scale, sum[r][t]);
+        }
+    }
+    #pragma unroll
+    for (uint r = 0; r < 4; ++r) {
+        #pragma unroll
+        for (uint t = 0; t < 3; ++t) {
+            const float value = sub_group_reduce_add(sum[r][t]);
+            if (!lane) a[p[1] + first + r*stride + t*12288] = value;
+        }
+    }
+}
+
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(32, 1, 1)))
+kernel void qkv4_adjacent(global float *a, global const uint *p, global const uchar *w) {
+    bs_qkv4(a, p, w, 1);
+}
+
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(32, 1, 1)))
+kernel void qkv4_striped(global float *a, global const uint *p, global const uchar *w) {
+    bs_qkv4(a, p, w, 3072);
+}
+
 // Keep both plane offsets and the two row pitches constant in the hot
 // loops. These are the only shapes admitted by the fixed B3 recorder.
 __attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(32, 1, 1)))

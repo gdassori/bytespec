@@ -16,7 +16,7 @@ enum { ARENA = 66u*1024*1024, FRAME = 3456, HIDDEN = 8192, VOCAB = 248320,
        DENSE3_SIGNED = 102, TILE3_PLANES = 103, TILE4 = 104, GROUP_DOWN2 = 105,
        GROUP_GU2 = 106, TILE3_BLOCK = 107, TILE3_QKV = 108, TILE3_MIXER = 109,
        GROUP_DOWN4 = 110, GROUP_GU2_BLOCK = 111, MAT8_QUAD = 112,
-       DELTA16_B3 = 113, TILE3_PLANES_BLOCK = 114, GROUP_GU_WG32 = 115, KERNELS = GROUP_GU_WG32,
+       DELTA16_B3 = 113, TILE3_PLANES_BLOCK = 114, GROUP_GU_WG32 = 115, QKV4_ADJACENT = 116, QKV4_STRIPED = 117, KERNELS = QKV4_STRIPED,
        SIGNED_LIMIT = 1536u*1024*1024,
        LAYERS = 40, ROUTE_WORDS = 64*LAYERS,
        EMBED = 17, WINNER = 18, CONTROL = 19, MAT_BASE = 20 };
@@ -38,7 +38,7 @@ enum { BASELINE, PAIRED, TUNED, HALF_INPUT, KV16, RESTORE_SHARED, RESTORE_MIXER,
        TRIPLE_QKV_DELTA, TRACE_QKV_DELTA,
        TRIPLE_QKV_READS, TRACE_QKV_READS, TRIPLE_MIXER_READS, TRACE_MIXER_READS,
        TRIPLE_DELTA_MIXER, TRACE_DELTA_MIXER, TRIPLE_GU_WG32,
-       TRIPLE_DM_QKV_FIXED, TRIPLE_DM_QKV_BLOCK, LISTS,
+       TRIPLE_DM_QKV_FIXED, TRIPLE_DM_QKV_BLOCK, TRIPLE_QKV4_ADJACENT, TRIPLE_QKV4_STRIPED, LISTS,
        MTP_FULL = LISTS, MTP_PRIME, MTP_QUAD_FULL, MTP_QUAD_PRIME, ALL_LISTS };
 enum { MTP_PREFIX = 12, MTP_COMMANDS = 41, MTP_ROW = 1280, MTP_ROWS = 40960,
        MTP_HC_BYTES = HIDDEN*sizeof(float), MTP_FRAME_BYTES = MTP_ROW+3*MTP_HC_BYTES };
@@ -71,12 +71,12 @@ static int is_triple_trace(U variant) {
 
 static int is_triple(U variant) {
     return (variant >= TRIPLE_BASE && variant <= TRACE_TRIPLE_BOTH) ||
-           (variant >= TRIPLE_GU2 && variant <= TRIPLE_DM_QKV_BLOCK);
+           (variant >= TRIPLE_GU2 && variant <= TRIPLE_QKV4_STRIPED);
 }
 
 static int is_down4(U variant) {
     return variant == TRIPLE_DOWN4 || variant == TRACE_DOWN4 ||
-           (variant >= TRIPLE_SELECTIVE4 && variant <= TRIPLE_DM_QKV_BLOCK);
+           (variant >= TRIPLE_SELECTIVE4 && variant <= TRIPLE_QKV4_STRIPED);
 }
 
 static int is_fixed(U variant) {
@@ -84,13 +84,13 @@ static int is_fixed(U variant) {
 }
 
 static int is_selective(U variant) {
-    return variant >= TRIPLE_SELECTIVE && variant <= TRIPLE_DM_QKV_BLOCK;
+    return variant >= TRIPLE_SELECTIVE && variant <= TRIPLE_QKV4_STRIPED;
 }
 
 static int uses_fixed_delta(U variant) {
     return variant == TRIPLE_QKV_DELTA || variant == TRACE_QKV_DELTA ||
            variant == TRIPLE_DELTA_MIXER || variant == TRACE_DELTA_MIXER ||
-           variant == TRIPLE_GU_WG32 || variant == TRIPLE_DM_QKV_FIXED || variant == TRIPLE_DM_QKV_BLOCK;
+           variant == TRIPLE_GU_WG32 || (variant >= TRIPLE_DM_QKV_FIXED && variant <= TRIPLE_QKV4_STRIPED);
 }
 
 static int is_block_gate_up(U variant) {
@@ -237,7 +237,7 @@ uint64_t bs_weight(Engine *e, int fd, uint64_t offset, uint64_t bytes,
 }
 
 static int planar_tile3(U op) {
-    return op == TILE3_PLANES || op == TILE3_PLANES_BLOCK || op == TILE3_QKV || op == TILE3_MIXER;
+    return op == QKV4_ADJACENT || op == QKV4_STRIPED || op == TILE3_PLANES || op == TILE3_PLANES_BLOCK || op == TILE3_QKV || op == TILE3_MIXER;
 }
 
 static int tiled_triple(U op) {
@@ -264,6 +264,8 @@ static ze_kernel_handle_t get_kernel(Engine *e, U op) {
         else if (op == DENSE3_SIGNED) strcpy(name, "dense3_signed");
         else if (op == TILE3_PLANES) strcpy(name, "tile3_planes");
         else if (op == TILE3_PLANES_BLOCK) strcpy(name, "tile3_planes_block");
+        else if (op == QKV4_ADJACENT) strcpy(name, "qkv4_adjacent");
+        else if (op == QKV4_STRIPED) strcpy(name, "qkv4_striped");
         else if (op == TILE3_QKV) strcpy(name, "tile3_qkv");
         else if (op == TILE3_MIXER) strcpy(name, "tile3_mixer");
         else if (op == TILE4) strcpy(name, "tile4");
@@ -451,9 +453,11 @@ static int ssm_qkv(U width, U rows) {
 static U selective_tile(U variant, U width, U rows) {
     const int mixer_reads = variant == TRIPLE_MIXER_READS || variant == TRACE_MIXER_READS ||
                             variant == TRIPLE_DELTA_MIXER || variant == TRACE_DELTA_MIXER ||
-           variant == TRIPLE_GU_WG32 || variant == TRIPLE_DM_QKV_FIXED || variant == TRIPLE_DM_QKV_BLOCK;
+           variant == TRIPLE_GU_WG32 || (variant >= TRIPLE_DM_QKV_FIXED && variant <= TRIPLE_QKV4_STRIPED);
     if (mixer_up(width, rows)) return mixer_reads ? TILE3_PLANES_BLOCK : TILE3_PLANES;
     if (ssm_qkv(width, rows)) {
+        if (variant == TRIPLE_QKV4_ADJACENT) return QKV4_ADJACENT;
+        if (variant == TRIPLE_QKV4_STRIPED) return QKV4_STRIPED;
         if (variant == TRIPLE_DM_QKV_FIXED) return TILE3_QKV;
         if (variant == TRIPLE_DM_QKV_BLOCK || variant == TRIPLE_QKV_READS || variant == TRACE_QKV_READS) return TILE3_PLANES_BLOCK;
         if (mixer_reads || variant == TRIPLE_QKV_PLANES || variant == TRACE_QKV_PLANES ||
@@ -716,7 +720,9 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
             p[12] = 256;
             groups.groupCountX = m.rows < 32768 ? m.rows : 32768;
             groups.groupCountY = (m.rows + groups.groupCountX-1) / groups.groupCountX;
-            if (tiled_triple(op) || op == TILE4) groups = tile_grid(m.rows);
+            if (op == QKV4_ADJACENT || op == QKV4_STRIPED)
+                groups = (ze_group_count_t){12288/8, 1, 1};
+            else if (tiled_triple(op) || op == TILE4) groups = tile_grid(m.rows);
             if (op == GROUP_DOWN2 || op == GROUP_DOWN4) multirow_down_grid(&groups, batch, m, op);
         } else if (op == 4 && p[7]) {
             if (variant != HALF_INPUT || p[7] != 1 || i+1 >= count ||
