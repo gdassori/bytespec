@@ -239,6 +239,23 @@ within its existing budget. The controller limits are unchanged. The
 supervisor rejects mixed schemas, including any archived side section
 in the new receipt.
 
+### Relating B3 trial costs to GT clocks
+
+After validating a private controller archive and the complete Intel
+session, use its trusted native-decode.json digest to join passive GPU
+samples to the actual TG64 windows.
+
+    python3 -m benchmarks.native_runtime.intel_mtp_clocks native-decode.json mtp4.json --sha256 "$NATIVE_SHA256"
+
+The offline report checks the link to mtp4.json and reconstructs the
+scheduled trials and their queue costs. Each window includes its start
+and excludes its end. The default threshold is 800 MHz. Counts below
+it are sample counts. Slower trials can contribute more readings.
+The output distinguishes missing readings from zero and retains every
+trial in the medians, including trials without telemetry. Queue time per
+full block excludes serial steps. End-to-end rates include them. Clock
+correlation alone cannot identify a power limit or a thermal cause.
+
 ### Archived correction of the second MTP input
 
 The `correction` study uses the same B3 verifier, 123 tiled projections,
