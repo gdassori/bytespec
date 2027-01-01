@@ -521,9 +521,12 @@ kernel void dense3_signed(global float *a, global const uint *p, global const uc
 // The reductions remain private to each row and preserve FP32 block order.
 BS_MAT_INLINE void bs_tile3(global float *a, global const uint *p, global const uchar *w,
                             int signed5, int planar, uint fixed_width, uint fixed_rows,
-                            int block_input) {
+                            int block_input, uint gap) {
     const uint tile = get_group_id(0) + get_num_groups(0) * get_group_id(1);
-    const uint row = 4*tile + 2*get_sub_group_id(), lane = get_sub_group_local_id();
+    const uint pair = 2*tile + get_sub_group_id(), lane = get_sub_group_local_id();
+    // Pair corresponding rows in two half-planes or two pairs of quarters.
+    const uint row = gap == 1 ? 2*pair : pair + (pair >= gap ? gap : 0);
+    if (gap != 1 && (pair >= 6144 || p[2] != 2048 || p[3] != 12288)) return;
     const uint width = fixed_width ? fixed_width : p[2];
     const uint rows = fixed_rows ? fixed_rows : p[3];
     const uint blocks = width / 128;
@@ -545,7 +548,7 @@ BS_MAT_INLINE void bs_tile3(global float *a, global const uint *p, global const 
     const uint total = rows*blocks;
     const uint pitch = planar ? 64*blocks : p[6];
     global const uchar *left = w + row*pitch;
-    global const uchar *right = paired ? left + pitch : left;
+    global const uchar *right = paired ? left + gap*pitch : left;
     float l0 = 0.0f, l1 = 0.0f, l2 = 0.0f;
     float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f;
     // Fixed shapes always have an even block count. Interleave the two
@@ -559,7 +562,7 @@ BS_MAT_INLINE void bs_tile3(global float *a, global const uint *p, global const 
             const uint offset = (planar ? 64 : 80)*b;
             global const uchar *l = left + offset, *r = right + offset;
             const uint ll = ((global const uint *)l)[lane], rl = ((global const uint *)r)[lane];
-            const uint li = row*blocks+b, ri = paired ? li+blocks : li;
+            const uint li = row*blocks+b, ri = paired ? li+gap*blocks : li;
             const uint lh = planar ? w[64*total + 16*li + lane] : l[64+lane];
             const uint rh = planar ? w[64*total + 16*ri + lane] : r[64+lane];
             const float ls = bs_half_load(planar ? w + 80*total + 2*li : left + 80*blocks + 2*b);
@@ -617,31 +620,41 @@ BS_MAT_INLINE void bs_tile3(global float *a, global const uint *p, global const 
         out[rows] = l1;
         out[2*rows] = l2;
         if (paired) {
-            out[1] = r0;
-            out[rows+1] = r1;
-            out[2*rows+1] = r2;
+            out[gap] = r0;
+            out[rows+gap] = r1;
+            out[2*rows+gap] = r2;
         }
     }
 }
 
 __attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(32, 1, 1)))
 kernel void tile3(global float *a, global const uint *p, global const uchar *w) {
-    bs_tile3(a, p, w, 0, 0, 0, 0, 0);
+    bs_tile3(a, p, w, 0, 0, 0, 0, 0, 1);
 }
 
 __attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(32, 1, 1)))
 kernel void tile3_signed(global float *a, global const uint *p, global const uchar *w) {
-    bs_tile3(a, p, w, 1, 0, 0, 0, 0);
+    bs_tile3(a, p, w, 1, 0, 0, 0, 0, 1);
 }
 
 __attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(32, 1, 1)))
 kernel void tile3_planes(global float *a, global const uint *p, global const uchar *w) {
-    bs_tile3(a, p, w, 1, 1, 0, 0, 0);
+    bs_tile3(a, p, w, 1, 1, 0, 0, 0, 1);
 }
 
 __attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(32, 1, 1)))
 kernel void tile3_planes_block(global float *a, global const uint *p, global const uchar *w) {
-    bs_tile3(a, p, w, 1, 1, 0, 0, 1);
+    bs_tile3(a, p, w, 1, 1, 0, 0, 1, 1);
+}
+
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(32, 1, 1)))
+kernel void qkv2_s3072(global float *a, global const uint *p, global const uchar *w) {
+    bs_tile3(a, p, w, 1, 1, 0, 0, 0, 3072);
+}
+
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(32, 1, 1)))
+kernel void qkv2_s6144(global float *a, global const uint *p, global const uchar *w) {
+    bs_tile3(a, p, w, 1, 1, 0, 0, 0, 6144);
 }
 
 // Four output rows share each activation triplet. Keep block and lane
@@ -711,12 +724,12 @@ kernel void qkv4_striped(global float *a, global const uint *p, global const uch
 // loops. These are the only shapes admitted by the fixed B3 recorder.
 __attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(32, 1, 1)))
 kernel void tile3_qkv(global float *a, global const uint *p, global const uchar *w) {
-    bs_tile3(a, p, w, 1, 1, 2048, 12288, 0);
+    bs_tile3(a, p, w, 1, 1, 2048, 12288, 0, 1);
 }
 
 __attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(32, 1, 1)))
 kernel void tile3_mixer(global float *a, global const uint *p, global const uchar *w) {
-    bs_tile3(a, p, w, 1, 1, 256, 8192, 0);
+    bs_tile3(a, p, w, 1, 1, 256, 8192, 0, 1);
 }
 
 // Read exactly 128 FP32 values per position and subgroup. The base must
