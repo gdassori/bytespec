@@ -135,6 +135,7 @@ pub struct Op<'a> {
 fn encode(op: &Op, weights: &[&str], draft: bool) -> io::Result<Command> {
     let expected = match op.code {
         16 => 1,
+        96 | 18 if draft => 0,
         89 if !draft && op.params.len() == 17 => 4,
         90 | 91 if !draft => 1,
         0..=15 => 0,
@@ -176,7 +177,8 @@ pub fn target_commands(ops: &[Op], weights: &[&str], batch: u32, hidden: u32,
 }
 
 pub fn draft_commands(ops: &[Op], weights: &[&str]) -> io::Result<Vec<Command>> {
-    if ops.len() != 41 || ops[11].code != 11 || weights.len() != 20 { return Err(invalid()); }
+    if ops.len() != 41 || ops[0].code != 96 || ops[11].code != 11
+        || ops[40].code != 18 || weights.len() != 20 { return Err(invalid()); }
     ops.iter().map(|op| encode(op, weights, true)).collect()
 }
 
@@ -200,4 +202,20 @@ mod tests {
         assert_eq!((cmds[43].op, cmds[43].y, cmds[43].params[0]), (18, 3, 80));
         assert!(target_commands(&ops, &weights[..3], 1, 24, 12, 80, 1.5).is_err());
     }
+}
+
+#[test]
+fn draft_accepts_pair_and_winner_only_on_the_draft_path() {
+    let mut ops: Vec<_> = (0..41).map(|_| Op {
+        code: 0, grid: [1; 3], params: &[], matrices: &[],
+    }).collect();
+    ops[0].code = 96;
+    ops[11].code = 11;
+    ops[40].code = 18;
+    let weights = ["w"; 20];
+    let program = draft_commands(&ops, &weights).unwrap();
+    assert_eq!((program[0].op, program[40].op), (96, 18));
+    assert!(encode(&ops[0], &weights, false).is_err());
+    ops[11].code = 0;
+    assert!(draft_commands(&ops, &weights).is_err());
 }
