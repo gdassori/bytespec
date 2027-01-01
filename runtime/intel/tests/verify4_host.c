@@ -506,7 +506,7 @@ static void selective_geometry(void) {
         U p[PARAMS] = {2, ARENA-3*m.rows, m.width, m.rows, 3, m.kind};
         U op = shapes[i].op;
         assert(triple_projection(TRIPLE_FUSED3, m, p) == (op == TILE3_PLANES ? TILE3_BLOCK : op));
-        for (U v=TRIPLE_SELECTIVE; v<=TRACE_QKV_TILE; ++v) {
+        for (U v=TRIPLE_SELECTIVE; v<=TRACE_GU2_BLOCK; ++v) {
             U expected = op;
             if (m.width == 2048 && m.rows == 12288) {
                 if (v == TRIPLE_QKV_PLANES || v == TRACE_QKV_PLANES ||
@@ -885,7 +885,7 @@ int main(void) {
         assert(is_trace(v) == (v == TRACE_SIBLINGS || v == TRACE_FIXED || v == TRACE_DOWN4));
         mixed_rejections(v, 3);
     }
-    for (U v=TRIPLE_SELECTIVE; v<=TRACE_QKV_TILE; ++v) {
+    for (U v=TRIPLE_SELECTIVE; v<=TRACE_GU2_BLOCK; ++v) {
         assert(triple_mode(v) == TRIPLE_FUSED3 && !is_fixed(v));
         assert(is_trace(v) == (v == TRACE_SELECTIVE || v == TRACE_SELECTIVE4 ||
                                v == TRACE_QKV_PLANES || v == TRACE_QKV_TILE || v == TRACE_GU2_BLOCK));
