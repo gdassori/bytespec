@@ -34,6 +34,7 @@ static const ListCase cases[] = {
 };
 static const ListCase selective_cases[] = {
     {TRIPLE_QKV_PLANES, TRACE_QKV_PLANES, 1, 1, 1},
+    {TRIPLE_QKV_DELTA, TRACE_QKV_DELTA, 1, 1, 1},
     {TRIPLE_GU2_BLOCK, TRACE_GU2_BLOCK, 1, 1, 1},
 };
 static const ListCase *expected;
@@ -138,7 +139,8 @@ ze_result_t zeCommandListAppendLaunchKernel(ze_command_list_handle_t list, ze_ke
         assert(k->args[2] == routes+64*sel);
         ++sel;
     } else if (c->op == 9) {
-        assert(!strcmp(k->name, "delta16") && p[11] == 3 && k->size == 16);
+        const char *name = expected->timed == TRIPLE_QKV_DELTA ? "delta16_b3" : "delta16";
+        assert(!strcmp(k->name, name) && p[11] == 3 && k->size == 16);
         ++deltas;
     } else if (c->op == ROUTE_GU || c->op == 16) {
         const int gu = c->op == ROUTE_GU;
@@ -177,9 +179,10 @@ ze_result_t zeCommandListAppendLaunchKernel(ze_command_list_handle_t list, ze_ke
     } else {
         if (selective_panel) {
             const int changed = expected->timed == TRIPLE_GU2_BLOCK && c->op == ROUTE_GU;
-            assert(!strcmp(ref->name, changed ? "reuse_gu2" : k->name));
+            const int delta = expected->timed == TRIPLE_QKV_DELTA && c->op == 9;
+            assert(!strcmp(ref->name, delta ? "delta16" : changed ? "reuse_gu2" : k->name));
             assert(groups->groupCountX == ref->x);
-            changes += changed;
+            changes += changed || delta;
         } else if ((expected->gu2 && c->op == ROUTE_GU) ||
             (expected->down2 && c->op == 16 && c->p[7])) {
             assert(!strcmp(ref->name, c->op == ROUTE_GU ? "reuse_gu" : "reuse_down"));
@@ -205,7 +208,8 @@ ze_result_t zeCommandListClose(ze_command_list_handle_t list) {
     assert(barriers == (traced() ? DISPATCHES*2+1 : DISPATCHES+1));
     assert(tiles == 123 && dense == 292 && routers == 80 && deltas == 30);
     assert(sel == LAYERS && ups == LAYERS && downs == LAYERS);
-    if (selective_panel) assert(changes == (expected->timed == TRIPLE_GU2_BLOCK ? LAYERS : 0));
+    if (expected->timed == TRIPLE_QKV_DELTA) assert(changes == 30);
+    else if (selective_panel) assert(changes == (expected->timed == TRIPLE_GU2_BLOCK ? LAYERS : 0));
     else assert(changes == (expected->gu2 + expected->down2)*LAYERS + expected->block*123);
     return ZE_RESULT_SUCCESS;
 }

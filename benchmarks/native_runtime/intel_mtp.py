@@ -11,8 +11,8 @@ from benchmarks.native_runtime.decode_worker import COUNT, NO_DRAFT, SEED
 from benchmarks.native_runtime.intel_schedule import (
     KV16, QUAD_BOTH, QUAD_DELTA, REUSE_BOTH, REUSE_PAIR,
     TRIPLE_BASE, TRIPLE_BOTH, TRIPLE_FIXED, TRIPLE_DOWN4,
-    TRIPLE_QKV_PLANES, TRIPLE_SELECTIVE4,
-    TRACE_BASE3, TRACE_QKV_PLANES, TRACE_SELECTIVE4, TRACE_QUAD_DELTA, TRACE_QUAD_BOTH,
+    TRIPLE_QKV_PLANES, TRIPLE_QKV_DELTA,
+    TRACE_BASE3, TRACE_QKV_PLANES, TRACE_QKV_DELTA, TRACE_QUAD_DELTA, TRACE_QUAD_BOTH,
 )
 
 U, Q = ct.c_uint32, ct.c_uint64
@@ -42,7 +42,7 @@ def commands(graph, indices, command_type):
 
 
 FILE = "mtp4.json"
-METHOD = "causal_mtp3_qkv_quad_fp16"
+METHOD = "causal_mtp3_qkv_delta_fp16"
 # Archived final-pair comparison. The active trial uses a serial tail.
 TAIL_LISTS = {"fixed2": TRIPLE_FIXED, "down4_pair": TRIPLE_DOWN4}
 TAIL_ARMS = tuple(TAIL_LISTS)
@@ -53,10 +53,11 @@ WIDTHS = {"mtp2": 2, "mtp3": 3, "mtp4": 4}
 VARIANTS = {2: REUSE_PAIR, 3: TRIPLE_BASE, 4: REUSE_BOTH}
 DEPTH_ARMS = ("fp16", *WIDTHS)
 TRIPLES = {"base": TRIPLE_BASE, "qkv_planes": TRIPLE_QKV_PLANES,
-           "qkv_quad": TRIPLE_QKV_PLANES, "selective4": TRIPLE_SELECTIVE4}
+           "qkv_quad": TRIPLE_QKV_PLANES, "qkv_delta": TRIPLE_QKV_DELTA}
 TRACES = {"base": TRACE_BASE3, "qkv_planes": TRACE_QKV_PLANES,
-          "qkv_quad": TRACE_QKV_PLANES, "selective4": TRACE_SELECTIVE4}
-SHORT_ARMS = ("qkv_planes", "qkv_quad", "selective4")
+          "qkv_quad": TRACE_QKV_PLANES, "qkv_delta": TRACE_QKV_DELTA}
+QUAD_INGRESS = ("qkv_quad", "qkv_delta")
+SHORT_ARMS = ("qkv_planes", "qkv_quad", "qkv_delta")
 MIRROR_ORDER = SHORT_ARMS[::-1]
 SHORT_LISTS = frozenset(table[arm] for table in (TRIPLES, TRACES) for arm in SHORT_ARMS)
 QUADS = {"op9": REUSE_BOTH, "delta16": QUAD_DELTA}
@@ -213,7 +214,7 @@ def decode(target, draft, *, arm="mtp", replay=False, capture_states=None):
     target.reset(variant)
     shared = (_shared(target, width*FRAME)
               if variant in (*TRIPLES.values(), *TAIL_LISTS.values(), TRIPLE_BOTH, QUAD_BOTH) else None)
-    quad = arm == "qkv_quad"
+    quad = arm in QUAD_INGRESS
     draft.reset(direct=shared is not None, quad=quad)
     ids, committed = (U*width)(), U()
     history = (HC*width)()
@@ -443,7 +444,7 @@ def run(target, core_path, core, command_type):
         ranks = {arm: _rank_replay(draft, replays[arm], states) for arm in ("mtp3", "mtp4")}
         ranking = dict(start_ns=begin, elapsed_ns=perf_counter_ns()-begin, rows=ranks)
         return dict(method=METHOD, profiles=profiles, mirror_profiles=mirror, ranking=ranking,
-                    shared_transforms=target.counts[TRIPLE_BASE]-target.counts[TRIPLE_SELECTIVE4],
+                    shared_transforms=target.counts[TRIPLE_BASE]-target.counts[TRIPLE_QKV_DELTA],
                     matrix_bytes=target.bytes, signed_bytes=signed_bytes,
                     seed=SEED, backend="level_zero", draft_rows=DRAFT_ROWS,
                     weight_bytes=resident, full=FULL, prime=PRIME, setup_ns=setup,

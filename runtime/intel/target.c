@@ -14,7 +14,8 @@ enum { ARENA = 66u*1024*1024, FRAME = 3456, HIDDEN = 8192, VOCAB = 248320,
        TRIPLE_MAT = 97, DELTA16 = 98, DENSE3 = 99, ROUTER3 = 100, TILE3 = 101,
        DENSE3_SIGNED = 102, TILE3_PLANES = 103, TILE4 = 104, GROUP_DOWN2 = 105,
        GROUP_GU2 = 106, TILE3_BLOCK = 107, TILE3_QKV = 108, TILE3_MIXER = 109,
-       GROUP_DOWN4 = 110, GROUP_GU2_BLOCK = 111, MAT8_QUAD = 112, KERNELS = MAT8_QUAD,
+       GROUP_DOWN4 = 110, GROUP_GU2_BLOCK = 111, MAT8_QUAD = 112,
+       DELTA16_B3 = 113, KERNELS = DELTA16_B3,
        SIGNED_LIMIT = 1536u*1024*1024,
        LAYERS = 40, ROUTE_WORDS = 64*LAYERS,
        EMBED = 17, WINNER = 18, CONTROL = 19, MAT_BASE = 20 };
@@ -32,7 +33,8 @@ enum { BASELINE, PAIRED, TUNED, HALF_INPUT, KV16, RESTORE_SHARED, RESTORE_MIXER,
        TRIPLE_SIBLINGS, TRACE_SIBLINGS, TRIPLE_FIXED, TRACE_FIXED,
        TRIPLE_DOWN4, TRACE_DOWN4, TRIPLE_SELECTIVE, TRACE_SELECTIVE,
        TRIPLE_SELECTIVE4, TRACE_SELECTIVE4, TRIPLE_QKV_PLANES, TRACE_QKV_PLANES,
-       TRIPLE_QKV_TILE, TRACE_QKV_TILE, TRIPLE_GU2_BLOCK, TRACE_GU2_BLOCK, LISTS,
+       TRIPLE_QKV_TILE, TRACE_QKV_TILE, TRIPLE_GU2_BLOCK, TRACE_GU2_BLOCK,
+       TRIPLE_QKV_DELTA, TRACE_QKV_DELTA, LISTS,
        MTP_FULL = LISTS, MTP_PRIME, MTP_QUAD_FULL, MTP_QUAD_PRIME, ALL_LISTS };
 enum { MTP_PREFIX = 12, MTP_COMMANDS = 41, MTP_ROW = 1280, MTP_ROWS = 40960,
        MTP_HC_BYTES = HIDDEN*sizeof(float), MTP_FRAME_BYTES = MTP_ROW+3*MTP_HC_BYTES };
@@ -57,17 +59,18 @@ static int is_triple_trace(U variant) {
            (variant >= TRACE_GU2 && variant <= TRACE_FUSED3) ||
            variant == TRACE_SIBLINGS || variant == TRACE_FIXED || variant == TRACE_DOWN4 ||
            variant == TRACE_SELECTIVE || variant == TRACE_SELECTIVE4 ||
-           variant == TRACE_QKV_PLANES || variant == TRACE_QKV_TILE || variant == TRACE_GU2_BLOCK;
+           variant == TRACE_QKV_PLANES || variant == TRACE_QKV_TILE ||
+           variant == TRACE_GU2_BLOCK || variant == TRACE_QKV_DELTA;
 }
 
 static int is_triple(U variant) {
     return (variant >= TRIPLE_BASE && variant <= TRACE_TRIPLE_BOTH) ||
-           (variant >= TRIPLE_GU2 && variant <= TRACE_GU2_BLOCK);
+           (variant >= TRIPLE_GU2 && variant <= TRACE_QKV_DELTA);
 }
 
 static int is_down4(U variant) {
     return variant == TRIPLE_DOWN4 || variant == TRACE_DOWN4 ||
-           (variant >= TRIPLE_SELECTIVE4 && variant <= TRACE_GU2_BLOCK);
+           (variant >= TRIPLE_SELECTIVE4 && variant <= TRACE_QKV_DELTA);
 }
 
 static int is_fixed(U variant) {
@@ -75,7 +78,11 @@ static int is_fixed(U variant) {
 }
 
 static int is_selective(U variant) {
-    return variant >= TRIPLE_SELECTIVE && variant <= TRACE_GU2_BLOCK;
+    return variant >= TRIPLE_SELECTIVE && variant <= TRACE_QKV_DELTA;
+}
+
+static int uses_fixed_delta(U variant) {
+    return variant == TRIPLE_QKV_DELTA || variant == TRACE_QKV_DELTA;
 }
 
 static int is_block_gate_up(U variant) {
@@ -241,6 +248,7 @@ static ze_kernel_handle_t get_kernel(Engine *e, U op) {
         else if (op == QUAD_MAT) strcpy(name, "quad");
         else if (op == TRIPLE_MAT) strcpy(name, "triple");
         else if (op == DELTA16) strcpy(name, "delta16");
+        else if (op == DELTA16_B3) strcpy(name, "delta16_b3");
         else if (op == DENSE3) strcpy(name, "dense3");
         else if (op == ROUTER3) strcpy(name, "router3");
         else if (op == TILE3) strcpy(name, "tile3");
@@ -432,7 +440,7 @@ static U selective_tile(U variant, U width, U rows) {
     if (mixer_up(width, rows)) return TILE3_PLANES;
     if (ssm_qkv(width, rows)) {
         if (variant == TRIPLE_QKV_PLANES || variant == TRACE_QKV_PLANES ||
-            is_block_gate_up(variant)) return TILE3_PLANES;
+            uses_fixed_delta(variant) || is_block_gate_up(variant)) return TILE3_PLANES;
         if (variant == TRIPLE_QKV_TILE || variant == TRACE_QKV_TILE) return TILE3;
     }
     return TILE3_BLOCK;
@@ -600,7 +608,7 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
             data = e->frames;
         } else if (delta_width && op == 9) {
             check_delta16(cmd, delta_width);
-            op = DELTA16;
+            op = uses_fixed_delta(variant) ? DELTA16_B3 : DELTA16;
             delta_count++;
         } else if (op == GROUP) {
             if (!reuse || !i || cmd[-1].op != 5 || cmd[-1].y != batch || cmd[-1].p[3] != 256 ||

@@ -44,9 +44,9 @@ class MtpTests(unittest.TestCase):
         target.counts.update(dict.fromkeys(mtp.TRIPLES.values(), 1625))
         target.counts.update(dict.fromkeys(mtp.QUADS.values(), 1625))
         target.counts[mtp.QUAD_BOTH] = target.counts[mtp.TRIPLE_BOTH] = 1625
-        short = (mtp.TRIPLE_QKV_PLANES, mtp.TRIPLE_SELECTIVE4)
+        short = (mtp.TRIPLE_QKV_PLANES, mtp.TRIPLE_QKV_DELTA)
         target.counts.update(dict.fromkeys(short, 1625-91))
-        short_traces = (mtp.TRACE_QKV_PLANES, mtp.TRACE_SELECTIVE4)
+        short_traces = (mtp.TRACE_QKV_PLANES, mtp.TRACE_QKV_DELTA)
         target.info = [0, 0, 10**9, 32, 36]
         target.labels = {k: ["expert_gate_up"]*40 + ["expert_groups"]*40 + ["other"]*1134 +
                             ["hadamard"]*(320 if k in short_traces else 411)
@@ -229,11 +229,11 @@ class MtpTests(unittest.TestCase):
         return session.validate(self.base.root, report, replay_stats)
 
     def test_triple_williams_order_and_native_lists(self):
-        arms = ("base", "qkv_planes", "qkv_quad", "selective4")
+        arms = ("base", "qkv_planes", "qkv_quad", "qkv_delta")
         self.assertEqual(tuple(mtp.TRIPLES), arms)
         self.assertEqual(tuple(mtp.TRACES), arms)
-        self.assertEqual(tuple(mtp.TRIPLES.values()), (24, 54, 54, 52))
-        self.assertEqual(tuple(mtp.TRACES.values()), (28, 55, 55, 53))
+        self.assertEqual(tuple(mtp.TRIPLES.values()), (24, 54, 54, 60))
+        self.assertEqual(tuple(mtp.TRACES.values()), (28, 55, 55, 61))
         self.assertEqual(len(mtp.TRIPLE_ORDER), 32)
         self.assertEqual(mtp.TRIPLE_ORDER[16:], mtp.TRIPLE_ORDER[:16][::-1])
         rows = [mtp.TRIPLE_ORDER[i:i+4] for i in range(0, 16, 4)]
@@ -285,7 +285,8 @@ class MtpTests(unittest.TestCase):
                 self.quad_resets.clear()
                 data, report = self.record()
                 result = self.validate(data, report)
-                self.assertEqual(self.quad_resets, [mtp.TRIPLE_QKV_PLANES]*9)
+                self.assertEqual(self.quad_resets, [mtp.TRIPLES[a] for a in (*mtp.TRIPLE_ORDER, *mtp.TRIPLES)
+                                                    if a in ("qkv_quad", "qkv_delta")])
                 depth = result["depth"]
                 self.assertEqual(set(depth["tok_s"]), set(mtp.DEPTH_ARMS))
                 self.assertTrue(all(len(rates) == 8 for rates in depth["tok_s"].values()))
@@ -302,7 +303,7 @@ class MtpTests(unittest.TestCase):
                 self.assertEqual(depth["stats"]["mtp4"], result["mtp"])
                 self.assertEqual(mtp.VARIANTS[3], 24)
                 self.assertEqual(result["triple"]["profiles"]["signed_bytes"], 592_478_208)
-                self.assertEqual(data["method"], "causal_mtp3_qkv_quad_fp16")
+                self.assertEqual(data["method"], "causal_mtp3_qkv_delta_fp16")
                 self.assertEqual(result["method"], data["method"])
                 self.assertEqual(set(data), {"method", "profiles", "mirror_profiles", "ranking", "matrix_bytes",
                                             "signed_bytes", "seed", "backend", "draft_rows",
@@ -317,7 +318,7 @@ class MtpTests(unittest.TestCase):
                 self.assertEqual(tuple(t["arm"] for t in data["triple"]["trials"]), mtp.TRIPLE_ORDER)
                 self.assertEqual(tuple(data["triple"]["replays"]), tuple(mtp.TRIPLES))
                 self.assertEqual(tuple(data["profiles"]), tuple(mtp.TRACES))
-                mirror = ("selective4", "qkv_quad", "qkv_planes")
+                mirror = ("qkv_delta", "qkv_quad", "qkv_planes")
                 self.assertEqual(tuple(data["mirror_profiles"]), mirror)
                 mirrored = result["triple"]["profiles"]["mirror"]
                 for section in ("median_stage_ns", "replay_clocks"):
@@ -334,11 +335,11 @@ class MtpTests(unittest.TestCase):
                 order.extend(widths[arm] for arm in (*mtp.DEPTH_ORDER, *mtp.WIDTHS))
                 order.extend(mtp.TRIPLES[arm] for arm in (*mtp.TRIPLE_ORDER, *mtp.TRIPLES))
                 order.extend(mtp.TRACES.values())
-                order.extend((53, 55, 55))
+                order.extend((61, 55, 55))
                 self.assertEqual(self.recordings, order)
                 self.assertEqual(self.anchor_calls, [])
                 triple = result["triple"]
-                controls = ("base", "selective4")
+                controls = ("base", "qkv_quad")
                 self.assertEqual({k for k in triple if k.startswith("speedup_vs_")},
                                  {"speedup_vs_"+name for name in controls})
                 rates = triple["median_tok_s"]
@@ -379,7 +380,7 @@ class MtpTests(unittest.TestCase):
                     self.assertEqual(len(data["profiles"][arm]["samples"]),
                                      len(data["triple"]["replays"][arm]["blocks"]))
                 for trial in data["triple"]["trials"]:
-                    full, prime = (40, 11) if trial["arm"] == "qkv_quad" else (41, 12)
+                    full, prime = (40, 11) if trial["arm"] in ("qkv_quad", "qkv_delta") else (41, 12)
                     self.assertEqual(trial["draft_dispatches"], sum(
                         full*len(b["proposals"]) + prime*(b["committed"]-1) for b in trial["blocks"]))
                     calls = 1625 if trial["arm"] == "base" else 1534
@@ -613,12 +614,12 @@ class MtpTests(unittest.TestCase):
     def test_prefix_rejects_changed_winner(self):
         def corrupt(engine, batch, proposal, raw, ids, hidden, accepted):
             duration = self.verify(engine, batch, proposal, raw, ids, hidden, accepted)
-            if self.recordings[-1] == mtp.TRIPLES["selective4"]:
+            if self.recordings[-1] == mtp.TRIPLES["qkv_delta"]:
                 ids[2] += 1
             return duration
 
         self.target.lib.bs_verify4 = corrupt
-        with self.assertRaisesRegex(ValueError, "selective4 list 52 at cursor 0"):
+        with self.assertRaisesRegex(ValueError, "qkv_delta list 60 at cursor 0"):
             mtp.check_prefix(self.target, self.base.reference)
 
     def test_reject_forged_timing_results_or_prefix(self):
@@ -630,25 +631,25 @@ class MtpTests(unittest.TestCase):
         triple = ("depth", "trials", mtp.DEPTH_ORDER.index("mtp3"))
         pair = ("depth", "replays", "mtp2")
         qkv_quad = ("triple", "trials", mtp.TRIPLE_ORDER.index("qkv_quad"))
-        selective4 = ("triple", "trials", mtp.TRIPLE_ORDER.index("selective4"))
+        qkv_delta = ("triple", "trials", mtp.TRIPLE_ORDER.index("qkv_delta"))
         base = ("triple", "replays", "base")
         for path, value in [
                 (("shared_transforms",), -1), (("shared_transforms",), 92),
                 (("shared_transforms",), 91.0), (("shared_transforms",), 90),
-                (("profiles", "selective4", "dispatches", "hadamard"), 411),
-                (("profiles", "selective4", "dispatches", "other"), 1043),
+                (("profiles", "qkv_delta", "dispatches", "hadamard"), 411),
+                (("profiles", "qkv_delta", "dispatches", "other"), 1043),
                 (("triple", "trials"), data["triple"]["trials"][:-1]),
-                (("triple", "replays"), {k: v for k, v in data["triple"]["replays"].items() if k != "selective4"}),
-                (("profiles",), {k: v for k, v in data["profiles"].items() if k != "selective4"}),
-                (selective4 + ("arm",), "qkv_planes"), (selective4 + ("draft_dispatches",), 1),
-                (selective4 + ("blocks", 0, "winners", 2), 911), (selective4 + ("dispatches",), 1),
-                (("triple", "replays", "selective4", "teacher", 1), 731),
+                (("triple", "replays"), {k: v for k, v in data["triple"]["replays"].items() if k != "qkv_delta"}),
+                (("profiles",), {k: v for k, v in data["profiles"].items() if k != "qkv_delta"}),
+                (qkv_delta + ("arm",), "qkv_planes"), (qkv_delta + ("draft_dispatches",), 1),
+                (qkv_delta + ("blocks", 0, "winners", 2), 911), (qkv_delta + ("dispatches",), 1),
+                (("triple", "replays", "qkv_delta", "teacher", 1), 731),
                 (("triple", "replays", "qkv_planes", "extra"), 1),
-                (("triple", "replays", "selective4", "state_sha256"), "a"*64),
-                (("profiles", "selective4", "samples", 0, "routes"), []),
-                (("profiles", "selective4", "samples", 0, "route_sha256"), "f"*64),
+                (("triple", "replays", "qkv_delta", "state_sha256"), "a"*64),
+                (("profiles", "qkv_delta", "samples", 0, "routes"), []),
+                (("profiles", "qkv_delta", "samples", 0, "route_sha256"), "f"*64),
                 (("profiles", "qkv_planes", "samples", 0, "winners", 2), 745),
-                (("profiles", "selective4", "start_ns"), 1),
+                (("profiles", "qkv_delta", "start_ns"), 1),
                 (("method",), "causal_mtp3_grouped_fp16"),
                 (("method",), "causal_mtp3_selective_fp16"),
                 (("mirror_profiles",), {}),
@@ -657,9 +658,9 @@ class MtpTests(unittest.TestCase):
                 (("mirror_profiles", "qkv_planes", "samples", 0, "route_sha256"), "b"*64),
                 (("mirror_profiles", "qkv_quad", "samples", 0, "winners", 2), 909),
                 (("mirror_profiles", "qkv_quad", "samples", 0, "cursor"), False),
-                (("mirror_profiles", "selective4", "samples", 0, "ticks", "expert_groups"), 0),
+                (("mirror_profiles", "qkv_delta", "samples", 0, "ticks", "expert_groups"), 0),
                 (("mirror_profiles", "qkv_planes", "dispatches", "hadamard"), 411),
-                (("mirror_profiles", "selective4", "start_ns"), data["profiles"]["selective4"]["start_ns"]),
+                (("mirror_profiles", "qkv_delta", "start_ns"), data["profiles"]["qkv_delta"]["start_ns"]),
                 (("ranking", "start_ns"), data["mirror_profiles"]["qkv_planes"]["start_ns"]),
                 (("method",), "causal_mtp3_down4_fp16"), (("tail",), {}),
                 (("delta4",), {}), (("correction",), {}), (("memory_trials",), []),
@@ -680,7 +681,7 @@ class MtpTests(unittest.TestCase):
                 (("ranking", "rows", "mtp4", 0, "ranks", 0), mtp.DRAFT_ROWS+1),
                 (("profiles", "qkv_quad", "samples", 0, "winners", 2), 882),
                 (("profiles", "qkv_quad", "samples", 0, "cursor"), False),
-                (("profiles", "selective4", "samples", 0, "ticks", "expert_groups"), 0),
+                (("profiles", "qkv_delta", "samples", 0, "ticks", "expert_groups"), 0),
                 (("profiles", "base", "start_ns"), 1),
                 (("profiles", "qkv_quad", "samples", 0, "route_sha256"), "a"*64),
                 (("profiles", "qkv_planes", "samples", 0, "route_sha256"), "f"*64),
@@ -694,7 +695,7 @@ class MtpTests(unittest.TestCase):
                 (("profiles", "base", "dispatches", "other"), 1),
                 (qkv_quad + ("draft_dispatches",), data["triple"]["trials"][
                     mtp.TRIPLE_ORDER.index("qkv_planes")]["draft_dispatches"]),
-                (qkv_quad + ("arm",), "selective4"), (qkv_quad + ("queue_ns", 0), 10**12),
+                (qkv_quad + ("arm",), "qkv_delta"), (qkv_quad + ("queue_ns", 0), 10**12),
                 (qkv_quad + ("blocks", 0, "winners", 2), 111),
                 (qkv_quad + ("blocks", 0, "proposals", 1), 555),
                 (base + ("hidden_sha256",), "c"*64), (base + ("teacher", 53), 888),

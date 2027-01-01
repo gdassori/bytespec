@@ -396,16 +396,15 @@ a four-arm Williams square and its reverse for eight trials per arm.
 | --- | --- | --- |
 | base | dense3 with sparse expert groups | 1,625 |
 | qkv_planes | signed planar QKV, lists 54 and 55 | 1,625 minus shared transforms |
-| qkv_tile | original QKV with per-lane reads, lists 56 and 57 | 1,625 minus shared transforms |
-| selective4 | original QKV with subgroup block reads, lists 52 and 53 | 1,625 minus shared transforms |
+| qkv_quad | same target as qkv_planes, quad draft ingress | 1,625 minus shared transforms |
+| qkv_delta | fixed B3 recurrence, lists 60 and 61, quad draft ingress | 1,625 minus shared transforms |
 
-The three compact arms differ only in the 30 recurrent QKV projections
-(2,048 inputs and 12,288 outputs). They use tile3_planes, tile3 and
-tile3_block respectively. All keep tile3_planes for 81 mixer up matrices,
-tile3_block for the 12 other large products, dense3 for 292 remaining
-U27 matrices, paired expert gate/up and four-row expert down. The sparse
-base supplies the reference routes and predictions. Compare both QKV
-candidates with the same selective4 control.
+Compare qkv_delta directly with qkv_quad. Both use quad ingress for
+proposals and draft KV repair. Only the 30 delta16 calls per B3 block
+switch to delta16_b3. The trace lists replay the target alone, so they
+cannot measure draft savings. All compact arms use planar QKV and mixer
+up projections, paired expert gate/up and four-row expert down.
+The sparse base supplies reference routes and predictions.
 
 In the preceding study, selective4 beat siblings across all eight paired
 TG64 trials. Its QKV stage took 9.51 vs 9.31 ms in a single replay per
@@ -519,7 +518,7 @@ by a separate correctness replay. Compare every proposed token, winner
 and accepted prefix with the depth study, including the discarded suffix.
 After all timing and state checks, replay the same real proposal blocks
 on four separately recorded lists with device timestamps. Record the base
-once, then qkv_planes, qkv_tile and selective4 in `profiles`. Repeat the
+once, then qkv_planes, qkv_quad and qkv_delta in `profiles`. Repeat the
 three compact lists in reverse order in `mirror_profiles`, resetting each
 list and its state first. The supervisor checks timestamps, dispatches,
 cursors, routing digests and every winner in both passes. It reports the

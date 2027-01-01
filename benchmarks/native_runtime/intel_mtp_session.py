@@ -62,7 +62,7 @@ def _check_draft(record, expected, teacher, timed, width=4, *, pair_tail=False):
     if not 0 <= tail < (2 if pair_tail else width) or predict+prime+gather > record["elapsed_ns"]:
         raise ValueError("Incomplete MTP verification")
     accepted = cursor-passes
-    saved = proposals + accepted if timed and record.get("arm") == "qkv_quad" else 0
+    saved = proposals + accepted if timed and record.get("arm") in mtp.QUAD_INGRESS else 0
     if timed and (not positive(record["draft_dispatches"]) or
                   record["draft_dispatches"] != proposals*mtp.FULL + accepted*mtp.PRIME - saved):
         raise ValueError("Incorrect draft dispatch count")
@@ -340,7 +340,7 @@ def validate(output, report, replay_stats):
     triple, previous, _ = _crossover(
         data["triple"], expected, teacher, previous, report["oracle4"], order=mtp.TRIPLE_ORDER,
         widths=dict.fromkeys(mtp.TRIPLES, 3), signatures=dict.fromkeys(mtp.TRIPLES, signatures["mtp3"]),
-        controls={"base": "base", "selective4": "selective4"},
+        controls={"base": "base", "qkv_quad": "qkv_quad"},
         saved=data["shared_transforms"])
     triple["profiles"], previous = _profiles(output, report, data, previous, replay_stats, width=3)
     ranks, previous = _rank_summary(data.get("ranking"), data["depth"]["replays"], previous)

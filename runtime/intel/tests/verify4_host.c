@@ -6,7 +6,7 @@
 
 _Static_assert(ARENA == 66u*1024*1024, "Four recurrent state slots must fit");
 _Static_assert(GROUP_DOWN4 == 110 && GROUP_GU2_BLOCK == 111, "Expert kernel ABI changed");
-_Static_assert(MAT8_QUAD == 112 && KERNELS == MAT8_QUAD, "Draft kernel ABI changed");
+_Static_assert(MAT8_QUAD == 112 && DELTA16_B3 == 113 && KERNELS == DELTA16_B3, "Draft kernel ABI changed");
 _Static_assert(TILE3_QKV == 108 && TILE3_MIXER == 109, "Fixed kernel ABI changed");
 _Static_assert(REUSE_TRIPLE == 22 && REUSE_PAIR == 23, "Verification ABI changed");
 _Static_assert(TRIPLE_BASE == 24 && TRIPLE_DOWN2 == 25 && TRIPLE_SIGNED == 26 &&
@@ -24,7 +24,8 @@ _Static_assert(QUAD_DELTA == 32 && QUAD_BOTH == 33 && TRACE_QUAD_BOTH == 34 &&
                TRIPLE_QKV_PLANES == 54 && TRACE_QKV_PLANES == 55 &&
                TRIPLE_QKV_TILE == 56 && TRACE_QKV_TILE == 57 &&
                TRIPLE_GU2_BLOCK == 58 && TRACE_GU2_BLOCK == 59 &&
-               LISTS == 60 && MTP_FULL == LISTS &&
+               TRIPLE_QKV_DELTA == 60 && TRACE_QKV_DELTA == 61 &&
+               LISTS == 62 && MTP_FULL == LISTS &&
                MTP_PRIME == LISTS+1 && MTP_QUAD_FULL == LISTS+2 &&
                MTP_QUAD_PRIME == LISTS+3 && ALL_LISTS == LISTS+4, "Quad and draft lists overlap");
 
@@ -84,7 +85,7 @@ static const unsigned char *upload(void) {
     if (engine.chosen == QUAD_BOTH || engine.chosen == TRACE_QUAD_BOTH ||
         engine.chosen == TRACE_QUAD_DELTA) bytes = 4*FRAME;
     else if ((engine.chosen >= TRIPLE_BASE && engine.chosen <= TRACE_TRIPLE_BOTH) ||
-             (engine.chosen >= TRIPLE_GU2 && engine.chosen <= TRACE_GU2_BLOCK)) bytes = 3*FRAME;
+             (engine.chosen >= TRIPLE_GU2 && engine.chosen <= TRACE_QKV_DELTA)) bytes = 3*FRAME;
     else return raw;
     unsigned char *direct = bs_frames(&engine, bytes);
     assert(direct == frames);
@@ -508,10 +509,11 @@ static void selective_geometry(void) {
         U p[PARAMS] = {2, ARENA-3*m.rows, m.width, m.rows, 3, m.kind};
         U op = shapes[i].op;
         assert(triple_projection(TRIPLE_FUSED3, m, p) == (op == TILE3_PLANES ? TILE3_BLOCK : op));
-        for (U v=TRIPLE_SELECTIVE; v<=TRACE_GU2_BLOCK; ++v) {
+        for (U v=TRIPLE_SELECTIVE; v<=TRACE_QKV_DELTA; ++v) {
             U expected = op;
             if (m.width == 2048 && m.rows == 12288) {
                 if (v == TRIPLE_QKV_PLANES || v == TRACE_QKV_PLANES ||
+                    v == TRIPLE_QKV_DELTA || v == TRACE_QKV_DELTA ||
                     v == TRIPLE_GU2_BLOCK || v == TRACE_GU2_BLOCK) expected = TILE3_PLANES;
                 if (v == TRIPLE_QKV_TILE || v == TRACE_QKV_TILE) expected = TILE3;
             }
@@ -662,7 +664,7 @@ static void trace_reads(void) {
                         TRACE_QUAD_BOTH, TRACE_QUAD_DELTA, TRACE_GU2, TRACE_BLOCK,
                         TRACE_EXPERTS2, TRACE_FUSED3, TRACE_SIBLINGS, TRACE_FIXED, TRACE_DOWN4,
                         TRACE_SELECTIVE, TRACE_SELECTIVE4, TRACE_QKV_PLANES, TRACE_QKV_TILE,
-                        TRACE_GU2_BLOCK};
+                        TRACE_GU2_BLOCK, TRACE_QKV_DELTA};
     for (U i=0; i<sizeof(traces)/sizeof(*traces); ++i) {
         U v = traces[i];
         U width = (v == TRACE_QUAD_BOTH || v == TRACE_QUAD_DELTA) ? 4 : 3;
@@ -696,7 +698,7 @@ static void trace_reads(void) {
     }
     const U timed[] = {TRIPLE_BASE, TRIPLE_SIGNED, TRIPLE_SIBLINGS, TRIPLE_FIXED, TRIPLE_DOWN4,
                        TRIPLE_SELECTIVE, TRIPLE_SELECTIVE4, TRIPLE_QKV_PLANES, TRIPLE_QKV_TILE,
-                       TRIPLE_GU2_BLOCK};
+                       TRIPLE_GU2_BLOCK, TRIPLE_QKV_DELTA};
     for (U i=0; i<sizeof(timed)/sizeof(*timed); ++i) {
         seed(timed[i]);
         verify(3, 3);
@@ -835,9 +837,10 @@ int main(void) {
         U expected = (v == QUAD_DELTA || v == QUAD_BOTH ||
                       v == TRACE_QUAD_BOTH || v == TRACE_QUAD_DELTA) ? 4 :
                      (v >= TRIPLE_BASE && v <= TRACE_TRIPLE_BOTH) ||
-                     (v >= TRIPLE_GU2 && v <= TRACE_GU2_BLOCK) ? 3 : 0;
+                     (v >= TRIPLE_GU2 && v <= TRACE_QKV_DELTA) ? 3 : 0;
         assert(delta16_width(v) == expected);
-        int qkv = v == TRIPLE_QKV_PLANES || v == TRACE_QKV_PLANES ||
+        assert(uses_fixed_delta(v) == (v == TRIPLE_QKV_DELTA || v == TRACE_QKV_DELTA));
+        int qkv = uses_fixed_delta(v) || v == TRIPLE_QKV_PLANES || v == TRACE_QKV_PLANES ||
                   v == TRIPLE_QKV_TILE || v == TRACE_QKV_TILE ||
                   v == TRIPLE_GU2_BLOCK || v == TRACE_GU2_BLOCK;
         assert(is_block_gate_up(v) == (v == TRIPLE_GU2_BLOCK || v == TRACE_GU2_BLOCK));
@@ -887,10 +890,11 @@ int main(void) {
         assert(is_trace(v) == (v == TRACE_SIBLINGS || v == TRACE_FIXED || v == TRACE_DOWN4));
         mixed_rejections(v, 3);
     }
-    for (U v=TRIPLE_SELECTIVE; v<=TRACE_GU2_BLOCK; ++v) {
+    for (U v=TRIPLE_SELECTIVE; v<=TRACE_QKV_DELTA; ++v) {
         assert(triple_mode(v) == TRIPLE_FUSED3 && !is_fixed(v));
         assert(is_trace(v) == (v == TRACE_SELECTIVE || v == TRACE_SELECTIVE4 ||
-                               v == TRACE_QKV_PLANES || v == TRACE_QKV_TILE || v == TRACE_GU2_BLOCK));
+                               v == TRACE_QKV_PLANES || v == TRACE_QKV_TILE || v == TRACE_GU2_BLOCK ||
+                               v == TRACE_QKV_DELTA));
         mixed_rejections(v, 3);
     }
     mixed_rejections(REUSE_PAIR, 2);
