@@ -52,6 +52,8 @@ def native_module(path):
 def parse_metadata(raw, names):
     # Match the pinned IGC ze_info layout, not arbitrary YAML documents.
     text = raw.decode('utf-8').rstrip('\0')
+    if not text.endswith('\n'):
+        text += '\n'
     if text.count('\nkernels:\n') != 1:
         raise ValueError('Expected one kernels metadata list')
     block = text.split('\nkernels:\n', 1)[1]
@@ -101,10 +103,12 @@ def report(path, names):
         _, _, offset, size = metadata[0]
         result = parse_metadata(bounded_slice(module, offset, size), names)
         for name, row in result.items():
-            code = [v[3] for v in table.values() if v[0] == f'.text.{name}']
-            if len(code) != 1 or code[0] <= 0:
+            code = [v for v in table.values() if v[0] == f'.text.{name}']
+            if len(code) != 1 or code[0][3] <= 0:
                 raise ValueError(f'Missing native code section for {name}')
-            row['code_section_bytes'] = code[0]
+            _, _, offset, size = code[0]
+            bounded_slice(module, offset, size)
+            row['code_section_bytes'] = size
     return {'native_sha256': hashlib.sha256(module).hexdigest(), 'kernels': result}
 
 
