@@ -10,7 +10,8 @@ _Static_assert(TRIPLE_BASE == 24 && TRIPLE_TILE == 25 && TRIPLE_SIGNED == 26 &&
                TRIPLE_BOTH == 27, "Triple ABI changed");
 _Static_assert(TRACE_BASE3 == 28 && TRACE_TILE == 29 && TRACE_SIGNED == 30 &&
                TRACE_TRIPLE_BOTH == 31, "Triple trace ABI changed");
-_Static_assert(QUAD_DELTA == 32 && QUAD_BOTH == 33 && LISTS == 34 && MTP_FULL == LISTS &&
+_Static_assert(QUAD_DELTA == 32 && QUAD_BOTH == 33 && TRACE_QUAD_BOTH == 34 &&
+               TRACE_QUAD_DELTA == 35 && LISTS == 36 && MTP_FULL == LISTS &&
                MTP_PRIME == LISTS+1 && ALL_LISTS == LISTS+2, "Quad and draft lists overlap");
 
 static Engine engine;
@@ -65,9 +66,11 @@ static void check(int copied) {
 }
 
 static const unsigned char *upload(void) {
-    U bytes = engine.chosen == QUAD_BOTH ? 4*FRAME :
-              engine.chosen >= TRIPLE_BASE && engine.chosen <= TRACE_TRIPLE_BOTH ? 3*FRAME : 0;
-    if (!bytes) return raw;
+    U bytes;
+    if (engine.chosen == QUAD_BOTH || engine.chosen == TRACE_QUAD_BOTH ||
+        engine.chosen == TRACE_QUAD_DELTA) bytes = 4*FRAME;
+    else if (engine.chosen >= TRIPLE_BASE && engine.chosen <= TRACE_TRIPLE_BOTH) bytes = 3*FRAME;
+    else return raw;
     unsigned char *direct = bs_frames(&engine, bytes);
     assert(direct == frames);
     memcpy(direct, raw, batch*FRAME);
@@ -372,12 +375,21 @@ static void trace_reads(void) {
     U routes[ROUTE_WORDS], records[ROUTE_WORDS];
     engine.routes = routes;
     for (U i=0; i<ROUTE_WORDS; ++i) routes[i] = i;
-    for (U v=TRACE_BASE3; v<=TRACE_TRIPLE_BOTH; ++v) {
+    const U traces[] = {TRACE_BASE3, TRACE_TILE, TRACE_SIGNED, TRACE_TRIPLE_BOTH,
+                        TRACE_QUAD_BOTH, TRACE_QUAD_DELTA};
+    for (U i=0; i<sizeof(traces)/sizeof(*traces); ++i) {
+        U v = traces[i];
+        U width = (v == TRACE_QUAD_BOTH || v == TRACE_QUAD_DELTA) ? 4 : 3;
         engine.dispatches[v] = 2;
         seed(v);
+        assert(bs_frames(&engine, width*FRAME) == frames);
+        MUST_FAIL(bs_frames(&engine, (7-width)*FRAME));
+        MUST_FAIL(engine.lists[v] = NULL; bs_frames(&engine, width*FRAME));
+        MUST_FAIL(bs_step(&engine, 4, UINT32_MAX, raw, ids, hidden));
         MUST_FAIL(bs_timestamps(&engine, out, 3));
         MUST_FAIL(bs_routes(&engine, records, ROUTE_WORDS));
-        verify(3, 1);
+        verify(width, 1);
+        memset(records, 0xff, sizeof(records));
         bs_routes(&engine, records, ROUTE_WORDS);
         assert(!memcmp(records, routes, sizeof(routes)));
         MUST_FAIL(bs_routes(&engine, records, ROUTE_WORDS-1));
@@ -389,19 +401,23 @@ static void trace_reads(void) {
         verify(1, 1);
         MUST_FAIL(bs_timestamps(&engine, out, 3));
         MUST_FAIL(bs_routes(&engine, records, ROUTE_WORDS));
-        verify(3, 3);
+        verify(width, width);
         bs_timestamps(&engine, out, 3);
+        bs_routes(&engine, records, ROUTE_WORDS);
         bs_reset(&engine, NULL, 0, v);
         MUST_FAIL(bs_timestamps(&engine, out, 3));
+        MUST_FAIL(bs_routes(&engine, records, ROUTE_WORDS));
     }
     seed(TRIPLE_BASE);
     verify(3, 3);
     MUST_FAIL(bs_timestamps(&engine, out, 1));
     MUST_FAIL(bs_routes(&engine, records, ROUTE_WORDS));
-    seed(QUAD_DELTA);
-    verify(4, 4);
-    MUST_FAIL(bs_timestamps(&engine, out, 1));
-    MUST_FAIL(bs_routes(&engine, records, ROUTE_WORDS));
+    for (U v=QUAD_DELTA; v<=QUAD_BOTH; ++v) {
+        seed(v);
+        verify(4, 4);
+        MUST_FAIL(bs_timestamps(&engine, out, 1));
+        MUST_FAIL(bs_routes(&engine, records, ROUTE_WORDS));
+    }
     seed(TRACE_REUSE);
     MUST_FAIL(bs_routes(&engine, records, ROUTE_WORDS));
     prepare(TRACE_REUSE, 4, 4);
@@ -480,11 +496,17 @@ int main(void) {
     engine.winners = 2+4*HIDDEN;
     for (U i=0; i<LISTS; ++i) engine.lists[i] = (ze_command_list_handle_t)(uintptr_t)(i+1);
     for (U v=0; v<ALL_LISTS; ++v) {
-        U expected = (v == QUAD_DELTA || v == QUAD_BOTH) ? 4 : v >= TRIPLE_BASE && v <= TRACE_TRIPLE_BOTH ? 3 : 0;
+        U expected = (v == QUAD_DELTA || v == QUAD_BOTH ||
+                      v == TRACE_QUAD_BOTH || v == TRACE_QUAD_DELTA) ? 4 :
+                     v >= TRIPLE_BASE && v <= TRACE_TRIPLE_BOTH ? 3 : 0;
         assert(delta16_width(v) == expected);
     }
     assert(is_quad(QUAD_DELTA) && !is_trace(QUAD_DELTA));
     assert(is_quad(QUAD_BOTH) && !is_trace(QUAD_BOTH));
+    assert(is_quad(TRACE_QUAD_BOTH) && is_trace(TRACE_QUAD_BOTH));
+    assert(is_quad(TRACE_QUAD_DELTA) && is_trace(TRACE_QUAD_DELTA));
+    assert(is_quad_both(QUAD_BOTH) && is_quad_both(TRACE_QUAD_BOTH));
+    assert(!is_quad_both(QUAD_DELTA) && !is_quad_both(TRACE_QUAD_DELTA));
     delta_geometry(3);
     delta_geometry(4);
     signed_cache();
@@ -496,6 +518,8 @@ int main(void) {
     invalid_calls();
     const U variants[] = {ORACLE4, REUSE_DOWN, REUSE_GU, REUSE_BOTH, QUAD_DELTA, QUAD_BOTH};
     for (U v=0; v<sizeof(variants)/sizeof(*variants); ++v) mixed_rejections(variants[v], 4);
+    mixed_rejections(TRACE_QUAD_BOTH, 4);
+    mixed_rejections(TRACE_QUAD_DELTA, 4);
     mixed_rejections(REUSE_TRIPLE, 3);
     for (U v=TRIPLE_BASE; v<=TRACE_TRIPLE_BOTH; ++v) mixed_rejections(v, 3);
     mixed_rejections(REUSE_PAIR, 2);

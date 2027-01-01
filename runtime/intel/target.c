@@ -23,20 +23,33 @@ enum { BASELINE, PAIRED, TUNED, HALF_INPUT, KV16, RESTORE_SHARED, RESTORE_MIXER,
        ORACLE4, TRACE_ORACLE4, REUSE_DOWN, REUSE_GU, REUSE_BOTH,
        TRACE_DOWN, TRACE_GU, TRACE_REUSE, REUSE_TRIPLE, REUSE_PAIR,
        TRIPLE_BASE, TRIPLE_TILE, TRIPLE_SIGNED, TRIPLE_BOTH,
-       TRACE_BASE3, TRACE_TILE, TRACE_SIGNED, TRACE_TRIPLE_BOTH, QUAD_DELTA, QUAD_BOTH, LISTS,
+       TRACE_BASE3, TRACE_TILE, TRACE_SIGNED, TRACE_TRIPLE_BOTH, QUAD_DELTA, QUAD_BOTH,
+       TRACE_QUAD_BOTH, TRACE_QUAD_DELTA, LISTS,
        MTP_FULL = LISTS, MTP_PRIME, ALL_LISTS };
 enum { MTP_PREFIX = 12, MTP_COMMANDS = 41, MTP_ROW = 1280, MTP_ROWS = 40960,
        MTP_HC_BYTES = HIDDEN*sizeof(float), MTP_FRAME_BYTES = MTP_ROW+3*MTP_HC_BYTES };
 _Static_assert(MTP_FRAME_BYTES >= 4*FRAME && MTP_ROW % 64 == 0 && sizeof(float) == 4,
                "Invalid shared frame layout");
 
+static int is_quad_trace(U variant) {
+    return variant == TRACE_QUAD_BOTH || variant == TRACE_QUAD_DELTA;
+}
+
+static int is_quad_both(U variant) {
+    return variant == QUAD_BOTH || variant == TRACE_QUAD_BOTH;
+}
+
 static int is_quad(U variant) {
     return (variant >= ORACLE4 && variant <= TRACE_REUSE) ||
-           variant == QUAD_DELTA || variant == QUAD_BOTH;
+           variant == QUAD_DELTA || variant == QUAD_BOTH || is_quad_trace(variant);
 }
 
 static int is_triple_trace(U variant) {
     return variant >= TRACE_BASE3 && variant <= TRACE_TRIPLE_BOTH;
+}
+
+static int is_verification_trace(U variant) {
+    return is_triple_trace(variant) || is_quad_trace(variant);
 }
 
 // Grouped KV16 pairs are distinct from the original FP32 PAIRED control.
@@ -50,7 +63,7 @@ static U verification_width(U variant) {
 
 static int is_trace(U variant) {
     return (variant >= TRACE_BASELINE && variant <= TRACE_BOTH) || variant == TRACE_ORACLE4 ||
-           (variant >= TRACE_DOWN && variant <= TRACE_REUSE) || is_triple_trace(variant);
+           (variant >= TRACE_DOWN && variant <= TRACE_REUSE) || is_verification_trace(variant);
 }
 extern const unsigned char _binary_target_bin_start[], _binary_target_bin_end[];
 
@@ -325,7 +338,7 @@ static void check_mtp(const Engine *e, const Command *c, U count) {
 // Only the new grouped quad and specialized triples use SIMD16 recurrence.
 // Derive the expected width from the list, independently of the command.
 static U delta16_width(U variant) {
-    if (variant == QUAD_DELTA || variant == QUAD_BOTH ||
+    if (variant == QUAD_DELTA || variant == QUAD_BOTH || is_quad_trace(variant) ||
         (variant >= TRIPLE_BASE && variant <= TRACE_TRIPLE_BOTH))
         return verification_width(variant);
     return 0;
@@ -443,7 +456,7 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
     const U mode = is_triple_trace(variant) ? TRIPLE_BASE + (variant-TRACE_BASE3) : variant;
     const int specialized = mode >= TRIPLE_BASE && mode <= TRIPLE_BOTH;
     const U delta_width = delta16_width(variant);
-    const int quad_tiled = mode == QUAD_BOTH;
+    const int quad_tiled = is_quad_both(variant);
     const int folded = mode == TRIPLE_SIGNED || mode == TRIPLE_BOTH || quad_tiled;
     const U expected_tiles = (mode == TRIPLE_TILE || folded) ? 123u : 0u;
     U delta_count = 0, dense_count = 0, tile_count = 0, routers[2] = {0};
@@ -641,7 +654,7 @@ void bs_mtp_reset(Engine *e, const float *initial, size_t n) {
 // Only the matched native candidates support direct target input staging.
 static U direct_frame_bytes(U variant) {
     if (variant >= TRIPLE_BASE && variant <= TRACE_TRIPLE_BOTH) return 3*FRAME;
-    if (variant == QUAD_BOTH) return 4*FRAME;
+    if (variant == QUAD_BOTH || is_quad_trace(variant)) return 4*FRAME;
     return 0;
 }
 
@@ -792,10 +805,11 @@ U bs_mtp_rank(Engine *e, U position, U proposal, U target) {
 }
 
 uint64_t bs_step(Engine *e, U batch, U draft, const unsigned char *raw, U *ids, float *hidden) {
-    // Perfect-draft replay accepts complete quartets after the seed. Shorter
-    // verification lists can only advance through bs_verify4 after seeding.
+    // Legacy oracle replays accept complete quartets. Causal traces must
+    // advance through bs_verify4 after seeding, including rejected prefixes.
     if (!e || e->verifying || (batch != 1 && batch != 2 && batch != 4) || e->cursor > 65-batch ||
-        (e->cursor && !is_quad(e->chosen) && verification_width(e->chosen)) ||
+        (e->cursor && verification_width(e->chosen) &&
+         (!is_quad(e->chosen) || is_quad_trace(e->chosen))) ||
         (is_quad(e->chosen) ? batch != (e->cursor ? 4u : 1u) : batch == 4) ||
         (batch == 2 && e->chosen != PAIRED) || (!e->cursor && batch != 1) ||
         (batch == 2 ? draft >= VOCAB : draft != UINT32_MAX)) fail("Invalid decode cursor");
@@ -809,7 +823,7 @@ uint64_t bs_step(Engine *e, U batch, U draft, const unsigned char *raw, U *ids, 
 uint64_t bs_verify4(Engine *e, U batch, const U *drafts, const unsigned char *raw,
                     U *ids, float *hidden, U *accepted) {
     const U width = e ? verification_width(e->chosen) : 0;
-    if (!width || (is_trace(e->chosen) && !is_triple_trace(e->chosen)) || !e->cursor ||
+    if (!width || (is_trace(e->chosen) && !is_verification_trace(e->chosen)) || !e->cursor ||
         (!e->verifying && e->cursor != 1) || (batch != 1 && batch != width) ||
         e->cursor > 65-batch || (batch == 1 ? drafts != NULL : drafts == NULL) ||
         !accepted) fail("Invalid verification request");
@@ -839,11 +853,11 @@ const float *bs_state(Engine *e, U offset, U count) {
 }
 
 void bs_routes(Engine *e, U *records, U count) {
-    // A B3 pass may commit only one token. Its row grouping still describes
-    // all 24 candidate slots. A later serial tail invalidates that snapshot.
+    // Even a one-token commit leaves all 24 or 32 candidate slots available.
+    // A later serial tail invalidates that snapshot.
     if (!e || !records || !e->routes || count != ROUTE_WORDS || e->last_target != e->chosen ||
         !((e->chosen == TRACE_REUSE && e->cursor >= 5) ||
-          (is_triple_trace(e->chosen) && e->cursor > 1)))
+          (is_verification_trace(e->chosen) && e->verifying && e->cursor > 1)))
         fail("Invalid route replay read");
     memcpy(records, e->routes, ROUTE_WORDS*sizeof(U));
 }

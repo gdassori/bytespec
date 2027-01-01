@@ -11,9 +11,10 @@ from statistics import median
 
 EMISSIONS = 64
 VOCAB = 248320
-ARMS = {"triple": (3, {"base", "tile", "compact", "both", "extended", "signed"}),
-        "correction": (3, {"both", "corrected"}),
-        "delta4": (4, {"op9", "delta16"})}
+ARMS = {"triple": dict.fromkeys(("base", "tile", "compact", "both", "extended", "signed"), 3),
+        "correction": {"both": 3, "corrected": 3},
+        "delta4": {"op9": 4, "delta16": 4},
+        "matched": {"both": 3, "quad_both": 4}}
 
 
 def _tokens(values, count):
@@ -45,8 +46,8 @@ def _signature(record, tokens, teacher, width):
 
 def summarize(data, section, arm):
     """Return aggregate counts and measured synchronous draft queue times, without token IDs."""
-    width, arms = ARMS[section]
-    if arm not in arms or data["method"] != "causal_mtp3_grouped_fp16":
+    width = ARMS[section].get(arm)
+    if width is None or data["method"] != "causal_mtp3_grouped_fp16":
         raise ValueError("Unsupported MTP experiment")
     main = data["mtp"]
     tokens = _tokens(main["tokens"], EMISSIONS)

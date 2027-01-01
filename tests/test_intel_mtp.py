@@ -16,6 +16,7 @@ from benchmarks.native_runtime import intel_lookup as lookup, intel_mtp_session 
 
 from benchmarks.native_runtime import intel_mtp as mtp, intel_worker as worker
 from benchmarks.native_runtime.intel_session_decode import replay_stats
+from benchmarks.native_runtime.intel_mtp_diagnostics import summarize
 
 
 def host_fixture(graph):
@@ -41,14 +42,15 @@ class MtpTests(unittest.TestCase):
         target.counts.update(dict.fromkeys(mtp.VARIANTS.values(), 1625))
         target.counts.update(dict.fromkeys(mtp.TRIPLES.values(), 1625))
         target.counts.update(dict.fromkeys(mtp.QUADS.values(), 1625))
+        target.counts[mtp.QUAD_BOTH] = 1625
         target.info = [0, 0, 10**9, 32, 36]
         target.labels = {k: ["expert_gate_up"]*40 + ["expert_groups"]*40 + ["other"]*1545
-                         for k in mtp.TRACES.values()}
+                         for k in (*mtp.TRACES.values(), *mtp.QUAD_TRACES.values())}
         target.gather.token_row = lambda token: struct.pack("<I", token).ljust(1280, b"\0")
         target.bytes = 1_524_453_376 + 40*256*(2*512*16*33 + 2048*4*50)
         target.gather.rows_into = lambda h, out: out.__setitem__(slice(None), self.base.frame(h))
         target.gather.token_row_into = lambda t, out: out.__setitem__(slice(None), target.gather.token_row(t))
-        self.buffers = {target.engine: (ct.c_ubyte*(3*worker.FRAME))(), 123: (ct.c_ubyte*1280)()}
+        self.buffers = {target.engine: (ct.c_ubyte*(4*worker.FRAME))(), 123: (ct.c_ubyte*1280)()}
         lib = target.lib
         lib.bs_frames = self.frames
         lib.bs_step = self.seed
@@ -71,9 +73,10 @@ class MtpTests(unittest.TestCase):
         self.mode = "mixed"
 
     def frames(self, engine, size):
-        expected = (4*worker.FRAME if engine == self.target.engine and
-                    self.recordings[-1] == mtp.QUAD_BOTH else 3*worker.FRAME
-                    if engine == self.target.engine else mtp.ROW_BYTES)
+        expected = mtp.ROW_BYTES
+        if engine == self.target.engine:
+            quad = self.recordings[-1] in (mtp.QUAD_BOTH, *mtp.QUAD_TRACES.values())
+            expected = (4 if quad else 3)*worker.FRAME
         self.assertEqual(size, expected)
         self.assertLessEqual(size, ct.sizeof(self.buffers[engine]))
         return ct.addressof(self.buffers[engine])
@@ -85,8 +88,20 @@ class MtpTests(unittest.TestCase):
         return self.base.step(engine, width, draft, raw, ids, hidden)
 
     def routes(self, engine, record, count):
-        self.assertIn(self.recordings[-1], mtp.TRACES.values())
+        self.assertIn(self.recordings[-1], (*mtp.TRACES.values(), *mtp.QUAD_TRACES.values()))
         self.assertEqual(count, 2560)
+        if self.recordings[-1] in mtp.QUAD_TRACES.values():
+            # One expert has four members. The last eight slots introduce
+            # new leaders after the duplicate slots of the second token.
+            ids = list(range(8))*2 + [0, *range(8, 15)] + [0, *range(15, 22)]
+            groups = [0]*32
+            for expert in set(ids):
+                slots = [i for i, value in enumerate(ids) if value == expert]
+                groups[slots[0]] = sum((slot+1) << (8*j) for j, slot in enumerate(slots))
+            if self.recordings[-1] == mtp.TRACE_QUAD_BOTH:
+                groups = sorted(groups, key=lambda word: word == 0)
+            record[:] = (ids+groups)*40
+            return
         layer = list(range(8))*3 + [0xffffffff]*8
         layer += [(i+1) | ((i+9)<<8) | ((i+17)<<16) for i in range(8)] + [0]*16 + [0xffffffff]*8
         record[:] = layer*40
@@ -104,10 +119,13 @@ class MtpTests(unittest.TestCase):
         if self.recordings[-1] in mtp.TRACES.values():
             self.assertEqual(batch, 3)
             return 1625
+        if self.recordings[-1] in mtp.QUAD_TRACES.values():
+            self.assertEqual(batch, 4)
+            return 1625
         return duration
 
     def timestamps(self, engine, stamps, count):
-        self.assertIn(self.recordings[-1], mtp.TRACES.values())
+        self.assertIn(self.recordings[-1], (*mtp.TRACES.values(), *mtp.QUAD_TRACES.values()))
         self.assertEqual(count, 1626)
         stamps[:] = range(self.clock, self.clock+count)
         self.clock += count
@@ -227,7 +245,20 @@ class MtpTests(unittest.TestCase):
                 self.assertEqual(mtp.CORRECTION_ORDER, ("both", "corrected", "corrected", "both")*4)
                 order.extend([27]*(len(mtp.CORRECTION_ORDER)+2))
                 order.extend([24]*len(mtp.MEMORY_ORDER))
+                order.extend(27 if arm == "both" else 33 for arm in (*mtp.MATCHED_ORDER, *mtp.MATCHED_WIDTHS))
+                order.extend([35, 34])
                 order.extend(mtp.TRACES.values())
+                matched = result["matched"]
+                self.assertEqual(matched["stats"]["both"], depth["stats"]["mtp3"])
+                self.assertEqual(matched["stats"]["quad_both"], depth["stats"]["mtp4"])
+                self.assertEqual(matched["speedup_vs_both"]["both"], 1)
+                self.assertEqual([len(v) for v in matched["tok_s"].values()], [8, 8])
+                for arm, width in mtp.MATCHED_WIDTHS.items():
+                    diagnostic = summarize(data, "matched", arm)
+                    self.assertEqual(len(diagnostic["positions"]), width-1)
+                quad_weights = matched["quad_profiles"]["active_weights"]
+                self.assertEqual(quad_weights["routes"]["unique"], quad_weights["blocks"]*40*22)
+                self.assertEqual(quad_weights["routes"]["fanout"]["4"], quad_weights["blocks"]*40)
                 self.assertEqual(self.recordings[-len(order):], order)
                 self.assertNotIn(22, self.recordings)
                 comparison = result["correction"]
@@ -286,10 +317,10 @@ class MtpTests(unittest.TestCase):
 
     def test_matched_widths_direct_staging(self):
         draft = mtp.Draft(self.target.lib, 123, fixture(), self.target.gather)
+        del self.target.counts[mtp.QUAD_BOTH]
         with self.assertRaisesRegex(ValueError, "not recorded"):
             mtp.matched_widths(self.target, draft)
         self.target.counts[mtp.QUAD_BOTH] = 1625
-        self.buffers[self.target.engine] = (ct.c_ubyte*(4*worker.FRAME))()
         for mode in ("all", "mixed", "none"):
             with self.subTest(mode=mode):
                 self.mode = mode
@@ -310,7 +341,7 @@ class MtpTests(unittest.TestCase):
 
     def test_prefix_checks_each_list_and_all_hidden_rows(self):
         mtp.check_prefix(self.target, self.base.reference)
-        self.assertEqual(self.recordings, [*mtp.TRIPLES.values(), *mtp.TRACES.values()])
+        self.assertEqual(self.recordings, [*mtp.TRIPLES.values(), *mtp.TRACES.values(), 35, 34, 33])
         bad = mtp.TRACES["signed"]
         def corrupt(engine, batch, proposal, raw, ids, hidden, accepted):
             duration = self.verify(engine, batch, proposal, raw, ids, hidden, accepted)
@@ -320,6 +351,17 @@ class MtpTests(unittest.TestCase):
 
         self.target.lib.bs_verify4 = corrupt
         with self.assertRaisesRegex(ValueError, "signed list 30 at position 2"):
+            mtp.check_prefix(self.target, self.base.reference)
+
+    def test_fourth_hidden_row_is_checked(self):
+        def corrupt(engine, batch, proposal, raw, ids, hidden, accepted):
+            duration = self.verify(engine, batch, proposal, raw, ids, hidden, accepted)
+            if self.recordings[-1] == mtp.TRACE_QUAD_BOTH:
+                hidden[3][0] = 1.0
+            return duration
+
+        self.target.lib.bs_verify4 = corrupt
+        with self.assertRaisesRegex(ValueError, "quad_both list 34 at position 3"):
             mtp.check_prefix(self.target, self.base.reference)
 
     def test_signed_storage_required(self):
@@ -349,6 +391,19 @@ class MtpTests(unittest.TestCase):
         both = ("triple", "trials", mtp.TRIPLE_ORDER.index("both"))
         base = ("triple", "replays", "base")
         for path, value in [
+                (("matched", "trials", 1, "arm"), "both"),
+                (("matched", "trials", 1, "blocks", 0, "winners", 3), 987),
+                (("matched", "trials", 1, "blocks", 0, "proposals", 2), 888),
+                (("matched", "trials", 0, "queue_ns", 0), 10**12),
+                (("matched", "replays", "quad_both", "hidden_sha256"), "a"*64),
+                (("matched", "replays", "quad_both", "state_sha256"), "b"*64),
+                (("quad_profiles", "delta16", "samples", 0, "routes", 31), 256),
+                (("quad_profiles", "delta16", "samples", 0, "routes", 63), 0),
+                (("quad_profiles", "quad_both", "samples", 0, "route_sha256"), "0"*64),
+                (("quad_profiles", "quad_both", "samples", 0, "winners", 3), 987),
+                (("quad_profiles", "quad_both", "samples", 0, "cursor"), False),
+                (("quad_profiles", "quad_both", "start_ns"), 1),
+                (("quad_profiles", "quad_both", "samples", 0, "ticks", "other"), 0),
                 (("correction", "trials", 1, "arm"), "both"),
                 (("correction", "trials", 1, "blocks", 0, "winners", 2), 987),
                 (("correction", "trials", 0, "queue_ns", 0), 10**12),
