@@ -11,8 +11,8 @@ from benchmarks.native_runtime.decode_worker import COUNT, NO_DRAFT, SEED
 from benchmarks.native_runtime.intel_schedule import (
     KV16, QUAD_BOTH, QUAD_DELTA, REUSE_BOTH, REUSE_PAIR,
     TRIPLE_BASE, TRIPLE_BOTH, TRIPLE_FIXED, TRIPLE_DOWN4,
-    TRIPLE_SIBLINGS, TRIPLE_SELECTIVE, TRIPLE_SELECTIVE4,
-    TRACE_BASE3, TRACE_SIBLINGS, TRACE_SELECTIVE, TRACE_SELECTIVE4, TRACE_QUAD_DELTA, TRACE_QUAD_BOTH,
+    TRIPLE_QKV_PLANES, TRIPLE_QKV_TILE, TRIPLE_SELECTIVE4,
+    TRACE_BASE3, TRACE_QKV_PLANES, TRACE_QKV_TILE, TRACE_SELECTIVE4, TRACE_QUAD_DELTA, TRACE_QUAD_BOTH,
 )
 
 U, Q = ct.c_uint32, ct.c_uint64
@@ -42,7 +42,7 @@ def commands(graph, indices, command_type):
 
 
 FILE = "mtp4.json"
-METHOD = "causal_mtp3_selective_fp16"
+METHOD = "causal_mtp3_qkv_fp16"
 # Archived final-pair comparison. The active trial uses a serial tail.
 TAIL_LISTS = {"fixed2": TRIPLE_FIXED, "down4_pair": TRIPLE_DOWN4}
 TAIL_ARMS = tuple(TAIL_LISTS)
@@ -52,11 +52,12 @@ ORDER = tuple(ARMS[(i+j) % 4] for i in range(4) for j in (0, 1, 3, 2))
 WIDTHS = {"mtp2": 2, "mtp3": 3, "mtp4": 4}
 VARIANTS = {2: REUSE_PAIR, 3: TRIPLE_BASE, 4: REUSE_BOTH}
 DEPTH_ARMS = ("fp16", *WIDTHS)
-TRIPLES = {"base": TRIPLE_BASE, "selective": TRIPLE_SELECTIVE,
-           "siblings": TRIPLE_SIBLINGS, "selective4": TRIPLE_SELECTIVE4}
-TRACES = {"base": TRACE_BASE3, "selective": TRACE_SELECTIVE,
-          "siblings": TRACE_SIBLINGS, "selective4": TRACE_SELECTIVE4}
-SHORT_ARMS = ("siblings", "selective", "selective4")
+TRIPLES = {"base": TRIPLE_BASE, "qkv_planes": TRIPLE_QKV_PLANES,
+           "qkv_tile": TRIPLE_QKV_TILE, "selective4": TRIPLE_SELECTIVE4}
+TRACES = {"base": TRACE_BASE3, "qkv_planes": TRACE_QKV_PLANES,
+          "qkv_tile": TRACE_QKV_TILE, "selective4": TRACE_SELECTIVE4}
+SHORT_ARMS = ("qkv_planes", "qkv_tile", "selective4")
+MIRROR_ORDER = SHORT_ARMS[::-1]
 SHORT_LISTS = frozenset(table[arm] for table in (TRIPLES, TRACES) for arm in SHORT_ARMS)
 QUADS = {"op9": REUSE_BOTH, "delta16": QUAD_DELTA}
 MATCHED_WIDTHS = {"both": 3, "quad_both": 4}
@@ -77,9 +78,9 @@ DEPTH_ORDER = _balanced(DEPTH_ARMS)
 TRIPLE_ORDER = _balanced(tuple(TRIPLES))
 PACKED_BYTES = 987_115_520
 FULL, PRIME = 41, 12
-# All signed projections share a single U27_1 cache. The two routers per layer
-# (FP32, FP16) and the high U81 vocabulary tier use the original buffers.
-SIGNED_BYTES = 1_524_453_376 - 40*2048*(4 + 2*256) - 40_960*16*114
+# One signed U27_1 copy per mixer up and QKV matrix. Each block has
+# 128 columns in 82 bytes, including the original binary16 scale.
+SIGNED_BYTES = (81*8192*2 + 30*12288*16)*82
 
 
 def _shared(engine, size):
@@ -425,11 +426,14 @@ def run(target, core_path, core, command_type):
         triple_replays = {arm: decode(target, draft, arm=arm, replay=True) for arm in TRIPLES}
         profiles = {arm: _profile(target, variant, triple_replays["base"])
                     for arm, variant in TRACES.items()}
+        # Reset each compact list and replay it again in reverse order.
+        # Keep the two observations separate from the throughput trials.
+        mirror = {arm: _profile(target, TRACES[arm], triple_replays["base"]) for arm in MIRROR_ORDER}
         begin = perf_counter_ns()
         ranks = {arm: _rank_replay(draft, replays[arm], states) for arm in ("mtp3", "mtp4")}
         ranking = dict(start_ns=begin, elapsed_ns=perf_counter_ns()-begin, rows=ranks)
-        return dict(method=METHOD, profiles=profiles, ranking=ranking,
-                    shared_transforms=target.counts[TRIPLE_BASE]-target.counts[TRIPLE_SIBLINGS],
+        return dict(method=METHOD, profiles=profiles, mirror_profiles=mirror, ranking=ranking,
+                    shared_transforms=target.counts[TRIPLE_BASE]-target.counts[TRIPLE_SELECTIVE4],
                     matrix_bytes=target.bytes, signed_bytes=signed_bytes,
                     seed=SEED, backend="level_zero", draft_rows=DRAFT_ROWS,
                     weight_bytes=resident, full=FULL, prime=PRIME, setup_ns=setup,
