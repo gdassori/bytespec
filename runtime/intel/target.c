@@ -15,7 +15,7 @@ enum { ARENA = 66u*1024*1024, FRAME = 3456, HIDDEN = 8192, VOCAB = 248320,
        DENSE3_SIGNED = 102, TILE3_PLANES = 103, TILE4 = 104, GROUP_DOWN2 = 105,
        GROUP_GU2 = 106, TILE3_BLOCK = 107, TILE3_QKV = 108, TILE3_MIXER = 109,
        GROUP_DOWN4 = 110, GROUP_GU2_BLOCK = 111, MAT8_QUAD = 112,
-       DELTA16_B3 = 113, TILE3_PLANES_BLOCK = 114, KERNELS = TILE3_PLANES_BLOCK,
+       DELTA16_B3 = 113, TILE3_PLANES_BLOCK = 114, GROUP_GU_WG32 = 115, KERNELS = GROUP_GU_WG32,
        SIGNED_LIMIT = 1536u*1024*1024,
        LAYERS = 40, ROUTE_WORDS = 64*LAYERS,
        EMBED = 17, WINNER = 18, CONTROL = 19, MAT_BASE = 20 };
@@ -36,7 +36,7 @@ enum { BASELINE, PAIRED, TUNED, HALF_INPUT, KV16, RESTORE_SHARED, RESTORE_MIXER,
        TRIPLE_QKV_TILE, TRACE_QKV_TILE, TRIPLE_GU2_BLOCK, TRACE_GU2_BLOCK,
        TRIPLE_QKV_DELTA, TRACE_QKV_DELTA,
        TRIPLE_QKV_READS, TRACE_QKV_READS, TRIPLE_MIXER_READS, TRACE_MIXER_READS,
-       TRIPLE_DELTA_MIXER, TRACE_DELTA_MIXER, LISTS,
+       TRIPLE_DELTA_MIXER, TRACE_DELTA_MIXER, TRIPLE_GU_WG32, LISTS,
        MTP_FULL = LISTS, MTP_PRIME, MTP_QUAD_FULL, MTP_QUAD_PRIME, ALL_LISTS };
 enum { MTP_PREFIX = 12, MTP_COMMANDS = 41, MTP_ROW = 1280, MTP_ROWS = 40960,
        MTP_HC_BYTES = HIDDEN*sizeof(float), MTP_FRAME_BYTES = MTP_ROW+3*MTP_HC_BYTES };
@@ -69,12 +69,12 @@ static int is_triple_trace(U variant) {
 
 static int is_triple(U variant) {
     return (variant >= TRIPLE_BASE && variant <= TRACE_TRIPLE_BOTH) ||
-           (variant >= TRIPLE_GU2 && variant <= TRACE_DELTA_MIXER);
+           (variant >= TRIPLE_GU2 && variant <= TRIPLE_GU_WG32);
 }
 
 static int is_down4(U variant) {
     return variant == TRIPLE_DOWN4 || variant == TRACE_DOWN4 ||
-           (variant >= TRIPLE_SELECTIVE4 && variant <= TRACE_DELTA_MIXER);
+           (variant >= TRIPLE_SELECTIVE4 && variant <= TRIPLE_GU_WG32);
 }
 
 static int is_fixed(U variant) {
@@ -82,12 +82,13 @@ static int is_fixed(U variant) {
 }
 
 static int is_selective(U variant) {
-    return variant >= TRIPLE_SELECTIVE && variant <= TRACE_DELTA_MIXER;
+    return variant >= TRIPLE_SELECTIVE && variant <= TRIPLE_GU_WG32;
 }
 
 static int uses_fixed_delta(U variant) {
     return variant == TRIPLE_QKV_DELTA || variant == TRACE_QKV_DELTA ||
-           variant == TRIPLE_DELTA_MIXER || variant == TRACE_DELTA_MIXER;
+           variant == TRIPLE_DELTA_MIXER || variant == TRACE_DELTA_MIXER ||
+           variant == TRIPLE_GU_WG32;
 }
 
 static int is_block_gate_up(U variant) {
@@ -269,6 +270,7 @@ static ze_kernel_handle_t get_kernel(Engine *e, U op) {
         else if (op == GROUP_DOWN4) strcpy(name, "reuse_down4");
         else if (op == GROUP_GU) strcpy(name, "reuse_gu");
         else if (op == GROUP_GU2) strcpy(name, "reuse_gu2");
+        else if (op == GROUP_GU_WG32) strcpy(name, "reuse_gu2_wg32");
         else if (op == GROUP_GU2_BLOCK) strcpy(name, "reuse_gu2_block");
         else if (op == TILE3_BLOCK) strcpy(name, "tile3_block");
         else if (op == MTP_PAIR) strcpy(name, "mtp_pair");
@@ -277,7 +279,7 @@ static ze_kernel_handle_t get_kernel(Engine *e, U op) {
         else snprintf(name, sizeof(name), "op%u", op);
         ze_kernel_desc_t desc = {.stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName=name};
         ZE(zeKernelCreate(e->module, &desc, &e->kernels[op]));
-        U size = op == WINNER ? 1 : (op == GROUP || tiled_triple(op) || op == TILE4) ? 32 :
+        U size = op == WINNER ? 1 : (op == GROUP || op == GROUP_GU_WG32 || tiled_triple(op) || op == TILE4) ? 32 :
                  op == WIDE66 || op == MTP_PAIR || op < CONTROL ? 128 : 16;
         ZE(zeKernelSetGroupSize(e->kernels[op], size, 1, 1));
         ZE(zeKernelSetArgumentValue(e->kernels[op], 0, sizeof(e->arena), &e->arena));
@@ -292,7 +294,7 @@ static ze_kernel_handle_t bind_kernel(Engine *e, U op, U *p, void *weight) {
     return kernel;
 }
 
-static ze_kernel_handle_t bind_gate_up(Engine *e, const Command *cmd, U *p, U batch, U *members, int paired, int block_input) {
+static ze_kernel_handle_t bind_gate_up(Engine *e, const Command *cmd, U *p, U batch, U *members, int paired, int block_input, int wg32) {
     if (!p[2] || p[2] % 512 || !p[3] || p[3] > 32768 || p[4] != batch ||
         p[5] != 67 || p[7] != 8 || p[10] || p[12] != 256 ||
         !p[11] || p[11] >= 256 || p[15] != 256-p[11] ||
@@ -300,7 +302,8 @@ static ze_kernel_handle_t bind_gate_up(Engine *e, const Command *cmd, U *p, U ba
         fail("Invalid fused gate/up geometry");
     const U ids[] = {cmd->weight, p[17], p[18], p[19]};
     if (block_input && (!paired || !members)) fail("Invalid block gate/up binding");
-    const U op = paired ? (block_input ? GROUP_GU2_BLOCK : GROUP_GU2) :
+    if (wg32 && (!paired || block_input || !members)) fail("Invalid gate/up WG32 mode");
+    const U op = wg32 ? GROUP_GU_WG32 : paired ? (block_input ? GROUP_GU2_BLOCK : GROUP_GU2) :
                          members ? GROUP_GU : ROUTE_GU;
     ze_kernel_handle_t kernel = bind_kernel(e, op, p, NULL);
     for (U j=0; j<4; j++) {
@@ -444,7 +447,8 @@ static int ssm_qkv(U width, U rows) {
 // Both cache preparation and kernel binding must select the same layout.
 static U selective_tile(U variant, U width, U rows) {
     const int mixer_reads = variant == TRIPLE_MIXER_READS || variant == TRACE_MIXER_READS ||
-                            variant == TRIPLE_DELTA_MIXER || variant == TRACE_DELTA_MIXER;
+                            variant == TRIPLE_DELTA_MIXER || variant == TRACE_DELTA_MIXER ||
+           variant == TRIPLE_GU_WG32;
     if (mixer_up(width, rows)) return mixer_reads ? TILE3_PLANES_BLOCK : TILE3_PLANES;
     if (ssm_qkv(width, rows)) {
         if (variant == TRIPLE_QKV_READS || variant == TRACE_QKV_READS) return TILE3_PLANES_BLOCK;
@@ -639,12 +643,12 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
             p[20] = folded;
             if (folded) fold_experts(&groups, 512, batch);
             kernel = bind_gate_up(e, cmd, p, batch, gu ? members : NULL, gu2,
-                                  is_block_gate_up(variant));
+                                  is_block_gate_up(variant), variant == TRIPLE_GU_WG32);
             if (gu2) {
                 if (!gu || !members || batch != 3 || p[6] != 528 || p[14] != 800 ||
                     groups.groupCountX != 512 || groups.groupCountY != 1 || groups.groupCountZ != 12)
                     fail("Invalid paired gate/up grid");
-                groups.groupCountX /= 2;
+                groups.groupCountX /= variant == TRIPLE_GU_WG32 ? 4 : 2;
             }
             fused++;
         } else if (op == 16 || op == DENSE66 || op == WIDE66) {

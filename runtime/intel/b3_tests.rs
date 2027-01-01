@@ -162,7 +162,7 @@ unsafe extern "C" fn bs_mtp_record_both(e: *mut c_void, prime: u32, count: u32, 
 unsafe extern "C" fn bs_reset(e: *mut c_void, _: *const f32, _: usize, arm: u32) {
     let m = &mut *e.cast::<Mock>();
     m.cursor = 0;
-    m.bad = arm != 66 || m.recorded != [(2, 2), (4, 2), (66, 3)];
+    m.bad = !matches!(arm,66|68) || m.recorded != [(2, 2), (4, 2), (66, 3), (68, 3)];
 }
 
 #[no_mangle]
@@ -208,7 +208,7 @@ fn session_records_both_widths_resets_and_releases() {
     snapshot[3] ^= 1;
     assert!(!session.state_matches(&[(2, 4)], &mut snapshot).unwrap());
     assert!(session.state_matches(&[(15, 2)], &mut snapshot).is_err());
-    let mut second = session.trial(&mut Source).unwrap();
+    let mut second = session.paired_trial(&mut Source,true).unwrap();
     assert_eq!(first.tokens, second.tokens);
     assert!(second.start_ns >= first.start_ns + first.elapsed_ns as u64);
     for s in &first.steps {

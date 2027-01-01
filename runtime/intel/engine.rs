@@ -5,6 +5,7 @@ use std::{ffi::c_void, fs::File, io, mem::size_of, os::fd::AsRawFd, ptr::NonNull
 const TUNED: u32 = 2;
 const KV16: u32 = 4;
 const TRIPLE_DELTA_MIXER: u32 = 66;
+const TRIPLE_GU_WG32: u32 = 68;
 
 #[derive(Default, Clone, Copy)]
 #[repr(C)]
@@ -103,7 +104,7 @@ impl<'a> Session<'a> {
                 _ => {}
             }
         }
-        for (variant, program) in [(TUNED,fp32.as_slice()),(KV16,main.program),(TRIPLE_DELTA_MIXER,verifier)] {
+        for (variant, program) in [(TUNED,fp32.as_slice()),(KV16,main.program),(TRIPLE_DELTA_MIXER,verifier),(TRIPLE_GU_WG32,verifier)] {
             if bs_record(target.0.as_ptr(), variant, program.len() as u32,
                          program.as_ptr()) != fused_layers {
                 return Err(invalid());
@@ -118,12 +119,17 @@ impl<'a> Session<'a> {
     }
 
     pub fn trial<G: Gather>(&mut self, gather: &mut G) -> Result<Trial, Error<G::Error>> {
+        self.paired_trial(gather, false)
+    }
+
+    pub fn paired_trial<G: Gather>(&mut self, gather: &mut G, wg32: bool) -> Result<Trial, Error<G::Error>> {
+        let variant = if wg32 { TRIPLE_GU_WG32 } else { TRIPLE_DELTA_MIXER };
         let target = self.target.0.as_ptr();
         let draft = self.draft.0.as_ptr();
         // The two distinct synchronous engines own their ingress buffers.
         // The exclusive session borrow keeps both alive until decode returns.
         unsafe {
-            bs_reset(target, self.initial.as_ptr(), self.initial.len(), TRIPLE_DELTA_MIXER);
+            bs_reset(target, self.initial.as_ptr(), self.initial.len(), variant);
             bs_mtp_reset_mode(draft, self.mtp_initial.as_ptr(), self.mtp_initial.len(), 1);
             let frames = bs_frames(target, size_of::<[Frame; 3]>() as u32).cast::<[Frame; 3]>();
             let row = bs_frames(draft, size_of::<Row>() as u32).cast::<Row>();

@@ -148,9 +148,15 @@ fn simple(name: &str) -> bool {
 pub fn write(path: &Path, method: &str, arm: &str, trials: &[Trial], calls: &Dispatches,
              reference: &Reference, previous_end: u128) -> io::Result<Stats>
 {
+    write_labeled(path, method, &vec![arm; trials.len()], trials, calls, reference, previous_end)
+}
+
+pub fn write_labeled(path: &Path, method: &str, arms: &[&str], trials: &[Trial], calls: &Dispatches,
+                     reference: &Reference, previous_end: u128) -> io::Result<Stats>
+{
     let invalid = |message| io::Error::new(io::ErrorKind::InvalidData, message);
     let stats = check_session(trials, reference, previous_end).map_err(invalid)?;
-    if !simple(method) || !simple(arm) {
+    if !simple(method) || arms.len() != trials.len() || !arms.iter().all(|a| simple(a)) {
         return Err(invalid("invalid method or arm name"));
     }
     if [calls.serial, calls.verify, calls.draft, calls.prime].iter().any(|n| !(1..=4096).contains(n)) {
@@ -160,7 +166,7 @@ pub fn write(path: &Path, method: &str, arm: &str, trials: &[Trial], calls: &Dis
                             \"backend\": \"level_zero\", \"trials\": [");
     for (i, trial) in trials.iter().enumerate() {
         let separator = if i == 0 { "\n" } else { ",\n" };
-        write!(text, "{separator}{}", json(arm, trial, calls)).unwrap();
+        write!(text, "{separator}{}", json(arms[i], trial, calls)).unwrap();
     }
     text.push_str("\n]}\n");
     let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
@@ -172,3 +178,4 @@ pub fn write(path: &Path, method: &str, arm: &str, trials: &[Trial], calls: &Dis
 #[cfg(test)]
 #[path = "record_tests.rs"]
 mod tests;
+
