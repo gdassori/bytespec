@@ -13,7 +13,7 @@ from statistics import median
 
 
 _ARCHIVED = "causal_mtp3_grouped_fp16"
-_CURRENT = "causal_mtp3_verifier_fp16"
+_EIGHT_METHODS = ("causal_mtp3_verifier_fp16", "causal_mtp3_tail_fp16")
 _EIGHT = ("base", "down2", "planes", "gu2", "block", "experts2", "fused3", "both")
 _FOUR = (("base", "down2", "planes", "both"),) + tuple(
     ("base", "tile", arm, "both") for arm in ("compact", "extended", "signed", "planes")
@@ -38,11 +38,11 @@ def _read(path, expected):
 
 def _schedule(method, receipt):
     arms = set(receipt["tok_s"])
-    if method == _CURRENT and arms != set(_EIGHT):
+    if method in _EIGHT_METHODS and arms != set(_EIGHT):
         raise ValueError("Incomplete verifier crossover")
-    if method not in (_CURRENT, _ARCHIVED):
+    if method not in (*_EIGHT_METHODS, _ARCHIVED):
         raise ValueError("Unknown MTP method")
-    for layout in ((_EIGHT,) if method == _CURRENT else _FOUR):
+    for layout in ((_EIGHT,) if method in _EIGHT_METHODS else _FOUR):
         if arms == set(layout):
             n = len(layout)
             offsets = (0, 1, 3, 2) if n == 4 else (0, 1, 7, 2, 6, 3, 5, 4)

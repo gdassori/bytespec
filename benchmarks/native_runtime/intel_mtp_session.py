@@ -15,7 +15,7 @@ _PROFILE = {"first_token", "dispatches", "samples", "start_ns", "wall_ns"}
 _SAMPLE = {"token", "cursor", "winners", "queue_ns", "ticks", "begin_tick", "end_tick"}
 
 
-def _check_draft(record, expected, teacher, timed, width=4):
+def _check_draft(record, expected, teacher, timed, width=4, *, pair_tail=False):
     blocks = record["blocks"]
     if not isinstance(blocks, list) or not blocks:
         raise ValueError("Missing MTP proposals")
@@ -23,21 +23,24 @@ def _check_draft(record, expected, teacher, timed, width=4):
     cursor = predict = prime = gather = 0
     counts = [0] * width
     signature = []
+    proposals = 0
     for i, block in enumerate(blocks):
+        span = min(width, EMISSIONS-cursor) if pair_tail else width
         ids, drafts = block["winners"], block["proposals"]
         if (set(block) != {"cursor", "proposals", "winners", "committed", "predict_ns",
                            "prime_ns", "draft_wall_ns", "prime_wall_ns", "gather_ns"} or
                 not positive(block["gather_ns"]) or
                 type(block["cursor"]) is not int or block["cursor"] != cursor or
-                cursor+width > EMISSIONS or not isinstance(ids, list) or len(ids) != width or
-                not isinstance(drafts, list) or len(drafts) != width-1 or
+                span < 2 or cursor+span > EMISSIONS or not isinstance(ids, list) or len(ids) != span or
+                not isinstance(drafts, list) or len(drafts) != span-1 or
                 not all(map(valid_token, ids+drafts)) or drafts[0] != teacher[cursor]):
             raise ValueError("Invalid MTP proposals or stale prefix")
-        n = next((j+1 for j in range(width-1) if ids[j] != drafts[j]), width)
+        proposals += len(drafts)
+        n = next((j+1 for j in range(span-1) if ids[j] != drafts[j]), span)
         if (not positive(block["committed"]) or block["committed"] != n or
                 ids[:n] != expected[cursor+1:cursor+1+n]):
             raise ValueError("Invalid MTP acceptance")
-        for key, count, wall in (("predict_ns", width-1, "draft_wall_ns"),
+        for key, count, wall in (("predict_ns", span-1, "draft_wall_ns"),
                                  ("prime_ns", n-1, "prime_wall_ns")):
             durations = block[key]
             if (not isinstance(durations, list) or len(durations) != count or
@@ -55,18 +58,23 @@ def _check_draft(record, expected, teacher, timed, width=4):
         signature.append((cursor, drafts, ids))
         cursor += n
     tail = EMISSIONS-cursor
-    if not 0 <= tail < width or predict+prime+gather > record["elapsed_ns"]:
+    if not 0 <= tail < (2 if pair_tail else width) or predict+prime+gather > record["elapsed_ns"]:
         raise ValueError("Incomplete MTP verification")
     accepted = cursor-passes
     if timed and (not positive(record["draft_dispatches"]) or
-                  record["draft_dispatches"] != (width-1)*passes*mtp.FULL + accepted*mtp.PRIME):
+                  record["draft_dispatches"] != proposals*mtp.FULL + accepted*mtp.PRIME):
         raise ValueError("Incorrect draft dispatch count")
-    stats = dict(submissions=passes+tail, proposals=(width-1)*passes, accepted=accepted,
+    stats = dict(submissions=passes+tail, proposals=proposals, accepted=accepted,
                  serial_steps=tail)
     stats[f"committed_1_to_{width}"] = counts
+    if pair_tail:
+        stats["pair_steps"] = int(len(signature[-1][2]) == 2)
     times = dict(predict_ns=predict, prime_ns=prime, gather_ns=gather)
     if timed:
         times["verify_queue_ns"] = sum(record["queue_ns"][:passes])
+        if pair_tail:
+            times["pair_queue_ns"] = record["queue_ns"][passes-1] if stats["pair_steps"] else 0
+            times["tail_step_ns"] = sum(record["step_ns"][passes-stats["pair_steps"]:])
     return stats, signature, times
 
 
@@ -87,7 +95,8 @@ def _crossover(data, expected, teacher, previous, oracle, *, order, widths, sign
             raise ValueError("Invalid depth trial order or greedy output")
         count, extra = EMISSIONS, 0
         if arm != "fp16":
-            measured, blocks, costs = _check_draft(trial, expected, teacher, True, widths[arm])
+            measured, blocks, costs = _check_draft(trial, expected, teacher, True, widths[arm],
+                                                    pair_tail=arm == "tail2")
             if blocks != signatures.setdefault(arm, blocks):
                 raise ValueError("MTP rollout changed between trials")
             stats[arm] = measured
@@ -103,7 +112,8 @@ def _crossover(data, expected, teacher, previous, oracle, *, order, widths, sign
                 not intel_kv._tokens(replay["teacher"]) or replay["teacher"] != teacher or
                 any(replay[k] != oracle[k] for k in ("hidden_sha256", "state_sha256"))):
             raise ValueError("MTP depth replay changed state or one-step teacher")
-        measured, blocks, _ = _check_draft(replay, expected, teacher, False, width)
+        measured, blocks, _ = _check_draft(replay, expected, teacher, False, width,
+                                            pair_tail=arm == "tail2")
         if blocks != signatures[arm] or measured != stats[arm]:
             raise ValueError("MTP depth replay changed proposals")
         previous = replay["start_ns"] + replay["elapsed_ns"]
@@ -241,7 +251,7 @@ def validate(output, report, replay_stats):
     control, checksum = read_result(output / intel_lookup.FILE)
     fields = {"method", "profiles", "ranking", "matrix_bytes", "signed_bytes", "seed", "backend",
               "draft_rows", "weight_bytes", "full", "prime", "setup_ns", "trials", "grouped", "mtp",
-              "depth", "triple"}
+              "depth", "triple", "tail"}
     if (not isinstance(data, dict) or set(data) != fields or
             checksum != report["lookup4"]["sha256"] or data["method"] != mtp.METHOD or
             type(data["seed"]) is not int or data["seed"] != SEED or data["backend"] != "level_zero" or
@@ -297,6 +307,15 @@ def validate(output, report, replay_stats):
         data["triple"], expected, teacher, previous, report["oracle4"], order=mtp.TRIPLE_ORDER,
         widths=dict.fromkeys(mtp.TRIPLES, 3), signatures=dict.fromkeys(mtp.TRIPLES, signatures["mtp3"]),
         controls={"base": "base", "both": "both"})
+    tail, previous, rollouts = _crossover(
+        data["tail"], expected, teacher, previous, report["oracle4"], order=mtp.TAIL_ORDER,
+        widths=dict.fromkeys(mtp.TAIL_ARMS, 3), signatures={"both": signatures["mtp3"]},
+        controls={"both": "both"})
+    # Require identical full blocks, including discarded predictions. The
+    # optional final pair also passed the teacher and replay checks above.
+    full = rollouts["both"]
+    if rollouts["tail2"][:len(full)] != full:
+        raise ValueError("Changed B3 prefix before pair fallback")
     triple["profiles"], previous = _profiles(output, report, data, previous, replay_stats, width=3)
     ranks, previous = _rank_summary(data.get("ranking"), data["depth"]["replays"], previous)
     if previous > report["worker_start_ns"] + report["worker_wall_ns"]:
@@ -305,5 +324,5 @@ def validate(output, report, replay_stats):
     return dict(method=mtp.METHOD, sha256=digest, tok_s=rates, median_tok_s=medians,
                 speedup={arm: rate/medians["fp16"] for arm, rate in medians.items()},
                 teacher_matches=sum(a == b for a, b in zip(teacher, expected[1:], strict=True)),
-                mtp=stats, times=times, depth=depth, triple=triple,
+                mtp=stats, times=times, depth=depth, triple=triple, tail=tail,
                 proposal_ranks=ranks)

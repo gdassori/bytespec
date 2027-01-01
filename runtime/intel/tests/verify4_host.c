@@ -533,6 +533,50 @@ static void invalid_calls(void) {
     #undef VERIFY
 }
 
+// Enter the final pair with rejected B3 rows still in scratch. The list
+// changes for one submission only. The direct upload retains B3 capacity.
+static void verify_final_pair(U committed) {
+    seed(TRIPLE_BOTH);
+    while (position < 61) verify(3, 3);
+    if (committed == 2) verify(3, 1);
+    verify(3, 63-position);
+    assert(position == 63 && engine.verifying && engine.last_target == TRIPLE_BOTH);
+    prepare(REUSE_PAIR, 2, committed);
+    U draft = committed == 2 ? 700+position : VOCAB-1;
+    #define PAIR_CALL bs_verify4(&engine, 2, &draft, raw, ids, hidden, &accepted)
+    if (committed == 1) {
+        MUST_FAIL(engine.cursor--; PAIR_CALL);
+        MUST_FAIL(engine.cursor++; PAIR_CALL);
+        MUST_FAIL(engine.verifying = 0; PAIR_CALL);
+        MUST_FAIL(engine.lists[REUSE_PAIR] = NULL; PAIR_CALL);
+        MUST_FAIL(draft = VOCAB; PAIR_CALL);
+        MUST_FAIL(fault = BAD_SCORE; PAIR_CALL);
+        MUST_FAIL(fault = BAD_TOKEN; PAIR_CALL);
+        MUST_FAIL(fault = BAD_HIDDEN; PAIR_CALL);
+        MUST_FAIL(bs_verify4(&engine, 2, NULL, raw, ids, hidden, &accepted));
+        MUST_FAIL(bs_verify4(&engine, 2, &draft, raw, ids, hidden, NULL));
+        MUST_FAIL(bs_step(&engine, 2, draft, raw, ids, hidden));
+        MUST_FAIL(bs_frames(&engine, 2*FRAME));
+        for (U v=0; v<LISTS; ++v) {
+            if (v == TRIPLE_BOTH || v == REUSE_PAIR) continue;
+            MUST_FAIL(engine.chosen = v; PAIR_CALL);
+        }
+    }
+    if (committed == 1) PAIR_CALL;
+    else bs_verify4(&engine, 2, &draft, upload(), ids, hidden, &accepted);
+    assert(engine.chosen == TRIPLE_BOTH && engine.last_target == REUSE_PAIR);
+    assert(engine.verifying && accepted == committed);
+    check(1);
+    MUST_FAIL(PAIR_CALL);
+    #undef PAIR_CALL
+    if (committed == 1) {
+        MUST_FAIL(bs_state(&engine, 2, 1));
+        verify(1, 1);
+        assert(engine.last_target == KV16 && engine.chosen == TRIPLE_BOTH);
+    }
+    assert(position == 65 && bs_state(&engine, 2, 1) == arena+2);
+}
+
 static void mixed_rejections(U variant, U width) {
     seed(variant);
     U drafts[] = {10, 11, 12};
@@ -593,6 +637,8 @@ int main(void) {
     invalid_frames();
     trace_reads();
     invalid_calls();
+    verify_final_pair(1);
+    verify_final_pair(2);
     const U variants[] = {ORACLE4, REUSE_DOWN, REUSE_GU, REUSE_BOTH, QUAD_DELTA, QUAD_BOTH};
     for (U v=0; v<sizeof(variants)/sizeof(*variants); ++v) mixed_rejections(variants[v], 4);
     mixed_rejections(TRACE_QUAD_BOTH, 4);

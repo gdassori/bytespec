@@ -42,7 +42,9 @@ def commands(graph, indices, command_type):
 
 
 FILE = "mtp4.json"
-METHOD = "causal_mtp3_verifier_fp16"
+METHOD = "causal_mtp3_tail_fp16"
+TAIL_ARMS = ("both", "tail2")
+TAIL_ORDER = ("both", "tail2", "tail2", "both") * 4
 ARMS = ("fp16", "lookup", "grouped", "mtp")
 ORDER = tuple(ARMS[(i+j) % 4] for i in range(4) for j in (0, 1, 3, 2))
 WIDTHS = {"mtp2": 2, "mtp3": 3, "mtp4": 4}
@@ -184,7 +186,7 @@ def _rank_replay(draft, replay, states):
 
 def decode(target, draft, *, arm="mtp", replay=False, capture_states=None):
     """Generate from the seed. Only target winners may extend the committed prefix."""
-    if arm == "corrected":
+    if arm in ("corrected", "tail2"):
         width, variant = 3, TRIPLE_BOTH
     elif arm in TRIPLES:
         width, variant = 3, TRIPLES[arm]
@@ -216,7 +218,10 @@ def decode(target, draft, *, arm="mtp", replay=False, capture_states=None):
         before = perf_counter_ns()
         pos = len(emitted)
         proposals, predict_ns, prime_ns = [], [], []
-        if pos + width <= COUNT:
+        # Only the remaining capacity can select the shorter verifier.
+        # Leave speculative state and the current target cursor intact.
+        span = min(width, COUNT-pos) if arm == "tail2" else width
+        if span >= 2 and pos + span <= COUNT:
             candidate, residual = token, hc
             # The first input of the previous block always committed. Save
             # its draft estimate before the next proposal overwrites it.
@@ -224,7 +229,7 @@ def decode(target, draft, *, arm="mtp", replay=False, capture_states=None):
             anchors = None
             if arm == "corrected" and pos:
                 anchors = history[0], HC.from_buffer_copy(tentative[0])
-            for j in range(width-1):
+            for j in range(span-1):
                 candidate, ns = draft.step(pos+j, candidate, residual, tentative[j],
                                            anchors=anchors if j == 1 else None)
                 proposals.append(candidate)
@@ -233,7 +238,7 @@ def decode(target, draft, *, arm="mtp", replay=False, capture_states=None):
         after_draft = perf_counter_ns()
         raw = _frames(target, (token, *proposals), shared)
         after_gather = perf_counter_ns()
-        proposal_ids = (U*(width-1))(*proposals) if proposals else None
+        proposal_ids = (U*len(proposals))(*proposals) if proposals else None
         batch = 1 + len(proposals)
         ns = target.lib.bs_verify4(target.engine, batch, proposal_ids, raw, ids, history,
                                    ct.byref(committed))
@@ -251,7 +256,7 @@ def decode(target, draft, *, arm="mtp", replay=False, capture_states=None):
             prime_ns.append(dt)
         after_prime = perf_counter_ns()
         if proposals:
-            blocks.append(dict(cursor=pos, proposals=proposals, winners=list(ids), committed=n,
+            blocks.append(dict(cursor=pos, proposals=proposals, winners=list(ids[:batch]), committed=n,
                                predict_ns=predict_ns, prime_ns=prime_ns, gather_ns=after_gather-after_draft,
                                draft_wall_ns=after_draft-before, prime_wall_ns=after_prime-before_prime))
         token, hc = ids[n-1], history[n-1]
@@ -270,7 +275,9 @@ def decode(target, draft, *, arm="mtp", replay=False, capture_states=None):
                     teacher=_rebuild(draft, [first, *emitted[:-1]], states))
     passes = len(blocks)
     target_calls = target.counts[variant]*passes + target.counts[KV16]*(len(steps)-passes)
-    draft_calls = (width-1)*FULL*passes + PRIME*sum(len(b["prime_ns"]) for b in blocks)
+    if arm == "tail2" and len(blocks[-1]["winners"]) == 2:
+        target_calls += target.counts[REUSE_PAIR] - target.counts[variant]
+    draft_calls = sum(FULL*len(b["predict_ns"]) + PRIME*len(b["prime_ns"]) for b in blocks)
     return dict(result, arm=arm, warm_ns=warm, step_ns=steps, queue_ns=queue,
                 submissions=len(steps), dispatches=target_calls, draft_dispatches=draft_calls,
                 tok_s=COUNT*1e9/elapsed)
@@ -403,6 +410,8 @@ def run(target, core_path, core, command_type):
         replays = {arm: decode(target, draft, arm=arm, replay=True) for arm in WIDTHS}
         triple_trials = [decode(target, draft, arm=arm) for arm in TRIPLE_ORDER]
         triple_replays = {arm: decode(target, draft, arm=arm, replay=True) for arm in TRIPLES}
+        tail_trials = [decode(target, draft, arm=arm) for arm in TAIL_ORDER]
+        tail_replays = {arm: decode(target, draft, arm=arm, replay=True) for arm in TAIL_ARMS}
         profiles = {arm: _profile(target, variant, triple_replays["base"])
                     for arm, variant in TRACES.items()}
         begin = perf_counter_ns()
@@ -414,6 +423,7 @@ def run(target, core_path, core, command_type):
                     weight_bytes=resident, full=FULL, prime=PRIME, setup_ns=setup,
                     trials=trials, grouped=grouped, mtp=mtp,
                     depth=dict(trials=depth_trials, replays=replays),
-                    triple=dict(trials=triple_trials, replays=triple_replays))
+                    triple=dict(trials=triple_trials, replays=triple_replays),
+                    tail=dict(trials=tail_trials, replays=tail_replays))
     finally:
         lib.bs_destroy(engine)
