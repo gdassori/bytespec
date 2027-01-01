@@ -6,6 +6,7 @@
 
 _Static_assert(ARENA == 66u*1024*1024, "Four recurrent state slots must fit");
 _Static_assert(GROUP_DOWN4 == 110 && GROUP_GU2_BLOCK == 111, "Expert kernel ABI changed");
+_Static_assert(MAT8_QUAD == 112 && KERNELS == MAT8_QUAD, "Draft kernel ABI changed");
 _Static_assert(TILE3_QKV == 108 && TILE3_MIXER == 109, "Fixed kernel ABI changed");
 _Static_assert(REUSE_TRIPLE == 22 && REUSE_PAIR == 23, "Verification ABI changed");
 _Static_assert(TRIPLE_BASE == 24 && TRIPLE_DOWN2 == 25 && TRIPLE_SIGNED == 26 &&
@@ -24,7 +25,8 @@ _Static_assert(QUAD_DELTA == 32 && QUAD_BOTH == 33 && TRACE_QUAD_BOTH == 34 &&
                TRIPLE_QKV_TILE == 56 && TRACE_QKV_TILE == 57 &&
                TRIPLE_GU2_BLOCK == 58 && TRACE_GU2_BLOCK == 59 &&
                LISTS == 60 && MTP_FULL == LISTS &&
-               MTP_PRIME == LISTS+1 && ALL_LISTS == LISTS+2, "Quad and draft lists overlap");
+               MTP_PRIME == LISTS+1 && MTP_QUAD_FULL == LISTS+2 &&
+               MTP_QUAD_PRIME == LISTS+3 && ALL_LISTS == LISTS+4, "Quad and draft lists overlap");
 
 static Engine engine;
 static float arena[ARENA], hidden[4*HIDDEN+1];

@@ -62,8 +62,9 @@ def _check_draft(record, expected, teacher, timed, width=4, *, pair_tail=False):
     if not 0 <= tail < (2 if pair_tail else width) or predict+prime+gather > record["elapsed_ns"]:
         raise ValueError("Incomplete MTP verification")
     accepted = cursor-passes
+    saved = proposals + accepted if timed and record.get("arm") == "qkv_quad" else 0
     if timed and (not positive(record["draft_dispatches"]) or
-                  record["draft_dispatches"] != proposals*mtp.FULL + accepted*mtp.PRIME):
+                  record["draft_dispatches"] != proposals*mtp.FULL + accepted*mtp.PRIME - saved):
         raise ValueError("Incorrect draft dispatch count")
     stats = dict(submissions=passes+tail, proposals=proposals, accepted=accepted,
                  serial_steps=tail)

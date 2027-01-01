@@ -12,7 +12,7 @@ def check(path):
         raise ValueError("Expected ARL-H B0, IP 12.74.4")
     sections = subprocess.check_output(["readelf", "-W", "-S", path], text=True).split()
     required = {"embed", "winner", "control67", "route_gu", "dense66", "wide66", "triple", "quad", "stream_read", "dispatch_marker",
-                "delta16", "dense3", "tile3", "tile4", "dense3_signed", "tile3_signed", "tile3_planes", "tile3_block",
+                "delta16", "mat8_quad", "dense3", "tile3", "tile4", "dense3_signed", "tile3_signed", "tile3_planes", "tile3_block",
                 "tile3_qkv", "tile3_mixer",
                 "router3", "expert_groups", "reuse_down", "reuse_down2", "reuse_down4", "reuse_gu", "reuse_gu2", "reuse_gu2_block",
                 "mtp_pair", *(f"op{i}" for i in range(16)),

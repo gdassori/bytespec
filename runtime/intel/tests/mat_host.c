@@ -114,6 +114,10 @@ void simulate_q8(float *arena, uint *p, const uchar *weights) {
     simulate_groups(arena, p, weights, 0, NULL, NULL, NULL, mat8, NULL);
 }
 
+void simulate_q8_quad(float *arena, uint *p, const uchar *weights) {
+    simulate_groups(arena, p, weights, 0, NULL, NULL, NULL, mat8_quad, NULL);
+}
+
 void simulate_u27(float *arena, uint *p, const uchar *weights, uint wide) {
     simulate_groups(arena, p, weights, 0, NULL, NULL, NULL, wide ? wide66 : dense66, NULL);
 }

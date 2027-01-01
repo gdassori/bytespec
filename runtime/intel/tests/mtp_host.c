@@ -10,7 +10,7 @@ static U params[ALL_LISTS*MAX_OP*PARAMS], recording, dispatch, barriers, positio
 static float arena[ARENA], initial[512*1024], hc[HIDDEN], out[HIDDEN+1];
 static unsigned char token[MTP_ROW], frames[MTP_FRAME_BYTES+1];
 static float verified[HIDDEN], predicted[HIDDEN];
-static U update;
+static U update, record_both;
 static unsigned char bias_marker = 0xff;
 static U id;
 enum { OK, BAD_TOKEN, BAD_SCORE, BAD_HIDDEN, LOW_TIER };
@@ -71,17 +71,20 @@ ze_result_t zeCommandListAppendLaunchKernel(ze_command_list_handle_t list, ze_ke
     assert((uintptr_t)list == recording && !event && !count && !wait && barriers == dispatch+1);
     assert(dispatch < MTP_COMMANDS);
     Kernel *k = (Kernel *)handle;
-    const Command *c = commands+dispatch;
-    U *p = params + (recording*MAX_OP+dispatch)*PARAMS;
+    const int quad = recording == MTP_QUAD_FULL || recording == MTP_QUAD_PRIME;
+    const U index = dispatch + (quad && dispatch >= 2);
+    const Command *c = commands+index;
+    U *p = params + (recording*MAX_OP+index)*PARAMS;
     assert(k->args[0] == arena && k->args[1] == p);
     assert(groups->groupCountY == (c->x == MTP_ROWS ? 2 : c->y) && groups->groupCountZ == c->z);
     assert(groups->groupCountX == (c->x == MTP_ROWS ? 32768 : c->x));
     char name[32];
     if (c->op == 16) {
         Matrix m = engine.matrices[c->weight];
-        snprintf(name, sizeof(name), "mat%u", m.kind);
+        if (quad && index == 1) strcpy(name, "mat8_quad");
+        else snprintf(name, sizeof(name), "mat%u", m.kind);
         assert(k->args[2] == m.data && p[6] == m.stride && p[11] == m.depth && p[12] == 256);
-        assert(k->size == 16 && p[4] == (dispatch <= 2 ? 2u : 1u));
+        assert(k->size == 16 && p[4] == (quad && index == 1 ? 4u : index <= 2 ? 2u : 1u));
     } else {
         if (c->op == MTP_PAIR) {
             strcpy(name, "mtp_pair");
@@ -97,13 +100,17 @@ ze_result_t zeCommandListAppendLaunchKernel(ze_command_list_handle_t list, ze_ke
 
 ze_result_t zeCommandListClose(ze_command_list_handle_t list) {
     assert((uintptr_t)list == recording && barriers == dispatch+1);
-    assert(dispatch == (recording == MTP_FULL ? MTP_COMMANDS : MTP_PREFIX));
+    const int quad = recording == MTP_QUAD_FULL || recording == MTP_QUAD_PRIME;
+    const int full = recording == MTP_FULL || recording == MTP_QUAD_FULL;
+    assert(dispatch == (full ? MTP_COMMANDS : MTP_PREFIX) - (U)quad);
+    if (record_both && !quad) recording += MTP_QUAD_FULL-MTP_FULL;
     return ZE_RESULT_SUCCESS;
 }
 
 ze_result_t zeCommandQueueExecuteCommandLists(ze_command_queue_handle_t queue, U count,
                                               ze_command_list_handle_t *lists, ze_fence_handle_t fence) {
-    assert(!queue && count == 1 && !fence && *lists == engine.lists[MTP_FULL+prime]);
+    assert(!queue && count == 1 && !fence &&
+           *lists == engine.lists[(engine.mtp_quad ? MTP_QUAD_FULL : MTP_FULL)+prime]);
     assert(arena[0] == position && engine.cursor == position);
     assert(!memcmp(hc, arena+engine.hidden, sizeof(hc)));
     assert(!memcmp(token, frames, MTP_ROW) && frames[MTP_FRAME_BYTES] == 0xff);
@@ -231,7 +238,7 @@ static void check_corrections(void) {
     correct(63, 4);
     step(63, 0);
     MUST_FAIL(correct(64, 5));
-    bs_mtp_reset(&engine, initial, sizeof(initial)/sizeof(*initial));
+    bs_mtp_reset_mode(&engine, initial, sizeof(initial)/sizeof(*initial), engine.mtp_quad);
     MUST_FAIL(correct(2, 1));
     step(0, 0);
     step(1, 0);
@@ -308,12 +315,27 @@ int main(void) {
     MUST_FAIL(commands[24].y = 1; RECORD);
     MUST_FAIL(commands[39].p[6] = 0; RECORD);
     MUST_FAIL(bs_mtp_record(&engine, 1, MTP_PREFIX-1, commands));
-    assert(RECORD == MTP_COMMANDS);
+    #define BOTH bs_mtp_record_both(&engine, 0, MTP_COMMANDS, commands)
+    MUST_FAIL(commands[1].p[13] = 1; BOTH);
+    MUST_FAIL(commands[2].p[8] = 1; BOTH);
+    MUST_FAIL(commands[1].p[6]--; BOTH);
+    MUST_FAIL(engine.matrices[commands[1].weight].stride--; BOTH);
+    MUST_FAIL(commands[0].p[1] = engine.hidden; commands[1].p[0] = engine.hidden;
+              commands[2].p[0] = engine.hidden+8192; BOTH);
+    record_both = 1;
+    assert(BOTH == MTP_COMMANDS-1);
+    assert(engine.dispatches[MTP_FULL] == MTP_COMMANDS &&
+           engine.dispatches[MTP_QUAD_FULL] == MTP_COMMANDS-1);
+    MUST_FAIL(BOTH);
+    #undef BOTH
     MUST_FAIL(RECORD);
     #undef RECORD
     recording = MTP_PRIME;
     MUST_FAIL(commands[11].p[3]++; bs_mtp_record(&engine, 1, MTP_PREFIX, commands));
-    assert(bs_mtp_record(&engine, 1, MTP_PREFIX, commands) == MTP_PREFIX);
+    assert(bs_mtp_record_both(&engine, 1, MTP_PREFIX, commands) == MTP_PREFIX-1);
+    assert(engine.dispatches[MTP_PRIME] == MTP_PREFIX &&
+           engine.dispatches[MTP_QUAD_PRIME] == MTP_PREFIX-1);
+    record_both = 0;
     MUST_FAIL(bs_frames(&engine, MTP_ROW));
     MUST_FAIL(bs_mtp_step(&engine, 0, 0, token, hc, &id, out));
     assert(engine.mtp_perm+VOCAB <= sizeof(initial)/sizeof(*initial));
@@ -352,6 +374,24 @@ int main(void) {
     bs_mtp_reset(&engine, initial, sizeof(initial)/sizeof(*initial));
     MUST_FAIL(bs_mtp_rank(&engine, 63, id, id));
     check_corrections();
-    puts("Verified the native MTP graph, high-tier ranks, correction, priming and rollback.");
+    MUST_FAIL(bs_mtp_reset_mode(&engine, initial, sizeof(initial)/sizeof(*initial), 2));
+    MUST_FAIL(engine.lists[MTP_QUAD_PRIME] = NULL;
+              bs_mtp_reset_mode(&engine, initial, sizeof(initial)/sizeof(*initial), 1));
+    bs_mtp_reset_mode(&engine, initial, sizeof(initial)/sizeof(*initial), 1);
+    assert(engine.mtp_quad == 1 && engine.cursor == 0);
+    step(0, 0);
+    step(1, 0);
+    check_ranks();
+    step(1, 1);
+    MUST_FAIL(bs_mtp_rank(&engine, 1, VOCAB-2, VOCAB-2));
+    step(2, 0);
+    step(1, 1);
+    MUST_FAIL(step(3, 0));
+    bs_mtp_reset_mode(&engine, initial, sizeof(initial)/sizeof(*initial), 1);
+    check_corrections();
+    bs_mtp_reset(&engine, initial, sizeof(initial)/sizeof(*initial));
+    assert(!engine.mtp_quad && !engine.cursor);
+    step(0, 0);
+    puts("Verified both native MTP ingress lists, high-tier ranks, correction, priming and rollback.");
     return 0;
 }

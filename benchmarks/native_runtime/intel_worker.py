@@ -52,7 +52,9 @@ def bind(path):
         (lib.bs_step, Q, [P, U, U, P, P, P]),
         (lib.bs_verify4, Q, [P, U, P, P, P, P, P]),
         (lib.bs_mtp_record, U, [P, U, U, P]),
+        (lib.bs_mtp_record_both, U, [P, U, U, P]),
         (lib.bs_mtp_reset, None, [P, P, ct.c_size_t]),
+        (lib.bs_mtp_reset_mode, None, [P, P, ct.c_size_t, U]),
         (lib.bs_mtp_step, Q, [P, U, U, P, P, P, P]),
         (lib.bs_mtp_corrected, Q, [P, U, P, P, P, P, P, P]),
         (lib.bs_mtp_rank, U, [P, U, U, U]),
@@ -376,7 +378,8 @@ class Target:
 
     def record_widths(self):
         """Record only the candidate positions used by each shorter MTP rollout."""
-        triples = (*intel_mtp.TRIPLES.values(), *intel_mtp.TRACES.values())
+        # Both draft modes share a single recorded QKV target.
+        triples = tuple(dict.fromkeys((*intel_mtp.TRIPLES.values(), *intel_mtp.TRACES.values())))
         for batch, variants in ((2, (REUSE_PAIR,)), (3, triples)):
             ops, routing = optimize(self.graph, batch)
             expected = dict(self.routing, skipped_groups=batch*self.routing["skipped_groups"])
