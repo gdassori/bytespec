@@ -10,6 +10,7 @@ fn bad() -> io::Error {
 pub struct Target {
     pub arena: Arena,
     pub hidden: u32,
+    pub lookup: u32,
     pub winners: u32,
     pub weights: Vec<String>,
     pub serial: Vec<Command>,
@@ -246,7 +247,7 @@ impl Target {
         let n = b.r.weights.len();
         let serial = b.record(1)?;
         if n!=b.r.weights.len() || n>1024 || serial.len()!=triple.len() { return Err(bad()); }
-        Ok(Self { arena:b.r.arena, hidden,winners,weights:b.r.weights,serial,triple })
+        Ok(Self { arena:b.r.arena, hidden,lookup,winners,weights:b.r.weights,serial,triple })
     }
 }
 

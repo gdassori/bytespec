@@ -16,6 +16,9 @@ fn run() -> io::Result<()> {
     println!("prism_weights={}", basis.blocks.len());
     let target = b3::target::Target::load(&core, &model.core, &basis)?;
     println!("target_matrices={} target_ops={}", target.weights.len(), target.triple.len());
+    let serial = target.schedule(&model.core, 1, model.scale)?;
+    let triple = target.schedule(&model.core, 3, model.scale)?;
+    println!("kv16_commands={} b3_commands={}", serial.len(), triple.len());
     let mut stacks = 0;
     for layer in 0..40 {
         for down in [false, true] {

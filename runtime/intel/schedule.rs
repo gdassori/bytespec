@@ -1,0 +1,189 @@
+//! Lower the fixed serial and triple schedules before entering the timed path.
+use super::{engine::Command, gguf::Directory, target::Target};
+use std::io;
+
+fn bad() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "unexpected Intel command schedule")
+}
+
+fn fuse(ops: &[Command], names: &[String], dir: &Directory, layer: u32,
+        batch: u32, out: &mut Vec<Command>) -> io::Result<usize> {
+    let step = if ops.get(1).ok_or_else(bad)?.op == 4 { 2 } else { 1 };
+    let end = 1 + 4 * step;
+    let activation = ops.get(end).ok_or_else(bad)?;
+    let route = &ops[0].params;
+    if activation.op != 6 || activation.params[3..5] != [512,512] || route[3..5]!=[256,8] {
+        return Err(bad());
+    }
+    let mut depth = [0;4];
+    let mut mats = [Command::default();4];
+    for (i, suffix) in ["gate_exps","gate_exps_hi","up_exps","up_exps_hi"].iter().enumerate() {
+        let mat = ops[(i+1)*step];
+        let name = names.get(mat.weight as usize).ok_or_else(bad)?;
+        let t = dir.tensors.get(name).ok_or_else(bad)?;
+        let kind = if i%2==0 {67} else {64};
+        if mat.op!=16 || *name!=format!("blk.{layer}.ffn_{suffix}.weight")
+            || mat.params[1..6]!=[activation.params[i/2],2048,512,batch,kind]
+            || mat.params[7..9]!=[8,route[1]] || t.kind!=kind || t.shape.len()!=3
+            || t.shape[2]>=256 || mat.params[10]!=0 { return Err(bad()); }
+        if step==2 {
+            let h = ops[(i+1)*2-1];
+            if h.op!=4 || h.params[1]!=mat.params[0] || h.params[0]!=ops[1].params[0]
+                || h.params[2..]!=ops[1].params[2..] { return Err(bad()); }
+        } else if i>0 && mat.params[0]!=mats[0].params[0] { return Err(bad()); }
+        depth[i]=t.shape[2] as u32;
+        mats[i]=mat;
+    }
+    if depth[..2]!=depth[2..] || depth[0]+depth[1]!=256 { return Err(bad()); }
+    if batch==3 {
+        let mut group = Command {op:93,x:1,y:1,z:1,..Command::default()};
+        group.params[..3].copy_from_slice(&[route[1],layer,24]);
+        out.push(group);
+    }
+    if step==2 { out.push(ops[end-2]); }
+    let mut cmd=mats[0];
+    cmd.op=89;
+    cmd.params[0]=mats[3].params[0];
+    cmd.params[11..20].copy_from_slice(&[depth[0],256,mats[1].params[9],mats[1].params[6],
+        depth[1],activation.params[1],mats[1].weight,mats[2].weight,mats[3].weight]);
+    out.push(cmd);
+    Ok(end)
+}
+
+fn siblings(ops: &[Command], names: &[String], out: &mut Vec<Command>) -> usize {
+    if ops.len()<4 || ops[0].op!=4 { return 0; }
+    let Some(name)=names.get(ops[1].weight as usize) else { return 0; };
+    let Some((layer,_))=name.strip_suffix(".weight").and_then(|s| s.rsplit_once('.')) else {return 0;};
+    let groups: &[&[(&str,u32)]] = &[
+        &[("ffn_gate_shexp",512),("ffn_up_shexp",512)],
+        &[("attn_qkv_gate",12288),("ssm_beta_alpha",64)],
+        &[("ple_key",8192),("ple_value",2048)],
+        &[("attn_q",8192),("attn_k",512),("attn_v",512)],
+        &[("attn_q",8192),("attn_k",512)], &[("attn_k",512),("attn_v",512)],
+    ];
+    let p=ops[0].params;
+    if p[2]!=2048 || p[3]==0 || p[3]>2048 || p[5..7]!=[0,0] {return 0;}
+    'group: for group in groups {
+        let count=group.len()*2;
+        if ops.len()<count {continue;}
+        let high=ops[1].params[1]+3*group[0].1;
+        let mut cursor=high;
+        for (i,(stem,rows)) in group.iter().enumerate() {
+            let (h,m)=(ops[i*2],ops[i*2+1]);
+            let Some(next)=cursor.checked_sub(3*rows) else {continue 'group;};
+            cursor=next;
+            if cursor<6144 || h.op!=4 || h.params[..7]!=[p[0],cursor-6144,2048,p[3],p[4],0,0]
+                || m.op!=16 || m.params[..11]!=[cursor-6144,cursor,2048,*rows,3,66,1280,0,0,0,0]
+                || names.get(m.weight as usize)!=Some(&format!("{layer}.{stem}.weight"))
+            {continue 'group;}
+        }
+        if (p[0]<high && p[0]+6144>cursor-6144) ||
+            (p[4]!=0 && p[4]<high && p[4]+2048>cursor-6144) {continue;}
+        out.push(ops[count-2]);
+        for mut m in ops[1..count].iter().step_by(2).copied() {
+            m.params[0]=cursor-6144;
+            out.push(m);
+        }
+        return count;
+    }
+    0
+}
+
+impl Target {
+    pub fn schedule(&self, dir: &Directory, batch:u32, scale:f32) -> io::Result<Vec<Command>> {
+        let ops=match batch {1=>&self.serial,3=>&self.triple,_=>return Err(bad())};
+        let mut first=Command {op:17,x:16,y:batch,z:1,..Command::default()};
+        first.params[..3].copy_from_slice(&[self.hidden,self.lookup,scale.to_bits()]);
+        let mut out=vec![first];
+        let (mut i,mut layer,mut pairs,mut saved)=(0,0,0,0);
+        while i<ops.len() {
+            let mut c=ops[i];
+            if batch==3 && c.op==4 {
+                let n=siblings(&ops[i..],&self.weights,&mut out);
+                if n!=0 {saved+=n/2-1; i+=n; continue;}
+            }
+            match c.op {
+                5=>{
+                    out.push(c);
+                    i+=fuse(&ops[i..],&self.weights,dir,layer,batch,&mut out)?;
+                    layer+=1;
+                    continue;
+                }
+                11=>{
+                    if c.params[7]!=c.params[6]+33280 {return Err(bad());}
+                    c.params[7]=c.params[6]+16640;
+                    c.params[14]=1;
+                }
+                12=>{
+                    let prev=out.last().ok_or_else(bad)?;
+                    if prev.op!=11 || c.params[2]!=prev.params[6] || c.params[3]!=c.params[2]+33280 {
+                        return Err(bad());
+                    }
+                    c.params[3]=prev.params[7];
+                    c.params[8]=1;
+                    pairs+=1;
+                }
+                16 if batch==1 && c.params[5]==66 && c.params[7..11]==[0;4]=>{
+                    let name=self.weights.get(c.weight as usize).ok_or_else(bad)?;
+                    if matches!(c.params[2],256|512|2048|4096|8192) && (name.starts_with("output_hc_")
+                        || [".hc_",".attn_",".ssm_","_shexp."].iter().any(|s| name.contains(s))) {
+                        c.op=if matches!(c.params[2],2048|8192) && c.params[3]<=512 {91} else {90};
+                    }
+                }
+                _=>{}
+            }
+            out.push(c);
+            i+=1;
+        }
+        let mut last=Command {op:18,x:1,y:batch,z:1,..Command::default()};
+        last.params[0]=self.winners;
+        out.push(last);
+        if layer!=40 || pairs!=10 || saved>91 || out.len()+saved!=if batch==3 {1625} else {1585} {
+            return Err(bad());
+        }
+        Ok(out)
+    }
+}
+
+#[test]
+fn shared_transform_and_tier_indices() -> io::Result<()> {
+    use super::gguf::Tensor;
+    let mut ops = [Command::default(); 6];
+    let mut dir=Directory { tensors:Default::default(),metadata:Default::default(),base:0 };
+    ops[0].op=5;
+    ops[0].params[1..5].copy_from_slice(&[32,48,256,8]);
+    ops[5].op=6;
+    ops[5].params[..5].copy_from_slice(&[300,500,900,512,512]);
+    let mut names=Vec::new();
+    for (i,s) in ["gate_exps","gate_exps_hi","up_exps","up_exps_hi"].iter().enumerate() {
+        let name=format!("blk.0.ffn_{s}.weight");
+        let kind=if i%2==0 {67} else {64};
+        dir.tensors.insert(name.clone(),Tensor {shape:vec![2048,512,128],kind,bytes:0,offset:0});
+        names.push(name);
+        let m=&mut ops[i+1];
+        m.op=16;
+        m.weight=i as u32;
+        m.params[..11].copy_from_slice(&[20,if i<2 {300} else {500},2048,512,3,kind,432,8,32,42,0]);
+    }
+    let mut result=vec![];
+    assert_eq!(fuse(&ops,&names,&dir,0,3,&mut result)?,5);
+    assert_eq!(result[0].op,93);
+    assert_eq!(&result[1].params[16..20],&[500,1,2,3]);
+    ops[2].params[0]+=1;
+    assert!(fuse(&ops,&names,&dir,0,3,&mut result).is_err());
+    let names=vec!["blk.0.ffn_gate_shexp.weight".into(),"blk.0.ffn_up_shexp.weight".into()];
+    let mut block=[Command::default();4];
+    for i in 0..2 {
+        let dst=50000-i as u32*1536;
+        block[2*i].op=4;
+        block[2*i].params[..5].copy_from_slice(&[60000,dst-6144,2048,128,0]);
+        block[2*i+1].op=16;
+        block[2*i+1].weight=i as u32;
+        block[2*i+1].params[..7].copy_from_slice(&[dst-6144,dst,2048,512,3,66,1280]);
+    }
+    result.clear();
+    assert_eq!(siblings(&block,&names,&mut result),4);
+    assert_eq!(result.len(),3);
+    assert_eq!(result[1].params[0],result[2].params[0]);
+    Ok(())
+}
