@@ -11,9 +11,9 @@ const TRIPLE_GU_WG32: u32 = 68;
 #[repr(u32)]
 pub enum Qkv {
     Control = TRIPLE_DELTA_MIXER,
-    PoolUp = 81,
+    PoolShared = 83,
     PoolBoth = 82,
-    JoinAll = 80,
+    PoolSsm = 84,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -114,8 +114,8 @@ impl<'a> Session<'a> {
             }
         }
         for (variant, program) in [(TUNED,fp32.as_slice()),(KV16,main.program),(TRIPLE_DELTA_MIXER,verifier),(TRIPLE_GU_WG32,verifier),
-                                   (Qkv::PoolUp as u32, verifier), (Qkv::PoolBoth as u32, verifier),
-                                   (Qkv::JoinAll as u32, verifier)] {
+                                   (Qkv::PoolShared as u32, verifier), (Qkv::PoolBoth as u32, verifier),
+                                   (Qkv::PoolSsm as u32, verifier)] {
             if bs_record(target.0.as_ptr(), variant, program.len() as u32,
                          program.as_ptr()) != fused_layers {
                 return Err(invalid());
@@ -228,13 +228,13 @@ mod tests {
         ops.push(Op { code: 89, grid: [1; 3], params: &[8; 17], matrices: &["d", "a", "c", "b"] });
         ops.push(Op { code: 15, grid: [1; 3], params: &[], matrices: &[] });
         let weights = ["a", "b", "c", "d"];
-        let cmds = target_commands(&ops, &weights, 3, 24, 12, 80, 1.5).unwrap();
+        let cmds = target_commands(&ops, &weights, 3, 24, 12, 84, 1.5).unwrap();
         assert_eq!(size_of::<Command>(), 37 * 4);
         assert_eq!(&cmds[0].params[..3], &[24, 12, 1.5f32.to_bits()]);
         assert_eq!(cmds[41].weight, 3);
         assert_eq!(&cmds[41].params[16..21], &[8, 0, 2, 1, 0]);
-        assert_eq!((cmds[43].op, cmds[43].y, cmds[43].params[0]), (18, 3, 80));
-        assert!(target_commands(&ops, &weights[..3], 1, 24, 12, 80, 1.5).is_err());
+        assert_eq!((cmds[43].op, cmds[43].y, cmds[43].params[0]), (18, 3, 84));
+        assert!(target_commands(&ops, &weights[..3], 1, 24, 12, 84, 1.5).is_err());
     }
 }
 

@@ -162,7 +162,7 @@ unsafe extern "C" fn bs_mtp_record_both(e: *mut c_void, prime: u32, count: u32, 
 unsafe extern "C" fn bs_reset(e: *mut c_void, _: *const f32, _: usize, arm: u32) {
     let m = &mut *e.cast::<Mock>();
     m.cursor = 0;
-    m.bad = !matches!(arm,66|68|81|82|80) || m.recorded != [(2, 2), (4, 2), (66, 3), (68, 3), (81, 3), (82, 3), (80, 3)];
+    m.bad = !matches!(arm,66|68|83|82|84) || m.recorded != [(2, 2), (4, 2), (66, 3), (68, 3), (83, 3), (82, 3), (84, 3)];
 }
 
 #[no_mangle]
@@ -182,7 +182,7 @@ unsafe extern "C" fn bs_frames(e: *mut c_void, bytes: u32) -> *mut u8 {
 #[test]
 fn session_records_both_widths_resets_and_releases() {
     let file = std::fs::File::open("/dev/null").unwrap();
-    let tensor = gguf::Tensor { kind: 66, offset: 0, bytes: 80, shape: vec![128] };
+    let tensor = gguf::Tensor { kind: 66, offset: 0, bytes: 84, shape: vec![128] };
     let dir = gguf::Directory {
         base: 0, tensors: [("weight".into(), tensor)].into(), metadata: Default::default(),
     };
