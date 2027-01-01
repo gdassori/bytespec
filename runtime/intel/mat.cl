@@ -910,7 +910,7 @@ BS_MAT_INLINE void bs_reuse_row(global float *a, global const uint *p,
     const int dual = gate_up || rows > 1;
     const int four = gate_up ? rows == 2 : rows == 4;
     const uint pitch = gate_up ? (pentary ? 800 : 528) : 200;
-    const uint lane = get_local_id(0), bytes = pentary ? 48 : 32;
+    const uint lane = get_sub_group_local_id(), bytes = pentary ? 48 : 32;
     const uint blocks = gate_up ? 16 : 4;
     global const uchar *gs = gate + bytes * blocks;
     global const uchar *us = up + bytes * blocks;
@@ -1053,12 +1053,13 @@ kernel void reuse_down4(global float *a, global const uint *p, global const ucha
 BS_MAT_INLINE void bs_reuse_gu(global float *a, global const uint *p,
                      global const uchar *gate_lo, global const uchar *gate_hi,
                      global const uchar *up_lo, global const uchar *up_hi,
-                     global const uint *members, int paired, int block_input) {
-    const uint index = get_group_id(0) + get_num_groups(0) * get_group_id(1);
+                     global const uint *members, int paired, int block_input, uint subgroups) {
+    const uint index = subgroups*(get_group_id(0) + get_num_groups(0)*get_group_id(1)) +
+                       get_sub_group_id();
     const uint rows = paired ? 2 : 1;
     const uint row = rows*index;
     if (paired && (p[4] != 3 || p[20] != 1 || p[6] != 528 || p[14] != 800 ||
-                   get_num_groups(0) != 256 || get_num_groups(1) != 1)) return;
+                   get_num_groups(0) != 256/subgroups || get_num_groups(1) != 1)) return;
     const uint z = get_group_id(2), batch = p[4], compact = p[20];
     const uint stride = bs_reuse_stride(batch, compact);
     if (z >= stride || row >= 512 || p[2] != 2048 || p[3] != 512 || p[5] != 67 ||
@@ -1091,7 +1092,7 @@ kernel void reuse_gu(global float *a, global const uint *p,
                      global const uchar *gate_lo, global const uchar *gate_hi,
                      global const uchar *up_lo, global const uchar *up_hi,
                      global const uint *members) {
-    bs_reuse_gu(a, p, gate_lo, gate_hi, up_lo, up_hi, members, 0, 0);
+    bs_reuse_gu(a, p, gate_lo, gate_hi, up_lo, up_hi, members, 0, 0, 1);
 }
 
 __attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(16, 1, 1)))
@@ -1099,7 +1100,7 @@ kernel void reuse_gu2(global float *a, global const uint *p,
                      global const uchar *gate_lo, global const uchar *gate_hi,
                      global const uchar *up_lo, global const uchar *up_hi,
                      global const uint *members) {
-    bs_reuse_gu(a, p, gate_lo, gate_hi, up_lo, up_hi, members, 1, 0);
+    bs_reuse_gu(a, p, gate_lo, gate_hi, up_lo, up_hi, members, 1, 0, 1);
 }
 // Opt-in B3 candidate. Keep the paired scalar kernel as its control.
 __attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(16, 1, 1)))
@@ -1107,6 +1108,15 @@ kernel void reuse_gu2_block(global float *a, global const uint *p,
                      global const uchar *gate_lo, global const uchar *gate_hi,
                      global const uchar *up_lo, global const uchar *up_hi,
                      global const uint *members) {
-    bs_reuse_gu(a, p, gate_lo, gate_hi, up_lo, up_hi, members, 1, 1);
+    bs_reuse_gu(a, p, gate_lo, gate_hi, up_lo, up_hi, members, 1, 1, 1);
+}
+// Two independent SIMD16 row pairs share one workgroup. Each subgroup
+// retains its own activation columns, weight rows and reduction order.
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(32, 1, 1)))
+kernel void reuse_gu2_wg32(global float *a, global const uint *p,
+                          global const uchar *gate_lo, global const uchar *gate_hi,
+                          global const uchar *up_lo, global const uchar *up_hi,
+                          global const uint *members) {
+    bs_reuse_gu(a, p, gate_lo, gate_hi, up_lo, up_hi, members, 1, 0, 2);
 }
 #undef BS_MAT_INLINE
