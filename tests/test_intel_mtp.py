@@ -71,7 +71,11 @@ class MtpTests(unittest.TestCase):
         self.mode = "mixed"
 
     def frames(self, engine, size):
-        self.assertEqual(size, ct.sizeof(self.buffers[engine]))
+        expected = (4*worker.FRAME if engine == self.target.engine and
+                    self.recordings[-1] == mtp.QUAD_BOTH else 3*worker.FRAME
+                    if engine == self.target.engine else mtp.ROW_BYTES)
+        self.assertEqual(size, expected)
+        self.assertLessEqual(size, ct.sizeof(self.buffers[engine]))
         return ct.addressof(self.buffers[engine])
 
     def seed(self, engine, width, draft, raw, ids, hidden):
@@ -279,6 +283,30 @@ class MtpTests(unittest.TestCase):
                 self.assertEqual(data["mtp"]["tokens"], self.base.tokens[1:])
                 committed = 64-depth["stats"]["mtp3"]["serial_steps"]
                 self.assertEqual(self.target.history, [worker.SEED, *self.base.tokens[:committed]])
+
+    def test_matched_widths_direct_staging(self):
+        draft = mtp.Draft(self.target.lib, 123, fixture(), self.target.gather)
+        with self.assertRaisesRegex(ValueError, "not recorded"):
+            mtp.matched_widths(self.target, draft)
+        self.target.counts[mtp.QUAD_BOTH] = 1625
+        self.buffers[self.target.engine] = (ct.c_ubyte*(4*worker.FRAME))()
+        for mode in ("all", "mixed", "none"):
+            with self.subTest(mode=mode):
+                self.mode = mode
+                self.recordings.clear()
+                data = mtp.matched_widths(self.target, draft)
+                variants = {"both": mtp.TRIPLE_BOTH, "quad_both": mtp.QUAD_BOTH}
+                order = (*mtp.MATCHED_ORDER, *mtp.MATCHED_WIDTHS)
+                self.assertEqual(self.recordings, [variants[arm] for arm in order])
+                self.assertEqual(len(data["trials"]), 16)
+                for trial, arm in zip(data["trials"], mtp.MATCHED_ORDER, strict=True):
+                    self.assertEqual(trial["arm"], arm)
+                    self.assertEqual(trial["tokens"], self.base.tokens[1:])
+                    self.assertTrue(all(len(b["proposals"]) == mtp.MATCHED_WIDTHS[arm]-1
+                                        for b in trial["blocks"]))
+                first, second = (data["replays"][arm] for arm in mtp.MATCHED_WIDTHS)
+                for field in ("tokens", "teacher", "state_sha256", "hidden_sha256"):
+                    self.assertEqual(first[field], second[field])
 
     def test_prefix_checks_each_list_and_all_hidden_rows(self):
         mtp.check_prefix(self.target, self.base.reference)
