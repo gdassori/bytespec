@@ -659,7 +659,7 @@ BS_MAT_INLINE void bs_qkv4(global float *a, global const uint *p,
     #pragma unroll 1
     for (uint b = 0; b < 16; ++b) {
         uint lo[4], hi[4];
-        float part[4][3];
+        float part[4][3] = {{0}};
         #pragma unroll
         for (uint r = 0; r < 4; ++r) {
             const uint index = (first + r*stride)*16 + b;
