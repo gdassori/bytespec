@@ -189,7 +189,7 @@ fn session_records_both_widths_resets_and_releases() {
     let commands = [Command::default(); 41];
     let prepare = |fused| unsafe {
         let main = Graph { hidden: 2, winners: 4, weights: &["weight"],
-                           initial: &[], program: &commands[..2] };
+                           initial: &[0.; 16], program: &commands[..2] };
         let mtp = Graph { weights: &["weight"; 20], program: &commands, ..main };
         Session::prepare(&file, &dir, main, mtp, &commands[..3], fused)
     };
@@ -198,6 +198,12 @@ fn session_records_both_widths_resets_and_releases() {
     let mut session = prepare(40).unwrap();
     assert_eq!(session.device[0], 0x8086);
     let first = session.trial(&mut Source).unwrap();
+    let mut snapshot = Vec::new();
+    assert!(session.state_matches(&[(2, 4)], &mut snapshot).unwrap());
+    assert_eq!(snapshot, vec![42; 16]);
+    snapshot[3] ^= 1;
+    assert!(!session.state_matches(&[(2, 4)], &mut snapshot).unwrap());
+    assert!(session.state_matches(&[(15, 2)], &mut snapshot).is_err());
     let mut second = session.trial(&mut Source).unwrap();
     assert_eq!(first.tokens, second.tokens);
     assert!(second.start_ns >= first.start_ns + first.elapsed_ns as u64);
@@ -211,4 +217,10 @@ fn session_records_both_widths_resets_and_releases() {
     assert_eq!(second.tokens_per_second(), Some(32.0));
     drop(session);
     assert_eq!(LIVE.load(Ordering::Relaxed), 0);
+}
+
+#[no_mangle]
+extern "C" fn bs_state(_: *mut c_void, _: u32, _: u32) -> *const u8 {
+    static STATE: [u8;64] = [42;64];
+    STATE.as_ptr()
 }
