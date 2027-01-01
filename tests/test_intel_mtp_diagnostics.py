@@ -49,6 +49,14 @@ class DiagnosticsTests(unittest.TestCase):
                     trial["arm"] = arm
                 self.assertEqual(summarize(data, "triple", arm)["median_discarded_predict_ns"], 20)
 
+    def test_verifier_only_receipt(self):
+        data = fixture()
+        data["method"] = "causal_mtp3_verifier_fp16"
+        self.assertEqual(summarize(data, "triple", "both")["median_discarded_predict_ns"], 20)
+        for section, arm in (("matched", "both"), ("delta4", "delta16"), ("correction", "corrected")):
+            with self.assertRaisesRegex(ValueError, "Unsupported MTP experiment"):
+                summarize(data, section, arm)
+
     def test_reached_and_discarded_are_distinct(self):
         report = summarize(fixture(), "triple", "both")
         first, second = report["positions"]

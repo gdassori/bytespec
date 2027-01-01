@@ -229,7 +229,17 @@ three widths group exactly 16, 24 and 32 expert slots per layer. Measure host fr
 proposal generation, target queue time and draft cache repair. All of
 these costs remain in the 64-token wall clock.
 
-### Correcting the second MTP input from prior blocks
+### Verifier campaign scope
+
+The `causal_mtp3_verifier_fp16` receipt retains the serial and grouped
+controls, real MTP depth study, eight-arm B3 crossover, prefix checks,
+GPU replays, route checks and post-timing draft ranks. It drops 64 timed
+trials of older side studies and their extra replays to keep the worker
+within its existing budget. The controller limits are unchanged. The
+supervisor rejects mixed schemas, including any archived side section
+in the new receipt.
+
+### Archived correction of the second MTP input
 
 The `correction` study uses the same B3 verifier, 123 tiled projections,
 compact experts, shared frames and FP16 target KV in both arms. Four
@@ -276,7 +286,7 @@ out-of-shortlist counts by depth. These describe candidate coverage on the
 recorded prefix. They cannot measure acceptance or speed of a branching
 verifier. Neither the score reads nor the reference tokens enter timed runs.
 
-### Four-position recurrence comparison
+### Archived four-position recurrence comparison
 
 Four ABBA cycles in `mtp4.json` under `delta4` compare the grouped
 four-position verifier (`op9`) with `delta16` on all 30 recurrent layers.
@@ -401,8 +411,9 @@ borrows views only between synchronous submissions. It writes one
 token and PLE frames for the target. This eliminates input staging in
 Python and the final frame copy. Residual transfers, file reads and
 driver synchronization still cost time. No DRM command buffers are
-constructed by the application. A separate ABBA comparison runs the
-same baseline list with buffered inputs (mtp3) and shared inputs (base).
+constructed by the application. Previous receipts can include `memory_trials`.
+Both arms in that study selected the same direct input buffers through
+the same list number. Exclude its ratio from staging speedup claims.
 
 The base profile records selected expert IDs and membership words for
 all 40 layers. For every block the supervisor checks the other profiles

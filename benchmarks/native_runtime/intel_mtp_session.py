@@ -189,27 +189,6 @@ def _profiles(output, report, data, previous, replay_stats, *, width):
     return result, previous
 
 
-def _memory(trials, expected, teacher, previous, signature):
-    """Only the gather destination changes between these two baseline arms."""
-    if not isinstance(trials, list) or len(trials) != len(mtp.MEMORY_ORDER):
-        raise ValueError("Invalid memory comparison")
-    rates, costs = {"mtp3": [], "base": []}, {"mtp3": [], "base": []}
-    for arm, trial in zip(mtp.MEMORY_ORDER, trials, strict=True):
-        if (set(trial) != _TIMED | {"blocks", "draft_dispatches"} or trial["arm"] != arm or
-                intel_kv._predictions(trial) != expected):
-            raise ValueError("Changed input staging trial")
-        stats, blocks, times = _check_draft(trial, expected, teacher, True, 3)
-        if blocks != signature:
-            raise ValueError("Input staging changed proposals")
-        previous = intel_kv._timing(trial, 1585, previous, submissions=stats["submissions"],
-                                    extra_dispatches=40*len(blocks))
-        rates[arm].append(trial["tok_s"])
-        costs[arm].append(times["gather_ns"])
-    medians = {arm: median(samples) for arm, samples in rates.items()}
-    return dict(tok_s=rates, median_tok_s=medians, gather_ns=costs,
-                shared_vs_buffered=medians["base"]/medians["mtp3"]), previous
-
-
 def _rank_summary(ranking, replays, previous):
     """Count only reachable proposals, including the first mismatch of each block."""
     widths = {"mtp3": 3, "mtp4": 4}
@@ -260,7 +239,11 @@ def _rank_summary(ranking, replays, previous):
 def validate(output, report, replay_stats):
     data, digest = read_result(output / FILE)
     control, checksum = read_result(output / intel_lookup.FILE)
-    if (checksum != report["lookup4"]["sha256"] or data["method"] != mtp.METHOD or
+    fields = {"method", "profiles", "ranking", "matrix_bytes", "signed_bytes", "seed", "backend",
+              "draft_rows", "weight_bytes", "full", "prime", "setup_ns", "trials", "grouped", "mtp",
+              "depth", "triple"}
+    if (not isinstance(data, dict) or set(data) != fields or
+            checksum != report["lookup4"]["sha256"] or data["method"] != mtp.METHOD or
             type(data["seed"]) is not int or data["seed"] != SEED or data["backend"] != "level_zero" or
             not positive(data["setup_ns"]) or any(not positive(data[k]) or data[k] != v for k, v in
                 (("weight_bytes", mtp.PACKED_BYTES), ("signed_bytes", mtp.SIGNED_BYTES),
@@ -309,30 +292,11 @@ def validate(output, report, replay_stats):
     depth, previous, signatures = _crossover(
         data["depth"], expected, teacher, previous, report["oracle4"], order=mtp.DEPTH_ORDER,
         widths=mtp.WIDTHS, signatures={"mtp4": signature}, controls={"serial": "fp16", "quad": "mtp4"})
-    delta4, previous, _ = _crossover(
-        data["delta4"], expected, teacher, previous, report["oracle4"], order=mtp.QUAD_ORDER,
-        widths=dict.fromkeys(mtp.QUADS, 4), signatures=dict.fromkeys(mtp.QUADS, signature),
-        controls={"op9": "op9"})
     # Every factor must reproduce even speculative, subsequently rejected winners.
     triple, previous, _ = _crossover(
         data["triple"], expected, teacher, previous, report["oracle4"], order=mtp.TRIPLE_ORDER,
         widths=dict.fromkeys(mtp.TRIPLES, 3), signatures=dict.fromkeys(mtp.TRIPLES, signatures["mtp3"]),
         controls={"base": "base", "both": "both"})
-    # The new drafter may change the rollout, never the greedy continuation.
-    # Anchor-free block zero and every first prediction remain pinned.
-    correction, previous, compared = _crossover(
-        data["correction"], expected, teacher, previous, report["oracle4"],
-        order=mtp.CORRECTION_ORDER, widths={"both": 3, "corrected": 3},
-        signatures={"both": signatures["mtp3"]}, controls={"both": "both"})
-    if compared["corrected"][0] != compared["both"][0]:
-        raise ValueError("MTP correction changed the initial block")
-    memory, previous = _memory(data["memory_trials"], expected, teacher, previous, signatures["mtp3"])
-    # Match each width to its own control, including all rejected winners.
-    matched, previous, _ = _crossover(
-        data["matched"], expected, teacher, previous, report["oracle4"], order=mtp.MATCHED_ORDER,
-        widths=mtp.MATCHED_WIDTHS, signatures={"both": signatures["mtp3"], "quad_both": signature},
-        controls={"both": "both"})
-    matched["quad_profiles"], previous = _profiles(output, report, data, previous, replay_stats, width=4)
     triple["profiles"], previous = _profiles(output, report, data, previous, replay_stats, width=3)
     ranks, previous = _rank_summary(data.get("ranking"), data["depth"]["replays"], previous)
     if previous > report["worker_start_ns"] + report["worker_wall_ns"]:
@@ -341,5 +305,5 @@ def validate(output, report, replay_stats):
     return dict(method=mtp.METHOD, sha256=digest, tok_s=rates, median_tok_s=medians,
                 speedup={arm: rate/medians["fp16"] for arm, rate in medians.items()},
                 teacher_matches=sum(a == b for a, b in zip(teacher, expected[1:], strict=True)),
-                mtp=stats, times=times, depth=depth, delta4=delta4, triple=triple, memory=memory,
-                proposal_ranks=ranks, correction=correction, matched=matched)
+                mtp=stats, times=times, depth=depth, triple=triple,
+                proposal_ranks=ranks)
