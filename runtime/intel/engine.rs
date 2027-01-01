@@ -7,6 +7,14 @@ const KV16: u32 = 4;
 const TRIPLE_DELTA_MIXER: u32 = 66;
 const TRIPLE_GU_WG32: u32 = 68;
 
+#[derive(Clone, Copy)]
+#[repr(u32)]
+pub enum Qkv {
+    Control = TRIPLE_DELTA_MIXER,
+    Fixed = 69,
+    Block = 70,
+}
+
 #[derive(Default, Clone, Copy)]
 #[repr(C)]
 pub struct Command {
@@ -104,7 +112,8 @@ impl<'a> Session<'a> {
                 _ => {}
             }
         }
-        for (variant, program) in [(TUNED,fp32.as_slice()),(KV16,main.program),(TRIPLE_DELTA_MIXER,verifier),(TRIPLE_GU_WG32,verifier)] {
+        for (variant, program) in [(TUNED,fp32.as_slice()),(KV16,main.program),(TRIPLE_DELTA_MIXER,verifier),(TRIPLE_GU_WG32,verifier),
+                                   (Qkv::Fixed as u32, verifier), (Qkv::Block as u32, verifier)] {
             if bs_record(target.0.as_ptr(), variant, program.len() as u32,
                          program.as_ptr()) != fused_layers {
                 return Err(invalid());
@@ -124,6 +133,14 @@ impl<'a> Session<'a> {
 
     pub fn paired_trial<G: Gather>(&mut self, gather: &mut G, wg32: bool) -> Result<Trial, Error<G::Error>> {
         let variant = if wg32 { TRIPLE_GU_WG32 } else { TRIPLE_DELTA_MIXER };
+        self.run_variant(gather, variant)
+    }
+
+    pub fn qkv_trial<G: Gather>(&mut self, gather: &mut G, mode: Qkv) -> Result<Trial, Error<G::Error>> {
+        self.run_variant(gather, mode as u32)
+    }
+
+    fn run_variant<G: Gather>(&mut self, gather: &mut G, variant: u32) -> Result<Trial, Error<G::Error>> {
         let target = self.target.0.as_ptr();
         let draft = self.draft.0.as_ptr();
         // The two distinct synchronous engines own their ingress buffers.

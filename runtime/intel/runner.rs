@@ -1,13 +1,14 @@
 //! Isolated native TG64 worker. The supervisor verifies all inputs before launch.
 mod guard;
 pub mod record;
-use b3::{draft::Draft, engine::{Graph, Session, WaitMode}, model::Model, prism::Basis, target::Target};
+use b3::{draft::Draft, engine::{Graph, Session, Qkv}, model::Model, prism::Basis, target::Target};
 use std::{env, io, process::ExitCode};
 
-use WaitMode::{Synchronous as S, Immediate as I, Sleep45 as P};
-const ORDER: [WaitMode; 18] = [S,I,P, P,I,S, I,P,S, S,P,I, P,S,I, I,S,P];
-fn label(mode:WaitMode) -> &'static str {
-    match mode { S=>"delta_mixer", I=>"async_wait", P=>"async_sleep45" }
+use Qkv::{Control as C, Fixed as F, Block as B};
+// Every ordering exactly once to balance position and drift.
+const ORDER: [Qkv; 18] = [C,F,B, B,F,C, F,B,C, C,B,F, B,C,F, F,C,B];
+fn label(mode: Qkv) -> &'static str {
+    match mode { C => "delta_mixer", F => "dm_qkv_fixed", B => "dm_qkv_block" }
 }
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "failed B3 validation")
@@ -60,28 +61,25 @@ fn run() -> io::Result<()> {
     if replay.first!=reference[0] || replay.tokens!=reference[1..] { return Err(invalid()); }
     let mut state = Vec::new();
     if !session.state_matches(target.arena.states(), &mut state)? { return Err(invalid()); }
-    eprintln!("timing balanced verification wait modes");
+    eprintln!("timing balanced SSM QKV projections");
     let mut trials = Vec::new();
     let mut cpu_ns = Vec::new();
     for mode in ORDER {
-        session.wait_mode(mode);
         let wall_start = std::time::Instant::now();
         let before = thread_clock()?;
-        let trial = session.trial(&mut model.gather).map_err(|_| invalid())?;
+        let trial = session.qkv_trial(&mut model.gather, mode).map_err(|_| invalid())?;
         let used=thread_clock()?.checked_sub(before).ok_or_else(invalid)?;
         cpu_ns.push((used, wall_start.elapsed().as_nanos()));
         if !trial.matches_replay(&replay) || trial.elapsed_ns==0 { return Err(invalid()); }
         trials.push(trial);
     }
     eprintln!("checking final replay and state spans");
-    for mode in [I,P] {
-        session.wait_mode(mode);
-        let candidate=session.trial(&mut model.gather).map_err(|_| invalid())?;
+    for mode in [F,B] {
+        let candidate=session.qkv_trial(&mut model.gather, mode).map_err(|_| invalid())?;
         if !candidate.matches_replay(&replay) || !session.state_matches(target.arena.states(), &mut state)? {
             return Err(invalid());
         }
     }
-    session.wait_mode(S);
     let after=session.trial(&mut model.gather).map_err(|_|invalid())?;
     if !after.matches_replay(&replay) || !session.state_matches(target.arena.states(), &mut state)? {
         return Err(invalid());
