@@ -105,7 +105,7 @@ def _crossover(data, expected, teacher, previous, oracle, *, order, widths, sign
             count = measured["submissions"]
             # Each full step adds 40 routing groups to the serial baseline.
             # The shortened graph also removes redundant input transforms.
-            short = len(blocks)-measured.get("pair_steps", 0) if arm in ("fixed", "down4", *mtp.TAIL_ARMS) else 0
+            short = len(blocks)-measured.get("pair_steps", 0) if arm in (*mtp.SHORT_ARMS, *mtp.TAIL_ARMS) else 0
             extra = 40*len(blocks) - saved*short
         previous = intel_kv._timing(trial, 1585, previous, submissions=count, extra_dispatches=extra)
         rates[arm].append(trial["tok_s"])
@@ -127,6 +127,21 @@ def _crossover(data, expected, teacher, previous, oracle, *, order, widths, sign
     for name, control in controls.items():
         result["speedup_vs_"+name] = {arm: rate/medians[control] for arm, rate in medians.items()}
     return result, previous, signatures
+
+
+def validate_pair_study(panel, expected, teacher, previous, oracle, full, saved):
+    """Validate the separate historical fallback study, outside the active receipt."""
+    tail, previous, rollouts = _crossover(
+        panel, expected, teacher, previous, oracle, order=mtp.TAIL_ORDER,
+        widths=dict.fromkeys(mtp.TAIL_ARMS, 3), signatures={},
+        controls={"fixed2": "fixed2"}, saved=saved)
+    # Require identical full blocks, including discarded predictions. The
+    # optional final pair also passed the teacher and replay checks above.
+    if any(blocks[:len(full)] != full for blocks in rollouts.values()):
+        raise ValueError("Changed B3 prefix before pair fallback")
+    if rollouts["fixed2"] != rollouts["down4_pair"]:
+        raise ValueError("Changed final pair predictions")
+    return tail, previous
 
 
 def _compact_digest(routes, slots):
@@ -164,7 +179,7 @@ def _profiles(output, report, data, previous, replay_stats, *, width):
     for arm in variants:
         trace = traces[arm]
         expected = calls.copy()
-        if arm in ("fixed", "down4"):
+        if arm in mtp.SHORT_ARMS:
             expected["hadamard"] -= data["shared_transforms"]
         fields = _SAMPLE | ({"routes"} if arm == sparse else {"route_sha256"})
         if (not isinstance(trace, dict) or set(trace) != _PROFILE or
@@ -258,7 +273,7 @@ def validate(output, report, replay_stats):
     control, checksum = read_result(output / intel_lookup.FILE)
     fields = {"method", "profiles", "ranking", "matrix_bytes", "signed_bytes", "seed", "backend",
               "draft_rows", "weight_bytes", "full", "prime", "setup_ns", "trials", "grouped", "mtp",
-              "depth", "triple", "tail", "shared_transforms"}
+              "depth", "triple", "shared_transforms"}
     if (not isinstance(data, dict) or set(data) != fields or
             type(data["shared_transforms"]) is not int or not 0 <= data["shared_transforms"] <= MAX_SAVED or
             checksum != report["lookup4"]["sha256"] or data["method"] != mtp.METHOD or
@@ -314,18 +329,8 @@ def validate(output, report, replay_stats):
     triple, previous, _ = _crossover(
         data["triple"], expected, teacher, previous, report["oracle4"], order=mtp.TRIPLE_ORDER,
         widths=dict.fromkeys(mtp.TRIPLES, 3), signatures=dict.fromkeys(mtp.TRIPLES, signatures["mtp3"]),
-        controls={"base": "base", "fused3": "fused3", "fixed": "fixed"}, saved=data["shared_transforms"])
-    tail, previous, rollouts = _crossover(
-        data["tail"], expected, teacher, previous, report["oracle4"], order=mtp.TAIL_ORDER,
-        widths=dict.fromkeys(mtp.TAIL_ARMS, 3), signatures={},
-        controls={"fixed2": "fixed2"}, saved=data["shared_transforms"])
-    # Require identical full blocks, including discarded predictions. The
-    # optional final pair also passed the teacher and replay checks above.
-    full = signatures["mtp3"]
-    if any(blocks[:len(full)] != full for blocks in rollouts.values()):
-        raise ValueError("Changed B3 prefix before pair fallback")
-    if rollouts["fixed2"] != rollouts["down4_pair"]:
-        raise ValueError("Changed final pair predictions")
+        controls={"base": "base", "siblings": "siblings", "selective": "selective"},
+        saved=data["shared_transforms"])
     triple["profiles"], previous = _profiles(output, report, data, previous, replay_stats, width=3)
     ranks, previous = _rank_summary(data.get("ranking"), data["depth"]["replays"], previous)
     if previous > report["worker_start_ns"] + report["worker_wall_ns"]:
@@ -334,5 +339,5 @@ def validate(output, report, replay_stats):
     return dict(method=mtp.METHOD, sha256=digest, tok_s=rates, median_tok_s=medians,
                 speedup={arm: rate/medians["fp16"] for arm, rate in medians.items()},
                 teacher_matches=sum(a == b for a, b in zip(teacher, expected[1:], strict=True)),
-                mtp=stats, times=times, depth=depth, triple=triple, tail=tail,
+                mtp=stats, times=times, depth=depth, triple=triple,
                 proposal_ranks=ranks)
