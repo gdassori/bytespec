@@ -57,6 +57,21 @@ class ResourceMetadataTests(unittest.TestCase):
             with self.subTest(replacement=replacement), self.assertRaises(ValueError):
                 parse_metadata(META.replace(b'      grf_count: 128\n', replacement), ['quad'])
 
+    def test_malformed_duplicate_fields(self):
+        for field, value in ((b'grf_count', b'128'), (b'simd_size', b'16'),
+                             (b'eu_thread_count', b'8')):
+            good = b'      ' + field + b': ' + value + b'\n'
+            for invalid in (b'-1', b'invalid', b'', b'128 extra', b'0', b'64'):
+                bad = b'      ' + field + b': ' + invalid + b'\n'
+                for replacement in (good + bad, bad + good):
+                    with self.subTest(field=field, replacement=replacement), self.assertRaises(ValueError):
+                        parse_metadata(META.replace(good, replacement), ['quad'])
+
+    def test_multiline_numeric_field(self):
+        raw = META.replace(b'      grf_count: 128\n', b'      grf_count:\n      128\n')
+        with self.assertRaises(ValueError):
+            parse_metadata(raw, ['quad'])
+
     def test_duplicate_kernel(self):
         with self.assertRaises(ValueError):
             parse_metadata(META.replace(b'  - name: tile4', b'  - name: quad'), ['quad'])
