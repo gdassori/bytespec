@@ -993,13 +993,13 @@ BS_MAT_INLINE uint bs_member_count(uint word, uint z, uint slots, uint compact) 
 BS_MAT_INLINE void bs_reuse_row(global float *a, global const uint *p,
                                 global const uchar *gate, global const uchar *up,
                                 uint row, uint word, uint count, int gate_up, int pentary, uint rows,
-                                int block_input) {
+                                int block_input, uint gap) {
     // The two input pointers address separate projections for gate/up,
     // or the first and second halves of one down tile. Each adjacent
     // row has its own codes, scales, accumulator and SIMD16 reduction.
     const int dual = gate_up || rows > 1;
     const int four = gate_up ? rows == 2 : rows == 4;
-    const uint pitch = gate_up ? (pentary ? 800 : 528) : 200;
+    const uint pitch = gap * (gate_up ? (pentary ? 800 : 528) : 200);
     const uint lane = get_sub_group_local_id(), bytes = pentary ? 48 : 32;
     const uint blocks = gate_up ? 16 : 4;
     global const uchar *gs = gate + bytes * blocks;
@@ -1068,8 +1068,8 @@ BS_MAT_INLINE void bs_reuse_row(global float *a, global const uint *p,
             const uint first = p[1] + dst[t];
             const uint second = gate_up ? p[16] + dst[t] : first + rows/2;
             if (four) {
-                a[first + 1] = y1;
-                a[second + 1] = z1;
+                a[first + gap] = y1;
+                a[second + gap] = z1;
             }
             a[first] = y;
             if (dual) a[second] = z;
@@ -1080,11 +1080,11 @@ BS_MAT_INLINE void bs_reuse_row(global float *a, global const uint *p,
 BS_MAT_INLINE void bs_reuse_dispatch(global float *a, global const uint *p,
                                      global const uchar *g, global const uchar *u,
                                      uint row, uint word, uint count, int gate_up, int pentary, uint rows,
-                                     int block_input) {
-    if (count == 1) bs_reuse_row(a, p, g, u, row, word, 1, gate_up, pentary, rows, block_input);
-    else if (count == 2) bs_reuse_row(a, p, g, u, row, word, 2, gate_up, pentary, rows, block_input);
-    else if (count == 3) bs_reuse_row(a, p, g, u, row, word, 3, gate_up, pentary, rows, block_input);
-    else if (rows == 1) bs_reuse_row(a, p, g, u, row, word, 4, gate_up, pentary, rows, block_input);
+                                     int block_input, uint gap) {
+    if (count == 1) bs_reuse_row(a, p, g, u, row, word, 1, gate_up, pentary, rows, block_input, gap);
+    else if (count == 2) bs_reuse_row(a, p, g, u, row, word, 2, gate_up, pentary, rows, block_input, gap);
+    else if (count == 3) bs_reuse_row(a, p, g, u, row, word, 3, gate_up, pentary, rows, block_input, gap);
+    else if (rows == 1) bs_reuse_row(a, p, g, u, row, word, 4, gate_up, pentary, rows, block_input, gap);
 }
 
 // Compact B3/B4 launches pair ranks Z and Z+4*batch. Sparse launches
@@ -1118,7 +1118,7 @@ BS_MAT_INLINE void bs_reuse_down(global float *a, global const uint *p, global c
         if (!(index >= 0.0f && index < 256.0f) || (float)(uint)index != index) continue;
         global const uchar *base = w + ((uint)index * 2048 + row) * p[6];
         global const uchar *next = base + (rows/2)*p[6];
-        bs_reuse_dispatch(a, p, base, next, row, word, count, 0, 1, rows, 0);
+        bs_reuse_dispatch(a, p, base, next, row, word, count, 0, 1, rows, 0, 1);
     }
 }
 
@@ -1143,11 +1143,12 @@ kernel void reuse_down4(global float *a, global const uint *p, global const ucha
 BS_MAT_INLINE void bs_reuse_gu(global float *a, global const uint *p,
                      global const uchar *gate_lo, global const uchar *gate_hi,
                      global const uchar *up_lo, global const uchar *up_hi,
-                     global const uint *members, int paired, int block_input, uint subgroups) {
+                     global const uint *members, int paired, int block_input, uint subgroups, uint gap) {
     const uint index = subgroups*(get_group_id(0) + get_num_groups(0)*get_group_id(1)) +
                        get_sub_group_id();
     const uint rows = paired ? 2 : 1;
-    const uint row = rows*index;
+    const uint row = gap == 256 ? index : rows*index;
+    if (gap == 256 && index >= 256) return;
     if (paired && (p[4] != 3 || p[20] != 1 || p[6] != 528 || p[14] != 800 ||
                    get_num_groups(0) != 256/subgroups || get_num_groups(1) != 1)) return;
     const uint z = get_group_id(2), batch = p[4], compact = p[20];
@@ -1168,11 +1169,11 @@ BS_MAT_INLINE void bs_reuse_gu(global float *a, global const uint *p,
             const float high = a[p[13] + (uint)id];
             if (!(high >= 0.0f && high < (float)p[15]) || (float)(uint)high != high) continue;
             const uint offset = ((uint)high * 512 + row) * p[14];
-            bs_reuse_dispatch(a, p, gate_hi + offset, up_hi + offset, row, word, count, 1, 1, rows, block_input);
+            bs_reuse_dispatch(a, p, gate_hi + offset, up_hi + offset, row, word, count, 1, 1, rows, block_input, gap);
         } else {
             if (!(low >= 0.0f && low < (float)p[11]) || (float)(uint)low != low) continue;
             const uint offset = ((uint)low * 512 + row) * p[6];
-            bs_reuse_dispatch(a, p, gate_lo + offset, up_lo + offset, row, word, count, 1, 0, rows, block_input);
+            bs_reuse_dispatch(a, p, gate_lo + offset, up_lo + offset, row, word, count, 1, 0, rows, block_input, gap);
         }
     }
 }
@@ -1182,7 +1183,7 @@ kernel void reuse_gu(global float *a, global const uint *p,
                      global const uchar *gate_lo, global const uchar *gate_hi,
                      global const uchar *up_lo, global const uchar *up_hi,
                      global const uint *members) {
-    bs_reuse_gu(a, p, gate_lo, gate_hi, up_lo, up_hi, members, 0, 0, 1);
+    bs_reuse_gu(a, p, gate_lo, gate_hi, up_lo, up_hi, members, 0, 0, 1, 1);
 }
 
 __attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(16, 1, 1)))
@@ -1190,7 +1191,7 @@ kernel void reuse_gu2(global float *a, global const uint *p,
                      global const uchar *gate_lo, global const uchar *gate_hi,
                      global const uchar *up_lo, global const uchar *up_hi,
                      global const uint *members) {
-    bs_reuse_gu(a, p, gate_lo, gate_hi, up_lo, up_hi, members, 1, 0, 1);
+    bs_reuse_gu(a, p, gate_lo, gate_hi, up_lo, up_hi, members, 1, 0, 1, 1);
 }
 // Opt-in B3 candidate. Keep the paired scalar kernel as its control.
 __attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(16, 1, 1)))
@@ -1198,7 +1199,7 @@ kernel void reuse_gu2_block(global float *a, global const uint *p,
                      global const uchar *gate_lo, global const uchar *gate_hi,
                      global const uchar *up_lo, global const uchar *up_hi,
                      global const uint *members) {
-    bs_reuse_gu(a, p, gate_lo, gate_hi, up_lo, up_hi, members, 1, 1, 1);
+    bs_reuse_gu(a, p, gate_lo, gate_hi, up_lo, up_hi, members, 1, 1, 1, 1);
 }
 // Two independent SIMD16 row pairs share one workgroup. Each subgroup
 // retains its own activation columns, weight rows and reduction order.
@@ -1207,6 +1208,15 @@ kernel void reuse_gu2_wg32(global float *a, global const uint *p,
                           global const uchar *gate_lo, global const uchar *gate_hi,
                           global const uchar *up_lo, global const uchar *up_hi,
                           global const uint *members) {
-    bs_reuse_gu(a, p, gate_lo, gate_hi, up_lo, up_hi, members, 1, 0, 2);
+    bs_reuse_gu(a, p, gate_lo, gate_hi, up_lo, up_hi, members, 1, 0, 2, 1);
+}
+#undef BS_MAT_INLINE
+
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(16, 1, 1)))
+kernel void reuse_gu2_s256(global float *a, global const uint *p,
+                          global const uchar *gate_lo, global const uchar *gate_hi,
+                          global const uchar *up_lo, global const uchar *up_hi,
+                          global const uint *members) {
+    bs_reuse_gu(a, p, gate_lo, gate_hi, up_lo, up_hi, members, 1, 0, 1, 256);
 }
 #undef BS_MAT_INLINE
