@@ -1,4 +1,5 @@
 """Compare grouped experts at each batch size with serial projections."""
+from contextlib import ExitStack
 import ctypes as ct
 import math
 import mmap
@@ -177,6 +178,46 @@ class ReuseMatrixTests(unittest.TestCase):
         self.assertEqual(self.host.simulate_reuse_gu2_block(candidate, self.gu, *weights, groups), 2*24*512)
         self.assertTrue(bytes(control) == bytes(candidate))
 
+    def test_gu2_block_final_physical_planes_both_tiers(self):
+        # Sparse mappings to the last four planes exercise the full stack
+        # address calculation, including the final row of each tier.
+        low_ids, high_ids = (0, 1, 2, 3), (255, 254, 253, 252)
+        order = [expert for pair in zip(low_ids, high_ids) for expert in pair]
+        selection = order * 3
+        self.arena[:24] = selection
+        for offset, ids, planes in ((32, low_ids, 192), (288, high_ids, 64)):
+            self.arena[offset:offset+256] = [-1]*256
+            for i, expert in enumerate(ids):
+                self.arena[offset+expert] = planes-4+i
+        groups = (U*24)(*(w for w in members_for(selection) if w))
+        self.assertEqual(sum(bool(w) for w in groups), 8)
+        with ExitStack() as stack:
+            weights = []
+            for kind, planes, stride in ((67, 192, 528), (64, 64, 800))*2:
+                tail = self.weights(kind, 2048, 4)
+                mapping = stack.enter_context(mmap.mmap(-1, planes*512*stride))
+                self.assertEqual(len(tail), 4*512*stride)
+                mapping[-len(tail):] = tail.raw
+                weights.append(ct.addressof(ct.c_char.from_buffer(mapping)))
+            expected = type(self.arena).from_buffer_copy(self.arena)
+            for token in range(3):
+                serial = type(self.gu).from_buffer_copy(self.gu)
+                serial[0] += token*2048
+                serial[1] += token*8*512
+                serial[16] += token*8*512
+                serial[4] = 1
+                serial[8] += token*8
+                self.host.simulate_gu(expected, serial, *weights)
+            self.gu[4], self.gu[20] = 3, 1
+            for offset in (self.gate, self.up):
+                self.assertTrue(all(math.isfinite(v) and v != SENTINEL
+                                    for v in expected[offset:offset+24*512]))
+            for simulate in (self.host.simulate_reuse_gu2, self.host.simulate_reuse_gu2_block):
+                with self.subTest(kernel=simulate.__name__):
+                    actual = type(self.arena).from_buffer_copy(self.arena)
+                    self.assertEqual(simulate(actual, self.gu, *weights, groups), 2*24*512)
+                    self.assertTrue(bytes(actual) == bytes(expected))
+
     def test_gu2_rejects_invalid_geometry_before_member_reads(self):
         self.gu[4], self.gu[20] = 3, 1
         invalid = [(i, self.gu[i] ^ 1) for i in (2, 3, 4, 5, 6, 7, 10, 11, 12, 14, 15, 20)]
@@ -327,6 +368,10 @@ class ReuseMatrixTests(unittest.TestCase):
             if params is self.gu:
                 count = self.host.simulate_reuse_gu2(paired, params, *buffers, compact)
                 self.assertEqual(count, 2*11*512)
+                block = type(self.arena).from_buffer_copy(self.arena)
+                self.assertEqual(self.host.simulate_reuse_gu2_block(
+                    block, params, *buffers, compact), 2*11*512)
+                self.assertTrue(bytes(expected) == bytes(block))
             else:
                 count = self.host.simulate_reuse_down2(paired, params, weights, compact)
                 self.assertEqual(count, 11*2048)
