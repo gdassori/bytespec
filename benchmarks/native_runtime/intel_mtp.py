@@ -10,8 +10,8 @@ from benchmarks.native_runtime.decode_session import valid_token
 from benchmarks.native_runtime.decode_worker import COUNT, NO_DRAFT, SEED
 from benchmarks.native_runtime.intel_schedule import (
     KV16, QUAD_BOTH, QUAD_DELTA, REUSE_BOTH, REUSE_PAIR,
-    TRIPLE_BASE, TRIPLE_BOTH, TRIPLE_FIXED, TRIPLE_SIBLINGS, TRIPLE_FUSED3,
-    TRACE_BASE3, TRACE_FUSED3, TRACE_FIXED, TRACE_SIBLINGS, TRACE_QUAD_DELTA, TRACE_QUAD_BOTH,
+    TRIPLE_BASE, TRIPLE_BOTH, TRIPLE_FIXED, TRIPLE_DOWN4, TRIPLE_FUSED3,
+    TRACE_BASE3, TRACE_FUSED3, TRACE_FIXED, TRACE_DOWN4, TRACE_QUAD_DELTA, TRACE_QUAD_BOTH,
 )
 
 U, Q = ct.c_uint32, ct.c_uint64
@@ -41,17 +41,17 @@ def commands(graph, indices, command_type):
 
 
 FILE = "mtp4.json"
-METHOD = "causal_mtp3_fixed_fp16"
-TAIL_LISTS = {"tail2": TRIPLE_SIBLINGS, "fixed2": TRIPLE_FIXED}
+METHOD = "causal_mtp3_down4_fp16"
+TAIL_LISTS = {"fixed2": TRIPLE_FIXED, "down4_pair": TRIPLE_DOWN4}
 TAIL_ARMS = tuple(TAIL_LISTS)
-TAIL_ORDER = ("tail2", "fixed2", "fixed2", "tail2") * 4
+TAIL_ORDER = ("fixed2", "down4_pair", "down4_pair", "fixed2") * 4
 ARMS = ("fp16", "lookup", "grouped", "mtp")
 ORDER = tuple(ARMS[(i+j) % 4] for i in range(4) for j in (0, 1, 3, 2))
 WIDTHS = {"mtp2": 2, "mtp3": 3, "mtp4": 4}
 VARIANTS = {2: REUSE_PAIR, 3: TRIPLE_BASE, 4: REUSE_BOTH}
 DEPTH_ARMS = ("fp16", *WIDTHS)
-TRIPLES = {"base": TRIPLE_BASE, "fixed": TRIPLE_FIXED, "siblings": TRIPLE_SIBLINGS, "fused3": TRIPLE_FUSED3}
-TRACES = {"base": TRACE_BASE3, "fixed": TRACE_FIXED, "siblings": TRACE_SIBLINGS, "fused3": TRACE_FUSED3}
+TRIPLES = {"base": TRIPLE_BASE, "fixed": TRIPLE_FIXED, "down4": TRIPLE_DOWN4, "fused3": TRIPLE_FUSED3}
+TRACES = {"base": TRACE_BASE3, "fixed": TRACE_FIXED, "down4": TRACE_DOWN4, "fused3": TRACE_FUSED3}
 QUADS = {"op9": REUSE_BOTH, "delta16": QUAD_DELTA}
 MATCHED_WIDTHS = {"both": 3, "quad_both": 4}
 MATCHED_ORDER = ("both", "quad_both", "quad_both", "both") * 4
@@ -416,7 +416,7 @@ def run(target, core_path, core, command_type):
         ranks = {arm: _rank_replay(draft, replays[arm], states) for arm in ("mtp3", "mtp4")}
         ranking = dict(start_ns=begin, elapsed_ns=perf_counter_ns()-begin, rows=ranks)
         return dict(method=METHOD, profiles=profiles, ranking=ranking,
-                    shared_transforms=target.counts[TRIPLE_FUSED3]-target.counts[TRIPLE_SIBLINGS],
+                    shared_transforms=target.counts[TRIPLE_FUSED3]-target.counts[TRIPLE_FIXED],
                     matrix_bytes=target.bytes, signed_bytes=signed_bytes,
                     seed=SEED, backend="level_zero", draft_rows=DRAFT_ROWS,
                     weight_bytes=resident, full=FULL, prime=PRIME, setup_ns=setup,

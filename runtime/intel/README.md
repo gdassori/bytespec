@@ -231,7 +231,7 @@ these costs remain in the 64-token wall clock.
 
 ### Verifier campaign scope
 
-The `causal_mtp3_fixed_fp16` receipt retains the serial and grouped
+The `causal_mtp3_down4_fp16` receipt retains the serial and grouped
 controls, real MTP depth study, four-arm B3 crossover, prefix checks,
 GPU replays, route checks and post-timing draft ranks. The new study adds
 16 timed trials and two replays. The controller limits are unchanged. The
@@ -240,14 +240,14 @@ in the new receipt.
 
 ### Taking a final pair after B3
 
-Four ABBA cycles compare `tail2` (siblings) against `fixed2` (fixed
-projections). Both use direct input, delta16 and FP16 KV. With exactly
+Four ABBA cycles compare `fixed2` against `down4_pair` with the same
+final pair. Both use direct input, delta16 and FP16 KV. With exactly
 two positions left, each makes one real MTP proposal and submits
 the existing grouped two-position list with its original recurrence.
 The two lists share the same persistent arena and four recurrent slots.
 A rejection commits one position and leaves one serial KV16 step. An
 acceptance commits both and includes the usual cache repair. With zero
-or one position left the policies are identical.
+or one position left the tail policies are identical.
 
 The supervisor checks every full B3 block against the depth control,
 including discarded winners. It checks the optional pair against the
@@ -369,11 +369,11 @@ a four-arm Williams square and its reverse for eight trials per arm.
 | Arm | Dense projections | Dispatches |
 | --- | --- | --- |
 | base | dense3 with sparse expert groups | 1,625 |
-| fixed | siblings with fixed QKV and mixer kernels | 1,625 minus shared transforms |
-| siblings | signed U27, paired experts and shared transforms | 1,625 minus shared transforms |
+| fixed | fixed QKV and mixer with shared transforms | 1,625 minus shared transforms |
+| down4 | fixed with four expert down rows per subgroup | 1,625 minus shared transforms |
 | fused3 | tile3 block reads with paired experts | 1,625 |
 
-Compare `fixed` to `siblings`. Lists 46 and 47 use the same weights,
+Compare `down4` to `fixed`. Lists 46 and 47 use the same weights,
 transforms and dispatch grids as lists 44 and 45. They specialize the
 30 recurrent QKV projections (2,048 inputs and 12,288 outputs) and
 81 mixer up projections (256 inputs and 8,192 outputs). Both shapes
@@ -382,8 +382,8 @@ the plane offsets and input strides as constants and unroll two blocks
 at a time. Keep the scale FMA sequence and all six FP32 accumulators
 in the original order. The other 12 tiled products use tile3_planes.
 
-Adjacent projections of a common
-input can consume one signed Hadamard transform when their block size,
+Adjacent projections of a common input can consume one signed Hadamard
+transform when their block size,
 sign pointer, input range, shape and output allocation all agree.
 Keep the last transform buffer and redirect only the matrix inputs.
 The projection outputs and the surviving transform cover all previous
@@ -404,7 +404,7 @@ have 256 or 2,048 input columns and at least 8,192 output rows. This mapping
 halves logical activation requests on complete pairs. The change in
 physical memory traffic depends on cache behavior.
 
-The `siblings` and `fused3` arms use the same paired expert projections.
+The `fixed` and `fused3` arms use the same paired expert projections.
 Their transforms, dense input loads and weight encodings differ. The
 signed layout precomputes centered U27
 digits in the range −13 through 13 and stores eight consecutive signed
@@ -446,7 +446,19 @@ halves logical down activation reads. The packed weights, live outputs
 and 512 gate/up rows are unchanged. The archived tile arm used sparse
 descriptors. All current B3 variants except base use compact descriptors.
 
-The gu2 kernel in all three paired variants reads one activation for two gate and two up coefficients.
+Lists 48 and 49 keep the same signed weights, shared transforms and
+projection kernels as 46 and 47 except for the 40 expert down calls.
+Each SIMD16 subgroup in reuse_down4 consumes one activation tile for
+four adjacent P5 rows. The two pairs use offsets (0, 1) and (2, 3) with
+their own scales and reductions. The grid changes from 1,024 to 512 X
+groups per rank. A block has 40 layers with three tokens and eight slots
+each. For the down stage this reduces logical activation reads from
+2,013,265,920 to 1,006,632,960 bytes. Neither figure measures DRAM traffic.
+Keep all 24 routes, including followers sharing one expert, and check
+the folded descriptors against the sparse replay.
+
+The gu2 kernel in all three compact variants reads one activation for
+two gate and two up coefficients.
 Each output retains its own scale, accumulator and SIMD16 reduction. Both
 tiers keep the packed row layout. The X grid drops from 512 to 256.
 The block arm uses three subgroup block reads of eight words per lane
