@@ -10,7 +10,9 @@ from benchmarks.native_runtime.decode_session import valid_token
 from benchmarks.native_runtime.decode_worker import COUNT, NO_DRAFT, SEED
 from benchmarks.native_runtime.intel_schedule import (
     KV16, QUAD_BOTH, QUAD_DELTA, REUSE_BOTH, REUSE_PAIR, TRIPLE_BASE, TRIPLE_DOWN2, TRIPLE_SIGNED, TRIPLE_BOTH,
+    TRIPLE_GU2, TRIPLE_BLOCK, TRIPLE_EXPERTS2, TRIPLE_FUSED3,
     TRACE_BASE3, TRACE_DOWN2, TRACE_SIGNED, TRACE_TRIPLE_BOTH, TRACE_QUAD_DELTA, TRACE_QUAD_BOTH,
+    TRACE_GU2, TRACE_BLOCK, TRACE_EXPERTS2, TRACE_FUSED3,
 )
 
 U, Q = ct.c_uint32, ct.c_uint64
@@ -46,8 +48,12 @@ ORDER = tuple(ARMS[(i+j) % 4] for i in range(4) for j in (0, 1, 3, 2))
 WIDTHS = {"mtp2": 2, "mtp3": 3, "mtp4": 4}
 VARIANTS = {2: REUSE_PAIR, 3: TRIPLE_BASE, 4: REUSE_BOTH}
 DEPTH_ARMS = ("fp16", *WIDTHS)
-TRIPLES = {"base": TRIPLE_BASE, "down2": TRIPLE_DOWN2, "planes": TRIPLE_SIGNED, "both": TRIPLE_BOTH}
-TRACES = {"base": TRACE_BASE3, "down2": TRACE_DOWN2, "planes": TRACE_SIGNED, "both": TRACE_TRIPLE_BOTH}
+TRIPLES = {"base": TRIPLE_BASE, "down2": TRIPLE_DOWN2, "planes": TRIPLE_SIGNED,
+           "gu2": TRIPLE_GU2, "block": TRIPLE_BLOCK, "experts2": TRIPLE_EXPERTS2,
+           "fused3": TRIPLE_FUSED3, "both": TRIPLE_BOTH}
+TRACES = {"base": TRACE_BASE3, "down2": TRACE_DOWN2, "planes": TRACE_SIGNED,
+          "gu2": TRACE_GU2, "block": TRACE_BLOCK, "experts2": TRACE_EXPERTS2,
+          "fused3": TRACE_FUSED3, "both": TRACE_TRIPLE_BOTH}
 QUADS = {"op9": REUSE_BOTH, "delta16": QUAD_DELTA}
 QUAD_ORDER = ("op9", "delta16", "delta16", "op9") * 4
 MATCHED_WIDTHS = {"both": 3, "quad_both": 4}
@@ -57,9 +63,12 @@ CORRECTION_ORDER = ("both", "corrected", "corrected", "both") * 4
 
 
 def _balanced(arms):
-    # Mirror a balanced four-arm crossover to sample each arm early and late.
-    cycle = tuple(arms[(i+j) % 4] for i in range(4) for j in (0, 1, 3, 2))
-    return cycle + cycle[::-1]
+    # Each Williams square covers every ordered pair once within rows.
+    # Mirror only the depth square to retain eight trials per arm.
+    n = len(arms)
+    offsets = {4: (0, 1, 3, 2), 8: (0, 1, 7, 2, 6, 3, 5, 4)}[n]
+    cycle = tuple(arms[(i+j) % n] for i in range(n) for j in offsets)
+    return cycle + cycle[::-1] if n == 4 else cycle
 
 
 DEPTH_ORDER = _balanced(DEPTH_ARMS)

@@ -34,12 +34,14 @@ class ReuseMatrixTests(unittest.TestCase):
         ptr = ct.c_void_p
         cls.host.reuse_stride.argtypes, cls.host.reuse_stride.restype = [U]*3, U
         cls.host.simulate_reuse_down2.argtypes, cls.host.simulate_reuse_down2.restype = [ptr]*4, U
+        cls.host.simulate_reuse_gu2.argtypes, cls.host.simulate_reuse_gu2.restype = [ptr]*7, U
         for fn, args in (
                 (cls.host.pack, [U, U, U, ptr, ptr]),
                 (cls.host.simulate, [ptr, ptr, ptr, U]),
                 (cls.host.simulate_gu, [ptr]*6),
                 (cls.host.simulate_reuse_down, [ptr]*4),
                 (cls.host.probe_down2_grid, [ptr, U, U, U]),
+                (cls.host.probe_gu2_grid, [ptr, U, U, U]),
                 (cls.host.simulate_reuse_gu, [ptr]*7)):
             fn.argtypes, fn.restype = args, None
 
@@ -130,6 +132,62 @@ class ReuseMatrixTests(unittest.TestCase):
                     self.host.simulate_reuse_down(result, down_compact, down, compact)
                     self.assertTrue(bytes(expected) == bytes(result))
 
+    def test_gu2_matches_serial_for_both_tiers_and_ranks(self):
+        # Ranks 0/1 each cover three tokens and ranks 12/13 each cover
+        # two. This exercises twenty separate reductions per subgroup.
+        experts = list(dict.fromkeys(self.selection))
+        order = [*range(8), 0, 1, *range(8, 14), 0, 1, 12, 13, 2, 3, 14, 5]
+        ids = [experts[i] for i in order]
+        self.arena[:24] = ids
+        groups = (U*24)(*(w for w in members_for(ids) if w))
+        self.assertEqual(groups[:2], [0x110901, 0x120a02])
+        self.assertEqual(groups[12:15], [0x130f, 0x1410, 23])
+        weights = [self.weights(kind, 2048, planes) for kind, planes in ((67, 8), (64, 7))*2]
+        expected = type(self.arena).from_buffer_copy(self.arena)
+        for token in range(3):
+            serial = type(self.gu).from_buffer_copy(self.gu)
+            serial[0] += token*2048
+            serial[1] += token*8*512
+            serial[16] += token*8*512
+            serial[4] = 1
+            serial[8] += token*8
+            self.host.simulate_gu(expected, serial, *weights)
+        for offset in (self.gate, self.up):
+            self.assertTrue(all(math.isfinite(v) and v != SENTINEL
+                                for v in expected[offset:offset+24*512]))
+        self.gu[4], self.gu[20] = 3, 1
+        count = self.host.simulate_reuse_gu2(self.arena, self.gu, *weights, groups)
+        self.assertEqual(count, 2*24*512)
+        self.assertTrue(bytes(self.arena) == bytes(expected))
+
+    def test_gu2_rejects_invalid_geometry_before_member_reads(self):
+        self.gu[4], self.gu[20] = 3, 1
+        invalid = [(i, self.gu[i] ^ 1) for i in (2, 3, 4, 5, 6, 7, 10, 11, 12, 14, 15, 20)]
+        for field, value in invalid + [(4, 4), (20, 2)]:
+            with self.subTest(field=field, value=value):
+                bad = type(self.gu).from_buffer_copy(self.gu)
+                bad[field] = value
+                self.assertEqual(self.host.simulate_reuse_gu2(None, bad, *([None]*5)), 0)
+        for lo, hi in ((0, 256), (256, 0)):
+            bad = type(self.gu).from_buffer_copy(self.gu)
+            bad[11], bad[15] = lo, hi
+            self.assertEqual(self.host.simulate_reuse_gu2(None, bad, *([None]*5)), 0)
+        for grid in ((255, 1, 12), (257, 1, 12), (256, 2, 12), (256, 1, 11), (256, 1, 13)):
+            with self.subTest(grid=grid):
+                self.host.probe_gu2_grid(self.gu, *grid)
+
+    def test_gu2_rejects_bad_tier_indices_before_weight_reads(self):
+        self.gu[4], self.gu[20] = 3, 1
+        for slot, offset, limit in ((0, 32, 192), (1, 288, 64)):
+            index = offset + self.selection[slot]
+            original = self.arena[index]
+            for value in (-2, 0.5, limit, math.inf, math.nan):
+                with self.subTest(slot=slot, value=value):
+                    self.arena[index] = value
+                    count = self.host.simulate_reuse_gu2(self.arena, self.gu, *([None]*4), (U*24)(slot+1))
+                    self.assertEqual(count, 0)
+            self.arena[index] = original
+
     def test_down2_matches_serial_across_both_ranks(self):
         # Z=0 visits a triple at rank 0 and a pair at rank 12. Singletons
         # use the same random row stack, including the last physical plane.
@@ -217,22 +275,27 @@ class ReuseMatrixTests(unittest.TestCase):
             for slot in (0, 12, 13, 16, 17, *range(18, 24)):
                 self.assertNotEqual(result[params[1] + slot*params[3]], SENTINEL)
             self.assertTrue(bytes(expected) == bytes(result))
-            if params is self.down:
-                paired = type(self.arena).from_buffer_copy(self.arena)
+            paired = type(self.arena).from_buffer_copy(self.arena)
+            if params is self.gu:
+                count = self.host.simulate_reuse_gu2(paired, params, *buffers, compact)
+                self.assertEqual(count, 2*11*512)
+            else:
                 count = self.host.simulate_reuse_down2(paired, params, weights, compact)
                 self.assertEqual(count, 11*2048)
-                self.assertTrue(bytes(expected) == bytes(paired))
+            self.assertTrue(bytes(expected) == bytes(paired))
 
     def test_invalid_compact_leaders_are_rejected_before_any_reads(self):
         self.gu[4] = self.down[4] = 3
         self.gu[20] = self.down[20] = 1
         dummy = ct.create_string_buffer(1)
-        for z, word in ((0, 25), (0, 256), (2, 1), (0, 0x1901), (0, 0x1a110901), (12, 1), (23, 23)):
+        for z, word in ((0, 25), (0, 256), (2, 1), (0, 0x1901), (0, 0x1a110901), (12, 1), (23, 23),
+                        (0, 0x0201), (0, 0x090001), (0, 0x091101)):
             members = (U*24)()
             members[z] = word
             self.host.simulate_reuse_gu(None, self.gu, None, None, dummy, None, members)
             self.host.simulate_reuse_down(None, self.down, None, members)
             self.assertEqual(self.host.simulate_reuse_down2(None, self.down, None, members), 0)
+            self.assertEqual(self.host.simulate_reuse_gu2(None, self.gu, *([None]*4), members), 0)
 
     def test_b4_compact_second_rank_and_four_member_prefix(self):
         # One four-member group and 28 singletons fill all 32 slots,
