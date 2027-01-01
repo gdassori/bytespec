@@ -6,6 +6,7 @@ pub mod model;
 pub mod engine;
 pub mod arena;
 mod vectors;
+pub mod draft;
 use std::{ffi::c_void, ptr, time::Instant};
 
 pub const SEED: u32 = 248044;

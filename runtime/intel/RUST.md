@@ -11,6 +11,6 @@ rustc --edition=2021 -Dwarnings --extern b3=libb3.rlib inspect.rs -o b3-inspect
 ```
 
 Use previously verified, immutable model files. The inspector checks GGUF
-directory bounds and embedding geometry and reads the seed frame. It does
+directory bounds and embedding geometry, records the draft graph and reads the seed frame. It does
 not authenticate model contents, initialize the GPU or measure throughput.
 The tests use sparse fixtures and mock the synchronous Intel ABI.

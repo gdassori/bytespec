@@ -28,7 +28,7 @@ fn string<'a>(bytes: &mut &'a [u8]) -> io::Result<&'a str> {
 }
 
 impl Directory {
-    fn number(&self, key: &str) -> io::Result<u64> {
+    pub(crate) fn number(&self, key: &str) -> io::Result<u64> {
         let (ty, raw) = self.metadata.get(key).ok_or_else(bad)?;
         integer(*ty, &mut raw.as_slice())
     }
@@ -41,7 +41,7 @@ impl Directory {
         (0..count).map(|_| integer(ty, &mut bytes)).collect()
     }
 
-    fn check_rotation(&self, tensor: &str) -> io::Result<()> {
+    pub(crate) fn check_rotation(&self, tensor: &str) -> io::Result<()> {
         for key in ["prism.hadamard.weight_names", "prism.hadamard.inverse_weight_names"] {
             if let Some((ty, data)) = self.metadata.get(key) {
                 let mut bytes = data.as_slice();
