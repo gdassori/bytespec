@@ -79,50 +79,7 @@ def parse_metadata(raw, names):
         fields = {}
         for field in ('grf_count', 'simd_size', 'eu_thread_count'):
             # Count every key occurrence before validating its single-line scalar.
-            values = re.findall(rf'^      {field}:([^\n]*)
-                raise ValueError(f'Missing or invalid {field} for {name}')
-            fields[field] = int(values[0])
-        # Preserve explicitly emitted scratch/private metadata without assuming absence is zero.
-        fields['memory_metadata'] = [line.strip() for line in env[0].splitlines()
-                                     if re.search(r'scratch|spill|private_size', line)]
-        buffers = re.findall(r'^    per_thread_memory_buffers:\s*\n((?:^      .+\n|^        .+\n)+)', body, re.M)
-        if len(buffers) > 1:
-            raise ValueError(f'Duplicate memory buffer metadata for {name}')
-        fields['per_thread_memory_buffers'] = buffers[0].strip().splitlines() if buffers else None
-        result[name] = fields
-    return result
-
-
-def report(path, names):
-    module = native_module(path)
-    with tempfile.TemporaryDirectory() as tmp:
-        native = Path(tmp) / 'target.bin'
-        native.write_bytes(module)
-        table = sections(native)
-        metadata = [v for v in table.values() if v[0] == '.ze_info']
-        if len(metadata) != 1:
-            raise ValueError('Expected one native .ze_info section')
-        _, _, offset, size = metadata[0]
-        result = parse_metadata(bounded_slice(module, offset, size), names)
-        for name, row in result.items():
-            code = [v for v in table.values() if v[0] == f'.text.{name}']
-            if len(code) != 1 or code[0][3] <= 0:
-                raise ValueError(f'Missing native code section for {name}')
-            _, _, offset, size = code[0]
-            code_bytes = bounded_slice(module, offset, size)
-            row['code_section_bytes'] = size
-            # Raw section identity, not equivalence after relocations or execution.
-            row['code_section_sha256'] = hashlib.sha256(code_bytes).hexdigest()
-    return {'native_sha256': hashlib.sha256(module).hexdigest(), 'kernels': result}
-
-
-if __name__ == '__main__':
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('module', type=Path, help='Native target.bin or its embedded host .so')
-    parser.add_argument('kernels', nargs='+')
-    args = parser.parse_args()
-    print(json.dumps(report(args.module, args.kernels), indent=2))
-, env[0], re.M)
+            values = re.findall(rf'^      {field}:([^\n]*)$', env[0], re.M)
             if (len(values) != 1 or re.fullmatch(r'[ \t]+[0-9]+[ \t]*', values[0]) is None
                     or int(values[0]) <= 0):
                 raise ValueError(f'Missing or invalid {field} for {name}')
