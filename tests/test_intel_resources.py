@@ -1,9 +1,11 @@
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'runtime' / 'intel'))
-from report_resources import bounded_slice, parse_metadata
+from report_resources import bounded_slice, parse_metadata, report
 
 
 META = b'''---
@@ -57,6 +59,27 @@ class ResourceMetadataTests(unittest.TestCase):
     def test_duplicate_kernel(self):
         with self.assertRaises(ValueError):
             parse_metadata(META.replace(b'  - name: tile4', b'  - name: quad'), ['quad'])
+
+    def test_terminal_memory_metadata_without_newline(self):
+        raw = META.split(b'kernels_misc_info:', 1)[0].rstrip(b'\n')
+        row = parse_metadata(raw + b'\0', ['tile4'])['tile4']
+        self.assertIn('size: 32', [line.strip() for line in row['per_thread_memory_buffers']])
+        raw = raw.split(b'    per_thread_memory_buffers:', 1)[0].rstrip(b'\n')
+        self.assertEqual(parse_metadata(raw, ['tile4'])['tile4']['memory_metadata'],
+                         ['private_size: 32'])
+
+    def test_code_section_bounds(self):
+        module = META + b'1234'
+        table = {1: ('.ze_info', 0, 0, len(META)),
+                 2: ('.text.tile4', 0, len(META), 4)}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'target.bin'
+            path.write_bytes(module)
+            with patch('report_resources.sections', return_value=table):
+                self.assertEqual(report(path, ['tile4'])['kernels']['tile4']['code_section_bytes'], 4)
+                table[2] = ('.text.tile4', 0, len(META), 5)
+                with self.assertRaises(ValueError):
+                    report(path, ['tile4'])
 
     def test_truncated_section(self):
         self.assertEqual(bounded_slice(b'0123', 1, 2), b'12')
