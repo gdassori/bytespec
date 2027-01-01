@@ -126,6 +126,66 @@ class Delta16(unittest.TestCase):
                         run(1, actual, p)
                         self.assertTrue(expected.tobytes() == actual.tobytes(), "Rollback mismatch")
 
+    def test_fixed_b3_rollback_against_op9_prefix(self):
+        rng = Random(166)
+        d, groups, heads, batch = 128, 16, 32, 3
+        inner, channels = heads*d, (2*groups+heads)*d
+        conv = 8
+        beta = conv + batch*channels
+        bias = beta + 2*batch*heads
+        rate = bias + heads
+        memory = rate + heads
+        output = memory + 4*inner*d
+        rows = (0, groups*d-1, groups*d, inner-1)
+
+        def inputs():
+            return array("f", (rng.uniform(-0.5, 0.5) for _ in range(bias-conv)))
+
+        def run(mode, arena, params):
+            for row in rows:
+                self.row(mode, row, arena.buffer_info()[0], params)
+
+        for stride in (32, 64):
+            alpha = beta + (heads if stride == 64 else batch*heads)
+            p = (ct.c_uint32*32)(conv, beta, alpha, stride, bias, rate, memory, output,
+                                  d, groups, heads, batch)
+            initial = array("f", [-91.0])*(output + batch*inner + 8)
+            initial[rate:memory] = array("f", (rng.uniform(-1, 0) for _ in range(heads)))
+            initial[bias:rate] = array("f", (rng.uniform(-2, 2) for _ in range(heads)))
+            for slot in range(4):
+                for row in rows:
+                    start = memory + (slot*inner + row)*d
+                    initial[start:start+d] = array("f", (rng.uniform(-2, 2) for _ in range(d)))
+            for previous in range(4):
+                initial[1] = previous
+                initial[conv:bias] = inputs()
+                fixed, generic = initial[:], initial[:]
+                run(2, fixed, p)
+                run(1, generic, p)
+                self.assertEqual(fixed.tobytes(), generic.tobytes())
+                for committed in range(1, 4):
+                    with self.subTest(stride=stride, previous=previous, committed=committed):
+                        expected = initial[:]
+                        prefix = type(p).from_buffer_copy(p)
+                        prefix[11] = committed
+                        run(0, expected, prefix)
+                        next_slot = (previous + committed) % 4
+                        # Only the committed prefix must match before repair.
+                        for row in rows:
+                            start = memory + (next_slot*inner + row)*d
+                            self.assertEqual(expected[start:start+d].tobytes(), fixed[start:start+d].tobytes())
+                            for step in range(committed):
+                                at = output + step*inner + row
+                                self.assertEqual(expected[at:at+1].tobytes(), fixed[at:at+1].tobytes())
+                        actual = fixed[:]
+                        expected[1] = actual[1] = next_slot
+                        expected[conv:bias] = actual[conv:bias] = inputs()
+                        # B3 writes the other three slots, so the complete
+                        # arena must match again after resuming from the prefix.
+                        run(0, expected, p)
+                        run(2, actual, p)
+                        self.assertTrue(expected.tobytes() == actual.tobytes(), "Fixed B3 rollback mismatch")
+
     def test_wrong_shape_is_inactive(self):
         for steps in (3, 4):
             p = (ct.c_uint32*32)()
