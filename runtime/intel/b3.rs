@@ -20,7 +20,7 @@ extern "C" {
 
 pub trait Gather {
     type Error;
-    fn frame(&mut self, token: u32, dst: &mut Frame) -> Result<(), Self::Error>;
+    fn frame(&mut self, history: &[u32], dst: &mut Frame) -> Result<(), Self::Error>;
     fn row(&mut self, token: u32, dst: &mut Row) -> Result<(), Self::Error>;
 }
 
@@ -66,7 +66,8 @@ pub unsafe fn decode<G: Gather>(
     let mut steps = Vec::with_capacity(COUNT);
     let mut tokens = [0; COUNT];
     let mut first = u32::MAX;
-    gather.frame(SEED, &mut frames[0]).map_err(Error::Gather)?;
+    let mut inputs = [SEED; COUNT + 1];
+    gather.frame(&inputs[..1], &mut frames[0]).map_err(Error::Gather)?;
     bs_step(target, 1, u32::MAX, frames.as_ptr().cast(), &mut first, history.as_mut_ptr().cast());
     if first >= VOCAB {
         return Err(Error::InvalidToken);
@@ -90,9 +91,12 @@ pub unsafe fn decode<G: Gather>(
             step.proposals[j] = candidate;
             hc = output.as_ptr();
         }
-        gather.frame(token, &mut frames[0]).map_err(Error::Gather)?;
-        for j in 1..batch {
-            gather.frame(step.proposals[j - 1], &mut frames[j]).map_err(Error::Gather)?;
+        // Overwrite rejected inputs at the committed cursor. Each frame sees
+        // its causal prefix, including the seed and its own input token.
+        inputs[pos + 1] = token;
+        inputs[pos + 2..pos + 1 + batch].copy_from_slice(&step.proposals[..batch - 1]);
+        for (j, frame) in frames.iter_mut().take(batch).enumerate() {
+            gather.frame(&inputs[..pos + 2 + j], frame).map_err(Error::Gather)?;
         }
         let proposals = if batch == 1 { ptr::null() } else { step.proposals.as_ptr() };
         let mut n = 0;

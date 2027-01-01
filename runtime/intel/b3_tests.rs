@@ -5,7 +5,15 @@ struct Source;
 impl Gather for Source {
     type Error = ();
 
-    fn frame(&mut self, token: u32, dst: &mut Frame) -> Result<(), ()> {
+    fn frame(&mut self, history: &[u32], dst: &mut Frame) -> Result<(), ()> {
+        let token = *history.last().unwrap();
+        assert_eq!(history[0], SEED);
+        if history.len() >= 3 && token == 15 {
+            assert_eq!(history, &[SEED, 10, 15]);
+        }
+        if token == 21 {
+            assert_eq!(history, &[SEED, 10, 15, 16, 21]);
+        }
         dst[..4].copy_from_slice(&token.to_ne_bytes());
         Ok(())
     }
