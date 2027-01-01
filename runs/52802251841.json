@@ -1,0 +1,12 @@
+{
+ "attempt": 1,
+ "created_at": "2026-12-30T17:26:18Z",
+ "evidence_sha256": "5701899e4f6074ab02c34d9e1d49b95f26d8e23e04a66108de26d1dfff63e81e",
+ "extractor": 1,
+ "kernels_ms": {},
+ "mode": "native",
+ "panels": {},
+ "request_id": "GUI-225-native-thermal-v2-1",
+ "run_id": 52802251841,
+ "source_revision": "67b0cc0567df86c7e3e2bf7bd406adf4c8df80e5"
+}

@@ -1,0 +1,39 @@
+{
+ "attempt": 1,
+ "created_at": "2026-12-31T11:00:14Z",
+ "evidence_sha256": "80ee53bd7dbef8a220a9177e577c2eeeeb344544d4a3d060276ad1f3f30931a4",
+ "extractor": 1,
+ "kernels_ms": {},
+ "mode": "intel-decode",
+ "panels": {
+  "decode": {
+   "control": {
+    "tok_s": [
+     10.84826,
+     11.50566,
+     11.64657,
+     11.45612
+    ]
+   },
+   "optimized": {
+    "tok_s": [
+     12.22981,
+     12.41369,
+     12.25643,
+     12.27732
+    ]
+   }
+  },
+  "kv_greedy": {
+   "fp16": {
+    "tok_s": [
+     11.88621,
+     12.31067
+    ]
+   }
+  }
+ },
+ "request_id": "GUI-165-fp16-profile-1",
+ "run_id": 52952476101,
+ "source_revision": "7ce9aad39f475ad5cf343b7913b4909cafea3dfc"
+}

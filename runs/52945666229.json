@@ -1,0 +1,31 @@
+{
+ "attempt": 1,
+ "created_at": "2026-12-31T10:10:52Z",
+ "evidence_sha256": "915e2f5ac560b845426e5babe7f087ff570891cd53c6ab4cc67f2c02b453122a",
+ "extractor": 1,
+ "kernels_ms": {},
+ "mode": "intel-decode",
+ "panels": {
+  "decode": {
+   "control": {
+    "tok_s": [
+     9.25447,
+     9.35878,
+     9.68367,
+     8.92112
+    ]
+   },
+   "optimized": {
+    "tok_s": [
+     9.68254,
+     9.74518,
+     11.09532,
+     9.80313
+    ]
+   }
+  }
+ },
+ "request_id": "GUI-165-dense-visa-1",
+ "run_id": 52945666229,
+ "source_revision": "c27593eab303fbdab1cbfd130fb66f51e30c4a0f"
+}

@@ -1,0 +1,57 @@
+{
+ "attempt": 1,
+ "created_at": "2026-12-31T12:04:36Z",
+ "evidence_sha256": "479381b88afd7933d8bd892ff02dccacf3f42bbee085f98565cd97a2ceb610a5",
+ "extractor": 1,
+ "kernels_ms": {},
+ "mode": "intel-decode",
+ "panels": {
+  "decode": {
+   "control": {
+    "tok_s": [
+     13.12331,
+     13.06903,
+     13.07101,
+     13.22827
+    ]
+   },
+   "optimized": {
+    "tok_s": [
+     14.00151,
+     13.95724,
+     14.00588,
+     13.84884
+    ]
+   }
+  },
+  "kv_greedy": {
+   "fp16": {
+    "tok_s": [
+     13.94928,
+     13.99379
+    ]
+   }
+  },
+  "lookup": {
+   "fp16": {
+    "tok_s": [
+     13.96016,
+     14.10469,
+     13.94993,
+     13.83475
+    ]
+   },
+   "lookup": {
+    "tok_s": [
+     14.6876,
+     14.64013,
+     14.69515,
+     14.59048
+    ]
+   }
+  }
+ },
+ "request_id": "GUI-165-lookup4-1",
+ "run_id": 52961315972,
+ "source_revision": "a7d9bd751e3e59c863214531a81ae683bac0a48f"
+}

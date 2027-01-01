@@ -1,0 +1,31 @@
+{
+ "attempt": 1,
+ "created_at": "2026-12-31T09:46:29Z",
+ "evidence_sha256": "e62449cc33307841fe0ce2d226453248ddfae20b2b0bf9af992fd5242c72f7b3",
+ "extractor": 1,
+ "kernels_ms": {},
+ "mode": "intel-decode",
+ "panels": {
+  "decode": {
+   "fused": {
+    "tok_s": [
+     9.71944,
+     9.8343,
+     9.12578,
+     9.48514
+    ]
+   },
+   "split": {
+    "tok_s": [
+     9.87486,
+     9.02186,
+     8.73824,
+     8.58194
+    ]
+   }
+  }
+ },
+ "request_id": "GUI-165-fused-experts-2",
+ "run_id": 52942270550,
+ "source_revision": "8e3670b16bf5e3e383ffdc5190cf8ff62305d5ea"
+}

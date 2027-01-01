@@ -1,0 +1,39 @@
+{
+ "attempt": 1,
+ "created_at": "2026-12-31T11:53:46Z",
+ "evidence_sha256": "1aed2a5e77aa1732dda4a9771414c49dc93df6e47a199ac8a6bdbc781c0dca28",
+ "extractor": 1,
+ "kernels_ms": {},
+ "mode": "intel-decode",
+ "panels": {
+  "decode": {
+   "control": {
+    "tok_s": [
+     13.22179,
+     13.23065,
+     13.38652,
+     13.22277
+    ]
+   },
+   "optimized": {
+    "tok_s": [
+     14.18648,
+     14.09031,
+     14.10452,
+     14.04879
+    ]
+   }
+  },
+  "kv_greedy": {
+   "fp16": {
+    "tok_s": [
+     14.05096,
+     14.14905
+    ]
+   }
+  }
+ },
+ "request_id": "GUI-165-reuse4-1",
+ "run_id": 52959845146,
+ "source_revision": "ac5bcae967ebb390661cddcbd3bac3011a66ce3a"
+}

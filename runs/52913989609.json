@@ -1,0 +1,25 @@
+{
+ "attempt": 1,
+ "created_at": "2026-12-31T06:12:07Z",
+ "evidence_sha256": "c9b580c7416c12b8fc6b668f17e69aee14424fd61bfc84af299ba9d71940465e",
+ "extractor": 1,
+ "kernels_ms": {},
+ "mode": "native-mtp-decode",
+ "panels": {
+  "decode": {
+   "target": {
+    "tok_s": [
+     0.69585
+    ]
+   },
+   "verified": {
+    "tok_s": [
+     0.71178
+    ]
+   }
+  }
+ },
+ "request_id": "GUI-231-native-mtp-decode-1",
+ "run_id": 52913989609,
+ "source_revision": "477426bda70afceda5e3e600788a79e3cf563e8b"
+}
