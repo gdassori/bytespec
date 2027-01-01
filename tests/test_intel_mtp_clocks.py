@@ -11,8 +11,12 @@ from unittest.mock import patch
 from benchmarks.native_runtime import intel_mtp_clocks as clocks
 
 
-def fixture(archived=False, siblings=False):
-    if siblings:
+def fixture(archived=False, siblings=False, selective=False):
+    if selective:
+        method = "causal_mtp3_selective_fp16"
+        arms = ("base", "selective", "siblings", "selective4")
+        offsets = (0, 1, 3, 2)
+    elif siblings:
         method = "causal_mtp3_siblings_fp16"
         arms = ("base", "planes", "siblings", "both")
         offsets = (0, 1, 3, 2)
@@ -26,7 +30,7 @@ def fixture(archived=False, siblings=False):
         offsets = (0, 1, 7, 2, 6, 3, 5, 4)
     n = len(arms)
     order = [arms[(i+j) % n] for i in range(n) for j in offsets]
-    if archived or siblings:
+    if n == 4:
         order += order[::-1]
     blocks = [dict(cursor=i, committed=3) for i in range(0, 63, 3)]
     trials = []
@@ -115,6 +119,25 @@ class ClockTests(unittest.TestCase):
         result = clocks.analyze(self.native, self.mtp, digest)
         self.assertEqual(result["arms"]["siblings"]["trials"], 8)
         self.assertEqual(len(result["trials"]), 32)
+
+    def test_selective_schedule_requires_current_arm_order(self):
+        native, data = fixture(selective=True)
+        digest = self.write(native, data)
+        result = clocks.analyze(self.native, self.mtp, digest)
+        self.assertEqual([r["arm"] for r in result["trials"]],
+                         [t["arm"] for t in data["triple"]["trials"]])
+        self.assertEqual({name: row["trials"] for name, row in result["arms"].items()},
+                         dict(base=8, selective=8, siblings=8, selective4=8))
+        # Relabel the entire experiment, including all summary tables.
+        # Consistent measurements in a different order must still fail.
+        for table in native["mtp4"]["triple"].values():
+            table["selective"], table["siblings"] = table["siblings"], table["selective"]
+        swap = {"selective": "siblings", "siblings": "selective"}
+        for trial in data["triple"]["trials"]:
+            trial["arm"] = swap.get(trial["arm"], trial["arm"])
+        digest = self.write(native, data)
+        with self.assertRaisesRegex(ValueError, "schedule"):
+            clocks.analyze(self.native, self.mtp, digest)
 
     def test_paired_planes_and_siblings(self):
         native, data = fixture(siblings=True)

@@ -52,7 +52,9 @@ def bind(path):
         (lib.bs_step, Q, [P, U, U, P, P, P]),
         (lib.bs_verify4, Q, [P, U, P, P, P, P, P]),
         (lib.bs_mtp_record, U, [P, U, U, P]),
+        (lib.bs_mtp_record_both, U, [P, U, U, P]),
         (lib.bs_mtp_reset, None, [P, P, ct.c_size_t]),
+        (lib.bs_mtp_reset_mode, None, [P, P, ct.c_size_t, U]),
         (lib.bs_mtp_step, Q, [P, U, U, P, P, P, P]),
         (lib.bs_mtp_corrected, Q, [P, U, P, P, P, P, P, P]),
         (lib.bs_mtp_rank, U, [P, U, U, U]),
@@ -396,8 +398,7 @@ class Target:
                 if len(shorter) != len(reduced):
                     raise ValueError("Changed sibling dispatch count")
             for variant in variants:
-                reuse = variant in (intel_mtp.TRIPLE_DOWN4, intel_mtp.TRACE_DOWN4,
-                                    intel_mtp.TRIPLE_FIXED, intel_mtp.TRACE_FIXED)
+                reuse = variant in intel_mtp.SHORT_LISTS
                 self.record(variant, shorter if reuse else program)
                 if variant in intel_mtp.TRACES.values():
                     self.labels[variant] = reduced if reuse else labels
