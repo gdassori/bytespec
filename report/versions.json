@@ -537,7 +537,7 @@
         53208482083
       ],
       "title": "QKV rows spaced 3,072 apart",
-      "note": "Each thread computes two QKV rows that are 3,072 rows apart. It won 11 of 12 paired comparisons over adjacent rows and is the reference for later experiments.",
+      "note": "Each SIMD16 subgroup computes two QKV rows that are 3,072 rows apart. It won 11 of 12 paired comparisons over adjacent rows and is the reference for later experiments.",
       "backend": "gpu",
       "protocol": "B3",
       "panel": "mtp",
@@ -563,7 +563,7 @@
         53212794702
       ],
       "title": "Expert gate/up variants, not adopted",
-      "note": "Block reads were slower. Rows spaced 256 apart won 7 of 12 paired comparisons, too few to change the default. The plotted value is the kept configuration.",
+      "note": "Block reads were slower overall. Rows spaced 256 apart won 7 of 12 paired comparisons, too few to change the default. The plotted value is the kept configuration.",
       "backend": "gpu",
       "protocol": "B3",
       "panel": "mtp",
