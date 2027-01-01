@@ -12,6 +12,7 @@ from pathlib import Path
 from statistics import median
 
 
+_STACKED = "causal_mtp3_stacked_fp16"
 _SHARED = "causal_mtp3_siblings_fp16"
 _REDUCED = ("base", "planes", "siblings", "both")
 _ARCHIVED = "causal_mtp3_grouped_fp16"
@@ -42,6 +43,8 @@ def _schedule(method, receipt):
     arms = set(receipt["tok_s"])
     if method in _EIGHT_METHODS:
         layouts = (_EIGHT,)
+    elif method == _STACKED:
+        layouts = (("base", "planes2", "siblings", "fused3"),)
     elif method == _SHARED:
         layouts = (_REDUCED,)
     elif method == _ARCHIVED:

@@ -12,7 +12,7 @@ from statistics import median
 EMISSIONS = 64
 VOCAB = 248320
 ARMS = {"triple": dict.fromkeys(("base", "tile", "compact", "both", "extended", "signed", "planes",
-                                "down2", "gu2", "block", "experts2", "fused3", "siblings"), 3),
+                                "down2", "gu2", "block", "experts2", "fused3", "siblings", "planes2"), 3),
         "correction": {"both": 3, "corrected": 3},
         "delta4": {"op9": 4, "delta16": 4},
         "matched": {"both": 3, "quad_both": 4}}
@@ -50,7 +50,7 @@ def summarize(data, section, arm):
     width = ARMS[section].get(arm)
     if width is None or not (data["method"] == "causal_mtp3_grouped_fp16" or
                              (data["method"] in ("causal_mtp3_verifier_fp16", "causal_mtp3_tail_fp16",
-                                                 "causal_mtp3_siblings_fp16")
+                                                 "causal_mtp3_siblings_fp16", "causal_mtp3_stacked_fp16")
                               and section == "triple")):
         raise ValueError("Unsupported MTP experiment")
     main = data["mtp"]

@@ -116,6 +116,22 @@ class ClockTests(unittest.TestCase):
         self.assertEqual(result["arms"]["siblings"]["trials"], 8)
         self.assertEqual(len(result["trials"]), 32)
 
+    def test_paired_planes_and_siblings(self):
+        native, data = fixture(siblings=True)
+        native["mtp4"]["method"] = data["method"] = "causal_mtp3_stacked_fp16"
+        digest = self.write(native, data)
+        with self.assertRaises(ValueError):
+            clocks.analyze(self.native, self.mtp, digest)
+        for old, new in (("planes", "planes2"), ("both", "fused3")):
+            for table in native["mtp4"]["triple"].values():
+                table[new] = table.pop(old)
+            for trial in data["triple"]["trials"]:
+                if trial["arm"] == old:
+                    trial["arm"] = new
+        digest = self.write(native, data)
+        result = clocks.analyze(self.native, self.mtp, digest)
+        self.assertEqual(result["arms"]["fused3"]["trials"], 8)
+
     def test_chain_of_digests(self):
         digest = self.write(*fixture())
         with self.assertRaisesRegex(ValueError, "digest"):
