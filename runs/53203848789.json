@@ -1,0 +1,82 @@
+{
+ "attempt": 1,
+ "created_at": "2027-01-01T21:41:07Z",
+ "evidence_sha256": "bb4647b59738770e143d094a8b1934053a86fd0d658cd599f720d6e2ef54725d",
+ "extractor": 2,
+ "kernels_ms": {},
+ "memory_bytes": {},
+ "mode": "intel-decode",
+ "panels": {
+  "mtp": {
+   "delta_mixer": {
+    "accepted": 33,
+    "blocks": 29,
+    "phases_ms": {
+     "cache": 40.6044,
+     "draft": 257.1237,
+     "input": 1.6074,
+     "other": 0.2606,
+     "serial": 150.2009,
+     "verify": 1995.2121
+    },
+    "proposals": 58,
+    "tok_s": [
+     25.97748,
+     25.75664,
+     26.38801,
+     25.99826,
+     26.35573,
+     26.40854
+    ],
+    "verify_ms_per_block": 68.8004
+   },
+   "dm_qkv_block": {
+    "accepted": 33,
+    "blocks": 29,
+    "phases_ms": {
+     "cache": 40.8817,
+     "draft": 262.1058,
+     "input": 1.6485,
+     "other": 0.2644,
+     "serial": 143.2411,
+     "verify": 2043.5296
+    },
+    "proposals": 58,
+    "tok_s": [
+     25.75421,
+     26.10927,
+     25.6173,
+     26.01835,
+     25.59097,
+     25.18974
+    ],
+    "verify_ms_per_block": 70.4603
+   },
+   "dm_qkv_fixed": {
+    "accepted": 33,
+    "blocks": 29,
+    "phases_ms": {
+     "cache": 39.5504,
+     "draft": 254.3335,
+     "input": 1.5885,
+     "other": 0.255,
+     "serial": 151.0906,
+     "verify": 1991.78
+    },
+    "proposals": 58,
+    "tok_s": [
+     26.28967,
+     26.19966,
+     26.30839,
+     25.88667,
+     25.4665,
+     26.33388
+    ],
+    "verify_ms_per_block": 68.7298
+   }
+  }
+ },
+ "request_id": "rust-b3-qkv-286338c5-repeat",
+ "run_id": 53203848789,
+ "source_revision": "286338c551d9bb8122f1f24a68fadcabf13284f2"
+}

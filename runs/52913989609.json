@@ -2,8 +2,9 @@
  "attempt": 1,
  "created_at": "2026-12-31T06:12:07Z",
  "evidence_sha256": "c9b580c7416c12b8fc6b668f17e69aee14424fd61bfc84af299ba9d71940465e",
- "extractor": 1,
+ "extractor": 2,
  "kernels_ms": {},
+ "memory_bytes": {},
  "mode": "native-mtp-decode",
  "panels": {
   "decode": {

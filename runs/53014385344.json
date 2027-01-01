@@ -2,7 +2,7 @@
  "attempt": 1,
  "created_at": "2026-12-31T18:09:39Z",
  "evidence_sha256": "91769fcfb917728666bab644f2f47effd8691cd5d192983ef3ee34a0ffa3120f",
- "extractor": 1,
+ "extractor": 2,
  "kernels_ms": {
   "base": {
    "forward": {
@@ -180,6 +180,11 @@
     "winner": 0.0339
    }
   }
+ },
+ "memory_bytes": {
+  "draft_weights": 987115520,
+  "peak_use": 14165360640,
+  "target_weights": 11807281152
  },
  "mode": "intel-decode",
  "panels": {

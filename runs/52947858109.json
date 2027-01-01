@@ -2,8 +2,12 @@
  "attempt": 1,
  "created_at": "2026-12-31T10:26:25Z",
  "evidence_sha256": "3f8cfc927f2b274ce0139f9ca01b70b639f68279caaa6e6dfc21fc6b7dca5ec2",
- "extractor": 1,
+ "extractor": 2,
  "kernels_ms": {},
+ "memory_bytes": {
+  "peak_use": 12655509504,
+  "target_weights": 11807281152
+ },
  "mode": "kv-match",
  "panels": {
   "decode": {

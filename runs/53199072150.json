@@ -1,0 +1,40 @@
+{
+ "attempt": 1,
+ "created_at": "2027-01-01T21:01:23Z",
+ "evidence_sha256": "bb74948ff60ce35ca4f54b1638d43151376d6488a9988f9f9d8721a7c0d64243",
+ "extractor": 2,
+ "kernels_ms": {},
+ "memory_bytes": {},
+ "mode": "intel-decode",
+ "panels": {
+  "mtp": {
+   "delta_mixer": {
+    "accepted": 33,
+    "blocks": 29,
+    "phases_ms": {
+     "cache": 37.4474,
+     "draft": 248.7588,
+     "input": 1.5971,
+     "other": 0.2637,
+     "serial": 155.1608,
+     "verify": 1998.5484
+    },
+    "proposals": 58,
+    "tok_s": [
+     26.2769,
+     26.32068,
+     26.51819,
+     25.98154,
+     26.14429,
+     25.9595,
+     26.02269,
+     26.52934
+    ],
+    "verify_ms_per_block": 69.1808
+   }
+  }
+ },
+ "request_id": "rust-b3-fp16-6fd58b3",
+ "run_id": 53199072150,
+ "source_revision": "6fd58b38cc11cae86dbecc9e81ac73dd2a6efef8"
+}

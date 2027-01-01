@@ -1,0 +1,64 @@
+{
+ "attempt": 1,
+ "created_at": "2027-01-01T21:07:58Z",
+ "evidence_sha256": "aab535a8990372bde77fd21e90579a86cc17edefb7f3d89077f0a8b83246709e",
+ "extractor": 2,
+ "kernels_ms": {},
+ "memory_bytes": {},
+ "mode": "intel-decode",
+ "panels": {
+  "mtp": {
+   "delta_mixer": {
+    "accepted": 33,
+    "blocks": 29,
+    "phases_ms": {
+     "cache": 37.1538,
+     "draft": 248.3508,
+     "input": 1.5621,
+     "other": 0.2597,
+     "serial": 142.6862,
+     "verify": 1990.2002
+    },
+    "proposals": 58,
+    "tok_s": [
+     26.43269,
+     26.54539,
+     26.08939,
+     25.85968,
+     26.55593,
+     26.35624,
+     26.45523,
+     26.60151
+    ],
+    "verify_ms_per_block": 68.5118
+   },
+   "gu_wg32": {
+    "accepted": 33,
+    "blocks": 29,
+    "phases_ms": {
+     "cache": 38.2065,
+     "draft": 250.3856,
+     "input": 1.5738,
+     "other": 0.2595,
+     "serial": 142.0146,
+     "verify": 1996.8364
+    },
+    "proposals": 58,
+    "tok_s": [
+     26.33227,
+     26.27688,
+     26.63437,
+     26.63399,
+     26.34492,
+     26.59963,
+     26.34567,
+     25.88113
+    ],
+    "verify_ms_per_block": 68.8564
+   }
+  }
+ },
+ "request_id": "rust-b3-wg32-f2f0daf",
+ "run_id": 53199867944,
+ "source_revision": "f2f0daf4532bc8e2f6ee532dedc3e82272db6574"
+}

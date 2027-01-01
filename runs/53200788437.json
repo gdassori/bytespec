@@ -1,0 +1,82 @@
+{
+ "attempt": 1,
+ "created_at": "2027-01-01T21:15:32Z",
+ "evidence_sha256": "3f80c9a2fc995dde456a857cd1b7d43f87d8418a62d1e745479cabb01b61326d",
+ "extractor": 2,
+ "kernels_ms": {},
+ "memory_bytes": {},
+ "mode": "intel-decode",
+ "panels": {
+  "mtp": {
+   "async_sleep45": {
+    "accepted": 33,
+    "blocks": 29,
+    "phases_ms": {
+     "cache": 41.8599,
+     "draft": 258.4097,
+     "input": 1.96,
+     "other": 0.3999,
+     "serial": 142.9729,
+     "verify": 2006.1604
+    },
+    "proposals": 58,
+    "tok_s": [
+     26.12202,
+     26.08534,
+     26.32629,
+     26.13846,
+     25.9672,
+     26.04609
+    ],
+    "verify_ms_per_block": 69.1811
+   },
+   "async_wait": {
+    "accepted": 33,
+    "blocks": 29,
+    "phases_ms": {
+     "cache": 37.2983,
+     "draft": 247.1206,
+     "input": 1.6089,
+     "other": 0.2614,
+     "serial": 142.9357,
+     "verify": 1989.6406
+    },
+    "proposals": 58,
+    "tok_s": [
+     26.45791,
+     26.45946,
+     26.48532,
+     26.4844,
+     26.17591,
+     25.87345
+    ],
+    "verify_ms_per_block": 68.624
+   },
+   "delta_mixer": {
+    "accepted": 33,
+    "blocks": 29,
+    "phases_ms": {
+     "cache": 37.2794,
+     "draft": 250.2822,
+     "input": 1.5978,
+     "other": 0.2595,
+     "serial": 146.2131,
+     "verify": 2006.3895
+    },
+    "proposals": 58,
+    "tok_s": [
+     25.44064,
+     26.05874,
+     26.15732,
+     26.53218,
+     26.49698,
+     26.25847
+    ],
+    "verify_ms_per_block": 69.1858
+   }
+  }
+ },
+ "request_id": "rust-b3-wait45-334ca9d",
+ "run_id": 53200788437,
+ "source_revision": "334ca9dfda0fb27e858956b4f16471a23d4ac62b"
+}

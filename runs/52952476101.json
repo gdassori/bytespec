@@ -2,8 +2,12 @@
  "attempt": 1,
  "created_at": "2026-12-31T11:00:14Z",
  "evidence_sha256": "80ee53bd7dbef8a220a9177e577c2eeeeb344544d4a3d060276ad1f3f30931a4",
- "extractor": 1,
+ "extractor": 2,
  "kernels_ms": {},
+ "memory_bytes": {
+  "peak_use": 12232695808,
+  "target_weights": 11807281152
+ },
  "mode": "intel-decode",
  "panels": {
   "decode": {
