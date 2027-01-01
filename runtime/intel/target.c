@@ -59,8 +59,8 @@ static int is_triple(U variant) {
 }
 
 static U triple_mode(U variant) {
-    // The shorter sibling schedule keeps the original B3 kernel bindings.
-    if (variant == TRIPLE_SIBLINGS || variant == TRACE_SIBLINGS) return TRIPLE_BOTH;
+    // The shorter sibling schedule shares the signed B3 weights and paired experts.
+    if (variant == TRIPLE_SIBLINGS || variant == TRACE_SIBLINGS) return TRIPLE_SIGNED;
     if (!is_triple_trace(variant)) return variant;
     return variant >= TRACE_GU2 ? TRIPLE_GU2 + (variant - TRACE_GU2) :
                                   TRIPLE_BASE + (variant - TRACE_BASE3);
@@ -488,7 +488,7 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
     const int specialized = is_triple(mode);
     const U delta_width = delta16_width(variant);
     const int quad_tiled = is_quad_both(variant);
-    const int paired = mode == TRIPLE_EXPERTS2 || mode == TRIPLE_FUSED3;
+    const int paired = mode == TRIPLE_SIGNED || mode == TRIPLE_EXPERTS2 || mode == TRIPLE_FUSED3;
     const int down2 = mode == TRIPLE_DOWN2 || paired;
     const int gu2 = mode == TRIPLE_GU2 || paired;
     const int folded = (specialized && mode != TRIPLE_BASE) || quad_tiled;
@@ -644,7 +644,7 @@ U bs_record(Engine *e, U variant, U count, const Command *commands) {
     if (!e || !commands || variant >= LISTS || count < 2 || count > MAX_OP ||
         commands[0].op != EMBED || commands[count-1].op != WINNER ||
         e->lists[variant] || e->lists[MTP_FULL] || e->lists[MTP_PRIME]) fail("Invalid graph");
-    if (variant == TRIPLE_SIGNED || variant == TRACE_SIGNED) {
+    if (triple_mode(variant) == TRIPLE_SIGNED) {
         for (U i=0; i<count; ++i)
             if (commands[i].op == 16 && commands[i].p[5] == 66) cache_signed(e, commands+i);
     }
@@ -728,7 +728,8 @@ static U winner_id(const float *winner) {
 // A verified B3 prefix can leave two slots at the end of the context.
 // Reuse the grouped FP16-KV pair without changing the chosen B3 list.
 static int final_pair(const Engine *e, U batch) {
-    return e->chosen == TRIPLE_BOTH && e->verifying && batch == 2 && e->cursor == 65-2;
+    return (e->chosen == TRIPLE_BOTH || e->chosen == TRIPLE_SIBLINGS) &&
+           e->verifying && batch == 2 && e->cursor == 65-2;
 }
 
 static uint64_t predict(Engine *e, U batch, const unsigned char *raw, U *ids) {

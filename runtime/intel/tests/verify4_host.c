@@ -485,7 +485,7 @@ static void trace_reads(void) {
         MUST_FAIL(bs_timestamps(&engine, out, 3));
         MUST_FAIL(bs_routes(&engine, records, ROUTE_WORDS));
     }
-    const U timed[] = {TRIPLE_BASE, TRIPLE_SIBLINGS};
+    const U timed[] = {TRIPLE_BASE, TRIPLE_SIGNED, TRIPLE_SIBLINGS};
     for (U i=0; i<sizeof(timed)/sizeof(*timed); ++i) {
         seed(timed[i]);
         verify(3, 3);
@@ -539,12 +539,12 @@ static void invalid_calls(void) {
 
 // Enter the final pair with rejected B3 rows still in scratch. The list
 // changes for one submission only. The direct upload retains B3 capacity.
-static void verify_final_pair(U committed) {
-    seed(TRIPLE_BOTH);
+static void verify_final_pair(U variant, U committed) {
+    seed(variant);
     while (position < 61) verify(3, 3);
     if (committed == 2) verify(3, 1);
     verify(3, 63-position);
-    assert(position == 63 && engine.verifying && engine.last_target == TRIPLE_BOTH);
+    assert(position == 63 && engine.verifying && engine.last_target == variant);
     prepare(REUSE_PAIR, 2, committed);
     U draft = committed == 2 ? 700+position : VOCAB-1;
     #define PAIR_CALL bs_verify4(&engine, 2, &draft, raw, ids, hidden, &accepted)
@@ -562,13 +562,13 @@ static void verify_final_pair(U committed) {
         MUST_FAIL(bs_step(&engine, 2, draft, raw, ids, hidden));
         MUST_FAIL(bs_frames(&engine, 2*FRAME));
         for (U v=0; v<LISTS; ++v) {
-            if (v == TRIPLE_BOTH || v == REUSE_PAIR) continue;
+            if (v == TRIPLE_BOTH || v == TRIPLE_SIBLINGS || v == REUSE_PAIR) continue;
             MUST_FAIL(engine.chosen = v; PAIR_CALL);
         }
     }
     if (committed == 1) PAIR_CALL;
     else bs_verify4(&engine, 2, &draft, upload(), ids, hidden, &accepted);
-    assert(engine.chosen == TRIPLE_BOTH && engine.last_target == REUSE_PAIR);
+    assert(engine.chosen == variant && engine.last_target == REUSE_PAIR);
     assert(engine.verifying && accepted == committed);
     check(1);
     MUST_FAIL(PAIR_CALL);
@@ -576,7 +576,7 @@ static void verify_final_pair(U committed) {
     if (committed == 1) {
         MUST_FAIL(bs_state(&engine, 2, 1));
         verify(1, 1);
-        assert(engine.last_target == KV16 && engine.chosen == TRIPLE_BOTH);
+        assert(engine.last_target == KV16 && engine.chosen == variant);
     }
     assert(position == 65 && bs_state(&engine, 2, 1) == arena+2);
 }
@@ -641,8 +641,10 @@ int main(void) {
     invalid_frames();
     trace_reads();
     invalid_calls();
-    verify_final_pair(1);
-    verify_final_pair(2);
+    for (U committed=1; committed<=2; ++committed) {
+        verify_final_pair(TRIPLE_BOTH, committed);
+        verify_final_pair(TRIPLE_SIBLINGS, committed);
+    }
     const U variants[] = {ORACLE4, REUSE_DOWN, REUSE_GU, REUSE_BOTH, QUAD_DELTA, QUAD_BOTH};
     for (U v=0; v<sizeof(variants)/sizeof(*variants); ++v) mixed_rejections(variants[v], 4);
     mixed_rejections(TRACE_QUAD_BOTH, 4);
@@ -654,8 +656,10 @@ int main(void) {
         assert(is_trace(v) == (v >= TRACE_GU2));
         mixed_rejections(v, 3);
     }
+    assert(triple_mode(TRIPLE_SIGNED) == TRIPLE_SIGNED);
+    assert(triple_mode(TRACE_SIGNED) == TRIPLE_SIGNED);
     for (U v=TRIPLE_SIBLINGS; v<=TRACE_SIBLINGS; ++v) {
-        assert(triple_mode(v) == TRIPLE_BOTH);
+        assert(triple_mode(v) == TRIPLE_SIGNED);
         assert(is_trace(v) == (v == TRACE_SIBLINGS));
         mixed_rejections(v, 3);
     }

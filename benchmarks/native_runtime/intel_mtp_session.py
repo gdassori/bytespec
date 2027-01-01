@@ -105,7 +105,8 @@ def _crossover(data, expected, teacher, previous, oracle, *, order, widths, sign
             count = measured["submissions"]
             # Each full step adds 40 routing groups to the serial baseline.
             # The shortened graph also removes redundant input transforms.
-            extra = (40 - (saved if arm == "siblings" else 0))*len(blocks)
+            short = len(blocks)-measured.get("pair_steps", 0) if arm in ("siblings", "tail2") else 0
+            extra = 40*len(blocks) - saved*short
         previous = intel_kv._timing(trial, 1585, previous, submissions=count, extra_dispatches=extra)
         rates[arm].append(trial["tok_s"])
     for arm, width in widths.items():
@@ -194,6 +195,8 @@ def _profiles(output, report, data, previous, replay_stats, *, width):
     counts = weights["routes"]
     groups = dict(direct=counts["assignments"]*2560, compact=counts["assignments"]*1280,
                   live_rows=counts["unique"]*2560)
+    if width == 3:
+        groups["paired"] = counts["assignments"] * (256+1024) // 2
     result = dict(median_stage_ns=stages, replay_clocks=clocks, active_weights=weights,
                   expert_workgroups=groups)
     if width == 3:
@@ -310,14 +313,14 @@ def validate(output, report, replay_stats):
     triple, previous, _ = _crossover(
         data["triple"], expected, teacher, previous, report["oracle4"], order=mtp.TRIPLE_ORDER,
         widths=dict.fromkeys(mtp.TRIPLES, 3), signatures=dict.fromkeys(mtp.TRIPLES, signatures["mtp3"]),
-        controls={"base": "base", "both": "both"}, saved=data["shared_transforms"])
+        controls={"base": "base", "fused3": "fused3"}, saved=data["shared_transforms"])
     tail, previous, rollouts = _crossover(
         data["tail"], expected, teacher, previous, report["oracle4"], order=mtp.TAIL_ORDER,
-        widths=dict.fromkeys(mtp.TAIL_ARMS, 3), signatures={"both": signatures["mtp3"]},
-        controls={"both": "both"})
+        widths=dict.fromkeys(mtp.TAIL_ARMS, 3), signatures={"siblings": signatures["mtp3"]},
+        controls={"siblings": "siblings"}, saved=data["shared_transforms"])
     # Require identical full blocks, including discarded predictions. The
     # optional final pair also passed the teacher and replay checks above.
-    full = rollouts["both"]
+    full = rollouts["siblings"]
     if rollouts["tail2"][:len(full)] != full:
         raise ValueError("Changed B3 prefix before pair fallback")
     triple["profiles"], previous = _profiles(output, report, data, previous, replay_stats, width=3)

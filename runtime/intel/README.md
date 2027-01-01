@@ -231,7 +231,7 @@ these costs remain in the 64-token wall clock.
 
 ### Verifier campaign scope
 
-The `causal_mtp3_siblings_fp16` receipt retains the serial and grouped
+The `causal_mtp3_stacked_fp16` receipt retains the serial and grouped
 controls, real MTP depth study, four-arm B3 crossover, prefix checks,
 GPU replays, route checks and post-timing draft ranks. The new study adds
 16 timed trials and two replays. The controller limits are unchanged. The
@@ -240,7 +240,7 @@ in the new receipt.
 
 ### Taking a final pair after B3
 
-Four ABBA cycles compare the unchanged `both` rollout against `tail2`.
+Four ABBA cycles compare the `siblings` rollout against `tail2`.
 Both use the same B3 list, direct input, delta16 and FP16 KV. When two
 positions remain, the candidate makes one real MTP proposal and submits
 the existing grouped two-position list with its original recurrence.
@@ -350,12 +350,12 @@ a four-arm Williams square and its reverse for eight trials per arm.
 | Arm | Dense projections | Dispatches |
 | --- | --- | --- |
 | base | dense3 with sparse expert groups | 1,625 |
-| planes | signed U27 and tiled planes with compact experts | 1,625 |
-| siblings | tile3 with shared input transforms and compact experts | 1,625 minus shared transforms |
-| both | tile3 with compact experts | 1,625 |
+| planes2 | signed U27 and tiled planes with paired experts | 1,625 |
+| siblings | planes2 with shared input transforms | 1,625 minus shared transforms |
+| fused3 | tile3 block reads with paired experts | 1,625 |
 
-Compare `siblings` to `both`. Lists 44 and 45 use the same kernel
-bindings as the two control lists. Adjacent projections of a common
+Compare `siblings` to `planes2`. Lists 44 and 45 use the same kernel
+bindings as lists 26 and 30. Adjacent projections of a common
 input can consume one signed Hadamard transform when their block size,
 sign pointer, input range, shape and output allocation all agree.
 Keep the last transform buffer and redirect only the matrix inputs.
@@ -377,8 +377,9 @@ have 256 or 2,048 input columns and at least 8,192 output rows. This mapping
 halves logical activation requests on complete pairs. The change in
 physical memory traffic depends on cache behavior.
 
-Compare `planes` directly with `both`. Their routing, grid dimensions
-and accumulation order match. The candidate precomputes centered U27
+Compare `planes2` directly with the previous `fused3` winner. They
+use the same paired gate/up and down projections. Their dense input
+loads and weight encodings differ. The candidate precomputes centered U27
 digits in the range −13 through 13 and stores eight consecutive signed
 five-bit fields per lane. The first six fit in the low word, the seventh
 spans the word and the high byte, and the eighth occupies the remaining
@@ -391,9 +392,9 @@ high bytes, and the final 2N bytes store binary16 scales. Every SIMD16
 low-word load starts at a 64-byte boundary. An unpaired final row
 reuses its own addresses and stores only its three live outputs.
 The other 292 matrices retain the signed row layout. Lists 26 and 30
-now identify this experiment. Archived `signed` results used row layout
-throughout, so the same-run `both` comparison includes both recoding
-and layout changes.
+now pair expert rows. Archived `planes` receipts used a single expert
+row per subgroup. Both signed programs share the same weight cache
+regardless of which list is recorded first.
 
 For the crossover both encodings remain resident. The extra copy for
 415 matrices occupies 1,407,471,616 bytes, recorded as `signed_bytes`.
@@ -418,7 +419,7 @@ halves logical down activation reads. The packed weights, live outputs
 and 512 gate/up rows are unchanged. The archived tile arm used sparse
 descriptors. All current B3 variants except base use compact descriptors.
 
-The archived gu2 arm reads one activation for two gate and two up coefficients.
+The gu2 kernel in all three paired variants reads one activation for two gate and two up coefficients.
 Each output retains its own scale, accumulator and SIMD16 reduction. Both
 tiers keep the packed row layout. The X grid drops from 512 to 256.
 The block arm uses three subgroup block reads of eight words per lane

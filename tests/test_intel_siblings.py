@@ -191,7 +191,7 @@ class SiblingTests(unittest.TestCase):
         for key, program in recordings.items():
             self.assertEqual(len(program), 1585 if key in (44, 45) else 1625)
         self.assertEqual(bytes(recordings[44]), bytes(recordings[45]))
-        self.assertEqual(labels[mtp.TRACE_TRIPLE_BOTH].count("hadamard") -
+        self.assertEqual(labels[mtp.TRACE_SIGNED].count("hadamard") -
                          labels[mtp.TRACE_SIBLINGS].count("hadamard"), 40)
 
     def test_reject_invalid_savings_or_changed_stages(self):
