@@ -51,17 +51,21 @@ class Delta16(unittest.TestCase):
                 start = memory + row*d
                 a[start:start+d] = array("f", (rng.uniform(-2, 2) for _ in range(d)))
             b = a[:]
+            fixed = a[:]
             previous = 0
             for committed in (1, 1, 1, 3, 2):
                 # New inputs replace the rejected suffix. Leave old states in
                 # the other slots so consuming one is visible in the result.
-                a[conv:bias] = b[conv:bias] = array("f", (rng.uniform(-0.5, 0.5) for _ in range(bias-conv)))
-                a[1] = b[1] = previous
+                a[conv:bias] = b[conv:bias] = fixed[conv:bias] = array(
+                    "f", (rng.uniform(-0.5, 0.5) for _ in range(bias-conv)))
+                a[1] = b[1] = fixed[1] = previous
                 for row in rows:
                     self.row(0, row, a.buffer_info()[0], p)
                     self.row(1, row, b.buffer_info()[0], p)
+                    self.row(2, row, fixed.buffer_info()[0], p)
                 with self.subTest(fused=fused, previous=previous):
                     self.assertTrue(a.tobytes() == b.tobytes(), "Divergent state, output or guard")
+                    self.assertTrue(a.tobytes() == fixed.tobytes(), "Fixed B3 state, output or guard mismatch")
                     self.assertNotEqual(b[output + (batch-1)*inner + rows[-1]], -91.0)
                 previous = (previous + committed) % 4
 
@@ -132,4 +136,8 @@ class Delta16(unittest.TestCase):
                 bad = type(p).from_buffer_copy(p)
                 bad[index] = value
                 self.row(1, 0, None, bad)
+                self.row(2, 0, None, bad)
             self.row(1, 4096, None, p)
+            self.row(2, 4096, None, p)
+        # A valid four-position descriptor is still invalid for the fixed B3 entry.
+        self.row(2, 0, None, p)
