@@ -638,6 +638,13 @@ void bs_mtp_reset(Engine *e, const float *initial, size_t n) {
     reset_state(e, initial, n, MTP_FULL);
 }
 
+// Only the matched native candidates support direct target input staging.
+static U direct_frame_bytes(U variant) {
+    if (variant >= TRIPLE_BASE && variant <= TRACE_TRIPLE_BOTH) return 3*FRAME;
+    if (variant == QUAD_BOTH) return 4*FRAME;
+    return 0;
+}
+
 // Borrow the synchronous queue's existing shared upload buffer. The caller
 // fills it between submissions and must reacquire it after changing lists.
 unsigned char *bs_frames(Engine *e, U bytes) {
@@ -645,9 +652,9 @@ unsigned char *bs_frames(Engine *e, U bytes) {
     if (e->chosen == MTP_FULL) {
         if (bytes != MTP_ROW || !e->lists[MTP_FULL] || !e->lists[MTP_PRIME])
             fail("Invalid MTP input buffer");
-    } else if (e->chosen < TRIPLE_BASE || e->chosen > TRACE_TRIPLE_BOTH ||
-               bytes != 3*FRAME || !e->lists[e->chosen] || !e->lists[KV16]) {
-        fail("Invalid triple input buffer");
+    } else if (!direct_frame_bytes(e->chosen) || bytes != direct_frame_bytes(e->chosen) ||
+               !e->lists[e->chosen] || !e->lists[KV16]) {
+        fail("Invalid target input buffer");
     }
     return e->frames;
 }
@@ -668,7 +675,7 @@ static uint64_t predict(Engine *e, U batch, const unsigned char *raw, U *ids) {
     U selected = verification_width(e->chosen) && batch == 1 ? KV16 :
                  e->chosen == PAIRED && batch == 1 ? BASELINE : e->chosen;
     if (!raw || !ids || selected >= LISTS || !e->lists[selected]) fail("Invalid decode request");
-    if (raw == e->frames) (void)bs_frames(e, 3*FRAME);
+    if (raw == e->frames) (void)bs_frames(e, direct_frame_bytes(e->chosen));
     else memcpy(e->frames, raw, batch*FRAME);
     e->arena[0] = (float)e->cursor;
     e->arena[1] = (float)(e->cursor % 4);
