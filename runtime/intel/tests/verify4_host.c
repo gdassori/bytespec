@@ -65,8 +65,10 @@ static void check(int copied) {
 }
 
 static const unsigned char *upload(void) {
-    if (engine.chosen < TRIPLE_BASE || engine.chosen > TRACE_TRIPLE_BOTH) return raw;
-    unsigned char *direct = bs_frames(&engine, 3*FRAME);
+    U bytes = engine.chosen == QUAD_BOTH ? 4*FRAME :
+              engine.chosen >= TRIPLE_BASE && engine.chosen <= TRACE_TRIPLE_BOTH ? 3*FRAME : 0;
+    if (!bytes) return raw;
+    unsigned char *direct = bs_frames(&engine, bytes);
     assert(direct == frames);
     memcpy(direct, raw, batch*FRAME);
     return direct;
@@ -346,6 +348,21 @@ static void invalid_frames(void) {
     unsigned char *stale = bs_frames(&engine, 3*FRAME);
     bs_reset(&engine, NULL, 0, KV16);
     MUST_FAIL(bs_frames(&engine, 3*FRAME));
+    MUST_FAIL(bs_step(&engine, 1, UINT32_MAX, stale, ids, hidden));
+    seed(QUAD_BOTH);
+    assert(bs_frames(&engine, 4*FRAME) == frames);
+    MUST_FAIL(bs_frames(&engine, 0));
+    MUST_FAIL(bs_frames(&engine, 3*FRAME));
+    MUST_FAIL(bs_frames(&engine, 4*FRAME-1));
+    MUST_FAIL(bs_frames(&engine, 4*FRAME+1));
+    MUST_FAIL(engine.frames = NULL; bs_frames(&engine, 4*FRAME));
+    MUST_FAIL(engine.lists[KV16] = NULL; bs_frames(&engine, 4*FRAME));
+    MUST_FAIL(engine.lists[QUAD_BOTH] = NULL; bs_frames(&engine, 4*FRAME));
+    MUST_FAIL(engine.chosen = QUAD_DELTA; bs_frames(&engine, 4*FRAME));
+    MUST_FAIL(engine.chosen = REUSE_BOTH; bs_frames(&engine, 4*FRAME));
+    MUST_FAIL(engine.chosen = TRIPLE_BOTH; bs_frames(&engine, 4*FRAME));
+    stale = bs_frames(&engine, 4*FRAME);
+    bs_reset(&engine, NULL, 0, KV16);
     MUST_FAIL(bs_step(&engine, 1, UINT32_MAX, stale, ids, hidden));
 }
 
