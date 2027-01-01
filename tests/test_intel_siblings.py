@@ -160,7 +160,7 @@ class SiblingTests(unittest.TestCase):
             h[4][0] = 4000
         self.assertEqual(share(ops), ops)
 
-    def test_record_widths_shares_only_the_two_sibling_lists(self):
+    def test_record_widths_shares_only_the_three_short_b3_variants(self):
         # Keep real expert grouping, stage labels and native command packing.
         # Pad with unrelated dispatches to exercise the pinned list budgets.
         ops = {}
@@ -188,12 +188,17 @@ class SiblingTests(unittest.TestCase):
 
         with patch.object(worker, "optimize", optimize), patch.object(worker, "compact_kv", lambda p, batch: p):
             worker.Target.record_widths(target)
+        short = {44, 45, 50, 51, 52, 53}
+        self.assertEqual(set(recordings), {23, 24, 28} | short)
+        self.assertEqual(set(labels), {mtp.KV16, 28, 45, 51, 53})
         for key, program in recordings.items():
-            self.assertEqual(len(program), 1585 if key in (46, 47, 48, 49) else 1625)
-        for variant in (47, 48, 49):
-            self.assertEqual(bytes(recordings[46]), bytes(recordings[variant]))
-        self.assertEqual(labels[mtp.TRACE_FUSED3].count("hadamard") -
-                         labels[mtp.TRACE_DOWN4].count("hadamard"), 40)
+            self.assertEqual(len(program), 1585 if key in short else 1625)
+        self.assertEqual(bytes(recordings[24]), bytes(recordings[28]))
+        for variant in short:
+            self.assertEqual(bytes(recordings[44]), bytes(recordings[variant]))
+        for trace in (45, 51, 53):
+            self.assertEqual(labels[trace], labels[45])
+            self.assertEqual(labels[28].count("hadamard") - labels[trace].count("hadamard"), 40)
 
     def test_reject_invalid_savings_or_changed_stages(self):
         validate(["hadamard", "shared_gate"], ["shared_gate"])

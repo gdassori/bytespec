@@ -231,16 +231,21 @@ these costs remain in the 64-token wall clock.
 
 ### Verifier campaign scope
 
-The `causal_mtp3_down4_fp16` receipt retains the serial and grouped
+The `causal_mtp3_selective_fp16` receipt retains the serial and grouped
 controls, real MTP depth study, four-arm B3 crossover, prefix checks,
-GPU replays, route checks and post-timing draft ranks. The new study adds
-16 timed trials and two replays. The controller limits are unchanged. The
-supervisor rejects mixed schemas, including any archived side section
-in the new receipt.
+GPU replays, route checks and post-timing draft ranks. All four arms use
+serial KV16 for the final one or two positions. The controller limits are
+unchanged. The supervisor rejects mixed schemas, including any archived
+side section in the new receipt.
 
-### Taking a final pair after B3
+### Archived final-pair study
 
-Four ABBA cycles compare `fixed2` against `down4_pair` with the same
+The first matched comparison on the ThinkPad rejected the extra proposal.
+Across four ABBA cycles it added 22.02 ms to the median tail (165.92 vs
+143.90 ms), losing six of eight trials. The final pair still has separate
+offline checks for acceptance, rollback and discarded predictions.
+
+The last archived panel compared `fixed2` against `down4_pair` with the same
 final pair. Both use direct input, delta16 and FP16 KV. With exactly
 two positions left, each makes one real MTP proposal and submits
 the existing grouped two-position list with its original recurrence.
@@ -369,11 +374,24 @@ a four-arm Williams square and its reverse for eight trials per arm.
 | Arm | Dense projections | Dispatches |
 | --- | --- | --- |
 | base | dense3 with sparse expert groups | 1,625 |
-| fixed | fixed QKV and mixer with shared transforms | 1,625 minus shared transforms |
-| down4 | fixed with four expert down rows per subgroup | 1,625 minus shared transforms |
-| fused3 | tile3 block reads with paired experts | 1,625 |
+| selective | signed mixer up, original layout elsewhere, paired experts | 1,625 minus shared transforms |
+| siblings | signed layout everywhere, paired experts | 1,625 minus shared transforms |
+| selective4 | selective with four expert down rows per subgroup | 1,625 minus shared transforms |
 
-Compare `down4` to `fixed`. Lists 46 and 47 use the same weights,
+The two previous matched replays showed a 0.89 to 0.91 ms gain on mixer up
+but a combined 0.84 to 0.87 ms loss on SSM output and low vocabulary
+projection when using the signed layout across all 415 matrices.
+Compare `selective` with `siblings` to test that tradeoff. Lists 50 and
+51 use tile3_planes for the 81 mixer up matrices, tile3_block for the
+other 42 large products and dense3 for the 292 remaining U27 products.
+Lists 52 and 53 use the same projections and change only the 40 expert
+down calls. Compare `selective4` with `selective` to isolate this change.
+The sparse base still supplies the reference routes and predictions.
+
+In the previous comparison, specializing both QKV and mixer up increased
+the median full verification time from 71.61 to 72.20 ms, losing seven of
+eight TG64 trials. The active comparison excludes those fixed kernels.
+Archived lists 46 and 47 use the same weights,
 transforms and dispatch grids as lists 44 and 45. They specialize the
 30 recurrent QKV projections (2,048 inputs and 12,288 outputs) and
 81 mixer up projections (256 inputs and 8,192 outputs). Both shapes
@@ -404,7 +422,7 @@ have 256 or 2,048 input columns and at least 8,192 output rows. This mapping
 halves logical activation requests on complete pairs. The change in
 physical memory traffic depends on cache behavior.
 
-The `fixed` and `fused3` arms use the same paired expert projections.
+The `siblings` and archived `fused3` arms use the same paired experts.
 Their transforms, dense input loads and weight encodings differ. The
 signed layout precomputes centered U27
 digits in the range −13 through 13 and stores eight consecutive signed
@@ -413,15 +431,14 @@ spans the word and the high byte, and the eighth occupies the remaining
 five bits. This replaces the separate high-bit lookup and subtraction
 for each digit. Scales and total bytes per projection are unchanged.
 
-The 123 tiled matrices use three contiguous planes per matrix. For N
+In `siblings` the 123 tiled matrices use three contiguous planes per matrix. For N
 blocks the first 64N bytes store low words, the next 16N bytes store
 high bytes, and the final 2N bytes store binary16 scales. Every SIMD16
 low-word load starts at a 64-byte boundary. An unpaired final row
 reuses its own addresses and stores only its three live outputs.
 The other 292 matrices retain the signed row layout. Lists 26 and 30
 now pair expert rows. Archived `planes` receipts used a single expert
-row per subgroup. Both signed programs share the same weight cache
-regardless of which list is recorded first.
+row per subgroup. All signed projections share a cache regardless of recording order.
 
 For the crossover both encodings remain resident. The extra copy for
 415 matrices occupies 1,407,471,616 bytes, recorded as `signed_bytes`.
@@ -446,7 +463,7 @@ halves logical down activation reads. The packed weights, live outputs
 and 512 gate/up rows are unchanged. The archived tile arm used sparse
 descriptors. All current B3 variants except base use compact descriptors.
 
-Lists 48 and 49 keep the same signed weights, shared transforms and
+Archived lists 48 and 49 keep the same signed weights, shared transforms and
 projection kernels as 46 and 47 except for the 40 expert down calls.
 Each SIMD16 subgroup in reuse_down4 consumes one activation tile for
 four adjacent P5 rows. The two pairs use offsets (0, 1) and (2, 3) with
@@ -461,7 +478,7 @@ The gu2 kernel in all three compact variants reads one activation for
 two gate and two up coefficients.
 Each output retains its own scale, accumulator and SIMD16 reduction. Both
 tiers keep the packed row layout. The X grid drops from 512 to 256.
-The block arm uses three subgroup block reads of eight words per lane
+The tile3_block kernel uses three subgroup block reads of eight words per lane
 for each full tile of 128 inputs across three positions. The number of
 logical activation bytes stays constant. The final odd row uses dense3.
 Measure any benefit using the stage clocks and the end-to-end trials.
