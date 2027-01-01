@@ -188,7 +188,7 @@ class MtpTests(unittest.TestCase):
             return 0
         return (2, 3, 8, 9, mtp.DRAFT_ROWS)[pos % 5]
 
-    def record(self):
+    def control_report(self):
         control, report = self.base.record()
         prior = self.base.root / "reuse4.json"
         rows = json.loads(prior.read_text())
@@ -198,6 +198,11 @@ class MtpTests(unittest.TestCase):
         report["reuse4"]["sha256"] = sha256(prior.read_bytes()).hexdigest()
         report.update(frequency_hz=10**9, timestamp_bits=36)
         report["lookup4"] = self.base.validate(control, report)
+        self.recordings.clear()
+        return report
+
+    def record(self):
+        report = self.control_report()
         with patch("benchmarks.native_runtime.intel_mtp_graph.build", return_value=fixture()):
             data = mtp.run(self.target, None, SimpleNamespace(fileno=lambda: 0), worker.Command)
         report["worker_wall_ns"] = perf_counter_ns() - report["worker_start_ns"]
@@ -255,43 +260,31 @@ class MtpTests(unittest.TestCase):
                 self.assertEqual(depth["stats"]["mtp4"], result["mtp"])
                 self.assertEqual(mtp.VARIANTS[3], 24)
                 self.assertEqual(result["triple"]["profiles"]["signed_bytes"], 1_407_471_616)
-                self.assertEqual(mtp.QUADS, {"op9": 18, "delta16": 32})
-                self.assertEqual(mtp.QUAD_ORDER, ("op9", "delta16", "delta16", "op9")*4)
-                quad = result["delta4"]
-                self.assertEqual(quad["speedup_vs_op9"]["op9"], 1)
-                for arm in mtp.QUADS:
-                    self.assertEqual(quad["stats"][arm], depth["stats"]["mtp4"])
-                    self.assertEqual(len(quad["tok_s"][arm]), 8)
-                    self.assertEqual(len(quad["times"][arm]), 8)
-                order = [mtp.QUADS[k] for k in (*mtp.QUAD_ORDER, *mtp.QUADS)]
-                order.extend(mtp.TRIPLES[k] for k in (*mtp.TRIPLE_ORDER, *mtp.TRIPLES))
-                self.assertEqual(mtp.CORRECTION_ORDER, ("both", "corrected", "corrected", "both")*4)
-                order.extend([27]*(len(mtp.CORRECTION_ORDER)+2))
-                order.extend([24]*len(mtp.MEMORY_ORDER))
-                order.extend(27 if arm == "both" else 33 for arm in (*mtp.MATCHED_ORDER, *mtp.MATCHED_WIDTHS))
-                order.extend([35, 34])
+                self.assertEqual(data["method"], "causal_mtp3_verifier_fp16")
+                self.assertEqual(result["method"], data["method"])
+                self.assertEqual(set(data), {"method", "profiles", "ranking", "matrix_bytes",
+                                            "signed_bytes", "seed", "backend", "draft_rows",
+                                            "weight_bytes", "full", "prime", "setup_ns", "trials",
+                                            "grouped", "mtp", "depth", "triple"})
+                self.assertEqual(set(result), {"method", "sha256", "tok_s", "median_tok_s", "speedup",
+                                               "teacher_matches", "mtp", "times", "depth", "triple",
+                                               "proposal_ranks"})
+                self.assertEqual(tuple(t["arm"] for t in data["trials"]), mtp.ORDER)
+                self.assertEqual(tuple(t["arm"] for t in data["depth"]["trials"]), mtp.DEPTH_ORDER)
+                self.assertEqual(tuple(data["depth"]["replays"]), ("mtp2", "mtp3", "mtp4"))
+                self.assertEqual(tuple(t["arm"] for t in data["triple"]["trials"]), mtp.TRIPLE_ORDER)
+                self.assertEqual(tuple(data["triple"]["replays"]), tuple(mtp.TRIPLES))
+                self.assertEqual(tuple(data["profiles"]), tuple(mtp.TRACES))
+                self.assertEqual(set(result["proposal_ranks"]), {"mtp3", "mtp4"})
+                # Pin every reset so an omitted section cannot still consume device time.
+                initial = {"fp16": 4, "lookup": 14, "grouped": 18, "mtp": 18}
+                widths = {"fp16": 4, "mtp2": 23, "mtp3": 24, "mtp4": 18}
+                order = [initial[arm] for arm in (*mtp.ORDER, "grouped", "mtp")]
+                order.extend(widths[arm] for arm in (*mtp.DEPTH_ORDER, *mtp.WIDTHS))
+                order.extend(mtp.TRIPLES[arm] for arm in (*mtp.TRIPLE_ORDER, *mtp.TRIPLES))
                 order.extend(mtp.TRACES.values())
-                matched = result["matched"]
-                self.assertEqual(matched["stats"]["both"], depth["stats"]["mtp3"])
-                self.assertEqual(matched["stats"]["quad_both"], depth["stats"]["mtp4"])
-                self.assertEqual(matched["speedup_vs_both"]["both"], 1)
-                self.assertEqual([len(v) for v in matched["tok_s"].values()], [8, 8])
-                for arm, width in mtp.MATCHED_WIDTHS.items():
-                    diagnostic = summarize(data, "matched", arm)
-                    self.assertEqual(len(diagnostic["positions"]), width-1)
-                quad_weights = matched["quad_profiles"]["active_weights"]
-                self.assertEqual(quad_weights["routes"]["unique"], quad_weights["blocks"]*40*22)
-                self.assertEqual(quad_weights["routes"]["fanout"]["4"], quad_weights["blocks"]*40)
-                self.assertEqual(self.recordings[-len(order):], order)
-                self.assertNotIn(22, self.recordings)
-                comparison = result["correction"]
-                self.assertEqual(comparison["stats"]["both"], depth["stats"]["mtp3"])
-                self.assertEqual(len(comparison["tok_s"]["corrected"]), 8)
-                blocks = data["correction"]["replays"]["corrected"]["blocks"]
-                expected = [(a["cursor"], b["cursor"]+1) for a, b in zip(blocks, blocks[1:])]
-                self.assertEqual(self.anchor_calls, expected*9)
-                if mode == "mixed":
-                    self.assertNotEqual(comparison["stats"]["both"], comparison["stats"]["corrected"])
+                self.assertEqual(self.recordings, order)
+                self.assertEqual(self.anchor_calls, [])
                 triple = result["triple"]
                 self.assertEqual(triple["speedup_vs_base"]["base"], 1)
                 self.assertEqual(triple["speedup_vs_both"]["planes"],
@@ -309,8 +302,6 @@ class MtpTests(unittest.TestCase):
                         self.assertTrue(0 < ranks[0]["top2"] < ranks[0]["top4"] < ranks[0]["top8"])
                     if mode == "all":
                         self.assertTrue(all(r["top1"] == 64//width for r in ranks))
-                self.assertEqual(set(result["memory"]["tok_s"]), {"mtp3", "base"})
-                self.assertTrue(all(len(v) == 8 for v in result["memory"]["tok_s"].values()))
                 traffic = triple["profiles"]["active_weights"]
                 self.assertEqual(traffic["routes"]["unique"], traffic["blocks"]*40*15)
                 self.assertEqual(traffic["dense_bytes_per_block"], 1_524_453_376)
@@ -349,6 +340,43 @@ class MtpTests(unittest.TestCase):
                 committed = 64-depth["stats"]["mtp3"]["serial_steps"]
                 self.assertEqual(self.target.history, [worker.SEED, *self.base.tokens[:committed]])
 
+    def test_archived_diagnostics_and_correction_anchors(self):
+        draft = mtp.Draft(self.target.lib, 123, fixture(), self.target.gather)
+        archive = dict(method="causal_mtp3_grouped_fp16", mtp=mtp.decode(self.target, draft, replay=True))
+        self.assertEqual(mtp.QUADS, {"op9": 18, "delta16": 32})
+        for section, arms in (("delta4", tuple(mtp.QUADS)), ("correction", ("both", "corrected"))):
+            first, second = arms
+            order = (first, second, second, first)*4
+            trials = [mtp.decode(self.target, draft, arm=arm) for arm in order]
+            replays = {arm: mtp.decode(self.target, draft, arm=arm, replay=True) for arm in arms}
+            archive[section] = dict(trials=trials, replays=replays)
+            for arm in arms:
+                self.assertEqual(summarize(archive, section, arm)["timed_trials"], 8)
+                with self.assertRaises(ValueError):
+                    summarize(dict(archive, method=mtp.METHOD), section, arm)
+        replays = archive["correction"]["replays"]
+        blocks = replays["corrected"]["blocks"]
+        expected = [(a["cursor"], b["cursor"]+1) for a, b in zip(blocks, blocks[1:])]
+        self.assertEqual(self.anchor_calls, expected*9)
+        self.assertNotEqual([b["committed"] for b in blocks],
+                            [b["committed"] for b in replays["both"]["blocks"]])
+
+    def test_archived_quad_profiles(self):
+        report = self.control_report()
+        draft = mtp.Draft(self.target.lib, 123, fixture(), self.target.gather)
+        matched = mtp.matched_widths(self.target, draft)
+        reference = matched["replays"]["quad_both"]
+        profiles = {arm: mtp._profile(self.target, variant, reference)
+                    for arm, variant in mtp.QUAD_TRACES.items()}
+        data = dict(matched=matched, matrix_bytes=self.target.bytes, quad_profiles=profiles)
+        summary, _ = session._profiles(self.base.root, report, data, 0, replay_stats, width=4)
+        weights = summary["active_weights"]
+        self.assertEqual(weights["routes"]["unique"], weights["blocks"]*40*22)
+        self.assertEqual(weights["routes"]["fanout"]["4"], weights["blocks"]*40)
+        profiles["quad_both"]["samples"][0]["route_sha256"] = "0"*64
+        with self.assertRaisesRegex(ValueError, "Changed expert routes"):
+            session._profiles(self.base.root, report, data, 0, replay_stats, width=4)
+
     def test_matched_widths_direct_staging(self):
         draft = mtp.Draft(self.target.lib, 123, fixture(), self.target.gather)
         del self.target.counts[mtp.QUAD_BOTH]
@@ -372,6 +400,11 @@ class MtpTests(unittest.TestCase):
                 first, second = (data["replays"][arm] for arm in mtp.MATCHED_WIDTHS)
                 for field in ("tokens", "teacher", "state_sha256", "hidden_sha256"):
                     self.assertEqual(first[field], second[field])
+                archive = dict(method="causal_mtp3_grouped_fp16", mtp=second, matched=data)
+                for arm, width in mtp.MATCHED_WIDTHS.items():
+                    self.assertEqual(len(summarize(archive, "matched", arm)["positions"]), width-1)
+                    with self.assertRaises(ValueError):
+                        summarize(dict(archive, method=mtp.METHOD), "matched", arm)
 
     def test_prefix_checks_each_list_and_all_hidden_rows(self):
         mtp.check_prefix(self.target, self.base.reference)
@@ -439,24 +472,14 @@ class MtpTests(unittest.TestCase):
                 (("profiles", "block", "samples", 0, "route_sha256"), "f"*64),
                 (("profiles", "experts2", "samples", 0, "winners", 2), 745),
                 (("profiles", "fused3", "start_ns"), 1),
-                (("matched", "trials", 1, "arm"), "both"),
-                (("matched", "trials", 1, "blocks", 0, "winners", 3), 987),
-                (("matched", "trials", 1, "blocks", 0, "proposals", 2), 888),
-                (("matched", "trials", 0, "queue_ns", 0), 10**12),
-                (("matched", "replays", "quad_both", "hidden_sha256"), "a"*64),
-                (("matched", "replays", "quad_both", "state_sha256"), "b"*64),
-                (("quad_profiles", "delta16", "samples", 0, "routes", 31), 256),
-                (("quad_profiles", "delta16", "samples", 0, "routes", 63), 0),
-                (("quad_profiles", "quad_both", "samples", 0, "route_sha256"), "0"*64),
-                (("quad_profiles", "quad_both", "samples", 0, "winners", 3), 987),
-                (("quad_profiles", "quad_both", "samples", 0, "cursor"), False),
-                (("quad_profiles", "quad_both", "start_ns"), 1),
-                (("quad_profiles", "quad_both", "samples", 0, "ticks", "other"), 0),
-                (("correction", "trials", 1, "arm"), "both"),
-                (("correction", "trials", 1, "blocks", 0, "winners", 2), 987),
-                (("correction", "trials", 0, "queue_ns", 0), 10**12),
-                (("correction", "replays", "corrected", "teacher", 1), 555),
-                (("correction", "replays", "corrected", "state_sha256"), "a"*64),
+                (("method",), "causal_mtp3_grouped_fp16"),
+                (("delta4",), {}), (("correction",), {}), (("memory_trials",), []),
+                (("matched",), {}), (("quad_profiles",), {}),
+                (("depth", "replays", "mtp4", "hidden_sha256"), "a"*64),
+                (("depth", "replays", "mtp4", "state_sha256"), "b"*64),
+                (("depth", "replays", "mtp4", "teacher", 63), 555),
+                (("depth", "replays", "mtp4", "blocks", 0, "winners", 3), 987),
+                (("depth", "replays", "mtp4", "blocks", 0, "proposals", 2), 888),
                 (("ranking", "start_ns"), 1),
                 (("ranking", "elapsed_ns"), 10**15),
                 (("ranking", "rows", "mtp3", 0, "cursor"), False),
@@ -466,13 +489,6 @@ class MtpTests(unittest.TestCase):
                 (("ranking", "rows", "mtp4", 0, "ranks", 0), 4),
                 (("ranking", "rows", "mtp4", 0, "ranks", 0), False),
                 (("ranking", "rows", "mtp4", 0, "ranks", 0), mtp.DRAFT_ROWS+1),
-                (("delta4", "trials", 0, "arm"), "delta16"),
-                (("delta4", "trials", 1, "queue_ns", 0), 10**12),
-                (("delta4", "trials", 1, "blocks", 0, "winners", 3), 777),
-                (("delta4", "trials", 1, "blocks", 0, "proposals", 2), 555),
-                (("delta4", "replays", "op9", "hidden_sha256"), "a"*64),
-                (("delta4", "replays", "delta16", "state_sha256"), "c"*64),
-                (("delta4", "replays", "delta16", "teacher", 63), 555),
                 (("profiles", "planes", "samples", 0, "winners", 2), 882),
                 (("profiles", "both", "samples", 0, "cursor"), False),
                 (("profiles", "down2", "samples", 0, "ticks", "expert_groups"), 0),
@@ -480,8 +496,6 @@ class MtpTests(unittest.TestCase):
                 (("profiles", "both", "samples", 0, "route_sha256"), "a"*64),
                 (("profiles", "planes", "samples", 0, "route_sha256"), "f"*64),
                 (("profiles", "base", "samples", 0, "routes", 0), 999),
-                (("memory_trials", 0, "arm"), "base"),
-                (("memory_trials", 0, "blocks", 0, "winners", 2), 777),
                 (("matrix_bytes",), 1),
                 (("signed_bytes",), 0),
                 (("signed_bytes",), mtp.SIGNED_BYTES*2),

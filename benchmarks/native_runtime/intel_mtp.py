@@ -42,7 +42,7 @@ def commands(graph, indices, command_type):
 
 
 FILE = "mtp4.json"
-METHOD = "causal_mtp3_grouped_fp16"
+METHOD = "causal_mtp3_verifier_fp16"
 ARMS = ("fp16", "lookup", "grouped", "mtp")
 ORDER = tuple(ARMS[(i+j) % 4] for i in range(4) for j in (0, 1, 3, 2))
 WIDTHS = {"mtp2": 2, "mtp3": 3, "mtp4": 4}
@@ -55,11 +55,9 @@ TRACES = {"base": TRACE_BASE3, "down2": TRACE_DOWN2, "planes": TRACE_SIGNED,
           "gu2": TRACE_GU2, "block": TRACE_BLOCK, "experts2": TRACE_EXPERTS2,
           "fused3": TRACE_FUSED3, "both": TRACE_TRIPLE_BOTH}
 QUADS = {"op9": REUSE_BOTH, "delta16": QUAD_DELTA}
-QUAD_ORDER = ("op9", "delta16", "delta16", "op9") * 4
 MATCHED_WIDTHS = {"both": 3, "quad_both": 4}
 MATCHED_ORDER = ("both", "quad_both", "quad_both", "both") * 4
 QUAD_TRACES = {"delta16": TRACE_QUAD_DELTA, "quad_both": TRACE_QUAD_BOTH}
-CORRECTION_ORDER = ("both", "corrected", "corrected", "both") * 4
 
 
 def _balanced(arms):
@@ -73,9 +71,6 @@ def _balanced(arms):
 
 DEPTH_ORDER = _balanced(DEPTH_ARMS)
 TRIPLE_ORDER = _balanced(tuple(TRIPLES))
-# Identical kernel lists, different input staging. The comparison uses
-# the original gather in mtp3 and shared input buffers in base.
-MEMORY_ORDER = ("mtp3", "base", "base", "mtp3") * 4
 PACKED_BYTES = 987_115_520
 FULL, PRIME = 41, 12
 # The planes arm duplicates only U27_1 weights. The two routers per layer
@@ -406,30 +401,19 @@ def run(target, core_path, core, command_type):
         depth_trials = [target.measure() if arm == "fp16" else decode(target, draft, arm=arm)
                         for arm in DEPTH_ORDER]
         replays = {arm: decode(target, draft, arm=arm, replay=True) for arm in WIDTHS}
-        quad_trials = [decode(target, draft, arm=arm) for arm in QUAD_ORDER]
-        quad_replays = {arm: decode(target, draft, arm=arm, replay=True) for arm in QUADS}
         triple_trials = [decode(target, draft, arm=arm) for arm in TRIPLE_ORDER]
         triple_replays = {arm: decode(target, draft, arm=arm, replay=True) for arm in TRIPLES}
-        correction_trials = [decode(target, draft, arm=arm) for arm in CORRECTION_ORDER]
-        correction_replays = {arm: decode(target, draft, arm=arm, replay=True)
-                              for arm in ("both", "corrected")}
-        memory_trials = [decode(target, draft, arm=arm) for arm in MEMORY_ORDER]
-        matched = matched_widths(target, draft)
-        quad_profiles = {arm: _profile(target, variant, matched["replays"]["quad_both"])
-                         for arm, variant in QUAD_TRACES.items()}
         profiles = {arm: _profile(target, variant, triple_replays["base"])
                     for arm, variant in TRACES.items()}
         begin = perf_counter_ns()
         ranks = {arm: _rank_replay(draft, replays[arm], states) for arm in ("mtp3", "mtp4")}
         ranking = dict(start_ns=begin, elapsed_ns=perf_counter_ns()-begin, rows=ranks)
-        return dict(method=METHOD, profiles=profiles, memory_trials=memory_trials, ranking=ranking,
+        return dict(method=METHOD, profiles=profiles, ranking=ranking,
                     matrix_bytes=target.bytes, signed_bytes=signed_bytes,
                     seed=SEED, backend="level_zero", draft_rows=DRAFT_ROWS,
                     weight_bytes=resident, full=FULL, prime=PRIME, setup_ns=setup,
-                    trials=trials, grouped=grouped, mtp=mtp, matched=matched, quad_profiles=quad_profiles,
+                    trials=trials, grouped=grouped, mtp=mtp,
                     depth=dict(trials=depth_trials, replays=replays),
-                    delta4=dict(trials=quad_trials, replays=quad_replays),
-                    correction=dict(trials=correction_trials, replays=correction_replays),
                     triple=dict(trials=triple_trials, replays=triple_replays))
     finally:
         lib.bs_destroy(engine)
