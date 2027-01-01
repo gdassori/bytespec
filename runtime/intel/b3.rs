@@ -78,6 +78,13 @@ pub unsafe fn decode<G: Gather>(
     target: *mut c_void, draft: *mut c_void, frames: &mut [Frame; 3],
     row: &mut Row, gather: &mut G,
 ) -> Result<Trial, Error<G::Error>> {
+    decode_inner(target,draft,frames,row,gather,None)
+}
+
+unsafe fn decode_inner<G: Gather>(
+    target: *mut c_void, draft: *mut c_void, frames: &mut [Frame; 3],
+    row: &mut Row, gather: &mut G, mut states: Option<&mut Vec<Hidden>>,
+) -> Result<Trial, Error<G::Error>> {
     let mut history: [Hidden; 3] = [[0.; 8192]; 3];
     let mut tentative: [Hidden; 2] = [[0.; 8192]; 2];
     let mut steps = Vec::with_capacity(COUNT);
@@ -91,6 +98,7 @@ pub unsafe fn decode<G: Gather>(
     if first >= VOCAB {
         return Err(Error::InvalidToken);
     }
+    if let Some(buf) = states.as_mut() { buf.push(history[0]); }
     let (mut pos, mut token, mut last) = (0, first, 0);
     let start_ns = monotonic_ns();
     while pos < COUNT {
@@ -144,6 +152,7 @@ pub unsafe fn decode<G: Gather>(
                                                history[j - 1].as_ptr(), ptr::null_mut(), ptr::null_mut());
         }
         step.prime_wall_ns = monotonic_ns() - before_prime;
+        if let Some(buf) = states.as_mut() { buf.extend_from_slice(&history[..expected]); }
         last = expected - 1;
         token = step.winners[last];
         pos += expected;

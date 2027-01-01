@@ -2,6 +2,7 @@
 use super::{decode, gguf::Directory, Error, Frame, Gather, Row, Trial};
 use std::{ffi::c_void, fs::File, io, mem::size_of, os::fd::AsRawFd, ptr::NonNull};
 
+const TUNED: u32 = 2;
 const KV16: u32 = 4;
 const TRIPLE_DELTA_MIXER: u32 = 66;
 
@@ -94,7 +95,15 @@ impl<'a> Session<'a> {
         let (target, device) = Engine::load(file, dir, &main, false)?;
         let (draft, other) = Engine::load(file, dir, &mtp, true)?;
         if device != other { return Err(invalid()); }
-        for (variant, program) in [(KV16, main.program), (TRIPLE_DELTA_MIXER, verifier)] {
+        let mut fp32 = main.program.to_vec();
+        for cmd in &mut fp32 {
+            match cmd.op {
+                11 => { cmd.params[7] = cmd.params[6] + 33280; cmd.params[14] = 0; }
+                12 => { cmd.params[3] = cmd.params[2] + 33280; cmd.params[8] = 0; }
+                _ => {}
+            }
+        }
+        for (variant, program) in [(TUNED,fp32.as_slice()),(KV16,main.program),(TRIPLE_DELTA_MIXER,verifier)] {
             if bs_record(target.0.as_ptr(), variant, program.len() as u32,
                          program.as_ptr()) != fused_layers {
                 return Err(invalid());
@@ -227,11 +236,11 @@ extern "C" {
 impl Session<'_> {
     /// Greedy control, outside the timed B3 trials. The one-position path
     /// uses a host frame, since direct shared ingress is B3-only.
-    pub fn greedy<G: Gather>(&mut self, gather: &mut G) -> Result<[u32; 65], Error<G::Error>> {
+    pub fn greedy<G: Gather>(&mut self, gather: &mut G, fp16: bool) -> Result<[u32; 65], Error<G::Error>> {
         let target = self.target.0.as_ptr();
         let mut inputs = [super::SEED; 66];
         let mut frame = [0; 3456];
-        unsafe { bs_reset(target, self.initial.as_ptr(), self.initial.len(), KV16); }
+        unsafe { bs_reset(target, self.initial.as_ptr(), self.initial.len(), if fp16 { KV16 } else { TUNED }); }
         for i in 0..65 {
             gather.frame(&inputs[..=i], &mut frame).map_err(Error::Gather)?;
             let mut next = u32::MAX;
@@ -263,5 +272,36 @@ impl Session<'_> {
             pos += bytes.len();
         }
         Ok(expected.len() == pos)
+    }
+}
+
+impl Session<'_> {
+    /// Rebuild the draft cache from verified predecessor states outside timing.
+    pub fn teacher<G: Gather>(&mut self, gather: &mut G) -> Result<(Trial,[u32;64]), Error<G::Error>> {
+        let target = self.target.0.as_ptr();
+        let draft = self.draft.0.as_ptr();
+        let mut states = Vec::with_capacity(65);
+        let replay = unsafe {
+            bs_reset(target,self.initial.as_ptr(),self.initial.len(),TRIPLE_DELTA_MIXER);
+            bs_mtp_reset_mode(draft,self.mtp_initial.as_ptr(),self.mtp_initial.len(),1);
+            let frames=bs_frames(target,size_of::<[Frame;3]>() as u32).cast::<[Frame;3]>();
+            let row=bs_frames(draft,size_of::<Row>() as u32).cast::<Row>();
+            assert!(!frames.is_null() && !row.is_null());
+            super::decode_inner(target,draft,&mut *frames,&mut *row,gather,Some(&mut states))?
+        };
+        unsafe { bs_mtp_reset_mode(draft,self.mtp_initial.as_ptr(),self.mtp_initial.len(),0); }
+        let mut ids=[u32::MAX;64];
+        let mut row=[0;1280];
+        let mut output=[0f32;8192];
+        for i in 0..64 {
+            let token=if i==0 { replay.first } else { replay.tokens[i-1] };
+            gather.row(token,&mut row).map_err(Error::Gather)?;
+            unsafe {
+                super::bs_mtp_step(draft,i as u32,0,row.as_ptr(),states[i].as_ptr(),
+                                   &mut ids[i],output.as_mut_ptr());
+            }
+            if ids[i]>=super::VOCAB { return Err(Error::InvalidToken); }
+        }
+        Ok((replay,ids))
     }
 }
