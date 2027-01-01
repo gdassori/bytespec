@@ -840,7 +840,8 @@ BS_MAT_INLINE uint bs_member_count(uint word, uint z, uint slots, uint compact) 
 // weight once, then interleave independent MADs in original token order.
 BS_MAT_INLINE void bs_reuse_row(global float *a, global const uint *p,
                                 global const uchar *gate, global const uchar *up,
-                                uint row, uint word, uint count, int gate_up, int pentary, uint rows) {
+                                uint row, uint word, uint count, int gate_up, int pentary, uint rows,
+                                int block_input) {
     // The two input pointers address separate projections for gate/up,
     // or the first and second halves of one down tile. Each adjacent
     // row has its own codes, scales, accumulator and SIMD16 reduction.
@@ -869,6 +870,14 @@ BS_MAT_INLINE void bs_reuse_row(global float *a, global const uint *p,
         const uint u1 = four ? bs_gu_codes(up + pitch + bytes*b, lane, pentary) : 0;
         const float sg1 = !four ? 0.0f : pentary ? bs_half_load(gs + pitch + 2*b) : bs_t3_scale(gs[pitch+b]);
         const float su1 = !four ? 0.0f : pentary ? bs_half_load(us + pitch + 2*b) : bs_t3_scale(us[pitch+b]);
+        // Each SIMD16 member reads its eight activation columns from a
+        // subgroup-uniform base. Preserve each independent MAD chain.
+        uint8 input[4];
+        if (block_input) {
+            #pragma unroll 4
+            for (uint t = 0; t < count; ++t)
+                input[t] = intel_sub_group_block_read8((global const uint *)(a + src[t] - lane + 128*b));
+        }
         bs_gu_pair parts[4], next[4];
         #pragma unroll 8
         for (uint j = 0; j < 8; ++j) {
@@ -878,7 +887,7 @@ BS_MAT_INLINE void bs_reuse_row(global float *a, global const uint *p,
             const float wu1 = four ? bs_gu_weight(u1, j, pentary) : 0.0f;
             #pragma unroll 4
             for (uint t = 0; t < count; ++t) {
-                const float v = a[src[t] + 128*b + 16*j];
+                const float v = block_input ? as_float(input[t][j]) : a[src[t] + 128*b + 16*j];
                 parts[t].gate = !j ? wg*v : bs_mad16(wg, v, parts[t].gate);
                 if (dual) parts[t].up = !j ? wu*v : bs_mad16(wu, v, parts[t].up);
                 if (four) {
@@ -918,11 +927,12 @@ BS_MAT_INLINE void bs_reuse_row(global float *a, global const uint *p,
 
 BS_MAT_INLINE void bs_reuse_dispatch(global float *a, global const uint *p,
                                      global const uchar *g, global const uchar *u,
-                                     uint row, uint word, uint count, int gate_up, int pentary, uint rows) {
-    if (count == 1) bs_reuse_row(a, p, g, u, row, word, 1, gate_up, pentary, rows);
-    else if (count == 2) bs_reuse_row(a, p, g, u, row, word, 2, gate_up, pentary, rows);
-    else if (count == 3) bs_reuse_row(a, p, g, u, row, word, 3, gate_up, pentary, rows);
-    else if (rows == 1) bs_reuse_row(a, p, g, u, row, word, 4, gate_up, pentary, rows);
+                                     uint row, uint word, uint count, int gate_up, int pentary, uint rows,
+                                     int block_input) {
+    if (count == 1) bs_reuse_row(a, p, g, u, row, word, 1, gate_up, pentary, rows, block_input);
+    else if (count == 2) bs_reuse_row(a, p, g, u, row, word, 2, gate_up, pentary, rows, block_input);
+    else if (count == 3) bs_reuse_row(a, p, g, u, row, word, 3, gate_up, pentary, rows, block_input);
+    else if (rows == 1) bs_reuse_row(a, p, g, u, row, word, 4, gate_up, pentary, rows, block_input);
 }
 
 // Compact B3/B4 launches pair ranks Z and Z+4*batch. Sparse launches
@@ -956,7 +966,7 @@ BS_MAT_INLINE void bs_reuse_down(global float *a, global const uint *p, global c
         if (!(index >= 0.0f && index < 256.0f) || (float)(uint)index != index) continue;
         global const uchar *base = w + ((uint)index * 2048 + row) * p[6];
         global const uchar *next = base + (rows/2)*p[6];
-        bs_reuse_dispatch(a, p, base, next, row, word, count, 0, 1, rows);
+        bs_reuse_dispatch(a, p, base, next, row, word, count, 0, 1, rows, 0);
     }
 }
 
@@ -981,7 +991,7 @@ kernel void reuse_down4(global float *a, global const uint *p, global const ucha
 BS_MAT_INLINE void bs_reuse_gu(global float *a, global const uint *p,
                      global const uchar *gate_lo, global const uchar *gate_hi,
                      global const uchar *up_lo, global const uchar *up_hi,
-                     global const uint *members, int paired) {
+                     global const uint *members, int paired, int block_input) {
     const uint index = get_group_id(0) + get_num_groups(0) * get_group_id(1);
     const uint rows = paired ? 2 : 1;
     const uint row = rows*index;
@@ -1005,11 +1015,11 @@ BS_MAT_INLINE void bs_reuse_gu(global float *a, global const uint *p,
             const float high = a[p[13] + (uint)id];
             if (!(high >= 0.0f && high < (float)p[15]) || (float)(uint)high != high) continue;
             const uint offset = ((uint)high * 512 + row) * p[14];
-            bs_reuse_dispatch(a, p, gate_hi + offset, up_hi + offset, row, word, count, 1, 1, rows);
+            bs_reuse_dispatch(a, p, gate_hi + offset, up_hi + offset, row, word, count, 1, 1, rows, block_input);
         } else {
             if (!(low >= 0.0f && low < (float)p[11]) || (float)(uint)low != low) continue;
             const uint offset = ((uint)low * 512 + row) * p[6];
-            bs_reuse_dispatch(a, p, gate_lo + offset, up_lo + offset, row, word, count, 1, 0, rows);
+            bs_reuse_dispatch(a, p, gate_lo + offset, up_lo + offset, row, word, count, 1, 0, rows, block_input);
         }
     }
 }
@@ -1019,7 +1029,7 @@ kernel void reuse_gu(global float *a, global const uint *p,
                      global const uchar *gate_lo, global const uchar *gate_hi,
                      global const uchar *up_lo, global const uchar *up_hi,
                      global const uint *members) {
-    bs_reuse_gu(a, p, gate_lo, gate_hi, up_lo, up_hi, members, 0);
+    bs_reuse_gu(a, p, gate_lo, gate_hi, up_lo, up_hi, members, 0, 0);
 }
 
 __attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(16, 1, 1)))
@@ -1027,6 +1037,14 @@ kernel void reuse_gu2(global float *a, global const uint *p,
                      global const uchar *gate_lo, global const uchar *gate_hi,
                      global const uchar *up_lo, global const uchar *up_hi,
                      global const uint *members) {
-    bs_reuse_gu(a, p, gate_lo, gate_hi, up_lo, up_hi, members, 1);
+    bs_reuse_gu(a, p, gate_lo, gate_hi, up_lo, up_hi, members, 1, 0);
+}
+// Opt-in B3 candidate. Keep the paired scalar kernel as its control.
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(16, 1, 1)))
+kernel void reuse_gu2_block(global float *a, global const uint *p,
+                     global const uchar *gate_lo, global const uchar *gate_hi,
+                     global const uchar *up_lo, global const uchar *up_hi,
+                     global const uint *members) {
+    bs_reuse_gu(a, p, gate_lo, gate_hi, up_lo, up_hi, members, 1, 1);
 }
 #undef BS_MAT_INLINE
