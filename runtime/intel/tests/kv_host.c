@@ -109,9 +109,10 @@ void execute(uint op, uint count, uint batch, float *a, const uint *p) {
 
 // Exercise production-size head and state strides at selected channels.
 void delta_row(uint optimized, uint channel, float *a, const uint *p) {
+    assert(optimized <= 2);
     first_group = channel;
     lane_count = optimized ? 16 : 128;
-    run_groups(optimized ? delta16 : op9, 1, 1, a, p);
+    run_groups(optimized == 2 ? delta16_b3 : optimized ? delta16 : op9, 1, 1, a, p);
     lane_count = 128;
     first_group = 0;
 }

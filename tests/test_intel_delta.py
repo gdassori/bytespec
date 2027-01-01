@@ -51,17 +51,21 @@ class Delta16(unittest.TestCase):
                 start = memory + row*d
                 a[start:start+d] = array("f", (rng.uniform(-2, 2) for _ in range(d)))
             b = a[:]
+            fixed = a[:]
             previous = 0
             for committed in (1, 1, 1, 3, 2):
                 # New inputs replace the rejected suffix. Leave old states in
                 # the other slots so consuming one is visible in the result.
-                a[conv:bias] = b[conv:bias] = array("f", (rng.uniform(-0.5, 0.5) for _ in range(bias-conv)))
-                a[1] = b[1] = previous
+                a[conv:bias] = b[conv:bias] = fixed[conv:bias] = array(
+                    "f", (rng.uniform(-0.5, 0.5) for _ in range(bias-conv)))
+                a[1] = b[1] = fixed[1] = previous
                 for row in rows:
                     self.row(0, row, a.buffer_info()[0], p)
                     self.row(1, row, b.buffer_info()[0], p)
+                    self.row(2, row, fixed.buffer_info()[0], p)
                 with self.subTest(fused=fused, previous=previous):
                     self.assertTrue(a.tobytes() == b.tobytes(), "Divergent state, output or guard")
+                    self.assertTrue(a.tobytes() == fixed.tobytes(), "Fixed B3 state, output or guard mismatch")
                     self.assertNotEqual(b[output + (batch-1)*inner + rows[-1]], -91.0)
                 previous = (previous + committed) % 4
 
@@ -122,6 +126,66 @@ class Delta16(unittest.TestCase):
                         run(1, actual, p)
                         self.assertTrue(expected.tobytes() == actual.tobytes(), "Rollback mismatch")
 
+    def test_fixed_b3_rollback_against_op9_prefix(self):
+        rng = Random(166)
+        d, groups, heads, batch = 128, 16, 32, 3
+        inner, channels = heads*d, (2*groups+heads)*d
+        conv = 8
+        beta = conv + batch*channels
+        bias = beta + 2*batch*heads
+        rate = bias + heads
+        memory = rate + heads
+        output = memory + 4*inner*d
+        rows = (0, groups*d-1, groups*d, inner-1)
+
+        def inputs():
+            return array("f", (rng.uniform(-0.5, 0.5) for _ in range(bias-conv)))
+
+        def run(mode, arena, params):
+            for row in rows:
+                self.row(mode, row, arena.buffer_info()[0], params)
+
+        for stride in (32, 64):
+            alpha = beta + (heads if stride == 64 else batch*heads)
+            p = (ct.c_uint32*32)(conv, beta, alpha, stride, bias, rate, memory, output,
+                                  d, groups, heads, batch)
+            initial = array("f", [-91.0])*(output + batch*inner + 8)
+            initial[rate:memory] = array("f", (rng.uniform(-1, 0) for _ in range(heads)))
+            initial[bias:rate] = array("f", (rng.uniform(-2, 2) for _ in range(heads)))
+            for slot in range(4):
+                for row in rows:
+                    start = memory + (slot*inner + row)*d
+                    initial[start:start+d] = array("f", (rng.uniform(-2, 2) for _ in range(d)))
+            for previous in range(4):
+                initial[1] = previous
+                initial[conv:bias] = inputs()
+                fixed, generic = initial[:], initial[:]
+                run(2, fixed, p)
+                run(1, generic, p)
+                self.assertEqual(fixed.tobytes(), generic.tobytes())
+                for committed in range(1, 4):
+                    with self.subTest(stride=stride, previous=previous, committed=committed):
+                        expected = initial[:]
+                        prefix = type(p).from_buffer_copy(p)
+                        prefix[11] = committed
+                        run(0, expected, prefix)
+                        next_slot = (previous + committed) % 4
+                        # Only the committed prefix must match before repair.
+                        for row in rows:
+                            start = memory + (next_slot*inner + row)*d
+                            self.assertEqual(expected[start:start+d].tobytes(), fixed[start:start+d].tobytes())
+                            for step in range(committed):
+                                at = output + step*inner + row
+                                self.assertEqual(expected[at:at+1].tobytes(), fixed[at:at+1].tobytes())
+                        actual = fixed[:]
+                        expected[1] = actual[1] = next_slot
+                        expected[conv:bias] = actual[conv:bias] = inputs()
+                        # B3 writes the other three slots, so the complete
+                        # arena must match again after resuming from the prefix.
+                        run(0, expected, p)
+                        run(2, actual, p)
+                        self.assertTrue(expected.tobytes() == actual.tobytes(), "Fixed B3 rollback mismatch")
+
     def test_final_pair_after_triple(self):
         # A B3 step beginning at 60, 61 or 62 can leave the cursor at 63
         # with zero, one or two invalid recurrent snapshots. Compare the
@@ -159,27 +223,34 @@ class Delta16(unittest.TestCase):
             alpha = beta + (heads if stride == 64 else 3*heads)
             for pos in (60, 61, 62):
                 initial[conv:bias] = inputs()
-                serial, mixed = initial[:], initial[:]
+                serial, generic, fixed = initial[:], initial[:], initial[:]
                 run(serial, pos, 63-pos)
-                run(mixed, pos, 3, optimized=True)
+                run(generic, pos, 3, optimized=1)
+                run(fixed, pos, 3, optimized=2)
+                with self.subTest(stride=stride, cursor=pos, phase="triple"):
+                    self.assertEqual(generic.tobytes(), fixed.tobytes())
                 # Each graph has its own output scratch. Keep only persistent
                 # ring slots from the preceding triple for this comparison.
-                serial[output:] = mixed[output:] = initial[output:]
-                serial[conv:bias] = mixed[conv:bias] = inputs()
-                run(mixed, 63, 2)
+                serial[output:] = generic[output:] = fixed[output:] = initial[output:]
+                serial[conv:bias] = generic[conv:bias] = fixed[conv:bias] = inputs()
+                run(generic, 63, 2)
+                run(fixed, 63, 2)
                 run(serial, 63, 1)
                 prefix = serial[:]
                 run(serial, 64, 1, 1)
                 with self.subTest(stride=stride, cursor=pos, accepted=True):
                     # The host cursor fields differ between one launch and two.
-                    self.assertTrue(mixed.tobytes()[8:] == serial.tobytes()[8:])
+                    self.assertEqual(generic.tobytes()[8:], serial.tobytes()[8:])
+                    self.assertEqual(fixed.tobytes()[8:], serial.tobytes()[8:])
                 # Replace the rejected prediction at position 64. The correct
                 # state must be read from ring slot 0, never rejected slot 1.
-                mixed[conv:bias] = prefix[conv:bias] = inputs()
-                run(mixed, 64, 1, 1)
+                generic[conv:bias] = fixed[conv:bias] = prefix[conv:bias] = inputs()
+                run(generic, 64, 1, 1)
+                run(fixed, 64, 1, 1)
                 run(prefix, 64, 1, 1)
                 with self.subTest(stride=stride, cursor=pos, accepted=False):
-                    self.assertTrue(mixed.tobytes() == prefix.tobytes())
+                    self.assertEqual(generic.tobytes(), prefix.tobytes())
+                    self.assertEqual(fixed.tobytes(), prefix.tobytes())
 
     def test_wrong_shape_is_inactive(self):
         for steps in (3, 4):
@@ -191,4 +262,8 @@ class Delta16(unittest.TestCase):
                 bad = type(p).from_buffer_copy(p)
                 bad[index] = value
                 self.row(1, 0, None, bad)
+                self.row(2, 0, None, bad)
             self.row(1, 4096, None, p)
+            self.row(2, 4096, None, p)
+        # A valid four-position descriptor is still invalid for the fixed B3 entry.
+        self.row(2, 0, None, p)
