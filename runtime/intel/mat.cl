@@ -707,11 +707,11 @@ kernel void route_gu(global float *a, global const uint *p,
 }
 
 // Each byte is one plus the original slot. At most one slot per token
-// can be present. Compact B3 words are indexed by rank, so recover the
+// can be present. Compact B3/B4 words are indexed by rank, so recover the
 // original leader from byte zero before reading the selector.
 BS_MAT_INLINE uint bs_member_count(uint word, uint z, uint slots, uint compact) {
     const uint leader = (word & 255u) - 1u;
-    if (leader >= slots || (compact ? (compact != 1 || slots != 24 || leader < z)
+    if (leader >= slots || (compact ? (compact != 1 || (slots != 24 && slots != 32) || leader < z)
                                    : leader != z)) return 0;
     uint previous = leader / 8;
     #pragma unroll 3
@@ -786,10 +786,11 @@ BS_MAT_INLINE void bs_reuse_dispatch(global float *a, global const uint *p,
     else bs_reuse_row(a, p, g, u, row, word, 4, dual, pentary);
 }
 
-// A compact B3 launch pairs ranks Z and Z+12. Sparse launches still
-// assign one workgroup to every original slot.
+// Compact B3/B4 launches pair ranks Z and Z+4*batch. Sparse launches
+// still assign one workgroup to every original slot.
 BS_MAT_INLINE uint bs_reuse_stride(uint batch, uint compact) {
-    if (compact) return compact == 1 && batch == 3 && get_num_groups(2) == 12 ? 12 : 0;
+    if (compact) return compact == 1 && (batch == 3 || batch == 4) &&
+                        get_num_groups(2) == 4*batch ? 4*batch : 0;
     return batch >= 2 && batch <= 4 ? 8*batch : 0;
 }
 

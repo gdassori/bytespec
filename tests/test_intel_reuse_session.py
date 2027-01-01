@@ -50,28 +50,31 @@ uint test(float *a, uint *out, uint slots, uint compact) {
             run.argtypes, run.restype = [ct.c_void_p, ct.c_void_p, ct.c_uint32, ct.c_uint32], ct.c_uint32
             rng = random.Random(165)
             sentinel = 0xffffffff
-            for slots, compact in ((0, 0), (8, 0), (25, 0), (40, 0), (16, 1), (32, 1), (24, 2)):
+            for slots, compact in ((0, 0), (8, 0), (25, 0), (40, 0), (16, 1), (32, 2), (24, 2)):
                 out = (ct.c_uint32*65)(*[sentinel]*65)
                 self.assertEqual(run(None, out, slots, compact), 0)
                 self.assertEqual(list(out), [sentinel]*65)
 
             def check_compact(ids):
-                src = (ct.c_float*27)(0, 0, 0, *ids)
+                slots = len(ids)
+                src = (ct.c_float*(slots+3))(0, 0, 0, *ids)
                 out = (ct.c_uint32*65)(*[sentinel]*65)
-                self.assertEqual(run(src, out, 24, 1), 32)
+                self.assertEqual(run(src, out, slots, 1), 32)
                 leaders = dict.fromkeys(expert for expert in ids if 0 <= expert < 256)
                 words = []
                 for expert in leaders:
                     members = [i for i, value in enumerate(ids) if value == expert]
                     words.append(sum((i+1) << (8*j) for j, i in enumerate(members)))
-                expected = [expert if 0 <= expert < 256 else 256 for expert in ids] + [sentinel]*8
-                expected += words + [0]*(24-len(words))
-                expected += [sentinel]*9
+                expected = [expert if 0 <= expert < 256 else 256 for expert in ids] + [sentinel]*(32-slots)
+                expected += words + [0]*(slots-len(words))
+                expected += [sentinel]*(33-slots)
                 self.assertEqual(list(out), expected)
 
-            for unique in range(8, 25):
-                check_compact([i % unique for i in range(24)])
-            check_compact([-1]*24)
+            for slots in (24, 32):
+                for unique in range(8, slots+1):
+                    check_compact([i % unique for i in range(slots)])
+                check_compact([-1]*slots)
+                check_compact([i if i % 3 else -1 for i in range(slots)])
             blocks = []
             for block in range(16):
                 records = []
@@ -80,6 +83,7 @@ uint test(float *a, uint *out, uint slots, uint compact) {
                     ids = sum((rng.sample(range(pool), 8) for _ in range(4)), [])
                     src = (ct.c_float*35)(0, 0, 0, *ids)
                     check_compact(ids[:24])
+                    check_compact(ids)
                     for slots in (16, 24, 32):
                         out = (ct.c_uint32*65)(*[sentinel]*65)
                         self.assertEqual(run(src, out, slots, 0), 0)
