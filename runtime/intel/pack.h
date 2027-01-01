@@ -34,9 +34,28 @@ static inline size_t packed_row_bytes(uint32_t kind, uint32_t width) {
     }
 }
 
-// Recode an already packed U27_1 matrix into a separate buffer. Each
-// lane's eight centered digits form a little-endian 40-bit two's-complement
-// stream. The final byte stays in the original high plane.
+// Each lane's eight centered digits form a little-endian 40-bit stream.
+// The row and planar layouts differ only in where those 32+8 bits land.
+static inline int bs_signed_u27_block(const unsigned char *src, unsigned char *lo,
+                                      unsigned char *hi) {
+    for (unsigned lane = 0; lane < 16; ++lane) {
+        uint32_t low;
+        memcpy(&low, src + 4*lane, sizeof(low));
+        const unsigned high = src[64 + lane];
+        uint64_t bits = 0;
+        for (unsigned j = 0; j < 8; ++j) {
+            const unsigned code = ((low >> (4*j)) & 15u) | (((high >> j) & 1u) << 4);
+            if (code > 26) return 0;
+            bits |= (uint64_t)((code - 13u) & 31u) << (5*j);
+        }
+        const uint32_t word = (uint32_t)bits;
+        memcpy(lo + 4*lane, &word, sizeof(word));
+        hi[lane] = (unsigned char)(bits >> 32);
+    }
+    return 1;
+}
+
+// Recode an already packed U27_1 matrix into a separate row-major buffer.
 static inline int bs_signed_u27_rows(const unsigned char *src, unsigned char *dst,
                                      uint32_t width, size_t rows) {
     const size_t stride = packed_row_bytes(66, width);
@@ -45,24 +64,38 @@ static inline int bs_signed_u27_rows(const unsigned char *src, unsigned char *ds
     if ((a < b ? b-a : a-b) < rows*stride) return 0;
     const size_t end = width/128*80;
     for (size_t row = 0; row < rows; ++row, src += stride, dst += stride) {
-        for (size_t block = 0; block < end; block += 80) {
-            for (unsigned lane = 0; lane < 16; ++lane) {
-                uint32_t low;
-                memcpy(&low, src + block + 4*lane, sizeof(low));
-                const unsigned high = src[block + 64 + lane];
-                uint64_t bits = 0;
-                for (unsigned j = 0; j < 8; ++j) {
-                    const unsigned code = ((low >> (4*j)) & 15u) | (((high >> j) & 1u) << 4);
-                    if (code > 26) return 0;
-                    bits |= (uint64_t)((code - 13u) & 31u) << (5*j);
-                }
-                const uint32_t word = (uint32_t)bits;
-                memcpy(dst + block + 4*lane, &word, sizeof(word));
-                dst[block + 64 + lane] = (unsigned char)(bits >> 32);
-            }
-        }
+        for (size_t block = 0; block < end; block += 80)
+            if (!bs_signed_u27_block(src + block, dst + block, dst + block + 64)) return 0;
         // Keep binary16 scales and any row-alignment padding verbatim.
         memcpy(dst + end, src + end, stride - end);
+    }
+    return 1;
+}
+
+// Both pointers address entire matrices. Disjoint row ranges can be packed
+// in parallel because each writes a separate interval in all three planes.
+// As with the row encoder, discard the output if any range fails.
+static inline int bs_signed_u27_planes(const unsigned char *src, unsigned char *dst,
+                                      uint32_t width, size_t rows, size_t first, size_t count) {
+    if (!src || !dst || (width != 256 && width != 2048) || rows < 8192 || rows > 248320 ||
+        first >= rows || !count || count > rows-first) return 0;
+    const size_t blocks = width/128, stride = 82*blocks;
+    if (rows > SIZE_MAX/stride) return 0;
+    const size_t bytes = rows*stride, total = rows*blocks;
+    const uintptr_t a = (uintptr_t)src, b = (uintptr_t)dst;
+    if (a > UINTPTR_MAX-(bytes-1) || b > UINTPTR_MAX-(bytes-1) ||
+        (a < b ? b-a : a-b) < bytes) return 0;
+
+    unsigned char *high = dst + 64*total, *scales = dst + 80*total;
+    for (size_t row = first; row < first+count; ++row) {
+        const unsigned char *input = src + row*stride;
+        const size_t base = row*blocks;
+        for (size_t block = 0; block < blocks; ++block) {
+            const size_t index = base + block;
+            if (!bs_signed_u27_block(input + 80*block, dst + 64*index, high + 16*index))
+                return 0;
+        }
+        memcpy(scales + 2*base, input + 80*blocks, 2*blocks);
     }
     return 1;
 }

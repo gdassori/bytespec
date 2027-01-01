@@ -477,30 +477,39 @@ kernel void dense3_signed(global float *a, global const uint *p, global const uc
 // activation load feeds both adjacent rows and six independent MAD chains.
 // The reductions remain private to each row and preserve FP32 block order.
 BS_MAT_INLINE void bs_tile3(global float *a, global const uint *p, global const uchar *w,
-                            int signed5) {
+                            int signed5, int planar) {
     const uint tile = get_group_id(0) + get_num_groups(0) * get_group_id(1);
     const uint row = 4*tile + 2*get_sub_group_id(), lane = get_sub_group_local_id();
     const uint width = p[2], rows = p[3], blocks = width / 128;
     const int large = (width == 256 || width == 2048) && rows >= 8192;
     const int medium = rows == 2048 && (width == 512 || width == 2048 || width == 4096);
-    if ((!large && !medium) || rows > 248320 ||
+    if ((planar ? !large : (!large && !medium)) || rows > 248320 ||
         row >= rows || get_group_id(2) || p[4] != 3 || p[5] != 66 ||
         p[6] != blocks*82 || p[7] || p[10] || p[11] != 1 || p[13]) return;
-    if (row+1 == rows) {
+    if (!planar && row+1 == rows) {
         bs_dense3_row(a, p, w, row, lane, signed5);
         return;
     }
     global const float *x = a + p[0] + lane;
-    global const uchar *left = w + row*p[6], *right = left + p[6];
+    // Planar matrices keep every SIMD16 low-word read on one 64-byte
+    // boundary. Neither per-block high bytes nor scales advance that stream.
+    const int paired = !planar || row+1 < rows;
+    const uint total = rows*blocks;
+    const uint pitch = planar ? 64*blocks : p[6];
+    global const uchar *left = w + row*pitch;
+    global const uchar *right = paired ? left + pitch : left;
     float l0 = 0.0f, l1 = 0.0f, l2 = 0.0f;
     float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f;
     #pragma unroll 1
     for (uint b = 0; b < blocks; ++b) {
-        global const uchar *l = left + 80*b, *r = right + 80*b;
+        const uint offset = (planar ? 64 : 80)*b;
+        global const uchar *l = left + offset, *r = right + offset;
         const uint ll = ((global const uint *)l)[lane], rl = ((global const uint *)r)[lane];
-        const uint lh = l[64+lane], rh = r[64+lane];
-        const float ls = bs_half_load(left + 80*blocks + 2*b);
-        const float rs = bs_half_load(right + 80*blocks + 2*b);
+        const uint li = row*blocks+b, ri = paired ? li+blocks : li;
+        const uint lh = planar ? w[64*total + 16*li + lane] : l[64+lane];
+        const uint rh = planar ? w[64*total + 16*ri + lane] : r[64+lane];
+        const float ls = bs_half_load(planar ? w + 80*total + 2*li : left + 80*blocks + 2*b);
+        const float rs = bs_half_load(planar ? w + 80*total + 2*ri : right + 80*blocks + 2*b);
         global const float *v = x + 128*b;
         const float wl = bs_u27_weight3(ll, lh, 0, signed5);
         const float wr = bs_u27_weight3(rl, rh, 0, signed5);
@@ -529,28 +538,37 @@ BS_MAT_INLINE void bs_tile3(global float *a, global const uint *p, global const 
     l0 = sub_group_reduce_add(l0);
     l1 = sub_group_reduce_add(l1);
     l2 = sub_group_reduce_add(l2);
-    r0 = sub_group_reduce_add(r0);
-    r1 = sub_group_reduce_add(r1);
-    r2 = sub_group_reduce_add(r2);
+    if (paired) {
+        r0 = sub_group_reduce_add(r0);
+        r1 = sub_group_reduce_add(r1);
+        r2 = sub_group_reduce_add(r2);
+    }
     if (!lane) {
         global float *out = a + p[1] + row;
         out[0] = l0;
-        out[1] = r0;
         out[rows] = l1;
-        out[rows+1] = r1;
         out[2*rows] = l2;
-        out[2*rows+1] = r2;
+        if (paired) {
+            out[1] = r0;
+            out[rows+1] = r1;
+            out[2*rows+1] = r2;
+        }
     }
 }
 
 __attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(32, 1, 1)))
 kernel void tile3(global float *a, global const uint *p, global const uchar *w) {
-    bs_tile3(a, p, w, 0);
+    bs_tile3(a, p, w, 0, 0);
 }
 
 __attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(32, 1, 1)))
 kernel void tile3_signed(global float *a, global const uint *p, global const uchar *w) {
-    bs_tile3(a, p, w, 1);
+    bs_tile3(a, p, w, 1, 0);
+}
+
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(32, 1, 1)))
+kernel void tile3_planes(global float *a, global const uint *p, global const uchar *w) {
+    bs_tile3(a, p, w, 1, 1);
 }
 
 // Four positions share each decoded coefficient across a pair of rows.

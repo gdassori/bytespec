@@ -309,25 +309,35 @@ order. The shared-input crossover has these arms.
 | --- | --- | --- |
 | base | dense3 | 24 Z groups per row |
 | tile | tile3 on 123 large products | 24 Z groups per row |
-| signed | tile3_signed on 123 large products, dense3_signed on 292 others | 12 Z groups per row |
+| planes | tile3_planes on 123 large products, dense3_signed on 292 others | 12 Z groups per row |
 | both | tile3 on 123 large products | 12 Z groups per row |
 
 The tile3 kernel maps two SIMD16 subgroups to four rows in a 32-lane
 workgroup. Each subgroup applies one load of the three input activations
 to two consecutive rows. It updates six independent MAD chains and keeps
 the original FP32 order of weights, scales and reductions for each row.
-An odd final row uses the dense3 row function. The 123 large products
+An odd final row in tile3 uses the dense3 row function. The 123 large products
 have 256 or 2,048 input columns and at least 8,192 output rows. This mapping
 halves logical activation requests on complete pairs. The change in
 physical memory traffic depends on cache behavior.
 
-Compare `signed` directly with `both`. Their routing, grid dimensions
+Compare `planes` directly with `both`. Their routing, grid dimensions
 and accumulation order match. The candidate precomputes centered U27
 digits in the range −13 through 13 and stores eight consecutive signed
 five-bit fields per lane. The first six fit in the low word, the seventh
 spans the word and the high byte, and the eighth occupies the remaining
 five bits. This replaces the separate high-bit lookup and subtraction
 for each digit. Scales and total bytes per projection are unchanged.
+
+The 123 tiled matrices use three contiguous planes per matrix. For N
+blocks the first 64N bytes store low words, the next 16N bytes store
+high bytes, and the final 2N bytes store binary16 scales. Every SIMD16
+low-word load starts at a 64-byte boundary. An unpaired final row
+reuses its own addresses and stores only its three live outputs.
+The other 292 matrices retain the signed row layout. Lists 26 and 30
+now identify this experiment. Archived `signed` results used row layout
+throughout, so the same-run `both` comparison includes both recoding
+and layout changes.
 
 For the crossover both encodings remain resident. The extra copy for
 415 matrices occupies 1,407,471,616 bytes, recorded as `signed_bytes`.

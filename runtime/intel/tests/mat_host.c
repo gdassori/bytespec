@@ -159,6 +159,10 @@ uint simulate_tile3_signed(float *arena, uint *p, const uchar *weights) {
     return simulate_tiles(arena, p, weights, tile3_signed, 3);
 }
 
+uint simulate_tile3_planes(float *arena, uint *p, const uchar *weights) {
+    return simulate_tiles(arena, p, weights, tile3_planes, 3);
+}
+
 uint simulate_tile4(float *arena, uint *p, const uchar *weights) {
     return simulate_tiles(arena, p, weights, tile4, 4);
 }
@@ -184,4 +188,8 @@ uint reuse_stride(uint batch, uint compact, uint groups_z) {
 void simulate_reuse_gu(float *arena, uint *p, const uchar *gate_lo, const uchar *gate_hi,
                        const uchar *up_lo, const uchar *up_hi, const uint *members) {
     simulate_groups(arena, p, gate_lo, 0, gate_hi, up_lo, up_hi, NULL, members);
+}
+
+int repack_planes(const uchar *src, uchar *dst, uint width, size_t rows, size_t first, size_t count) {
+    return bs_signed_u27_planes(src, dst, width, rows, first, count);
 }

@@ -147,14 +147,21 @@ static void delta_geometry(U width) {
 // from the normal weights. The second list must reuse this allocation.
 enum { SIGNED_ROWS = 65, SIGNED_STRIDE = 164 };
 static _Alignas(64) unsigned char signed_dst[SIGNED_ROWS*SIGNED_STRIDE+1];
-static U allocations;
+enum { PLANE_ROWS = 8193, PLANE_BLOCKS = 2*PLANE_ROWS };
+static _Alignas(64) unsigned char plane_dst[PLANE_ROWS*SIGNED_STRIDE+1];
+static U allocations, plane_allocations;
 
 ze_result_t zeMemAllocShared(ze_context_handle_t ctx, const ze_device_mem_alloc_desc_t *device,
                              const ze_host_mem_alloc_desc_t *host, size_t bytes, size_t alignment,
                              ze_device_handle_t dev, void **ptr) {
-    assert(!ctx && !dev && device && host && alignment == 64 && bytes == sizeof(signed_dst)-1);
-    assert(!allocations++);
-    *ptr = signed_dst;
+    assert(!ctx && !dev && device && host && alignment == 64);
+    if (bytes == sizeof(plane_dst)-1) {
+        assert(!plane_allocations++);
+        *ptr = plane_dst;
+    } else {
+        assert(bytes == sizeof(signed_dst)-1 && !allocations++);
+        *ptr = signed_dst;
+    }
     return ZE_RESULT_SUCCESS;
 }
 
@@ -217,6 +224,55 @@ static void signed_cache(void) {
     }
 }
 
+// The final one-row chunk must use global block indices, even when the
+// preceding chunks have been distributed among several packing threads.
+static void planar_cache(void) {
+    static unsigned char src[PLANE_ROWS*SIGNED_STRIDE], original[sizeof(src)];
+    unsigned char values[128], reference[SIGNED_STRIDE];
+    for (U row=0; row<PLANE_ROWS; ++row) {
+        unsigned char *base = src + row*SIGNED_STRIDE;
+        for (U b=0; b<2; ++b) {
+            for (U j=0; j<128; ++j) values[j] = (row+11*b+j)%27;
+            bs_store_codes(66, values, base+80*b);
+            uint16_t scale = (uint16_t)(2*row+b);
+            memcpy(base+160+2*b, &scale, sizeof(scale));
+        }
+    }
+    memcpy(original, src, sizeof(src));
+    memset(plane_dst, 0xf1, sizeof(plane_dst));
+    Engine test = {0};
+    test.props.maxMemAllocSize = sizeof(src);
+    test.count = 2;
+    test.signed_weights[0] = signed_dst;
+    test.signed_bytes = sizeof(signed_dst)-1;
+    test.resident = test.signed_bytes+sizeof(src);
+    test.matrices[1] = (Matrix){src, 66, 256, PLANE_ROWS, 1, SIGNED_STRIDE};
+    Command c = {.op=16, .x=PLANE_ROWS, .y=1, .z=1, .weight=1,
+                 .p={2, 770, 256, PLANE_ROWS, 3, 66}};
+    MUST_FAIL(test.props.maxMemAllocSize--; cache_signed(&test, &c));
+    MUST_FAIL(test.signed_bytes = SIGNED_LIMIT-sizeof(src)+1; cache_signed(&test, &c));
+    MUST_FAIL(test.matrices[1].stride--; cache_signed(&test, &c));
+    MUST_FAIL(c.p[1] = 769; cache_signed(&test, &c));
+    unsigned char *last = src + (PLANE_ROWS-1)*SIGNED_STRIDE + 80;
+    MUST_FAIL(last[63] |= 0xf0; last[79] |= 0x80; cache_signed(&test, &c));
+    cache_signed(&test, &c);
+    cache_signed(&test, &c);
+    assert(plane_allocations == 1 && test.signed_weights[1] == plane_dst);
+    assert(test.signed_weights[0] == signed_dst && allocations == 1);
+    assert(bs_signed_bytes(&test) == sizeof(src)+sizeof(signed_dst)-1);
+    assert(test.resident == sizeof(src)+sizeof(signed_dst)-1);
+    assert(!memcmp(src, original, sizeof(src)) && plane_dst[sizeof(src)] == 0xf1);
+    for (U row=0; row<PLANE_ROWS; ++row) {
+        assert(bs_signed_u27_rows(src+row*SIGNED_STRIDE, reference, 256, 1));
+        for (U b=0; b<2; ++b) {
+            U index = 2*row+b;
+            assert(!memcmp(plane_dst+64*index, reference+80*b, 64));
+            assert(!memcmp(plane_dst+64*PLANE_BLOCKS+16*index, reference+80*b+64, 16));
+            assert(!memcmp(plane_dst+80*PLANE_BLOCKS+2*index, reference+160+2*b, 2));
+        }
+    }
+}
+
 static void projection_geometry(void) {
     const U widths[] = {256, 512, 2048, 4096, 8192};
     U p[PARAMS] = {2, ARENA-3*8192};
@@ -227,7 +283,7 @@ static void projection_geometry(void) {
         U op = (m.width == 256 || m.width == 2048) ? TILE3 : DENSE3;
         assert(triple_projection(TRIPLE_BASE, m, p) == DENSE3);
         assert(triple_projection(TRIPLE_TILE, m, p) == op);
-        assert(triple_projection(TRIPLE_SIGNED, m, p) == (op == TILE3 ? TILE3_SIGNED : DENSE3_SIGNED));
+        assert(triple_projection(TRIPLE_SIGNED, m, p) == (op == TILE3 ? TILE3_PLANES : DENSE3_SIGNED));
         assert(triple_projection(TRIPLE_BOTH, m, p) == op);
         for (U rows=2047; rows<=2049; ++rows) {
             m.rows = rows;
@@ -543,6 +599,8 @@ int main(void) {
         bs_step(&engine, 2, n == 1 ? 0 : 700+position, raw, ids, hidden);
         check(1);
     }
-    puts("Verified 2/3/4-position acceptance, serial tails, malformed inputs and legacy replays.");
+    // Do not fork further guard checks after the parallel cache build.
+    planar_cache();
+    puts("Verified 2/3/4-position acceptance, serial tails, planar cache and legacy replays.");
     return 0;
 }

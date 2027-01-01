@@ -137,7 +137,7 @@ jobs:
           ocloc validate -file target.bin
           python3 "$root/check_target.py" target.bin
           ocloc disasm -file target.bin -dump disassembly
-          for kernel in mat8 mat67 control67 route_gu dense66 wide66 dense3 tile3 tile4 router3 triple quad reuse_down reuse_gu; do
+          for kernel in mat8 mat67 control67 route_gu dense66 wide66 dense3 tile3 tile3_planes tile4 router3 triple quad reuse_down reuse_gu; do
             asm="disassembly/.text.$kernel.asm"
             test -s "$asm"
             awk -v kernel="$kernel" '
