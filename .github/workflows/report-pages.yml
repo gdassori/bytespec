@@ -1,0 +1,79 @@
+name: Benchmark report
+# This workflow reads a secret, so it must never run for pull requests.
+on:
+  schedule:
+    - cron: '7,37 * * * *'
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths: [report/**, .github/workflows/report-pages.yml]
+permissions: {}
+concurrency:
+  group: benchmark-report
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.repository == 'gdassori/bytespec' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write # Records are pushed to the report-data branch only.
+    outputs:
+      publish: ${{ steps.records.outputs.publish }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0 # Merge commits supply the title of runs without a note.
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: report-data
+          path: report-data
+      - name: Import new benchmark measurements
+        env:
+          GH_TOKEN: ${{ secrets.BYTESPEC_BENCH_READ_TOKEN }}
+        run: |
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo "::warning::BYTESPEC_BENCH_READ_TOKEN is not configured. Using the stored records only."
+            exit 0
+          fi
+          python3 -m report.collect report-data/runs
+      - name: Store new records
+        id: records
+        working-directory: report-data
+        run: |
+          git add runs
+          if git diff --cached --quiet; then
+            if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+              echo "publish=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          else
+            git -c user.name='github-actions[bot]' \
+                -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+                commit -m "Add benchmark records"
+            git push origin HEAD:report-data
+          fi
+          echo "publish=true" >> "$GITHUB_OUTPUT"
+      - name: Build the report
+        if: steps.records.outputs.publish == 'true'
+        run: python3 -m report.build report-data/runs "$RUNNER_TEMP/report"
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        if: steps.records.outputs.publish == 'true'
+        with:
+          path: ${{ runner.temp }}/report
+          retention-days: 1
+  deploy:
+    needs: build
+    if: needs.build.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+        id: deployment

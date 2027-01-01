@@ -1,0 +1,471 @@
+{
+  "excluded": {
+    "52949097747": "Repeat of the KV comparison, already covered by PR 129",
+    "52955960900": "Ideal-input verification, repeated by run 52956911310",
+    "52959845146": "Known-token replay of expert reuse"
+  },
+  "versions": [
+    {
+      "pr": 71,
+      "runs": [
+        52732508874
+      ],
+      "title": "CPU profile",
+      "note": "One E-core with AVX2 and a short prompt. First measured generation with the original weights.",
+      "backend": "cpu",
+      "protocol": "Short CPU test",
+      "tok_s": 1.53263,
+      "date": "2026-12-30T10:38:10Z",
+      "public_run": true
+    },
+    {
+      "pr": 74,
+      "runs": [
+        52739632341
+      ],
+      "title": "U27 cache",
+      "note": "The cache avoids unpacking the weights again at every step. In the same test the rate goes from 1.54 to 3.47 tok/s.",
+      "backend": "cpu",
+      "protocol": "Short CPU test",
+      "tok_s": 3.46759,
+      "date": "2026-12-30T11:22:42Z",
+      "public_run": true,
+      "milestone": "U27 cache"
+    },
+    {
+      "pr": 118,
+      "runs": [
+        52913989609
+      ],
+      "title": "First native runtime",
+      "note": "A fresh start with the standalone graph on six threads. Code, workload and method all change here.",
+      "backend": "cpu",
+      "protocol": "CPU, 6 threads",
+      "panel": "decode",
+      "arm": "target"
+    },
+    {
+      "pr": 119,
+      "runs": [
+        52917666105
+      ],
+      "title": "AVX2 projections",
+      "note": "The CPU works on packed weights and can verify two positions at once.",
+      "backend": "cpu",
+      "protocol": "CPU, 6 threads",
+      "panel": "decode",
+      "arm": "target"
+    },
+    {
+      "pr": 121,
+      "runs": [
+        52923823576
+      ],
+      "title": "Native Vulkan",
+      "note": "Matrix work moves to the integrated GPU. The output matches the CPU sequence.",
+      "backend": "cpu",
+      "protocol": "Vulkan",
+      "panel": "decode",
+      "arm": "target",
+      "milestone": "Vulkan"
+    },
+    {
+      "pr": 124,
+      "runs": [
+        52937699823
+      ],
+      "title": "Level Zero and vISA",
+      "note": "First path that runs entirely on the Intel GPU, with SIMD16 instructions.",
+      "backend": "gpu",
+      "protocol": "KV FP32",
+      "panel": "decode",
+      "arm": "serial",
+      "milestone": "Level Zero"
+    },
+    {
+      "pr": 126,
+      "runs": [
+        52942270550
+      ],
+      "title": "Fused gate and up",
+      "note": "The two expert projections share one kernel. Calls per step drop from 1,825 to 1,585.",
+      "backend": "gpu",
+      "protocol": "KV FP32",
+      "panel": "decode",
+      "arm": "fused",
+      "control": "split"
+    },
+    {
+      "pr": 128,
+      "runs": [
+        52945666229
+      ],
+      "title": "Kernels by matrix shape",
+      "note": "Each matrix shape gets its own kernel.",
+      "backend": "gpu",
+      "protocol": "KV FP32",
+      "panel": "decode",
+      "arm": "optimized",
+      "control": "control"
+    },
+    {
+      "pr": 129,
+      "runs": [
+        52947858109
+      ],
+      "title": "16-bit KV cache",
+      "note": "Active cache memory is halved. FP32 was also faster in this session, so the jump cannot be credited to precision alone.",
+      "backend": "gpu",
+      "protocol": "KV FP16",
+      "panel": "kv_greedy",
+      "arm": "fp16",
+      "milestone": "16-bit KV"
+    },
+    {
+      "pr": 130,
+      "runs": [
+        52952476101
+      ],
+      "title": "Cost profile",
+      "note": "Serial control with free-running generation. GPU frequency varies between sessions.",
+      "backend": "gpu",
+      "protocol": "KV FP16",
+      "panel": "kv_greedy",
+      "arm": "fp16"
+    },
+    {
+      "pr": 131,
+      "runs": [
+        52956911310
+      ],
+      "title": "Serial control",
+      "note": "Free-running serial control from a second session.",
+      "backend": "gpu",
+      "protocol": "KV FP16",
+      "panel": "kv_greedy",
+      "arm": "fp16"
+    },
+    {
+      "pr": 133,
+      "runs": [
+        52961315972
+      ],
+      "title": "Prefix reuse",
+      "note": "The runtime looks for proposals in tokens it has already produced and restores its state after a rejection.",
+      "backend": "gpu",
+      "protocol": "Prefix lookup",
+      "panel": "lookup",
+      "arm": "lookup",
+      "control": "fp16"
+    },
+    {
+      "pr": 134,
+      "runs": [
+        52965564664,
+        52966965327
+      ],
+      "title": "MTP on the GPU",
+      "note": "The model's trained prediction block proposes tokens on the GPU. Expert work is grouped.",
+      "backend": "gpu",
+      "protocol": "MTP",
+      "panel": "mtp",
+      "arm": "mtp",
+      "control": "fp16",
+      "milestone": "MTP on GPU"
+    },
+    {
+      "pr": 135,
+      "runs": [
+        52970611043
+      ],
+      "title": "Two proposals, B3",
+      "note": "Two proposals per step beat both one and three. Each verification block covers three positions.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp_depth",
+      "arm": "mtp3",
+      "control": "mtp2",
+      "milestone": "Two proposals"
+    },
+    {
+      "pr": 136,
+      "runs": [
+        52977167548
+      ],
+      "title": "Delta16 recurrence",
+      "note": "The recurrence runs on 16 lanes. The wider matrix variant was slower.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp_triple",
+      "arm": "delta",
+      "control": "mtp3",
+      "milestone": "Delta16"
+    },
+    {
+      "pr": 137,
+      "runs": [
+        52982236774
+      ],
+      "title": "Dense3 and router3",
+      "note": "Dedicated three-position kernels for the dense projections and expert routing.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp_triple",
+      "arm": "both",
+      "control": "delta"
+    },
+    {
+      "pr": 139,
+      "runs": [
+        52990991056
+      ],
+      "title": "Compact experts",
+      "note": "Kernel calls cover groups of active experts only. The gain is small.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp_triple",
+      "arm": "compact",
+      "control": "base"
+    },
+    {
+      "pr": 140,
+      "runs": [
+        52995026733
+      ],
+      "title": "Two rows per group",
+      "note": "One activation read feeds two rows in 123 projections, combined with compact experts.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp_triple",
+      "arm": "both",
+      "control": "base",
+      "milestone": "Two rows"
+    },
+    {
+      "pr": 141,
+      "runs": [
+        52997682165
+      ],
+      "title": "B3 repeat",
+      "note": "Repeat of the previous configuration. A parallel experiment with four positions was slower.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp_triple",
+      "arm": "both",
+      "control": "base"
+    },
+    {
+      "pr": 143,
+      "runs": [
+        53014385344
+      ],
+      "title": "Extension to 204 matrices",
+      "note": "Applying the same layout to 81 more matrices lost to the control, so 123 matrices were kept.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp_triple",
+      "arm": "extended",
+      "control": "both"
+    },
+    {
+      "pr": 144,
+      "runs": [
+        53018802414
+      ],
+      "title": "Residual correction",
+      "note": "Correcting the second proposal made no measurable difference.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp_correction",
+      "arm": "corrected",
+      "control": "both"
+    },
+    {
+      "pr": 145,
+      "runs": [
+        53021040679
+      ],
+      "title": "Signed U27 weights",
+      "note": "A signed weight format, compared with the previous layout in the same session.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp_triple",
+      "arm": "signed",
+      "control": "both"
+    },
+    {
+      "pr": 154,
+      "runs": [
+        53104156941
+      ],
+      "title": "B3 against B4",
+      "note": "Three and four positions accept the same 33 proposals in 29 blocks. Four positions cost more per block, so that path was archived.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp_matched",
+      "arm": "both",
+      "control": "quad_both"
+    },
+    {
+      "pr": 158,
+      "runs": [
+        53109841497
+      ],
+      "title": "Block reads",
+      "note": "Fused expert projections are combined with block reads.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp_triple",
+      "arm": "fused3",
+      "control": "both",
+      "milestone": "Block reads"
+    },
+    {
+      "pr": 163,
+      "runs": [
+        53112944125
+      ],
+      "title": "90 fewer transforms",
+      "note": "Projections with the same input reuse its Hadamard transform.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp_triple",
+      "arm": "siblings",
+      "control": "fused3"
+    },
+    {
+      "pr": 164,
+      "runs": [
+        53114543245
+      ],
+      "title": "Reuse confirmed",
+      "note": "Transform reuse against fixed-shape kernels. Reuse was kept.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp_triple",
+      "arm": "siblings",
+      "control": "fixed"
+    },
+    {
+      "pr": 165,
+      "runs": [
+        53116093861
+      ],
+      "title": "Four rows per expert",
+      "note": "The expert output projection shares activations across four rows instead of two.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp_triple",
+      "arm": "down4",
+      "control": "fixed"
+    },
+    {
+      "pr": 166,
+      "runs": [
+        53117693976
+      ],
+      "title": "Selective layout and four rows",
+      "note": "The plane layout stays on the 81 mixer-up projections, with four rows for the experts.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp_triple",
+      "arm": "selective4",
+      "control": "siblings",
+      "milestone": "Selective layout"
+    },
+    {
+      "pr": 167,
+      "runs": [
+        53125510286
+      ],
+      "title": "Isolated QKV check",
+      "note": "Plane reads are restored for QKV only. Everything else is unchanged.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp_triple",
+      "arm": "qkv_planes",
+      "control": "selective4",
+      "milestone": "Plane QKV"
+    },
+    {
+      "pr": 169,
+      "runs": [
+        53155170517
+      ],
+      "title": "Paired expert block reads",
+      "note": "Block reads for gate and up matched the control overall but made those kernels slower. Not kept.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp_triple",
+      "arm": "gu2_block",
+      "control": "qkv_planes"
+    },
+    {
+      "pr": 160,
+      "runs": [
+        53156773395
+      ],
+      "title": "Four-lane MTP input",
+      "note": "The proposal model reads its input weights once for four lanes, so proposals cost less. Verification is unchanged.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp_triple",
+      "arm": "qkv_quad",
+      "control": "qkv_planes",
+      "milestone": "Four-lane MTP"
+    },
+    {
+      "pr": 172,
+      "runs": [
+        53159168376
+      ],
+      "title": "Four-lane input repeated",
+      "note": "The gain over paired input was confirmed. Global normalization, tested in the same session, was slower and was rejected.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp_triple",
+      "arm": "qkv_quad",
+      "control": "qkv_planes"
+    },
+    {
+      "pr": 174,
+      "runs": [
+        53168880232
+      ],
+      "title": "Fixed delta16 for B3",
+      "note": "The recurrence kernel is specialized for three positions.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp_triple",
+      "arm": "qkv_delta",
+      "control": "qkv_quad"
+    },
+    {
+      "pr": 175,
+      "runs": [
+        53170821117
+      ],
+      "title": "Mixer block reads",
+      "note": "Block reads help the mixer-up projections. The same change on QKV was slower and was rejected.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp_triple",
+      "arm": "mixer_reads",
+      "control": "qkv_quad"
+    },
+    {
+      "pr": 176,
+      "runs": [
+        53178768673
+      ],
+      "title": "Fixed delta16 and mixer reads",
+      "note": "The two previous changes combined. The gain over the control is small compared with the variation between trials.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp_triple",
+      "arm": "delta_mixer",
+      "control": "qkv_quad",
+      "milestone": "Combined"
+    }
+  ]
+}

@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="description" content="ByteSpec benchmark history on a Core Ultra 7 255H: token rate by version, verification cost and GPU kernel times.">
+<title>ByteSpec performance</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header><div class="wrap top">
+  <a class="brand" href="#top">ByteSpec</a>
+  <nav aria-label="Sections"><a href="#progress">Progress</a><a href="#costs">GPU costs</a><a href="#versions">Versions</a></nav>
+  <button id="export" class="button" type="button">Export CSV</button>
+</div></header>
+<main class="wrap" id="top">
+  <div class="intro"><div><h1>Performance on the ThinkPad</h1>
+    <p class="sub">Intel Core Ultra 7 255H, T-Qwen4-35B-A3B, Linux</p></div><p class="sub" id="period"></p></div>
+  <noscript><p>This report needs JavaScript. The measurements are also available as <a href="data.json">JSON</a>.</p></noscript>
+  <p id="error" role="alert" hidden>The measurements could not be loaded. Reload the page to try again.</p>
+  <div id="report" hidden>
+  <section class="stats" id="stats" aria-label="Key figures"></section>
+
+  <section class="card" id="progress">
+    <div class="head"><h2>Speed by version</h2>
+      <div class="switch" role="group" aria-label="Versions shown">
+        <button type="button" data-range="all" aria-pressed="true">All</button>
+        <button type="button" data-range="b3" aria-pressed="false">Since B3</button>
+        <button type="button" data-range="last" aria-pressed="false">Last 10</button></div></div>
+    <p class="legend" id="legend"></p>
+    <div id="chart"></div>
+    <div id="detail" aria-live="polite"></div>
+    <p class="hint" id="hint"></p>
+  </section>
+
+  <section class="card"><h2 id="compare-title"></h2><p class="sub" id="compare-note"></p><div class="scroll" id="compare"></div></section>
+
+  <section class="card" id="costs"><h2>Where the time goes for 64 tokens</h2><p class="sub" id="cost-note"></p>
+    <div class="scroll" id="phases"></div>
+    <h3>GPU verification kernels</h3>
+    <p class="sub">Median milliseconds per verification block, from separately profiled blocks. The reverse column repeats the profile with the configurations in reverse order. Medians do not add up exactly to the measured verification time.</p>
+    <div class="scroll" id="kernels"></div></section>
+
+  <section class="card" id="versions"><div class="head"><h2>Version log</h2>
+      <div class="switch" role="group" aria-label="Log entries shown">
+        <button type="button" data-log="all" aria-pressed="true">All</button>
+        <button type="button" data-log="milestones" aria-pressed="false">Milestones</button></div></div>
+    <div class="scroll" id="log"></div></section>
+
+  <section class="method"><h2>How to read these numbers</h2>
+    <p>The first two versions use a short test on one E-core. From PR 118 on, a standalone runtime generates 64 tokens in a single sequence. The two protocols are not directly comparable.</p>
+    <p>Each point is the median of all timed trials of the named configuration. GPU frequency varies between sessions, so compare a version with the control measured in the same session before comparing it with an older version.</p>
+    <p>Total time includes proposals, verification, rejected tokens, cache rollback and the final serial steps. Tests that replay known tokens are left out, and so are failed sessions.</p>
+    <p>B3 means that each verification block covers three positions: the current token and two proposals. MTP is the model's trained block for proposing the next tokens.</p>
+    <p>The numbers are extracted from benchmark evidence after its checksums are verified. Benchmark sessions run in a private repository, so links to them need access. An entry marked as not reviewed was imported automatically and shows the fastest configuration in its session.</p></section>
+  </div>
+</main>
+<footer class="wrap"><a href="https://github.com/gdassori/bytespec">Source code</a><a href="data.json">Data as JSON</a></footer>
+<div id="tip" hidden></div>
+<script src="app.js"></script>
+</body>
+</html>

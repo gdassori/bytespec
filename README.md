@@ -6,6 +6,7 @@ Zero and SIMD16 Intel vISA assembly for the packed ternary projections.
 Intel's offline compiler lowers the inline assembly and the remaining device
 code to a native ARL-H B0 image. The host launcher is C11.
 
+[Benchmark report](https://gdassori.github.io/bytespec/) ·
 [GPU implementation and measurement protocol](runtime/intel/README.md) ·
 [Research roadmap and issues](https://linear.app/rangos/project/bytespec-db4bf34e79db/overview)
 
