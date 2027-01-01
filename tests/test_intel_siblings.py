@@ -188,15 +188,15 @@ class SiblingTests(unittest.TestCase):
 
         with patch.object(worker, "optimize", optimize), patch.object(worker, "compact_kv", lambda p, batch: p):
             worker.Target.record_widths(target)
-        short = {54, 55, 62, 63, 64, 65}
+        short = {54, 55, 64, 65, 66, 67}
         self.assertEqual(set(recordings), {23, 24, 28} | short)
-        self.assertEqual(set(labels), {mtp.KV16, 28, 55, 63, 65})
+        self.assertEqual(set(labels), {mtp.KV16, 28, 55, 65, 67})
         for key, program in recordings.items():
             self.assertEqual(len(program), 1585 if key in short else 1625)
         self.assertEqual(bytes(recordings[24]), bytes(recordings[28]))
         for variant in short:
             self.assertEqual(bytes(recordings[54]), bytes(recordings[variant]))
-        for trace in (63, 65):
+        for trace in (65, 67):
             self.assertEqual(labels[trace], labels[55])
             self.assertEqual(labels[28].count("hadamard") - labels[trace].count("hadamard"), 40)
 

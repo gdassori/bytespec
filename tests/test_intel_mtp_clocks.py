@@ -12,8 +12,12 @@ from benchmarks.native_runtime import intel_mtp_clocks as clocks
 
 
 def fixture(archived=False, siblings=False, selective=False, qkv=False, gu2_block=False, qkv_quad=False,
-            delta=False, reads=False):
-    if reads:
+            delta=False, reads=False, combined=False):
+    if combined:
+        method = "causal_mtp3_delta_mixer_fp16"
+        arms = ("base", "delta_mixer", "qkv_quad", "mixer_reads")
+        offsets = (0, 1, 3, 2)
+    elif reads:
         method = "causal_mtp3_plane_reads_fp16"
         arms = ("base", "qkv_reads", "qkv_quad", "mixer_reads")
         offsets = (0, 1, 3, 2)
@@ -146,6 +150,12 @@ class ClockTests(unittest.TestCase):
         result = clocks.analyze(self.native, self.mtp, digest)
         self.assertEqual({name: row["trials"] for name, row in result["arms"].items()},
                          dict(base=8, qkv_reads=8, qkv_quad=8, mixer_reads=8))
+
+    def test_combined_delta_mixer_schedule(self):
+        digest = self.write(*fixture(combined=True))
+        result = clocks.analyze(self.native, self.mtp, digest)
+        self.assertEqual({name: row["trials"] for name, row in result["arms"].items()},
+                         dict(base=8, delta_mixer=8, qkv_quad=8, mixer_reads=8))
 
     def test_fixed_delta_schedule(self):
         digest = self.write(*fixture(delta=True))

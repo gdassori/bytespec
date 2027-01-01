@@ -14,7 +14,7 @@ VOCAB = 248320
 ARMS = {"triple": dict.fromkeys(("base", "tile", "compact", "both", "extended", "signed", "planes",
                                 "down2", "gu2", "block", "experts2", "fused3", "siblings", "planes2", "fixed", "down4",
                                 "selective", "selective4", "qkv_planes", "qkv_tile", "gu2_block", "qkv_quad", "qkv_delta",
-                                "qkv_reads", "mixer_reads"), 3),
+                                "qkv_reads", "mixer_reads", "delta_mixer"), 3),
         "norm": {"qkv_planes": 3, "qkv_global": 3},
         "correction": {"both": 3, "corrected": 3},
         "delta4": {"op9": 4, "delta16": 4},
@@ -62,7 +62,7 @@ def summarize(data, section, arm):
                                                  "causal_mtp3_selective_fp16", "causal_mtp3_qkv_fp16",
                                                  "causal_mtp3_gu2_block_fp16", "causal_mtp3_qkv_quad_fp16",
                                                  "causal_mtp3_qkv_norm_fp16", "causal_mtp3_qkv_delta_fp16",
-                                                 "causal_mtp3_plane_reads_fp16")
+                                                 "causal_mtp3_plane_reads_fp16", "causal_mtp3_delta_mixer_fp16")
                               and section == "triple")):
         raise ValueError("Unsupported MTP experiment")
     main = data["mtp"]
