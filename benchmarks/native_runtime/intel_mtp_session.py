@@ -106,18 +106,14 @@ def _crossover(data, expected, teacher, previous, oracle, *, order, widths, sign
     return result, previous, signatures
 
 
-def _route_digest(routes, compact, slots):
+def _compact_digest(routes, slots):
     """Rebuild the device record from validated sparse descriptors."""
     words = []
     for i in range(0, len(routes), 2*slots):
         ids, descriptors = routes[i:i+slots], routes[i+slots:i+2*slots]
         words.extend(ids)
-        if compact:
-            live = [v for v in descriptors if v]
-            n = len(live)
-            words.extend(live + [0]*(slots-n))
-        else:
-            words.extend(descriptors)
+        live = [v for v in descriptors if v]
+        words.extend(live + [0]*(slots-len(live)))
     return sha256(struct.pack(f"<{len(words)}I", *words)).hexdigest()
 
 
@@ -161,11 +157,14 @@ def _profiles(output, report, data, previous, replay_stats, *, width):
         if arm == sparse:
             continue
         for sample, reference in zip(traces[arm]["samples"], routes, strict=True):
-            if sample.get("route_sha256") != _route_digest(reference, arm != "tile", width*8):
+            if sample.get("route_sha256") != _compact_digest(reference, width*8):
                 raise ValueError(f"Changed expert routes for {arm} at cursor {sample['cursor']}")
     counts = weights["routes"]
     groups = dict(direct=counts["assignments"]*2560, compact=counts["assignments"]*1280,
                   live_rows=counts["unique"]*2560)
+    if width == 3:
+        # Twelve compact ranks times 512 gate/up and 1,024 paired down rows.
+        groups["down2"] = counts["assignments"] // 2 * (512 + 1024)
     result = dict(median_stage_ns=stages, replay_clocks=clocks, active_weights=weights,
                   expert_workgroups=groups)
     if width == 3:

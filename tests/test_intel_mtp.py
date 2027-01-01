@@ -229,8 +229,8 @@ class MtpTests(unittest.TestCase):
                         self.assertEqual((roll["accepted"], roll["serial_steps"]), (0, width-1))
                 self.assertEqual(depth["stats"]["mtp4"], result["mtp"])
                 self.assertEqual(mtp.VARIANTS[3], 24)
-                self.assertEqual(mtp.TRIPLES, {"base": 24, "tile": 25, "planes": 26, "both": 27})
-                self.assertEqual(mtp.TRACES, {"base": 28, "tile": 29, "planes": 30, "both": 31})
+                self.assertEqual(mtp.TRIPLES, {"base": 24, "down2": 25, "planes": 26, "both": 27})
+                self.assertEqual(mtp.TRACES, {"base": 28, "down2": 29, "planes": 30, "both": 31})
                 self.assertEqual(result["triple"]["profiles"]["signed_bytes"], 1_407_471_616)
                 self.assertEqual(mtp.QUADS, {"op9": 18, "delta16": 32})
                 self.assertEqual(mtp.QUAD_ORDER, ("op9", "delta16", "delta16", "op9")*4)
@@ -294,6 +294,7 @@ class MtpTests(unittest.TestCase):
                 self.assertEqual(triple["profiles"]["expert_workgroups"],
                                  dict(direct=traffic["blocks"]*40*24*2560,
                                       compact=traffic["blocks"]*40*12*2560,
+                                      down2=traffic["blocks"]*40*12*1536,
                                       live_rows=traffic["blocks"]*40*8*2560))
                 for arm in mtp.TRIPLES:
                     self.assertEqual(triple["stats"][arm], depth["stats"]["mtp3"])
@@ -372,12 +373,12 @@ class MtpTests(unittest.TestCase):
     def test_prefix_rejects_changed_winner(self):
         def corrupt(engine, batch, proposal, raw, ids, hidden, accepted):
             duration = self.verify(engine, batch, proposal, raw, ids, hidden, accepted)
-            if self.recordings[-1] == mtp.TRIPLES["tile"]:
+            if self.recordings[-1] == mtp.TRIPLES["down2"]:
                 ids[2] += 1
             return duration
 
         self.target.lib.bs_verify4 = corrupt
-        with self.assertRaisesRegex(ValueError, "tile list 25 at cursor 0"):
+        with self.assertRaisesRegex(ValueError, "down2 list 25 at cursor 0"):
             mtp.check_prefix(self.target, self.base.reference)
 
     def test_reject_forged_timing_results_or_prefix(self):
@@ -427,7 +428,7 @@ class MtpTests(unittest.TestCase):
                 (("delta4", "replays", "delta16", "teacher", 63), 555),
                 (("profiles", "planes", "samples", 0, "winners", 2), 882),
                 (("profiles", "both", "samples", 0, "cursor"), False),
-                (("profiles", "tile", "samples", 0, "ticks", "expert_groups"), 0),
+                (("profiles", "down2", "samples", 0, "ticks", "expert_groups"), 0),
                 (("profiles", "base", "start_ns"), 1),
                 (("profiles", "both", "samples", 0, "route_sha256"), "a"*64),
                 (("profiles", "planes", "samples", 0, "route_sha256"), "f"*64),
@@ -439,7 +440,7 @@ class MtpTests(unittest.TestCase):
                 (("signed_bytes",), mtp.SIGNED_BYTES*2),
                 (("signed_bytes",), float(mtp.SIGNED_BYTES)),
                 (("profiles", "base", "dispatches", "other"), 1),
-                (both + ("arm",), "tile"), (both + ("queue_ns", 0), 10**12),
+                (both + ("arm",), "down2"), (both + ("queue_ns", 0), 10**12),
                 (both + ("blocks", 0, "winners", 2), 111),
                 (both + ("blocks", 0, "proposals", 1), 555),
                 (base + ("hidden_sha256",), "c"*64), (base + ("teacher", 53), 888),

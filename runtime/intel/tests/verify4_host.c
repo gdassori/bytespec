@@ -6,9 +6,9 @@
 
 _Static_assert(ARENA == 66u*1024*1024, "Four recurrent state slots must fit");
 _Static_assert(REUSE_TRIPLE == 22 && REUSE_PAIR == 23, "Verification ABI changed");
-_Static_assert(TRIPLE_BASE == 24 && TRIPLE_TILE == 25 && TRIPLE_SIGNED == 26 &&
+_Static_assert(TRIPLE_BASE == 24 && TRIPLE_DOWN2 == 25 && TRIPLE_SIGNED == 26 &&
                TRIPLE_BOTH == 27, "Triple ABI changed");
-_Static_assert(TRACE_BASE3 == 28 && TRACE_TILE == 29 && TRACE_SIGNED == 30 &&
+_Static_assert(TRACE_BASE3 == 28 && TRACE_DOWN2 == 29 && TRACE_SIGNED == 30 &&
                TRACE_TRIPLE_BOTH == 31, "Triple trace ABI changed");
 _Static_assert(QUAD_DELTA == 32 && QUAD_BOTH == 33 && TRACE_QUAD_BOTH == 34 &&
                TRACE_QUAD_DELTA == 35 && LISTS == 36 && MTP_FULL == LISTS &&
@@ -282,13 +282,13 @@ static void projection_geometry(void) {
         m.stride = packed_row_bytes(m.kind, m.width);
         U op = (m.width == 256 || m.width == 2048) ? TILE3 : DENSE3;
         assert(triple_projection(TRIPLE_BASE, m, p) == DENSE3);
-        assert(triple_projection(TRIPLE_TILE, m, p) == op);
+        assert(triple_projection(TRIPLE_DOWN2, m, p) == op);
         assert(triple_projection(TRIPLE_SIGNED, m, p) == (op == TILE3 ? TILE3_PLANES : DENSE3_SIGNED));
         assert(triple_projection(TRIPLE_BOTH, m, p) == op);
         for (U rows=2047; rows<=2049; ++rows) {
             m.rows = rows;
             assert(triple_projection(TRIPLE_BASE, m, p) == DENSE3);
-            assert(triple_projection(TRIPLE_TILE, m, p) == DENSE3);
+            assert(triple_projection(TRIPLE_DOWN2, m, p) == DENSE3);
             assert(triple_projection(TRIPLE_BOTH, m, p) == DENSE3);
             assert(triple_projection(TRIPLE_SIGNED, m, p) == DENSE3_SIGNED);
         }
@@ -297,9 +297,9 @@ static void projection_geometry(void) {
         assert(triple_projection(TRIPLE_SIGNED, m, p) == DENSE3_SIGNED);
         m.rows = 8192;
     }
-    MUST_FAIL(m.stride--; triple_projection(TRIPLE_TILE, m, p));
-    MUST_FAIL(p[1]++; triple_projection(TRIPLE_TILE, m, p));
-    MUST_FAIL(p[0] = p[1]-1; triple_projection(TRIPLE_TILE, m, p));
+    MUST_FAIL(m.stride--; triple_projection(TRIPLE_DOWN2, m, p));
+    MUST_FAIL(p[1]++; triple_projection(TRIPLE_DOWN2, m, p));
+    MUST_FAIL(p[0] = p[1]-1; triple_projection(TRIPLE_DOWN2, m, p));
     MUST_FAIL(m.width = 1024; m.stride = packed_row_bytes(66, 1024);
               triple_projection(TRIPLE_BOTH, m, p));
     m.width = 2048;
@@ -307,7 +307,7 @@ static void projection_geometry(void) {
         m.stride = packed_row_bytes(m.kind, m.width);
         m.rows = m.kind ? 256 : 1;
         assert(triple_projection(TRIPLE_BASE, m, p) == ROUTER3);
-        assert(triple_projection(TRIPLE_TILE, m, p) == ROUTER3);
+        assert(triple_projection(TRIPLE_DOWN2, m, p) == ROUTER3);
         assert(triple_projection(TRIPLE_SIGNED, m, p) == ROUTER3);
         assert(triple_projection(TRIPLE_BOTH, m, p) == ROUTER3);
         MUST_FAIL(p[10] = 1; triple_projection(TRIPLE_SIGNED, m, p));
@@ -373,6 +373,21 @@ static void grid_geometry(void) {
     MUST_FAIL(tile_grid(2048));
     MUST_FAIL(tile_grid(8191));
     MUST_FAIL(tile_grid(VOCAB+1));
+    Matrix m = {NULL, 64, 512, 2048, 256, 200};
+    ze_group_count_t paired = {2048, 1, 12};
+    MUST_FAIL(pair_down_grid(&paired, 2, m));
+    MUST_FAIL(pair_down_grid(&paired, 4, m));
+    MUST_FAIL(m.kind++; pair_down_grid(&paired, 3, m));
+    MUST_FAIL(m.width++; pair_down_grid(&paired, 3, m));
+    MUST_FAIL(m.rows--; pair_down_grid(&paired, 3, m));
+    MUST_FAIL(m.depth--; pair_down_grid(&paired, 3, m));
+    MUST_FAIL(m.stride++; pair_down_grid(&paired, 3, m));
+    MUST_FAIL(paired.groupCountX--; pair_down_grid(&paired, 3, m));
+    MUST_FAIL(paired.groupCountY++; pair_down_grid(&paired, 3, m));
+    MUST_FAIL(paired.groupCountZ++; pair_down_grid(&paired, 3, m));
+    pair_down_grid(&paired, 3, m);
+    assert(paired.groupCountX == 1024 && paired.groupCountY == 1 && paired.groupCountZ == 12);
+    MUST_FAIL(pair_down_grid(&paired, 3, m));
     for (U batch = 3; batch <= 4; ++batch) {
         for (U rows = 512; rows <= 2048; rows *= 4) {
             ze_group_count_t grid = {rows, 1, 8*batch};
@@ -431,7 +446,7 @@ static void trace_reads(void) {
     U routes[ROUTE_WORDS], records[ROUTE_WORDS];
     engine.routes = routes;
     for (U i=0; i<ROUTE_WORDS; ++i) routes[i] = i;
-    const U traces[] = {TRACE_BASE3, TRACE_TILE, TRACE_SIGNED, TRACE_TRIPLE_BOTH,
+    const U traces[] = {TRACE_BASE3, TRACE_DOWN2, TRACE_SIGNED, TRACE_TRIPLE_BOTH,
                         TRACE_QUAD_BOTH, TRACE_QUAD_DELTA};
     for (U i=0; i<sizeof(traces)/sizeof(*traces); ++i) {
         U v = traces[i];

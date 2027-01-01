@@ -1,0 +1,233 @@
+// Compile with the Level Zero headers, -fopenmp -ffunction-sections and
+// -Wl,--gc-sections. The driver stubs record bindings without launching a GPU.
+// The fixture models the B3 specialization counts and command-list length.
+#include <assert.h>
+#include "../target.c"
+
+static Engine engine;
+static U params[ALL_LISTS*MAX_OP*PARAMS], routes[ROUTE_WORDS];
+static uint64_t ticks[MAX_OP+1];
+static unsigned char raw[4*FRAME];
+static U recording, dispatch, barriers, stamps;
+static U tiles, deltas, sel, ups, downs, dense, routers, changes;
+_Static_assert(TRIPLE_DOWN2 == 25 && TRIPLE_BOTH == 27 &&
+               TRACE_DOWN2 == 29 && TRACE_TRIPLE_BOTH == 31, "B3 ABI");
+static unsigned char source_weights[9][64];
+static float arena[256];
+
+enum { DISPATCHES = 1625 };
+static Command commands[DISPATCHES];
+typedef struct {
+    char name[32];
+    U size;
+    void *args[7];
+} Kernel;
+static Kernel kernels[KERNELS+1];
+static U created;
+
+ze_result_t zeKernelCreate(ze_module_handle_t module, const ze_kernel_desc_t *desc,
+                           ze_kernel_handle_t *handle) {
+    assert(!module && created <= KERNELS && strlen(desc->pKernelName) < sizeof(kernels[0].name));
+    Kernel *k = kernels+created++;
+    strcpy(k->name, desc->pKernelName);
+    *handle = (ze_kernel_handle_t)k;
+    return ZE_RESULT_SUCCESS;
+}
+
+ze_result_t zeKernelSetGroupSize(ze_kernel_handle_t handle, U x, U y, U z) {
+    assert(y == 1 && z == 1);
+    ((Kernel *)handle)->size = x;
+    return ZE_RESULT_SUCCESS;
+}
+
+ze_result_t zeKernelSetArgumentValue(ze_kernel_handle_t handle, U i, size_t size, const void *value) {
+    assert(i < 7 && size == sizeof(void *));
+    memcpy(((Kernel *)handle)->args+i, value, size);
+    return ZE_RESULT_SUCCESS;
+}
+
+ze_result_t zeCommandListCreate(ze_context_handle_t ctx, ze_device_handle_t dev,
+                                const ze_command_list_desc_t *desc, ze_command_list_handle_t *list) {
+    assert(!ctx && !dev && desc->commandQueueGroupOrdinal == engine.ordinal);
+    dispatch = barriers = stamps = 0;
+    tiles = deltas = sel = ups = downs = dense = routers = changes = 0;
+    *list = (ze_command_list_handle_t)(uintptr_t)recording;
+    return ZE_RESULT_SUCCESS;
+}
+
+ze_result_t zeCommandListAppendBarrier(ze_command_list_handle_t list, ze_event_handle_t event,
+                                      U count, ze_event_handle_t *wait) {
+    assert((uintptr_t)list == recording && !event && !count && !wait);
+    ++barriers;
+    return ZE_RESULT_SUCCESS;
+}
+
+static int traced(void) { return recording == TRACE_DOWN2 || recording == TRACE_TRIPLE_BOTH; }
+static int paired(void) { return recording == TRIPLE_DOWN2 || recording == TRACE_DOWN2; }
+
+typedef struct {
+    U size, x, y, z, p[PARAMS];
+    void *args[5];
+    char name[32];
+} Snapshot;
+static Snapshot control[DISPATCHES];
+
+ze_result_t zeCommandListAppendWriteGlobalTimestamp(ze_command_list_handle_t list, uint64_t *dst,
+                 ze_event_handle_t event, U count, ze_event_handle_t *wait) {
+    assert(traced() && (uintptr_t)list == recording && !count && !event && !wait);
+    assert(dispatch == stamps && dst == ticks + stamps && barriers == 2*dispatch+1);
+    ++stamps;
+    return ZE_RESULT_SUCCESS;
+}
+
+ze_result_t zeCommandListAppendLaunchKernel(ze_command_list_handle_t list, ze_kernel_handle_t handle,
+                  const ze_group_count_t *groups, ze_event_handle_t event, U count, ze_event_handle_t *wait) {
+    assert((uintptr_t)list == recording && !event && !count && !wait);
+    assert(barriers == (dispatch+1)*(traced() ? 2 : 1) && stamps == (traced() ? dispatch+1 : 0));
+    assert(dispatch < DISPATCHES);
+    Kernel *k = (Kernel *)handle;
+    const Command *c = commands+dispatch;
+    U *p = params+(recording*MAX_OP+dispatch)*PARAMS;
+    assert(k->args[0] == engine.arena && k->args[1] == p);
+    if (c->op == 16 && !c->p[7]) {
+        assert(k->args[2] == source_weights[c->weight]);
+        assert(groups->groupCountY == 1 && groups->groupCountZ == 1);
+        if (c->weight == 0) {
+            assert(!strcmp(k->name, "tile3") && groups->groupCountX == 2048 && k->size == 32);
+            ++tiles;
+        } else if (c->weight == 4) {
+            assert(!strcmp(k->name, "dense3") && groups->groupCountX == c->x && k->size == 16);
+            ++dense;
+        } else {
+            assert(c->weight == 5 || c->weight == 6);
+            assert(!strcmp(k->name, "router3") && groups->groupCountX == c->x && k->size == 16);
+            ++routers;
+        }
+    } else if (c->op == GROUP) {
+        assert(!strcmp(k->name, "expert_groups") && p[20] == 1 && p[2] == 24);
+        assert(k->args[2] == routes+64*sel);
+        ++sel;
+    } else if (c->op == 9) {
+        assert(!strcmp(k->name, "delta16") && p[11] == 3 && k->size == 16);
+        ++deltas;
+    } else if (c->op == ROUTE_GU || c->op == 16) {
+        const int gu = c->op == ROUTE_GU;
+        U *index = gu ? &ups : &downs;
+        assert(!strcmp(k->name, gu ? "reuse_gu" : paired() ? "reuse_down2" : "reuse_down"));
+        assert(p[20] == 1 && p[4] == 3 && groups->groupCountZ == 12 && groups->groupCountY == 1);
+        assert(k->size == 16 && groups->groupCountX == (gu ? 512u : paired() ? 1024u : 2048u));
+        assert(k->args[gu ? 6 : 3] == routes+64*(*index)+32);
+        assert(k->args[2] == source_weights[c->weight]);
+        if (gu) {
+            for (U j=0; j<3; ++j) assert(k->args[j+3] == source_weights[p[j+17]]);
+        } else {
+            assert(p[2] == 512 && p[3] == 2048 && p[6] == 200 && p[7] == 8);
+            assert(p[10] == 1 && p[11] == 256 && p[12] == 256);
+        }
+        ++*index;
+    }
+    // The paired kernel name and X grid are the only allowed differences.
+    // Each parameter pointer is list-local, so compare the pointed-to words.
+    Snapshot *ref = control + dispatch;
+    if (recording == TRIPLE_BOTH) {
+        ref->size = k->size;
+        ref->x = groups->groupCountX;
+        ref->y = groups->groupCountY;
+        ref->z = groups->groupCountZ;
+        strcpy(ref->name, k->name);
+        memcpy(ref->p, p, sizeof(ref->p));
+        memcpy(ref->args, k->args+2, sizeof(ref->args));
+    } else {
+        if (paired() && c->op == 16 && c->p[7]) {
+            assert(!strcmp(ref->name, "reuse_down") && groups->groupCountX*2 == ref->x);
+            ++changes;
+        } else {
+            assert(!strcmp(ref->name, k->name) && groups->groupCountX == ref->x);
+        }
+        assert(k->size == ref->size && groups->groupCountY == ref->y && groups->groupCountZ == ref->z);
+        assert(!memcmp(ref->p, p, sizeof(ref->p)));
+        for (U j=0; j<5; ++j) assert(k->args[j+2] == ref->args[j]);
+    }
+    ++dispatch;
+    return ZE_RESULT_SUCCESS;
+}
+
+ze_result_t zeCommandListClose(ze_command_list_handle_t list) {
+    assert((uintptr_t)list == recording && dispatch == DISPATCHES);
+    assert(stamps == (traced() ? DISPATCHES+1 : 0));
+    assert(barriers == (traced() ? DISPATCHES*2+1 : DISPATCHES+1));
+    assert(tiles == 123 && dense == 292 && routers == 80 && deltas == 30);
+    assert(sel == LAYERS && ups == LAYERS && downs == LAYERS);
+    assert(changes == (paired() ? LAYERS : 0u));
+    return ZE_RESULT_SUCCESS;
+}
+
+ze_result_t zeMemAllocShared(ze_context_handle_t ctx, const ze_device_mem_alloc_desc_t *device,
+                             const ze_host_mem_alloc_desc_t *host, size_t bytes, size_t alignment,
+                             ze_device_handle_t dev, void **ptr) {
+    (void)ctx; (void)device; (void)host; (void)bytes; (void)alignment; (void)dev; (void)ptr;
+    abort();
+}
+
+static void matrix(U kind, U width, U rows, U depth) {
+    U id = engine.count++;
+    assert(id < sizeof(source_weights)/sizeof(source_weights[0]));
+    engine.matrices[id] = (Matrix){source_weights[id], kind, width, rows, depth,
+                                   packed_row_bytes(kind, width)};
+}
+
+static void prepare(void) {
+    engine.params = params;
+    engine.frames = raw;
+    engine.routes = routes;
+    engine.timestamps = ticks;
+    engine.hidden = 2;
+    engine.winners = 40000;
+    engine.arena = arena;
+    matrix(66, 256, 8192, 1);
+    matrix(67, 2048, 512, 128);
+    matrix(64, 2048, 512, 128);
+    matrix(64, 512, 2048, 256);
+    matrix(66, 512, 2048, 1);
+    matrix(0, 2048, 1, 1);
+    matrix(1, 2048, 256, 1);
+    matrix(67, 2048, 512, 128);
+    matrix(64, 2048, 512, 128);
+
+    U n = 0;
+    commands[n++] = (Command){EMBED, 16, 3, 1, 0, {2}};
+    for (U i=0; i<30; ++i)
+        commands[n++] = (Command){9, 4096, 1, 1, 0,
+            {2,32770,32802,64,33026,33058,33090,ARENA-3*4096,128,16,32,3}};
+    for (U i=0; i<123; ++i)
+        commands[n++] = (Command){16, 8192, 1, 1, 0, {2,2048,256,8192,3,66}};
+    for (U i=0; i<292; ++i)
+        commands[n++] = (Command){16, 2048, 1, 1, 4, {2,2048,512,2048,3,66}};
+    for (U i=0; i<LAYERS; ++i) {
+        commands[n++] = (Command){16, 1, 1, 1, 5, {2,8192,2048,1,3,0}};
+        commands[n++] = (Command){16, 256, 1, 1, 6, {2,8192,2048,256,3,1}};
+        commands[n++] = (Command){5, 1, 3, 1, 0, {0,64,0,256,8}};
+        commands[n++] = (Command){GROUP, 1, 1, 1, 0, {64,i,24}};
+        commands[n++] = (Command){ROUTE_GU, 512, 1, 24, 1,
+            {2,9000,2048,512,3,67,0,8,64,0,0,128,256,0,0,128,0,2,7,8}};
+        commands[n++] = (Command){16, 2048, 1, 24, 3, {2,9000,512,2048,3,64,0,8,64,0,1}};
+    }
+    // Unrelated operations are placeholders. Only graph recording is tested.
+    while (n < DISPATCHES-1) commands[n++] = (Command){0, 1, 1, 1, 0, {0}};
+    assert(n == DISPATCHES-1);
+    commands[n] = (Command){WINNER, 1, 3, 1, 0, {40000}};
+}
+
+int main(void) {
+    prepare();
+    const U variants[] = {TRIPLE_BOTH, TRACE_TRIPLE_BOTH, TRIPLE_DOWN2, TRACE_DOWN2};
+    for (U i=0; i<sizeof(variants)/sizeof(variants[0]); ++i) {
+        recording = variants[i];
+        U fused = bs_record(&engine, recording, DISPATCHES, commands);
+        assert(fused == LAYERS && engine.dispatches[recording] == DISPATCHES);
+        assert((uintptr_t)engine.lists[recording] == recording);
+        printf("List %u: %u dispatches, %u timestamps, %u barriers, %u downs, %u paired grids\n",
+               recording, dispatch, stamps, barriers, downs, changes);
+    }
+    return 0;
+}

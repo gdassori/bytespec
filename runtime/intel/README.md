@@ -308,7 +308,7 @@ order. The shared-input crossover has these arms.
 | Arm | Dense projections | Expert grids |
 | --- | --- | --- |
 | base | dense3 | 24 Z groups per row |
-| tile | tile3 on 123 large products | 24 Z groups per row |
+| down2 | tile3 on 123 large products | 12 Z groups, two down rows per subgroup |
 | planes | tile3_planes on 123 large products, dense3_signed on 292 others | 12 Z groups per row |
 | both | tile3 on 123 large products | 12 Z groups per row |
 
@@ -353,6 +353,14 @@ A fixed grid has 512 gate/up rows or 2,048 down rows and twelve Z
 groups. Each group checks ranks Z and Z+12 independently. Zero entries
 skip only their own rank. This halves the expert workgroup count and
 preserves the number of live dot products. Command counts stay fixed.
+
+The down2 arm uses lists 25 and 29. Only the down projections change
+relative to both. Each SIMD16 subgroup loads one 512-element activation
+per member, then accumulates two adjacent P5 rows with independent scales
+and reductions. X drops from 2,048 to 1,024 while Z stays at 12. This
+halves logical down activation reads. The packed weights, live outputs
+and 512 gate/up rows are unchanged. The archived tile arm used sparse
+descriptors. All current B3 variants except base use compact descriptors.
 
 Before the MTP study the worker runs a known three-token prefix on
 all four timed and all four timestamped lists. Require matching greedy
