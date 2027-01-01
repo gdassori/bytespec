@@ -42,9 +42,7 @@ def commands(graph, indices, command_type):
 
 
 FILE = "mtp4.json"
-METHOD = "causal_mtp3_qkv_norm_fp16"
-NORM_ARMS = ("qkv_planes", "qkv_global")
-NORM_ORDER = (NORM_ARMS + NORM_ARMS[::-1]) * 4
+METHOD = "causal_mtp3_qkv_quad_fp16"
 # Archived final-pair comparison. The active trial uses a serial tail.
 TAIL_LISTS = {"fixed2": TRIPLE_FIXED, "down4_pair": TRIPLE_DOWN4}
 TAIL_ARMS = tuple(TAIL_LISTS)
@@ -132,12 +130,8 @@ class Draft:
         self.quad_ready = quad
         return size
 
-    def reset(self, direct=False, *, quad=False, global_norm=False):
-        if global_norm:
-            if quad:
-                raise ValueError("Global MTP normalization requires paired ingress")
-            self.lib.bs_mtp_reset_global(self.engine, *self.graph.arena.buffer_info())
-        elif quad:
+    def reset(self, direct=False, *, quad=False):
+        if quad:
             if not self.quad_ready:
                 raise ValueError("Quad MTP ingress was not recorded")
             self.lib.bs_mtp_reset_mode(self.engine, *self.graph.arena.buffer_info(), 1)
@@ -169,9 +163,9 @@ class Draft:
         return token, ns
 
 
-def _rebuild(draft, inputs, residuals, *, global_norm=False):
+def _rebuild(draft, inputs, residuals):
     """Predict every successor from a clean cache and true preceding target states."""
-    draft.reset(global_norm=global_norm)
+    draft.reset()
     out = HC()
     return [draft.step(i, token, residuals[i], out)[0] for i, token in enumerate(inputs)]
 
@@ -207,8 +201,6 @@ def decode(target, draft, *, arm="mtp", replay=False, capture_states=None):
         width, variant = 3, TAIL_LISTS[arm]
     elif arm in ("both", "corrected"):
         width, variant = 3, TRIPLE_BOTH
-    elif arm == "qkv_global":
-        width, variant = 3, TRIPLE_QKV_PLANES
     elif arm in TRIPLES:
         width, variant = 3, TRIPLES[arm]
     elif arm == "quad_both":
@@ -222,8 +214,7 @@ def decode(target, draft, *, arm="mtp", replay=False, capture_states=None):
     shared = (_shared(target, width*FRAME)
               if variant in (*TRIPLES.values(), *TAIL_LISTS.values(), TRIPLE_BOTH, QUAD_BOTH) else None)
     quad = arm == "qkv_quad"
-    global_norm = arm == "qkv_global"
-    draft.reset(direct=shared is not None, quad=quad, global_norm=global_norm)
+    draft.reset(direct=shared is not None, quad=quad)
     ids, committed = (U*width)(), U()
     history = (HC*width)()
     tentative = (HC*(width-1))()
@@ -295,7 +286,7 @@ def decode(target, draft, *, arm="mtp", replay=False, capture_states=None):
         if capture_states is not None:
             capture_states.extend(states)
         return dict(result, state_sha256=intel_lookup._state(target), hidden_sha256=digest.hexdigest(),
-                    teacher=_rebuild(draft, [first, *emitted[:-1]], states, global_norm=global_norm))
+                    teacher=_rebuild(draft, [first, *emitted[:-1]], states))
     passes = len(blocks)
     target_calls = target.counts[variant]*passes + target.counts[KV16]*(len(steps)-passes)
     if arm in TAIL_LISTS and len(blocks[-1]["winners"]) == 2:
@@ -451,13 +442,7 @@ def run(target, core_path, core, command_type):
         begin = perf_counter_ns()
         ranks = {arm: _rank_replay(draft, replays[arm], states) for arm in ("mtp3", "mtp4")}
         ranking = dict(start_ns=begin, elapsed_ns=perf_counter_ns()-begin, rows=ranks)
-        # A change to draft normalization can change block boundaries. Keep
-        # the target-only profile panel and the original rank study intact.
-        norm_trials = [decode(target, draft, arm=arm) for arm in NORM_ORDER]
-        norm_replays = {arm: decode(target, draft, arm=arm, replay=True) for arm in NORM_ARMS}
-        return dict(method=METHOD, norm_sha256=graph.norm_sha256,
-                    norm=dict(trials=norm_trials, replays=norm_replays),
-                    profiles=profiles, mirror_profiles=mirror, ranking=ranking,
+        return dict(method=METHOD, profiles=profiles, mirror_profiles=mirror, ranking=ranking,
                     shared_transforms=target.counts[TRIPLE_BASE]-target.counts[TRIPLE_SELECTIVE4],
                     matrix_bytes=target.bytes, signed_bytes=signed_bytes,
                     seed=SEED, backend="level_zero", draft_rows=DRAFT_ROWS,

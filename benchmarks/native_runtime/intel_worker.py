@@ -54,7 +54,6 @@ def bind(path):
         (lib.bs_mtp_record, U, [P, U, U, P]),
         (lib.bs_mtp_record_both, U, [P, U, U, P]),
         (lib.bs_mtp_reset, None, [P, P, ct.c_size_t]),
-        (lib.bs_mtp_reset_global, None, [P, P, ct.c_size_t]),
         (lib.bs_mtp_reset_mode, None, [P, P, ct.c_size_t, U]),
         (lib.bs_mtp_step, Q, [P, U, U, P, P, P, P]),
         (lib.bs_mtp_corrected, Q, [P, U, P, P, P, P, P, P]),

@@ -1,7 +1,5 @@
 """Record the unrotated Qwen4 next-token block in a separate GPU arena."""
 from array import array
-from dataclasses import dataclass
-from hashlib import sha256
 from pathlib import Path
 import sys
 
@@ -11,11 +9,6 @@ from speculative.qwen4_gguf_header import read_directory
 PAIR = 96
 WINNER = 18
 LAYER = "blk.40."
-
-
-@dataclass
-class DraftGraph(g.Graph):
-    norm_sha256: dict[str, str]
 
 
 class _Draft(g._Recorder):
@@ -58,8 +51,8 @@ class _Draft(g._Recorder):
         self.check()
         self.program = []
         self.batch = 1
-        # The MTP reset selects the residual normalization axis. Both modes
-        # use the same learned gains and the same paired projection layout.
+        # Normalize the current embedding and each of the four pre-head
+        # residual lanes before either projection overwrites the input.
         front = LAYER + "nextn."
         concat = self._scratch(2 * self.d, self.lanes)
         self._op(PAIR, self.lanes, 1, self.hidden, concat,
@@ -87,15 +80,9 @@ class _Draft(g._Recorder):
         # shortlist for proposals only. The target still scores both tiers.
         self._op(g.ARGMAX, g.TILES, 1, upper, 0, self.perm, self.winners, self.vocab, self.hi, 1)
         self._op(WINNER, 1, 1, self.winners)
-        # A core-file digest alone cannot identify a shared draft head
-        # across quantizations. Hash only the decoded FP32 gain vectors.
-        hashes = {}
-        for name in ("nextn.hnorm", "hc_attn_norm", "hc_ffn_norm"):
-            offset, count = self.persistent[LAYER + name + ".weight"]
-            hashes[name] = sha256(self.arena[offset:offset + count]).hexdigest()
-        return DraftGraph(self.arena, self.hidden, self.lookup, self.winners, [self.program, prime],
-                          self.tensors, self.directory.data_base, self.directory.metadata,
-                          self.vocab, self.d, self.lanes, tuple(self.state_spans), hashes)
+        return g.Graph(self.arena, self.hidden, self.lookup, self.winners, [self.program, prime],
+                       self.tensors, self.directory.data_base, self.directory.metadata,
+                       self.vocab, self.d, self.lanes, tuple(self.state_spans))
 
 
 def build(core_path, check=lambda: None):

@@ -31,17 +31,14 @@ kernel void embed(global float *a, global const uint *p, global const uchar *fra
     a[p[1] + t*2048 + i] = v * as_float(p[2]);
 }
 
-// Each HC lane pairs the same normalized token with its residual stripe.
-// The shared control word is -1 for a full-width hidden RMS, 0 for the
-// per-lane control, and (0, 1] for the archived per-lane correction.
+// Each HC lane pairs the same normalized token with its own normalized
+// residual. Ordinary proposals and cache repair use only the token row.
 __attribute__((reqd_work_group_size(128, 1, 1)))
 kernel void mtp_pair(global float *a, global const uint *p, global uchar *frames) {
     local float s[128];
     const uint hc = get_group_id(0), lid = get_local_id(0);
     const float alpha = a[1];
-    const int full_width = alpha == -1.0f;
-    if (hc >= 4 || get_group_id(1) || get_group_id(2) ||
-        !(full_width || (alpha >= 0.0f && alpha <= 1.0f))) return;
+    if (hc >= 4 || get_group_id(1) || get_group_id(2) || !(alpha >= 0.0f && alpha <= 1.0f)) return;
     const uint hidden = p[0] + hc*2048, out = p[1] + hc*4096;
     const float eps = as_float(p[4]);
     float token[16], squares = 0.0f;
@@ -51,10 +48,8 @@ kernel void mtp_pair(global float *a, global const uint *p, global uchar *frames
         squares += token[j] * token[j];
     }
     const float einv = rsqrt(bs_sum(s, squares) / 2048.0f + eps);
-    // All four groups read the same immutable residual in full-width
-    // mode. Repeating the reduction avoids an extra dispatch and barrier.
-    const float hinv = bs_rms(a + (full_width ? p[0] : hidden), s, full_width ? 8192 : 2048, eps);
-    if (alpha <= 0.0f) {
+    const float hinv = bs_rms(a + hidden, s, 2048, eps);
+    if (alpha == 0.0f) {
         #pragma unroll
         for (uint j = 0; j < 16; ++j) {
             const uint i = lid + j*128;
