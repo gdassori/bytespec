@@ -29,8 +29,8 @@ static uint block_reads;
 #define barrier(flags) do { if (filling) return; } while (0)
 static uint active_lane, group[3], grid[3], result_index;
 static int filling;
-// Paired B3 uses two ranks, up to three members and two gate/up rows.
-static float accumulators[2*3*2*2];
+// Two compact B3 ranks, up to three members and four independent outputs.
+static float accumulators[2*3*4];
 static float vload_half(uint i, const half *x);
 static float as_float(uint bits) {
     float value;
@@ -199,11 +199,13 @@ void simulate_reuse_down(float *arena, uint *p, const uchar *weights, const uint
     simulate_groups(arena, p, weights, 0, NULL, NULL, NULL, NULL, members);
 }
 
-static uint simulate_reuse_pairs(float *arena, const uint *p, const uchar *lo, const uchar *hi,
-                                 const uchar *up_lo, const uchar *up_hi, const uint *members,
-                                 int gate_up) {
+typedef void (*DownKernel)(float *, const uint *, const uchar *, const uint *);
+
+static uint simulate_reuse_grid(float *arena, const uint *p, const uchar *lo, const uchar *hi,
+                                const uchar *up_lo, const uchar *up_hi, const uint *members,
+                                uint groups_x, DownKernel down) {
     // Keep launch geometry independent of the descriptor under test.
-    grid[0] = gate_up ? 256 : 1024;
+    grid[0] = groups_x;
     grid[1] = 1;
     grid[2] = 12;
     uint reductions = 0;
@@ -213,8 +215,8 @@ static uint simulate_reuse_pairs(float *arena, const uint *p, const uchar *lo, c
             memset(accumulators, 0, sizeof(accumulators));
             for (active_lane = 16; active_lane--;) {
                 result_index = 0;
-                if (gate_up) reuse_gu2(arena, p, lo, hi, up_lo, up_hi, members);
-                else reuse_down2(arena, p, lo, members);
+                if (down) down(arena, p, lo, members);
+                else reuse_gu2(arena, p, lo, hi, up_lo, up_hi, members);
             }
             // Lane zero consumes one reduction per output row and slot.
             reductions += result_index;
@@ -223,12 +225,16 @@ static uint simulate_reuse_pairs(float *arena, const uint *p, const uchar *lo, c
 }
 
 uint simulate_reuse_down2(float *arena, const uint *p, const uchar *weights, const uint *members) {
-    return simulate_reuse_pairs(arena, p, weights, NULL, NULL, NULL, members, 0);
+    return simulate_reuse_grid(arena, p, weights, NULL, NULL, NULL, members, 1024, reuse_down2);
+}
+
+uint simulate_reuse_down4(float *arena, const uint *p, const uchar *weights, const uint *members) {
+    return simulate_reuse_grid(arena, p, weights, NULL, NULL, NULL, members, 512, reuse_down4);
 }
 
 uint simulate_reuse_gu2(float *arena, const uint *p, const uchar *gate_lo, const uchar *gate_hi,
                         const uchar *up_lo, const uchar *up_hi, const uint *members) {
-    return simulate_reuse_pairs(arena, p, gate_lo, gate_hi, up_lo, up_hi, members, 1);
+    return simulate_reuse_grid(arena, p, gate_lo, gate_hi, up_lo, up_hi, members, 256, NULL);
 }
 
 void probe_down2_grid(const uint *p, uint x, uint y, uint z) {
@@ -237,6 +243,14 @@ void probe_down2_grid(const uint *p, uint x, uint y, uint z) {
     grid[2] = z;
     group[0] = group[1] = group[2] = active_lane = 0;
     reuse_down2(NULL, p, NULL, NULL);
+}
+
+void probe_down4_grid(const uint *p, uint x, uint y, uint z) {
+    grid[0] = x;
+    grid[1] = y;
+    grid[2] = z;
+    group[0] = group[1] = group[2] = active_lane = 0;
+    reuse_down4(NULL, p, NULL, NULL);
 }
 
 void probe_gu2_grid(const uint *p, uint x, uint y, uint z) {

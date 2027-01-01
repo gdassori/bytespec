@@ -105,7 +105,7 @@ def _crossover(data, expected, teacher, previous, oracle, *, order, widths, sign
             count = measured["submissions"]
             # Each full step adds 40 routing groups to the serial baseline.
             # The shortened graph also removes redundant input transforms.
-            short = len(blocks)-measured.get("pair_steps", 0) if arm in ("siblings", "fixed", *mtp.TAIL_ARMS) else 0
+            short = len(blocks)-measured.get("pair_steps", 0) if arm in ("fixed", "down4", *mtp.TAIL_ARMS) else 0
             extra = 40*len(blocks) - saved*short
         previous = intel_kv._timing(trial, 1585, previous, submissions=count, extra_dispatches=extra)
         rates[arm].append(trial["tok_s"])
@@ -164,7 +164,7 @@ def _profiles(output, report, data, previous, replay_stats, *, width):
     for arm in variants:
         trace = traces[arm]
         expected = calls.copy()
-        if arm in ("siblings", "fixed"):
+        if arm in ("fixed", "down4"):
             expected["hadamard"] -= data["shared_transforms"]
         fields = _SAMPLE | ({"routes"} if arm == sparse else {"route_sha256"})
         if (not isinstance(trace, dict) or set(trace) != _PROFILE or
@@ -197,6 +197,7 @@ def _profiles(output, report, data, previous, replay_stats, *, width):
                   live_rows=counts["unique"]*2560)
     if width == 3:
         groups["paired"] = counts["assignments"] * (256+1024) // 2
+        groups["down4"] = counts["assignments"] * (256+512) // 2
     result = dict(median_stage_ns=stages, replay_clocks=clocks, active_weights=weights,
                   expert_workgroups=groups)
     if width == 3:
@@ -313,17 +314,17 @@ def validate(output, report, replay_stats):
     triple, previous, _ = _crossover(
         data["triple"], expected, teacher, previous, report["oracle4"], order=mtp.TRIPLE_ORDER,
         widths=dict.fromkeys(mtp.TRIPLES, 3), signatures=dict.fromkeys(mtp.TRIPLES, signatures["mtp3"]),
-        controls={"base": "base", "fused3": "fused3"}, saved=data["shared_transforms"])
+        controls={"base": "base", "fused3": "fused3", "fixed": "fixed"}, saved=data["shared_transforms"])
     tail, previous, rollouts = _crossover(
         data["tail"], expected, teacher, previous, report["oracle4"], order=mtp.TAIL_ORDER,
         widths=dict.fromkeys(mtp.TAIL_ARMS, 3), signatures={},
-        controls={"tail2": "tail2"}, saved=data["shared_transforms"])
+        controls={"fixed2": "fixed2"}, saved=data["shared_transforms"])
     # Require identical full blocks, including discarded predictions. The
     # optional final pair also passed the teacher and replay checks above.
     full = signatures["mtp3"]
     if any(blocks[:len(full)] != full for blocks in rollouts.values()):
         raise ValueError("Changed B3 prefix before pair fallback")
-    if rollouts["tail2"] != rollouts["fixed2"]:
+    if rollouts["fixed2"] != rollouts["down4_pair"]:
         raise ValueError("Changed final pair predictions")
     triple["profiles"], previous = _profiles(output, report, data, previous, replay_stats, width=3)
     ranks, previous = _rank_summary(data.get("ranking"), data["depth"]["replays"], previous)

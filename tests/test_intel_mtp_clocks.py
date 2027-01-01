@@ -141,6 +141,15 @@ class ClockTests(unittest.TestCase):
         result = clocks.analyze(self.native, self.mtp, digest)
         self.assertEqual(result["arms"]["fixed"]["trials"], 8)
 
+        native["mtp4"]["method"] = data["method"] = "causal_mtp3_down4_fp16"
+        for table in native["mtp4"]["triple"].values():
+            table["down4"] = table.pop("siblings")
+        for trial in data["triple"]["trials"]:
+            if trial["arm"] == "siblings":
+                trial["arm"] = "down4"
+        digest = self.write(native, data)
+        self.assertEqual(clocks.analyze(self.native, self.mtp, digest)["arms"]["down4"]["trials"], 8)
+
     def test_chain_of_digests(self):
         digest = self.write(*fixture())
         with self.assertRaisesRegex(ValueError, "digest"):

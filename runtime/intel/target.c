@@ -14,7 +14,7 @@ enum { ARENA = 66u*1024*1024, FRAME = 3456, HIDDEN = 8192, VOCAB = 248320,
        TRIPLE_MAT = 97, DELTA16 = 98, DENSE3 = 99, ROUTER3 = 100, TILE3 = 101,
        DENSE3_SIGNED = 102, TILE3_PLANES = 103, TILE4 = 104, GROUP_DOWN2 = 105,
        GROUP_GU2 = 106, TILE3_BLOCK = 107, TILE3_QKV = 108, TILE3_MIXER = 109,
-       KERNELS = TILE3_MIXER,
+       GROUP_DOWN4 = 110, KERNELS = GROUP_DOWN4,
        SIGNED_LIMIT = 1536u*1024*1024,
        LAYERS = 40, ROUTE_WORDS = 64*LAYERS,
        EMBED = 17, WINNER = 18, CONTROL = 19, MAT_BASE = 20 };
@@ -29,7 +29,8 @@ enum { BASELINE, PAIRED, TUNED, HALF_INPUT, KV16, RESTORE_SHARED, RESTORE_MIXER,
        TRACE_QUAD_BOTH, TRACE_QUAD_DELTA,
        TRIPLE_GU2, TRIPLE_BLOCK, TRIPLE_EXPERTS2, TRIPLE_FUSED3,
        TRACE_GU2, TRACE_BLOCK, TRACE_EXPERTS2, TRACE_FUSED3,
-       TRIPLE_SIBLINGS, TRACE_SIBLINGS, TRIPLE_FIXED, TRACE_FIXED, LISTS,
+       TRIPLE_SIBLINGS, TRACE_SIBLINGS, TRIPLE_FIXED, TRACE_FIXED,
+       TRIPLE_DOWN4, TRACE_DOWN4, LISTS,
        MTP_FULL = LISTS, MTP_PRIME, ALL_LISTS };
 enum { MTP_PREFIX = 12, MTP_COMMANDS = 41, MTP_ROW = 1280, MTP_ROWS = 40960,
        MTP_HC_BYTES = HIDDEN*sizeof(float), MTP_FRAME_BYTES = MTP_ROW+3*MTP_HC_BYTES };
@@ -52,20 +53,24 @@ static int is_quad(U variant) {
 static int is_triple_trace(U variant) {
     return (variant >= TRACE_BASE3 && variant <= TRACE_TRIPLE_BOTH) ||
            (variant >= TRACE_GU2 && variant <= TRACE_FUSED3) ||
-           variant == TRACE_SIBLINGS || variant == TRACE_FIXED;
+           variant == TRACE_SIBLINGS || variant == TRACE_FIXED || variant == TRACE_DOWN4;
 }
 
 static int is_triple(U variant) {
     return (variant >= TRIPLE_BASE && variant <= TRACE_TRIPLE_BOTH) ||
-           (variant >= TRIPLE_GU2 && variant <= TRACE_FIXED);
+           (variant >= TRIPLE_GU2 && variant <= TRACE_DOWN4);
+}
+
+static int is_down4(U variant) {
+    return variant == TRIPLE_DOWN4 || variant == TRACE_DOWN4;
 }
 
 static int is_fixed(U variant) {
-    return variant == TRIPLE_FIXED || variant == TRACE_FIXED;
+    return variant == TRIPLE_FIXED || variant == TRACE_FIXED || is_down4(variant);
 }
 
 static U triple_mode(U variant) {
-    // Both shorter schedules share the signed B3 weights and paired experts.
+    // The shorter schedules share the signed B3 weights and paired gate/up.
     if (variant == TRIPLE_SIBLINGS || variant == TRACE_SIBLINGS || is_fixed(variant))
         return TRIPLE_SIGNED;
     if (!is_triple_trace(variant)) return variant;
@@ -233,6 +238,7 @@ static ze_kernel_handle_t get_kernel(Engine *e, U op) {
         else if (op == GROUP) strcpy(name, "expert_groups");
         else if (op == GROUP_DOWN) strcpy(name, "reuse_down");
         else if (op == GROUP_DOWN2) strcpy(name, "reuse_down2");
+        else if (op == GROUP_DOWN4) strcpy(name, "reuse_down4");
         else if (op == GROUP_GU) strcpy(name, "reuse_gu");
         else if (op == GROUP_GU2) strcpy(name, "reuse_gu2");
         else if (op == TILE3_BLOCK) strcpy(name, "tile3_block");
@@ -485,13 +491,14 @@ static void fold_experts(ze_group_count_t *groups, U rows, U batch) {
     groups->groupCountZ = 4*batch;
 }
 
-// Each subgroup writes two adjacent rows of the same P5 expert.
-static void pair_down_grid(ze_group_count_t *groups, U batch, Matrix m) {
-    if (batch != 3 || m.kind != 64 || m.width != 512 || m.rows != 2048 ||
+// Each subgroup writes two or four adjacent rows of the same P5 expert.
+static void multirow_down_grid(ze_group_count_t *groups, U batch, Matrix m, U op) {
+    if ((op != GROUP_DOWN2 && op != GROUP_DOWN4) ||
+        batch != 3 || m.kind != 64 || m.width != 512 || m.rows != 2048 ||
         m.depth != 256 || m.stride != 200 || groups->groupCountX != 2048 ||
         groups->groupCountY != 1 || groups->groupCountZ != 12)
-        fail("Invalid paired down grid");
-    groups->groupCountX /= 2;
+        fail("Invalid multirow down grid");
+    groups->groupCountX /= op == GROUP_DOWN4 ? 4 : 2;
 }
 
 static U record_list(Engine *e, U variant, U count, const Command *commands) {
@@ -509,7 +516,8 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
     const U delta_width = delta16_width(variant);
     const int quad_tiled = is_quad_both(variant);
     const int paired = mode == TRIPLE_SIGNED || mode == TRIPLE_EXPERTS2 || mode == TRIPLE_FUSED3;
-    const int down2 = mode == TRIPLE_DOWN2 || paired;
+    const U down_op = is_down4(variant) ? GROUP_DOWN4 :
+                      (mode == TRIPLE_DOWN2 || paired) ? GROUP_DOWN2 : GROUP_DOWN;
     const int gu2 = mode == TRIPLE_GU2 || paired;
     const int folded = (specialized && mode != TRIPLE_BASE) || quad_tiled;
     const U expected_tiles = folded ? 123u : 0u;
@@ -595,7 +603,7 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
                     if (p[20]) fail("Unexpected down mode");
                     p[20] = folded;
                     if (folded) fold_experts(&groups, 2048, batch);
-                    if (down) op = down2 ? GROUP_DOWN2 : GROUP_DOWN;
+                    if (down) op = down_op;
                     projected++;
                 }
             } else if (op == 16) {
@@ -617,7 +625,7 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
             groups.groupCountX = m.rows < 32768 ? m.rows : 32768;
             groups.groupCountY = (m.rows + groups.groupCountX-1) / groups.groupCountX;
             if (tiled_triple(op) || op == TILE4) groups = tile_grid(m.rows);
-            if (op == GROUP_DOWN2) pair_down_grid(&groups, batch, m);
+            if (op == GROUP_DOWN2 || op == GROUP_DOWN4) multirow_down_grid(&groups, batch, m, op);
         } else if (op == 4 && p[7]) {
             if (variant != HALF_INPUT || p[7] != 1 || i+1 >= count ||
                 (cmd[1].op != DENSE66 && cmd[1].op != WIDE66) || !cmd[1].p[13])
@@ -640,7 +648,7 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
             !groups.groupCountY || groups.groupCountY > 65535 ||
             !groups.groupCountZ || groups.groupCountZ > 8*batch) fail("Invalid dispatch");
         if (!kernel) kernel = bind_kernel(e, op, p, data);
-        if (op == GROUP_DOWN || op == GROUP_DOWN2)
+        if (op == GROUP_DOWN || op == GROUP_DOWN2 || op == GROUP_DOWN4)
             ZE(zeKernelSetArgumentValue(kernel, 3, sizeof(members), &members));
         ZE(zeCommandListAppendBarrier(list, NULL, 0, NULL));
         if (tracing) {
@@ -754,7 +762,8 @@ static U winner_id(const float *winner) {
 // A verified B3 prefix can leave two slots at the end of the context.
 // Reuse the grouped FP16-KV pair without changing the chosen B3 list.
 static int final_pair(const Engine *e, U batch) {
-    return (e->chosen == TRIPLE_BOTH || e->chosen == TRIPLE_SIBLINGS || e->chosen == TRIPLE_FIXED) &&
+    return (e->chosen == TRIPLE_BOTH || e->chosen == TRIPLE_SIBLINGS ||
+            e->chosen == TRIPLE_FIXED || e->chosen == TRIPLE_DOWN4) &&
            e->verifying && batch == 2 && e->cursor == 65-2;
 }
 

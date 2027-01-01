@@ -1,6 +1,7 @@
 """Compare grouped experts at each batch size with serial projections."""
 import ctypes as ct
 import math
+import mmap
 from pathlib import Path
 import random
 import struct
@@ -34,6 +35,7 @@ class ReuseMatrixTests(unittest.TestCase):
         ptr = ct.c_void_p
         cls.host.reuse_stride.argtypes, cls.host.reuse_stride.restype = [U]*3, U
         cls.host.simulate_reuse_down2.argtypes, cls.host.simulate_reuse_down2.restype = [ptr]*4, U
+        cls.host.simulate_reuse_down4.argtypes, cls.host.simulate_reuse_down4.restype = [ptr]*4, U
         cls.host.simulate_reuse_gu2.argtypes, cls.host.simulate_reuse_gu2.restype = [ptr]*7, U
         for fn, args in (
                 (cls.host.pack, [U, U, U, ptr, ptr]),
@@ -41,6 +43,7 @@ class ReuseMatrixTests(unittest.TestCase):
                 (cls.host.simulate_gu, [ptr]*6),
                 (cls.host.simulate_reuse_down, [ptr]*4),
                 (cls.host.probe_down2_grid, [ptr, U, U, U]),
+                (cls.host.probe_down4_grid, [ptr, U, U, U]),
                 (cls.host.probe_gu2_grid, [ptr, U, U, U]),
                 (cls.host.simulate_reuse_gu, [ptr]*7)):
             fn.argtypes, fn.restype = args, None
@@ -188,16 +191,7 @@ class ReuseMatrixTests(unittest.TestCase):
                     self.assertEqual(count, 0)
             self.arena[index] = original
 
-    def test_down2_matches_serial_across_both_ranks(self):
-        # Z=0 visits a triple at rank 0 and a pair at rank 12. Singletons
-        # use the same random row stack, including the last physical plane.
-        experts = list(dict.fromkeys(self.selection))
-        order = [*range(8), 0, *range(8, 15), 0, 1, 2, 3, 4, 12, 5, 6]
-        ids = [experts[i] for i in order]
-        self.arena[:24] = ids
-        groups = (U*24)(*(w for w in members_for(ids) if w))
-        self.assertEqual((groups[0], groups[12], groups[14]), (0x110901, 0x160e, 16))
-        weights = self.weights(64, 512, 15)
+    def serial_down3(self, weights):
         expected = type(self.arena).from_buffer_copy(self.arena)
         for token in range(3):
             serial = type(self.down).from_buffer_copy(self.down)
@@ -208,27 +202,61 @@ class ReuseMatrixTests(unittest.TestCase):
             self.host.simulate(expected, serial, weights, 0)
         self.assertTrue(all(math.isfinite(v) and v != SENTINEL
                             for v in expected[self.out:self.out+24*2048]))
-        self.down[4], self.down[20] = 3, 1
-        count = self.host.simulate_reuse_down2(self.arena, self.down, weights, groups)
-        self.assertEqual(count, 24*2048)
-        self.assertTrue(bytes(self.arena) == bytes(expected))
+        return expected
 
-    def test_down2_rejects_invalid_geometry_before_member_reads(self):
+    def test_down_tiles_match_serial_across_both_ranks(self):
+        # Z=0 visits a triple at rank 0 and a pair at rank 12. Singletons
+        # use the same random row stack, including the last physical plane.
+        experts = list(dict.fromkeys(self.selection))
+        order = [*range(8), 0, *range(8, 15), 0, 1, 2, 3, 4, 12, 5, 6]
+        ids = [experts[i] for i in order]
+        self.arena[:24] = ids
+        groups = (U*24)(*(w for w in members_for(ids) if w))
+        self.assertEqual((groups[0], groups[12], groups[14]), (0x110901, 0x160e, 16))
+        weights = self.weights(64, 512, 15)
+        expected = self.serial_down3(weights)
         self.down[4], self.down[20] = 3, 1
-        for field in (2, 3, 4, 5, 6, 7, 10, 11, 12, 20):
-            with self.subTest(field=field):
-                bad = type(self.down).from_buffer_copy(self.down)
-                bad[field] ^= 1
-                self.assertEqual(self.host.simulate_reuse_down2(None, bad, None, None), 0)
-        for field, value in ((4, 4), (20, 2)):
-            bad = type(self.down).from_buffer_copy(self.down)
-            bad[field] = value
-            self.assertEqual(self.host.simulate_reuse_down2(None, bad, None, None), 0)
-        for grid in ((1023, 1, 12), (1025, 1, 12), (1024, 2, 12), (1024, 1, 11), (1024, 1, 13)):
-            with self.subTest(grid=grid):
-                self.host.probe_down2_grid(self.down, *grid)
+        for simulate in (self.host.simulate_reuse_down2, self.host.simulate_reuse_down4):
+            with self.subTest(kernel=simulate.__name__):
+                result = type(self.arena).from_buffer_copy(self.arena)
+                self.assertEqual(simulate(result, self.down, weights, groups), 24*2048)
+                self.assertTrue(bytes(result) == bytes(expected))
 
-    def test_down2_skips_invalid_routes_before_weight_reads(self):
+    def test_down4_independent_scales_and_final_physical_row(self):
+        # Exercise every rank, including slot 23 mapped to plane 255. Vary
+        # all four scales per row so reusing a neighbor's scale is visible.
+        self.arena[:24] = range(232, 256)
+        self.arena[544:800] = range(256)
+        groups = (U*24)(*range(1, 25))
+        scales = (0., -0., 2**-24, -2**-17, 0.15, -0.25, 0.7, -3.5, 65504.)
+        weights = self.weights(64, 512, 24)
+        for row in range(24*2048):
+            struct.pack_into("<4e", weights, row*200+192, *self.rng.sample(scales, 4))
+        # Only the final 24 planes need physical backing.
+        with mmap.mmap(-1, 256*2048*200) as stack:
+            stack[-len(weights):] = weights.raw
+            address = ct.addressof(ct.c_char.from_buffer(stack))
+            expected = self.serial_down3(address)
+            self.down[4], self.down[20] = 3, 1
+            count = self.host.simulate_reuse_down4(self.arena, self.down, address, groups)
+            self.assertEqual(count, 24*2048)
+            self.assertTrue(bytes(self.arena) == bytes(expected))
+
+    def test_down_tiles_reject_invalid_geometry_before_member_reads(self):
+        self.down[4], self.down[20] = 3, 1
+        invalid = [(i, self.down[i] ^ 1) for i in (2, 3, 4, 5, 6, 7, 10, 11, 12, 20)]
+        for x, simulate, probe in ((1024, self.host.simulate_reuse_down2, self.host.probe_down2_grid),
+                                   (512, self.host.simulate_reuse_down4, self.host.probe_down4_grid)):
+            for field, value in invalid + [(4, 4), (20, 2)]:
+                with self.subTest(x=x, field=field, value=value):
+                    bad = type(self.down).from_buffer_copy(self.down)
+                    bad[field] = value
+                    self.assertEqual(simulate(None, bad, None, None), 0)
+            for grid in ((x-1, 1, 12), (x+1, 1, 12), (x, 2, 12), (x, 1, 11), (x, 1, 13)):
+                with self.subTest(grid=grid):
+                    probe(self.down, *grid)
+
+    def test_down_tiles_skip_invalid_routes_before_weight_reads(self):
         self.down[4], self.down[20] = 3, 1
         for i in (0, 544+self.selection[0]):
             before = self.arena[i]
@@ -236,6 +264,7 @@ class ReuseMatrixTests(unittest.TestCase):
                 with self.subTest(offset=i, value=value):
                     self.arena[i] = value
                     self.assertEqual(self.host.simulate_reuse_down2(self.arena, self.down, None, (U*24)(1)), 0)
+                    self.assertEqual(self.host.simulate_reuse_down4(self.arena, self.down, None, (U*24)(1)), 0)
             self.arena[i] = before
 
     def test_compact_geometry(self):
@@ -282,6 +311,9 @@ class ReuseMatrixTests(unittest.TestCase):
             else:
                 count = self.host.simulate_reuse_down2(paired, params, weights, compact)
                 self.assertEqual(count, 11*2048)
+                four = type(self.arena).from_buffer_copy(self.arena)
+                self.assertEqual(self.host.simulate_reuse_down4(four, params, weights, compact), 11*2048)
+                self.assertTrue(bytes(expected) == bytes(four))
             self.assertTrue(bytes(expected) == bytes(paired))
 
     def test_invalid_compact_leaders_are_rejected_before_any_reads(self):
@@ -295,6 +327,7 @@ class ReuseMatrixTests(unittest.TestCase):
             self.host.simulate_reuse_gu(None, self.gu, None, None, dummy, None, members)
             self.host.simulate_reuse_down(None, self.down, None, members)
             self.assertEqual(self.host.simulate_reuse_down2(None, self.down, None, members), 0)
+            self.assertEqual(self.host.simulate_reuse_down4(None, self.down, None, members), 0)
             self.assertEqual(self.host.simulate_reuse_gu2(None, self.gu, *([None]*4), members), 0)
 
     def test_b4_compact_second_rank_and_four_member_prefix(self):
