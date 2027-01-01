@@ -526,7 +526,11 @@ BS_MAT_INLINE void bs_tile3(global float *a, global const uint *p, global const 
     const uint pair = 2*tile + get_sub_group_id(), lane = get_sub_group_local_id();
     // Pair corresponding rows in two half-planes or two pairs of quarters.
     const uint row = gap == 1 ? 2*pair : pair + (pair >= gap ? gap : 0);
-    if (gap != 1 && (pair >= 6144 || p[2] != 2048 || p[3] != 12288)) return;
+    if (gap != 1) {
+        const uint expected_rows = block_input ? 8192 : 12288;
+        if (pair >= expected_rows/2 || p[2] != (block_input ? 256 : 2048) ||
+            p[3] != expected_rows) return;
+    }
     const uint width = fixed_width ? fixed_width : p[2];
     const uint rows = fixed_rows ? fixed_rows : p[3];
     const uint blocks = width / 128;
@@ -655,6 +659,16 @@ kernel void qkv2_s3072(global float *a, global const uint *p, global const uchar
 __attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(32, 1, 1)))
 kernel void qkv2_s6144(global float *a, global const uint *p, global const uchar *w) {
     bs_tile3(a, p, w, 1, 1, 0, 0, 0, 6144);
+}
+
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(32, 1, 1)))
+kernel void mixer_s2048(global float *a, global const uint *p, global const uchar *w) {
+    bs_tile3(a, p, w, 1, 1, 0, 0, 1, 2048);
+}
+
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(32, 1, 1)))
+kernel void mixer_s4096(global float *a, global const uint *p, global const uchar *w) {
+    bs_tile3(a, p, w, 1, 1, 0, 0, 1, 4096);
 }
 
 // Four output rows share each activation triplet. Keep block and lane
