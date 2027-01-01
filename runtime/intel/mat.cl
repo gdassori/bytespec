@@ -179,6 +179,49 @@ BS_MAT(mat68, 68, 0)
 BS_MAT(control67, 67, 1)
 #undef BS_MAT
 
+// Four HC lanes of one MTP token share the ingress matrix. Preserve the
+// original mat8 lane order and first multiply; only reuse weights/scales.
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(16, 1, 1)))
+kernel void mat8_quad(global float *a, global const uint *p, global const uchar *w) {
+    const uint lane = get_local_id(0);
+    const uint row = get_group_id(0) + get_num_groups(0)*get_group_id(1);
+    const uint width = p[2], rows = p[3];
+    if (get_group_id(2) || row >= rows || p[4] != 4 || p[5] != 8 || p[7] || p[13] ||
+        !width || width > 8192 || width % 32 || p[6] != 34*(width/32)) return;
+    global const float *x = a + p[0];
+    global const uchar *base = w + row*p[6];
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (uint b = 0; b < width/32; ++b) {
+        global const uchar *q = base + 34*b;
+        const float scale = bs_half_load(q);
+        #pragma unroll 2
+        for (uint j = 0; j < 2; ++j) {
+            const uint i = 32*b + lane + 16*j;
+            const float value = (float)as_char(q[2 + lane + 16*j])*scale;
+            if (!b && !j) {
+                s0 = value*x[i];
+                s1 = value*x[width+i];
+                s2 = value*x[2*width+i];
+                s3 = value*x[3*width+i];
+            } else {
+                s0 = bs_mad16(value, x[i], s0);
+                s1 = bs_mad16(value, x[width+i], s1);
+                s2 = bs_mad16(value, x[2*width+i], s2);
+                s3 = bs_mad16(value, x[3*width+i], s3);
+            }
+        }
+    }
+    const float y0 = sub_group_reduce_add(s0), y1 = sub_group_reduce_add(s1);
+    const float y2 = sub_group_reduce_add(s2), y3 = sub_group_reduce_add(s3);
+    if (!lane) {
+        global float *y = a + p[1] + row;
+        y[0] = y0;
+        y[rows] = y1;
+        y[2*rows] = y2;
+        y[3*rows] = y3;
+    }
+}
+
 // A U27 lane consumes eight low nibbles and the corresponding eight
 // fifth bits. Shift the entire high plane once before extracting digits.
 BS_MAT_INLINE float bs_u27_weight(uint lo, uint hi, uint j) {
