@@ -12,7 +12,7 @@ updates it every 30 minutes when new benchmark runs have finished.
    SHA-256 and the digest of every file. A run that fails a check is skipped
    with a warning and tried again next time.
 3. It keeps selected numbers and identifiers: token rates, speculation counts,
-   host phases and kernel medians. Logs, telemetry and token streams are
+   host phases, kernel medians and memory use. Logs, telemetry and token streams are
    discarded.
 4. The records are stored on the `report-data` branch, because job logs expire
    after 90 days. The workflow never pushes to master.
@@ -45,7 +45,7 @@ no pull request trigger, so proposed changes cannot read the token.
 
 ## Local preview
 
-With a `gh` login that can read the benchmark repository:
+With `gh` 2.97 or later and a login that can read the benchmark repository:
 
 ```bash
 python3 -m report.collect results/records

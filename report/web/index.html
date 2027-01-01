@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<meta name="description" content="ByteSpec benchmark history on a Core Ultra 7 255H: token rate by version, verification cost and GPU kernel times.">
+<meta name="description" content="ByteSpec benchmark history on the Intel Arc 140T iGPU of a Core Ultra 7 255H: token rate by version, verification cost and GPU kernel times.">
 <title>ByteSpec performance</title>
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="style.css">
@@ -12,12 +12,12 @@
 <body>
 <header><div class="wrap top">
   <a class="brand" href="#top">ByteSpec</a>
-  <nav aria-label="Sections"><a href="#progress">Progress</a><a href="#costs">GPU costs</a><a href="#versions">Versions</a></nav>
+  <nav aria-label="Sections"><a href="#progress">Progress</a><a href="#costs">GPU costs</a><a href="#memory">Memory</a><a href="#hardware">Hardware</a><a href="#versions">Versions</a></nav>
   <button id="export" class="button" type="button">Export CSV</button>
 </div></header>
 <main class="wrap" id="top">
-  <div class="intro"><div><h1>Performance on the ThinkPad</h1>
-    <p class="sub">Intel Core Ultra 7 255H, T-Qwen4-35B-A3B, Linux</p></div><p class="sub" id="period"></p></div>
+  <div class="intro"><div><h1>Performance on Intel Arc 140T</h1>
+    <p class="sub">T-Qwen4-35B-A3B on a ThinkPad X1 Carbon Gen 13. <a href="#hardware">Full test system</a></p></div><p class="sub" id="period"></p></div>
   <noscript><p>This report needs JavaScript. The measurements are also available as <a href="data.json">JSON</a>.</p></noscript>
   <p id="error" role="alert" hidden>The measurements could not be loaded. Reload the page to try again.</p>
   <div id="report" hidden>
@@ -42,6 +42,22 @@
     <h3>GPU verification kernels</h3>
     <p class="sub">Median milliseconds per verification block, from separately profiled blocks. The reverse column repeats the profile with the configurations in reverse order. Medians do not add up exactly to the measured verification time.</p>
     <div class="scroll" id="kernels"></div></section>
+
+  <section class="card" id="memory"><h2>Memory use</h2><p class="sub" id="memory-note"></p>
+    <div class="scroll" id="memory-table"></div></section>
+
+  <section class="card" id="hardware"><h2>Test system</h2>
+    <p class="sub">All GPU results come from this laptop, on AC power with the performance profile.</p>
+    <dl>
+      <dt>GPU</dt><dd><b>Intel Arc 140T</b>, integrated. Arrow Lake-H, 8 Xe-cores, up to 2.25 GHz. PCI ID 8086:7D51, revision 3 (B0).</dd>
+      <dt>GPU clock</dt><dd>The median during the timed trials of #176 was 1.85 to 1.9 GHz, depending on the configuration. Single samples ranged from 1.3 to 2.25 GHz.</dd>
+      <dt>Processor</dt><dd>Intel Core Ultra 7 255H, 16 cores and 16 threads: 6 P-cores up to 5.1 GHz, 8 E-cores up to 4.4 GHz and 2 low-power E-cores up to 2.5 GHz. 24 MB of L3 cache.</dd>
+      <dt>Memory</dt><dd>32 GB LPDDR5X-8400, soldered and shared by CPU and GPU. A GPU streaming test read 72 GB/s in the session for #176.</dd>
+      <dt>Storage</dt><dd>1 TB Kioxia NVMe SSD</dd>
+      <dt>Laptop</dt><dd>Lenovo ThinkPad X1 Carbon Gen 13</dd>
+      <dt>Software</dt><dd>Ubuntu 26.04.1, Linux 7.0.0-48, i915 driver, Intel compute runtime 26.05.37020.3, Level Zero loader 1.28.2</dd>
+    </dl>
+    <p class="sub">Read from the machine on 1 January 2027. The Xe-core count comes from <a href="https://www.intel.com/content/www/us/en/products/sku/241751/specifications.html">Intel's specifications</a>.</p></section>
 
   <section class="card" id="versions"><div class="head"><h2>Version log</h2>
       <div class="switch" role="group" aria-label="Log entries shown">

@@ -466,6 +466,69 @@
       "arm": "delta_mixer",
       "control": "qkv_quad",
       "milestone": "Combined"
+    },
+    {
+      "pr": 189,
+      "runs": [
+        53199072150
+      ],
+      "title": "Native Rust runtime",
+      "note": "The same kernels and settings as #176, now driven by a Rust program without Python. Speed is unchanged within the variation between trials.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp",
+      "arm": "delta_mixer",
+      "milestone": "Rust"
+    },
+    {
+      "pr": 190,
+      "runs": [
+        53199867944
+      ],
+      "title": "Wider expert kernel, rejected",
+      "note": "Two SIMD16 subgroups per workgroup for the expert gate and up projections were not faster. The plotted value is the kept configuration.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp",
+      "arm": "delta_mixer"
+    },
+    {
+      "pr": 191,
+      "runs": [
+        53200788437
+      ],
+      "title": "Host waiting strategies",
+      "note": "Sleeping for 45 ms while the GPU works halves the CPU time of the submitting thread for slightly lower speed. The default did not change, and the plotted value is that default.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp",
+      "arm": "delta_mixer"
+    },
+    {
+      "pr": 192,
+      "runs": [
+        53203392363,
+        53203848789
+      ],
+      "title": "QKV kernel variants, rejected",
+      "note": "Fixed dimensions and block reads for the recurrent QKV projection gave no repeatable gain in two sessions. The plotted value is the kept configuration.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp",
+      "arm": "delta_mixer"
+    },
+    {
+      "pr": 193,
+      "runs": [
+        53206091557,
+        53206546554
+      ],
+      "title": "QKV input reuse, not adopted",
+      "note": "Sharing inputs across four rows saved about half a millisecond per block in the first comparison, but not reliably in the second. The plotted value is the kept configuration.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp",
+      "arm": "delta_mixer"
     }
   ]
 }

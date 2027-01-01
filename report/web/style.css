@@ -37,9 +37,11 @@ th:first-child,td:first-child,.left{text-align:left}.chosen td{background:var(--
 .bar{width:22%;min-width:110px}.bar i{display:block;height:10px;margin-top:6px;background:var(--gpu);border-radius:0 4px 4px 0;print-color-adjust:exact}
 .tag{display:inline-block;font-size:.8rem;border:1px solid var(--edge);border-radius:5px;padding:0 6px;color:var(--sub);font-weight:400;margin-left:6px}
 details{margin-top:12px}summary{cursor:pointer;color:var(--link)}
+dl{display:grid;grid-template-columns:130px 1fr;gap:10px 20px;margin:16px 0}dt{color:var(--sub)}dd{margin:0;max-width:75ch}
 .method{max-width:75ch;padding:10px 0 26px}.method p{margin-top:11px;color:var(--sub)}
 footer{display:flex;gap:22px;border-top:1px solid var(--edge);padding:22px 0}
 #tip{position:fixed;z-index:9;pointer-events:none;background:var(--ink);color:var(--bg);border-radius:8px;padding:8px 12px;font-size:.88rem;max-width:280px}#tip b{display:block}
 @media(max-width:760px){.top{flex-wrap:wrap;gap:6px 18px;padding:10px 0}nav{order:3;width:100%}:root{scroll-padding-top:100px}
+  dl{grid-template-columns:1fr;gap:2px}dd{margin-bottom:10px}
   .stats{grid-template-columns:1fr 1fr;gap:16px 0}.stats div:nth-child(odd){padding-left:0;border:0}.card{padding:18px 15px}#detail{grid-template-columns:1fr;gap:8px;margin-inline:-15px;padding:15px}.text{min-width:230px}}
 @media print{header,.switch,.hint{display:none}.card{break-inside:avoid}}

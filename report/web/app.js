@@ -150,11 +150,24 @@ function costs() {
   $("#kernels").innerHTML = table(head, names.slice(0, 10).map(line)) + (names.length > 10 ? `<details><summary>${names.length - 10} more kernels</summary>${table(head, names.slice(10).map(line))}</details>` : "");
 }
 
+function memory() {
+  const v = data.filter(v => v.memory_bytes?.peak_use).at(-1);
+  if (!v) { $("#memory").hidden = true; return; }
+  const m = v.memory_bytes, parts = [["Model weights, packed for the GPU", m.target_weights], ["MTP weights", m.draft_weights],
+    ["Extra weight copies for faster kernels", m.signed_copies]].filter(p => p[1]);
+  const rest = m.peak_use - parts.reduce((a, p) => a + p[1], 0);
+  if (rest > 0) parts.push(["Everything else", rest]);
+  const newest = v === data.at(-1) ? "" : " Newer runs did not record memory.";
+  $("#memory-note").textContent = `Measured in the session for ${pr(v)}.${newest} The total is the largest drop in available system memory during the session, so it covers CPU and GPU, all configurations compared and anything else that ran at the time. “Everything else” is the remainder: model state, buffers, GPU command lists and the host process.`;
+  const row = (n, b, c = "") => `<tr class="${c}"><td>${n}</td><td>${fix(b / 1e9)}</td><td>${fix(b / m.peak_use * 100, 1)}%</td>${bar(b / m.peak_use)}</tr>`;
+  $("#memory-table").innerHTML = table(["Part", "GB", "Share", ""], [...parts.map(p => row(...p)), row("Peak memory use", m.peak_use, "chosen")]);
+}
+
 function log() {
   const rows = data.map((v, i) => `<tr data-milestone="${!!v.milestone}"><td>${day(v.date)}<br><span class="sub">${time(v.date)}</span></td><td class="left">${v.code ? `<a href="${v.code}">${pr(v)}</a>` : ""}</td>
     <td class="text"><button type="button" data-jump="${i}">${esc(v.title)}</button>${v.reviewed ? "" : '<span class="tag">Not reviewed</span>'}<small>${esc(v.note)}${controlText(v)}</small></td>
-    <td><b>${fix(v.tok_s)}</b></td><td class="left">${esc(v.protocol)}${trials(v) ? ", " + trials(v) : ""}<br>${v.runs.map(r => `<a href="${r.url}">${r.id}</a>`).join("<br>")}</td></tr>`).reverse();
-  $("#log").innerHTML = table(["Date, UTC", "PR", "Change", "tok/s", "Measurement"], rows, [1, 2, 4]);
+    <td><b>${fix(v.tok_s)}</b></td><td>${v.memory_bytes?.peak_use ? fix(v.memory_bytes.peak_use / 1e9, 1) : ""}</td><td class="left">${esc(v.protocol)}${trials(v) ? ", " + trials(v) : ""}<br>${v.runs.map(r => `<a href="${r.url}">${r.id}</a>`).join("<br>")}</td></tr>`).reverse();
+  $("#log").innerHTML = table(["Date, UTC", "PR", "Change", "tok/s", "Peak GB", "Measurement"], rows, [1, 2, 5]);
   $$("[data-jump]").forEach(b => b.onclick = () => { selected = +b.dataset.jump; setRange("all"); $("#progress").scrollIntoView(); });
 }
 
@@ -165,8 +178,8 @@ function setRange(value) {
 }
 
 function exportCSV() {
-  const rows = [["PR", "Date", "tok/s", "ms/token", "Change", "Note", "Protocol", "Trials", "Reviewed", "Runs"],
-    ...data.map(v => [v.pr ?? "", v.date, v.tok_s, 1000 / v.tok_s, v.title, v.note, v.protocol, v.samples.join(" "), v.reviewed, v.runs.map(r => r.url).join(" ")])];
+  const rows = [["PR", "Date", "tok/s", "ms/token", "Peak memory, bytes", "Change", "Note", "Protocol", "Trials", "Reviewed", "Runs"],
+    ...data.map(v => [v.pr ?? "", v.date, v.tok_s, 1000 / v.tok_s, v.memory_bytes?.peak_use ?? "", v.title, v.note, v.protocol, v.samples.join(" "), v.reviewed, v.runs.map(r => r.url).join(" ")])];
   const a = document.createElement("a");
   a.href = URL.createObjectURL(new Blob([rows.map(r => r.map(c => `"${String(c).replaceAll('"', '""')}"`).join(",")).join("\r\n")], {type: "text/csv"}));
   a.download = "bytespec-versions.csv"; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000);
@@ -175,7 +188,7 @@ function exportCSV() {
 fetch("data.json").then(r => { if (!r.ok) throw Error(r.status); return r.json(); }).then(json => {
   data = json.versions; selected = data.length - 1;
   $("#report").hidden = false;
-  stats(); comparison(data.at(-1)); costs(); log(); chart();
+  stats(); comparison(data.at(-1)); costs(); memory(); log(); chart();
   $$("[data-range]").forEach(b => b.onclick = () => setRange(b.dataset.range));
   $$("[data-log]").forEach(b => b.onclick = () => {
     $$("[data-log]").forEach(o => o.setAttribute("aria-pressed", o === b));
