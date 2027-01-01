@@ -378,7 +378,7 @@ class Target:
 
     def record_widths(self):
         """Record only the candidate positions used by each shorter MTP rollout."""
-        # Both draft modes share a single recorded QKV target.
+        # Record one timed and one trace list per distinct verifier.
         triples = tuple(dict.fromkeys((*intel_mtp.TRIPLES.values(), *intel_mtp.TRACES.values())))
         for batch, variants in ((2, (REUSE_PAIR,)), (3, triples)):
             ops, routing = optimize(self.graph, batch)

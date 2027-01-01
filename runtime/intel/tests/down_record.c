@@ -34,6 +34,8 @@ static const ListCase cases[] = {
 };
 static const ListCase selective_cases[] = {
     {TRIPLE_QKV_PLANES, TRACE_QKV_PLANES, 1, 1, 1},
+    {TRIPLE_QKV_READS, TRACE_QKV_READS, 1, 1, 1},
+    {TRIPLE_MIXER_READS, TRACE_MIXER_READS, 1, 1, 1},
     {TRIPLE_QKV_DELTA, TRACE_QKV_DELTA, 1, 1, 1},
     {TRIPLE_GU2_BLOCK, TRACE_GU2_BLOCK, 1, 1, 1},
 };
@@ -119,7 +121,10 @@ ze_result_t zeCommandListAppendLaunchKernel(ze_command_list_handle_t list, ze_ke
         assert(k->args[2] == weight);
         assert(groups->groupCountY == 1 && groups->groupCountZ == 1);
         if (selective_panel && (c->weight == 0 || c->weight == 9 || c->weight == 10)) {
-            assert(!strcmp(k->name, c->weight == 10 ? "tile3_block" : "tile3_planes"));
+            const int reads = (expected->timed == TRIPLE_QKV_READS && c->weight == 9) ||
+                              (expected->timed == TRIPLE_MIXER_READS && c->weight == 0);
+            assert(!strcmp(k->name, reads ? "tile3_planes_block" :
+                                    c->weight == 10 ? "tile3_block" : "tile3_planes"));
             assert(groups->groupCountX == c->x/4 && k->size == 32);
             ++tiles;
         } else if (c->weight == 0) {
@@ -180,9 +185,10 @@ ze_result_t zeCommandListAppendLaunchKernel(ze_command_list_handle_t list, ze_ke
         if (selective_panel) {
             const int changed = expected->timed == TRIPLE_GU2_BLOCK && c->op == ROUTE_GU;
             const int delta = expected->timed == TRIPLE_QKV_DELTA && c->op == 9;
-            assert(!strcmp(ref->name, delta ? "delta16" : changed ? "reuse_gu2" : k->name));
+            const int reads = !strcmp(k->name, "tile3_planes_block");
+            assert(!strcmp(ref->name, reads ? "tile3_planes" : delta ? "delta16" : changed ? "reuse_gu2" : k->name));
             assert(groups->groupCountX == ref->x);
-            changes += changed || delta;
+            changes += changed || delta || reads;
         } else if ((expected->gu2 && c->op == ROUTE_GU) ||
             (expected->down2 && c->op == 16 && c->p[7])) {
             assert(!strcmp(ref->name, c->op == ROUTE_GU ? "reuse_gu" : "reuse_down"));
@@ -208,7 +214,9 @@ ze_result_t zeCommandListClose(ze_command_list_handle_t list) {
     assert(barriers == (traced() ? DISPATCHES*2+1 : DISPATCHES+1));
     assert(tiles == 123 && dense == 292 && routers == 80 && deltas == 30);
     assert(sel == LAYERS && ups == LAYERS && downs == LAYERS);
-    if (expected->timed == TRIPLE_QKV_DELTA) assert(changes == 30);
+    if (expected->timed == TRIPLE_MIXER_READS) assert(changes == 81);
+    else if (expected->timed == TRIPLE_QKV_DELTA || expected->timed == TRIPLE_QKV_READS)
+        assert(changes == 30);
     else if (selective_panel) assert(changes == (expected->timed == TRIPLE_GU2_BLOCK ? LAYERS : 0));
     else assert(changes == (expected->gu2 + expected->down2)*LAYERS + expected->block*123);
     return ZE_RESULT_SUCCESS;
