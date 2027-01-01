@@ -42,7 +42,8 @@ enum { BASELINE, PAIRED, TUNED, HALF_INPUT, KV16, RESTORE_SHARED, RESTORE_MIXER,
        TRIPLE_DELTA_MIXER, TRACE_DELTA_MIXER, TRIPLE_GU_WG32,
        TRIPLE_DM_QKV_FIXED, TRIPLE_DM_QKV_BLOCK, TRIPLE_QKV4_ADJACENT, TRIPLE_QKV4_STRIPED,
        TRIPLE_QKV2_S3072, TRIPLE_QKV2_S6144, TRIPLE_MIX_S2048, TRIPLE_MIX_S4096,
-       TRIPLE_QGU_BLOCK, TRIPLE_QGU_S256, TRIPLE_JOIN_SHARED, TRIPLE_JOIN_ALL, LISTS,
+       TRIPLE_QGU_BLOCK, TRIPLE_QGU_S256, TRIPLE_JOIN_SHARED, TRIPLE_JOIN_ALL,
+       TRIPLE_POOL_UP, TRIPLE_POOL_BOTH, LISTS,
        MTP_FULL = LISTS, MTP_PRIME, MTP_QUAD_FULL, MTP_QUAD_PRIME, ALL_LISTS };
 enum { MTP_PREFIX = 12, MTP_COMMANDS = 41, MTP_ROW = 1280, MTP_ROWS = 40960,
        MTP_HC_BYTES = HIDDEN*sizeof(float), MTP_FRAME_BYTES = MTP_ROW+3*MTP_HC_BYTES };
@@ -75,12 +76,12 @@ static int is_triple_trace(U variant) {
 
 static int is_triple(U variant) {
     return (variant >= TRIPLE_BASE && variant <= TRACE_TRIPLE_BOTH) ||
-           (variant >= TRIPLE_GU2 && variant <= TRIPLE_JOIN_ALL);
+           (variant >= TRIPLE_GU2 && variant <= TRIPLE_POOL_BOTH);
 }
 
 static int is_down4(U variant) {
     return variant == TRIPLE_DOWN4 || variant == TRACE_DOWN4 ||
-           (variant >= TRIPLE_SELECTIVE4 && variant <= TRIPLE_JOIN_ALL);
+           (variant >= TRIPLE_SELECTIVE4 && variant <= TRIPLE_POOL_BOTH);
 }
 
 static int is_fixed(U variant) {
@@ -88,13 +89,13 @@ static int is_fixed(U variant) {
 }
 
 static int is_selective(U variant) {
-    return variant >= TRIPLE_SELECTIVE && variant <= TRIPLE_JOIN_ALL;
+    return variant >= TRIPLE_SELECTIVE && variant <= TRIPLE_POOL_BOTH;
 }
 
 static int uses_fixed_delta(U variant) {
     return variant == TRIPLE_QKV_DELTA || variant == TRACE_QKV_DELTA ||
            variant == TRIPLE_DELTA_MIXER || variant == TRACE_DELTA_MIXER ||
-           variant == TRIPLE_GU_WG32 || (variant >= TRIPLE_DM_QKV_FIXED && variant <= TRIPLE_JOIN_ALL);
+           variant == TRIPLE_GU_WG32 || (variant >= TRIPLE_DM_QKV_FIXED && variant <= TRIPLE_POOL_BOTH);
 }
 
 static int is_block_gate_up(U variant) {
@@ -149,6 +150,8 @@ typedef struct {
     ze_kernel_handle_t kernels[KERNELS+1];
     Matrix matrices[MAX_MAT];
     void *signed_weights[MAX_MAT];
+    unsigned char *mix_pool;
+    void *pooled[MAX_MAT];
     U count, ordinal, hidden, winners, cursor, chosen, last_target, verifying, dispatches[ALL_LISTS];
     U mtp_perm, mtp_scores, mtp_updates, mtp_last_update, mtp_quad;
     Command mtp_prefix[MTP_PREFIX];
@@ -159,13 +162,17 @@ typedef struct {
     uint64_t resident, signed_bytes;
 } Engine;
 
-static void *shared(Engine *e, size_t bytes) {
+static void *shared_aligned(Engine *e, size_t bytes, size_t alignment) {
     ze_device_mem_alloc_desc_t dd = {.stype = ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC};
     ze_host_mem_alloc_desc_t hd = {.stype = ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC};
     if (!bytes || bytes > e->props.maxMemAllocSize) fail("Unsupported allocation size");
     void *ptr = NULL;
-    ZE(zeMemAllocShared(e->ctx, &dd, &hd, bytes, 64, e->dev, &ptr));
+    ZE(zeMemAllocShared(e->ctx, &dd, &hd, bytes, alignment, e->dev, &ptr));
     return ptr;
+}
+
+static void *shared(Engine *e, size_t bytes) {
+    return shared_aligned(e, bytes, 64);
 }
 
 Engine *bs_create(U hidden, U winners, uint64_t *info) {
@@ -464,7 +471,7 @@ static int ssm_qkv(U width, U rows) {
 static U selective_tile(U variant, U width, U rows) {
     const int mixer_reads = variant == TRIPLE_MIXER_READS || variant == TRACE_MIXER_READS ||
                             variant == TRIPLE_DELTA_MIXER || variant == TRACE_DELTA_MIXER ||
-           variant == TRIPLE_GU_WG32 || (variant >= TRIPLE_DM_QKV_FIXED && variant <= TRIPLE_JOIN_ALL);
+           variant == TRIPLE_GU_WG32 || (variant >= TRIPLE_DM_QKV_FIXED && variant <= TRIPLE_POOL_BOTH);
     if (mixer_up(width, rows)) {
         if (variant == TRIPLE_MIX_S2048) return MIX_S2048;
         if (variant == TRIPLE_MIX_S4096) return MIX_S4096;
@@ -473,7 +480,7 @@ static U selective_tile(U variant, U width, U rows) {
     if (ssm_qkv(width, rows)) {
         if (variant == TRIPLE_QKV2_S3072 || variant == TRIPLE_MIX_S2048 || variant == TRIPLE_MIX_S4096 ||
             variant == TRIPLE_QGU_BLOCK || variant == TRIPLE_QGU_S256 ||
-            variant == TRIPLE_JOIN_SHARED || variant == TRIPLE_JOIN_ALL) return QKV2_S3072;
+            (variant >= TRIPLE_JOIN_SHARED && variant <= TRIPLE_POOL_BOTH)) return QKV2_S3072;
         if (variant == TRIPLE_QKV2_S6144) return QKV2_S6144;
         if (variant == TRIPLE_QKV4_ADJACENT) return QKV4_ADJACENT;
         if (variant == TRIPLE_QKV4_STRIPED) return QKV4_STRIPED;
@@ -610,10 +617,10 @@ static void check_mtp_quad(const Engine *e, const Command *commands) {
 // Descending, contiguous output spans also exclude overlap with earlier
 // siblings in a three-way projection. Inputs stay read-only throughout.
 static int join_projection(U variant, const Command *commands, U i) {
-    if (!i || (variant != TRIPLE_JOIN_SHARED && variant != TRIPLE_JOIN_ALL)) return 0;
+    if (!i || (variant < TRIPLE_JOIN_SHARED || variant > TRIPLE_POOL_BOTH)) return 0;
     const Command *a = commands+i-1, *b = commands+i;
     const U tag = b->p[31];
-    if (tag != 1 && !(tag == 2 && variant == TRIPLE_JOIN_ALL)) return 0;
+    if (tag != 1 && !(tag == 2 && variant >= TRIPLE_JOIN_ALL)) return 0;
     if (a->op != 16 || b->op != 16 || a->p[0] != b->p[0]) return 0;
     if (tag == 1 && (a->p[3] != 512 || b->p[3] != 512)) return 0;
     for (const Command *c = a; c <= b; ++c) {
@@ -623,6 +630,44 @@ static int join_projection(U variant, const Command *commands, U i) {
             p[0]+6144 > p[1]) return 0;
     }
     return b->p[1]+3*b->p[3] == a->p[1];
+}
+
+// The original allocations remain live for the serial and control lists.
+// Only verification lists bind offsets in this immutable comparison copy.
+static int mixer_down(Matrix m) {
+    return m.width == 8192 && (m.rows == 260 || m.rows == 256);
+}
+
+static void prepare_mix_pool(Engine *e, U n, const Command *commands) {
+    if (e->mix_pool) return;
+    size_t total = 0, offsets[MAX_MAT] = {0};
+    U ids[2*(2*LAYERS+1)], used = 0, ups = 0, downs = 0;
+    for (U i=0; i<n; ++i) {
+        if (commands[i].op != 16) continue;
+        const U id = commands[i].weight;
+        if (id >= e->count || id >= MAX_MAT) fail("Invalid mixer pool index");
+        const Matrix m = e->matrices[id];
+        const int up = mixer_up(m.width, m.rows);
+        if (m.kind != 66 || (!up && !mixer_down(m))) continue;
+        if (m.depth != 1 || m.stride != packed_row_bytes(66, m.width) ||
+            !(up ? e->signed_weights[id] : m.data) || offsets[id] ||
+            used >= 2*(2*LAYERS+1)) fail("Invalid mixer pool layout");
+        ids[used++] = id;
+        offsets[id] = total+1;
+        total += ((size_t)m.rows*m.stride+4095) & ~(size_t)4095;
+        if (up) ++ups;
+        else ++downs;
+    }
+    if (ups != 2*LAYERS+1 || downs != ups) fail("Incomplete mixer pool");
+    e->mix_pool = shared_aligned(e, total, 2u*1024*1024);
+    for (U i=0; i<used; ++i) {
+        const U id = ids[i];
+        const Matrix m = e->matrices[id];
+        const void *src = mixer_up(m.width, m.rows) ? e->signed_weights[id] : m.data;
+        e->pooled[id] = e->mix_pool + (offsets[id]-1);
+        memcpy(e->pooled[id], src, (size_t)m.rows*m.stride);
+    }
+    fprintf(stderr, "mixer_pool_bytes=%zu up=%u down=%u\n", total, ups, downs);
 }
 
 static U record_list(Engine *e, U variant, U count, const Command *commands) {
@@ -754,6 +799,9 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
                     fail("Missing half input producer");
             }
             data = op == DENSE3_SIGNED || planar_tile3(op) ? e->signed_weights[cmd->weight] : m.data;
+            if ((variant == TRIPLE_POOL_UP || variant == TRIPLE_POOL_BOTH) && m.kind == 66 &&
+                (mixer_up(m.width, m.rows) || (variant == TRIPLE_POOL_BOTH && mixer_down(m))))
+                data = e->pooled[cmd->weight];
             if (!data) fail("Missing projection data");
             p[6] = m.stride;
             p[11] = m.depth;
@@ -796,7 +844,7 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
         }
         ZE(zeCommandListAppendLaunchKernel(list, kernel, &groups, NULL, 0, NULL));
     }
-    if (variant == TRIPLE_JOIN_SHARED || variant == TRIPLE_JOIN_ALL) {
+    if (variant >= TRIPLE_JOIN_SHARED && variant <= TRIPLE_POOL_BOTH) {
         if (!joined) fail("Empty sibling experiment");
         fprintf(stderr, "variant=%u joined_barriers=%u\n", variant, joined);
     }
@@ -838,6 +886,8 @@ U bs_record(Engine *e, U variant, U count, const Command *commands) {
         commands[0].op != EMBED || commands[count-1].op != WINNER ||
         e->lists[variant] || e->lists[MTP_FULL] || e->lists[MTP_PRIME]) fail("Invalid graph");
     cache_projections(e, variant, count, commands);
+    if (variant == TRIPLE_POOL_UP || variant == TRIPLE_POOL_BOTH)
+        prepare_mix_pool(e, count, commands);
     return record_list(e, variant, count, commands);
 }
 
@@ -1167,6 +1217,7 @@ void bs_destroy(Engine *e) {
         if (e->signed_weights[i]) ZE(zeMemFree(e->ctx, e->signed_weights[i]));
         ZE(zeMemFree(e->ctx, e->matrices[i].data));
     }
+    if (e->mix_pool) ZE(zeMemFree(e->ctx, e->mix_pool));
     ZE(zeMemFree(e->ctx, e->arena));
     ZE(zeMemFree(e->ctx, e->frames));
     ZE(zeMemFree(e->ctx, e->params));

@@ -29,7 +29,7 @@ _Static_assert(QUAD_DELTA == 32 && QUAD_BOTH == 33 && TRACE_QUAD_BOTH == 34 &&
                TRIPLE_MIXER_READS == 64 && TRACE_MIXER_READS == 65 &&
                TRIPLE_DELTA_MIXER == 66 && TRACE_DELTA_MIXER == 67 &&
                TRIPLE_GU_WG32 == 68 && TRIPLE_DM_QKV_FIXED == 69 && TRIPLE_DM_QKV_BLOCK == 70 &&
-               TRIPLE_QKV4_ADJACENT == 71 && TRIPLE_QKV4_STRIPED == 72 && TRIPLE_QKV2_S3072 == 73 && TRIPLE_QKV2_S6144 == 74 && TRIPLE_MIX_S2048 == 75 && TRIPLE_MIX_S4096 == 76 && TRIPLE_QGU_BLOCK == 77 && TRIPLE_QGU_S256 == 78 && TRIPLE_JOIN_SHARED == 79 && TRIPLE_JOIN_ALL == 80 && LISTS == 81 && MTP_FULL == LISTS &&
+               TRIPLE_QKV4_ADJACENT == 71 && TRIPLE_QKV4_STRIPED == 72 && TRIPLE_QKV2_S3072 == 73 && TRIPLE_QKV2_S6144 == 74 && TRIPLE_MIX_S2048 == 75 && TRIPLE_MIX_S4096 == 76 && TRIPLE_QGU_BLOCK == 77 && TRIPLE_QGU_S256 == 78 && TRIPLE_JOIN_SHARED == 79 && TRIPLE_JOIN_ALL == 80 && TRIPLE_POOL_UP == 81 && TRIPLE_POOL_BOTH == 82 && LISTS == 83 && MTP_FULL == LISTS &&
                MTP_PRIME == LISTS+1 && MTP_QUAD_FULL == LISTS+2 &&
                MTP_QUAD_PRIME == LISTS+3 && ALL_LISTS == LISTS+4, "Quad and draft lists overlap");
 
@@ -96,7 +96,7 @@ static const unsigned char *upload(void) {
     if (engine.chosen == QUAD_BOTH || engine.chosen == TRACE_QUAD_BOTH ||
         engine.chosen == TRACE_QUAD_DELTA) bytes = 4*FRAME;
     else if ((engine.chosen >= TRIPLE_BASE && engine.chosen <= TRACE_TRIPLE_BOTH) ||
-             (engine.chosen >= TRIPLE_GU2 && engine.chosen <= TRIPLE_JOIN_ALL)) bytes = 3*FRAME;
+             (engine.chosen >= TRIPLE_GU2 && engine.chosen <= TRIPLE_POOL_BOTH)) bytes = 3*FRAME;
     else return raw;
     unsigned char *direct = bs_frames(&engine, bytes);
     assert(direct == frames);
@@ -375,7 +375,7 @@ static void qkv_cache(void) {
             cache_projections(&test, v, 1, &c);
             if (v == TRIPLE_SIBLINGS || v == TRACE_SIBLINGS ||
                 v == TRIPLE_QKV_PLANES || v == TRACE_QKV_PLANES || v == TRIPLE_QKV_READS ||
-                v == TRIPLE_DELTA_MIXER || v == TRACE_DELTA_MIXER || v == TRIPLE_GU_WG32 || (v >= TRIPLE_DM_QKV_FIXED && v <= TRIPLE_JOIN_ALL)) packed = 1;
+                v == TRIPLE_DELTA_MIXER || v == TRACE_DELTA_MIXER || v == TRIPLE_GU_WG32 || (v >= TRIPLE_DM_QKV_FIXED && v <= TRIPLE_POOL_BOTH)) packed = 1;
             assert(qkv_allocations == packed && bs_signed_bytes(&test) == packed*sizeof(src));
             assert(test.signed_weights[0] == (packed ? qkv_dst : NULL));
             assert(test.matrices[0].data == src);
@@ -527,10 +527,10 @@ static void selective_geometry(void) {
         U p[PARAMS] = {2, ARENA-3*m.rows, m.width, m.rows, 3, m.kind};
         U op = shapes[i].op;
         assert(triple_projection(TRIPLE_FUSED3, m, p) == (op == TILE3_PLANES ? TILE3_BLOCK : op));
-        for (U v=TRIPLE_SELECTIVE; v<= TRIPLE_JOIN_ALL; ++v) {
+        for (U v=TRIPLE_SELECTIVE; v<= TRIPLE_POOL_BOTH; ++v) {
             U expected = op;
             const int mixer = v == TRIPLE_MIXER_READS || v == TRACE_MIXER_READS ||
-                              v == TRIPLE_DELTA_MIXER || v == TRACE_DELTA_MIXER || v == TRIPLE_GU_WG32 || (v >= TRIPLE_DM_QKV_FIXED && v <= TRIPLE_JOIN_ALL);
+                              v == TRIPLE_DELTA_MIXER || v == TRACE_DELTA_MIXER || v == TRIPLE_GU_WG32 || (v >= TRIPLE_DM_QKV_FIXED && v <= TRIPLE_POOL_BOTH);
             if (mixer && op == TILE3_PLANES) expected = TILE3_PLANES_BLOCK;
             if (m.width == 256 && m.rows == 8192) {
                 if (v == TRIPLE_MIX_S2048) expected = MIX_S2048;
@@ -542,7 +542,7 @@ static void selective_geometry(void) {
                     v == TRIPLE_GU2_BLOCK || v == TRACE_GU2_BLOCK) expected = TILE3_PLANES;
                 if (mixer) expected = TILE3_PLANES;
                 if (v == TRIPLE_QKV2_S3072 || v == TRIPLE_MIX_S2048 || v == TRIPLE_MIX_S4096 ||
-                    v == TRIPLE_QGU_BLOCK || v == TRIPLE_QGU_S256 || v == TRIPLE_JOIN_SHARED || v == TRIPLE_JOIN_ALL) expected = QKV2_S3072;
+                    v == TRIPLE_QGU_BLOCK || v == TRIPLE_QGU_S256 || (v >= TRIPLE_JOIN_SHARED && v <= TRIPLE_POOL_BOTH)) expected = QKV2_S3072;
                 if (v == TRIPLE_QKV2_S6144) expected = QKV2_S6144;
                 if (v == TRIPLE_QKV4_ADJACENT) expected = QKV4_ADJACENT;
                 if (v == TRIPLE_QKV4_STRIPED) expected = QKV4_STRIPED;
@@ -870,6 +870,11 @@ int main(void) {
     siblings[1].p[31] = 2;
     assert(!join_projection(TRIPLE_JOIN_SHARED, siblings, 1));
     assert(join_projection(TRIPLE_JOIN_ALL, siblings, 1));
+    assert(join_projection(TRIPLE_POOL_UP, siblings, 1));
+    assert(join_projection(TRIPLE_POOL_BOTH, siblings, 1));
+    assert(mixer_down((Matrix){.width=8192, .rows=256}));
+    assert(mixer_down((Matrix){.width=8192, .rows=260}));
+    assert(!mixer_down((Matrix){.width=8192, .rows=512}));
     siblings[1].p[1]++;
     assert(!join_projection(TRIPLE_JOIN_ALL, siblings, 1));
     siblings[1].p[1] -= 2;
@@ -883,11 +888,11 @@ int main(void) {
         U expected = (v == QUAD_DELTA || v == QUAD_BOTH ||
                       v == TRACE_QUAD_BOTH || v == TRACE_QUAD_DELTA) ? 4 :
                      (v >= TRIPLE_BASE && v <= TRACE_TRIPLE_BOTH) ||
-                     (v >= TRIPLE_GU2 && v <= TRIPLE_JOIN_ALL) ? 3 : 0;
+                     (v >= TRIPLE_GU2 && v <= TRIPLE_POOL_BOTH) ? 3 : 0;
         assert(delta16_width(v) == expected);
         assert(uses_fixed_delta(v) == (v == TRIPLE_QKV_DELTA || v == TRACE_QKV_DELTA ||
-                                       v == TRIPLE_DELTA_MIXER || v == TRACE_DELTA_MIXER || v == TRIPLE_GU_WG32 || (v >= TRIPLE_DM_QKV_FIXED && v <= TRIPLE_JOIN_ALL)));
-        int qkv = (v >= TRIPLE_QKV_READS && v <= TRIPLE_JOIN_ALL) ||
+                                       v == TRIPLE_DELTA_MIXER || v == TRACE_DELTA_MIXER || v == TRIPLE_GU_WG32 || (v >= TRIPLE_DM_QKV_FIXED && v <= TRIPLE_POOL_BOTH)));
+        int qkv = (v >= TRIPLE_QKV_READS && v <= TRIPLE_POOL_BOTH) ||
                   uses_fixed_delta(v) || v == TRIPLE_QKV_PLANES || v == TRACE_QKV_PLANES ||
                   v == TRIPLE_QKV_TILE || v == TRACE_QKV_TILE ||
                   v == TRIPLE_GU2_BLOCK || v == TRACE_GU2_BLOCK;
@@ -938,7 +943,7 @@ int main(void) {
         assert(is_trace(v) == (v == TRACE_SIBLINGS || v == TRACE_FIXED || v == TRACE_DOWN4));
         mixed_rejections(v, 3);
     }
-    for (U v=TRIPLE_SELECTIVE; v<= TRIPLE_JOIN_ALL; ++v) {
+    for (U v=TRIPLE_SELECTIVE; v<= TRIPLE_POOL_BOTH; ++v) {
         assert(triple_mode(v) == TRIPLE_FUSED3 && !is_fixed(v));
         assert(is_trace(v) == (v == TRACE_SELECTIVE || v == TRACE_SELECTIVE4 ||
                                v == TRACE_QKV_PLANES || v == TRACE_QKV_TILE || v == TRACE_GU2_BLOCK ||
