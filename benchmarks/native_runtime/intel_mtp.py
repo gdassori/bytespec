@@ -9,7 +9,7 @@ from benchmarks.native_runtime import intel_graph, intel_lookup, intel_reuse
 from benchmarks.native_runtime.decode_session import valid_token
 from benchmarks.native_runtime.decode_worker import COUNT, NO_DRAFT, SEED
 from benchmarks.native_runtime.intel_schedule import (
-    KV16, QUAD_DELTA, REUSE_BOTH, REUSE_PAIR, TRIPLE_BASE, TRIPLE_TILE, TRIPLE_SIGNED, TRIPLE_BOTH,
+    KV16, QUAD_BOTH, QUAD_DELTA, REUSE_BOTH, REUSE_PAIR, TRIPLE_BASE, TRIPLE_TILE, TRIPLE_SIGNED, TRIPLE_BOTH,
     TRACE_BASE3, TRACE_TILE, TRACE_SIGNED, TRACE_TRIPLE_BOTH,
 )
 
@@ -50,6 +50,8 @@ TRIPLES = {"base": TRIPLE_BASE, "tile": TRIPLE_TILE, "signed": TRIPLE_SIGNED, "b
 TRACES = {"base": TRACE_BASE3, "tile": TRACE_TILE, "signed": TRACE_SIGNED, "both": TRACE_TRIPLE_BOTH}
 QUADS = {"op9": REUSE_BOTH, "delta16": QUAD_DELTA}
 QUAD_ORDER = ("op9", "delta16", "delta16", "op9") * 4
+MATCHED_WIDTHS = {"both": 3, "quad_both": 4}
+MATCHED_ORDER = ("both", "quad_both", "quad_both", "both") * 4
 CORRECTION_ORDER = ("both", "corrected", "corrected", "both") * 4
 
 
@@ -181,13 +183,16 @@ def decode(target, draft, *, arm="mtp", replay=False, capture_states=None):
         width, variant = 3, TRIPLE_BOTH
     elif arm in TRIPLES:
         width, variant = 3, TRIPLES[arm]
+    elif arm == "quad_both":
+        width, variant = 4, QUAD_BOTH
     elif arm in QUADS:
         width, variant = 4, QUADS[arm]
     else:
         width = 4 if arm == "mtp" else WIDTHS[arm]
         variant = VARIANTS[width]
     target.reset(variant)
-    shared = _shared(target, 3*FRAME) if variant in TRIPLES.values() else None
+    shared = (_shared(target, width*FRAME)
+              if variant in (*TRIPLES.values(), QUAD_BOTH) else None)
     draft.reset(direct=shared is not None)
     ids, committed = (U*width)(), U()
     history = (HC*width)()
@@ -264,6 +269,19 @@ def decode(target, draft, *, arm="mtp", replay=False, capture_states=None):
     return dict(result, arm=arm, warm_ns=warm, step_ns=steps, queue_ns=queue,
                 submissions=len(steps), dispatches=target_calls, draft_dispatches=draft_calls,
                 tok_s=COUNT*1e9/elapsed)
+
+
+def matched_widths(target, draft):
+    """Measure the opt-in combined lists with matching direct input staging.
+
+    The caller must record both lists first. This does not replace the
+    historical four-position crossover, which uses copied input frames.
+    """
+    if any(target.counts.get(variant) != 1625 for variant in (TRIPLE_BOTH, QUAD_BOTH)):
+        raise ValueError("Matched B3/B4 lists are not recorded")
+    trials = [decode(target, draft, arm=arm) for arm in MATCHED_ORDER]
+    replays = {arm: decode(target, draft, arm=arm, replay=True) for arm in MATCHED_WIDTHS}
+    return dict(trials=trials, replays=replays)
 
 
 def check_prefix(target, greedy):

@@ -553,6 +553,79 @@ kernel void tile3_signed(global float *a, global const uint *p, global const uch
     bs_tile3(a, p, w, 1);
 }
 
+// Four positions share each decoded coefficient across a pair of rows.
+// A final odd row uses the same FP32 block order without reading a partner.
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(32, 1, 1)))
+kernel void tile4(global float *a, global const uint *p, global const uchar *w) {
+    const uint tile = get_group_id(0) + get_num_groups(0) * get_group_id(1);
+    const uint row = 4*tile + 2*get_sub_group_id(), lane = get_sub_group_local_id();
+    const uint width = p[2], rows = p[3], blocks = width / 128;
+    if ((width != 256 && width != 2048) || rows < 8192 || rows > 248320 ||
+        row >= rows || get_group_id(2) || p[4] != 4 || p[5] != 66 ||
+        p[6] != blocks*82 || p[7] || p[10] || p[11] != 1 || p[13]) return;
+    const int paired = row+1 < rows;
+    global const float *x = a + p[0] + lane;
+    global const uchar *left = w + row*p[6];
+    global const uchar *right = paired ? left + p[6] : left;
+    bs_dense_sums lsum = {0.0f, 0.0f, 0.0f, 0.0f};
+    bs_dense_sums rsum = {0.0f, 0.0f, 0.0f, 0.0f};
+    #pragma unroll 1
+    for (uint b = 0; b < blocks; ++b) {
+        global const uchar *l = left + 80*b, *r = right + 80*b;
+        const uint ll = ((global const uint *)l)[lane];
+        const uint rl = paired ? ((global const uint *)r)[lane] : 0u;
+        const uint lh = (uint)l[64+lane] << 4, rh = paired ? (uint)r[64+lane] << 4 : 0u;
+        const float ls = bs_half_load(left + 80*blocks + 2*b);
+        const float rs = paired ? bs_half_load(right + 80*blocks + 2*b) : 0.0f;
+        global const float *v = x + 128*b;
+        const float wl = bs_u27_weight(ll, lh, 0), wr = paired ? bs_u27_weight(rl, rh, 0) : 0.0f;
+        const float a0 = v[0], a1 = v[width], a2 = v[2*width], a3 = v[3*width];
+        bs_dense_sums ld = {wl*a0, wl*a1, wl*a2, wl*a3};
+        bs_dense_sums rd = {wr*a0, wr*a1, wr*a2, wr*a3};
+        #pragma unroll 7
+        for (uint j = 1; j < 8; ++j) {
+            const float u0 = v[16*j], u1 = v[width+16*j];
+            const float u2 = v[2*width+16*j], u3 = v[3*width+16*j];
+            const float gl = bs_u27_weight(ll, lh, j);
+            ld.t0 = bs_mad16(gl, u0, ld.t0);
+            ld.t1 = bs_mad16(gl, u1, ld.t1);
+            ld.t2 = bs_mad16(gl, u2, ld.t2);
+            ld.t3 = bs_mad16(gl, u3, ld.t3);
+            if (paired) {
+                const float gr = bs_u27_weight(rl, rh, j);
+                rd.t0 = bs_mad16(gr, u0, rd.t0);
+                rd.t1 = bs_mad16(gr, u1, rd.t1);
+                rd.t2 = bs_mad16(gr, u2, rd.t2);
+                rd.t3 = bs_mad16(gr, u3, rd.t3);
+            }
+        }
+        lsum.t0 = fma(ld.t0, ls, lsum.t0);
+        lsum.t1 = fma(ld.t1, ls, lsum.t1);
+        lsum.t2 = fma(ld.t2, ls, lsum.t2);
+        lsum.t3 = fma(ld.t3, ls, lsum.t3);
+        if (paired) {
+            rsum.t0 = fma(rd.t0, rs, rsum.t0);
+            rsum.t1 = fma(rd.t1, rs, rsum.t1);
+            rsum.t2 = fma(rd.t2, rs, rsum.t2);
+            rsum.t3 = fma(rd.t3, rs, rsum.t3);
+        }
+    }
+    const float l0 = sub_group_reduce_add(lsum.t0), l1 = sub_group_reduce_add(lsum.t1);
+    const float l2 = sub_group_reduce_add(lsum.t2), l3 = sub_group_reduce_add(lsum.t3);
+    if (!lane) {
+        global float *out = a + p[1] + row;
+        out[0] = l0; out[rows] = l1; out[2*rows] = l2; out[3*rows] = l3;
+    }
+    if (paired) {
+        const float r0 = sub_group_reduce_add(rsum.t0), r1 = sub_group_reduce_add(rsum.t1);
+        const float r2 = sub_group_reduce_add(rsum.t2), r3 = sub_group_reduce_add(rsum.t3);
+        if (!lane) {
+            global float *out = a + p[1] + row+1;
+            out[0] = r0; out[rows] = r1; out[2*rows] = r2; out[3*rows] = r3;
+        }
+    }
+}
+
 // Gate and up share the routing tables and input vector. Keep their two
 // independent FP32 chains in the exact order used by mat67 and mat64.
 typedef struct { float gate, up; } bs_gu_pair;
@@ -634,11 +707,11 @@ kernel void route_gu(global float *a, global const uint *p,
 }
 
 // Each byte is one plus the original slot. At most one slot per token
-// can be present. Compact B3 words are indexed by rank, so recover the
+// can be present. Compact B3/B4 words are indexed by rank, so recover the
 // original leader from byte zero before reading the selector.
 BS_MAT_INLINE uint bs_member_count(uint word, uint z, uint slots, uint compact) {
     const uint leader = (word & 255u) - 1u;
-    if (leader >= slots || (compact ? (compact != 1 || slots != 24 || leader < z)
+    if (leader >= slots || (compact ? (compact != 1 || (slots != 24 && slots != 32) || leader < z)
                                    : leader != z)) return 0;
     uint previous = leader / 8;
     #pragma unroll 3
@@ -713,10 +786,11 @@ BS_MAT_INLINE void bs_reuse_dispatch(global float *a, global const uint *p,
     else bs_reuse_row(a, p, g, u, row, word, 4, dual, pentary);
 }
 
-// A compact B3 launch pairs ranks Z and Z+12. Sparse launches still
-// assign one workgroup to every original slot.
+// Compact B3/B4 launches pair ranks Z and Z+4*batch. Sparse launches
+// still assign one workgroup to every original slot.
 BS_MAT_INLINE uint bs_reuse_stride(uint batch, uint compact) {
-    if (compact) return compact == 1 && batch == 3 && get_num_groups(2) == 12 ? 12 : 0;
+    if (compact) return compact == 1 && (batch == 3 || batch == 4) &&
+                        get_num_groups(2) == 4*batch ? 4*batch : 0;
     return batch >= 2 && batch <= 4 ? 8*batch : 0;
 }
 

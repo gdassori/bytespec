@@ -27,9 +27,9 @@ typedef uint uint8 __attribute__((vector_size(32)));
 #define barrier(flags) do { if (filling) return; } while (0)
 static uint active_lane, group[3], grid[3], result_index;
 static int filling;
-// A compact B3 workgroup can visit two gate/up descriptors, each
+// A compact B3/B4 workgroup can visit two gate/up descriptors, each
 // accumulating one pair per token. Reductions remain separate by rank.
-static float accumulators[12];
+static float accumulators[16];
 static float vload_half(uint i, const half *x);
 static float as_float(uint bits) {
     float value;
@@ -80,7 +80,7 @@ static void simulate_groups(float *arena, uint *p, const uchar *gate_lo, uint ra
     const uint compact = members && p[20] == 1;
     grid[0] = compact ? p[3] : 2;
     grid[1] = compact ? 1 : (p[3] + 1) / 2;
-    grid[2] = compact ? 12 : p[7] ? p[7] * p[4] : 1;
+    grid[2] = compact ? 4*p[4] : p[7] ? p[7] * p[4] : 1;
     for (group[2] = 0; group[2] < grid[2] + !compact; ++group[2])
         for (group[1] = 0; group[1] < grid[1] + !compact; ++group[1])
             for (group[0] = 0; group[0] < grid[0]; ++group[0]) {
@@ -128,7 +128,7 @@ void simulate_dense3_signed(float *arena, uint *p, const uchar *weights) {
     simulate_groups(arena, p, weights, 0, NULL, NULL, NULL, dense3_signed, NULL);
 }
 
-static uint simulate_tiles(float *arena, uint *p, const uchar *weights, Projection project) {
+static uint simulate_tiles(float *arena, uint *p, const uchar *weights, Projection project, uint batch) {
     // Two SIMD16 subgroups each reduce a pair of rows. Count active
     // subgroups to catch duplicate work in the padded X/Y and Z groups.
     uint active = 0;
@@ -144,7 +144,7 @@ static uint simulate_tiles(float *arena, uint *p, const uchar *weights, Projecti
                     project(arena, p, weights);
                     if (!result_index) continue;
                     const uint row = 4*(group[0] + grid[0]*group[1]) + 2*get_sub_group_id();
-                    if (group[2] || row >= p[3] || result_index != (row+1 == p[3] ? 3u : 6u))
+                    if (group[2] || row >= p[3] || result_index != (row+1 == p[3] ? batch : 2*batch))
                         return UINT32_MAX;
                     if (!get_sub_group_local_id()) ++active;
                 }
@@ -152,11 +152,15 @@ static uint simulate_tiles(float *arena, uint *p, const uchar *weights, Projecti
 }
 
 uint simulate_tile3(float *arena, uint *p, const uchar *weights) {
-    return simulate_tiles(arena, p, weights, tile3);
+    return simulate_tiles(arena, p, weights, tile3, 3);
 }
 
 uint simulate_tile3_signed(float *arena, uint *p, const uchar *weights) {
-    return simulate_tiles(arena, p, weights, tile3_signed);
+    return simulate_tiles(arena, p, weights, tile3_signed, 3);
+}
+
+uint simulate_tile4(float *arena, uint *p, const uchar *weights) {
+    return simulate_tiles(arena, p, weights, tile4, 4);
 }
 
 void simulate_quad(float *arena, uint *p, const uchar *weights) {

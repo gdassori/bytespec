@@ -10,7 +10,7 @@ _Static_assert(TRIPLE_BASE == 24 && TRIPLE_TILE == 25 && TRIPLE_SIGNED == 26 &&
                TRIPLE_BOTH == 27, "Triple ABI changed");
 _Static_assert(TRACE_BASE3 == 28 && TRACE_TILE == 29 && TRACE_SIGNED == 30 &&
                TRACE_TRIPLE_BOTH == 31, "Triple trace ABI changed");
-_Static_assert(QUAD_DELTA == 32 && LISTS == 33 && MTP_FULL == LISTS &&
+_Static_assert(QUAD_DELTA == 32 && QUAD_BOTH == 33 && LISTS == 34 && MTP_FULL == LISTS &&
                MTP_PRIME == LISTS+1 && ALL_LISTS == LISTS+2, "Quad and draft lists overlap");
 
 static Engine engine;
@@ -65,8 +65,10 @@ static void check(int copied) {
 }
 
 static const unsigned char *upload(void) {
-    if (engine.chosen < TRIPLE_BASE || engine.chosen > TRACE_TRIPLE_BOTH) return raw;
-    unsigned char *direct = bs_frames(&engine, 3*FRAME);
+    U bytes = engine.chosen == QUAD_BOTH ? 4*FRAME :
+              engine.chosen >= TRIPLE_BASE && engine.chosen <= TRACE_TRIPLE_BOTH ? 3*FRAME : 0;
+    if (!bytes) return raw;
+    unsigned char *direct = bs_frames(&engine, bytes);
     assert(direct == frames);
     memcpy(direct, raw, batch*FRAME);
     return direct;
@@ -262,6 +264,44 @@ static void projection_geometry(void) {
     assert(triple_projection(TRIPLE_SIGNED, m, p) == TRIPLE_MAT);
 }
 
+static void tile4_geometry(void) {
+    const U widths[] = {256, 2048};
+    const U rows[] = {8192, 8193, 8194, 8195, 131071, 131072, 131073, 207360, VOCAB};
+    for (U i=0; i<sizeof(widths)/sizeof(*widths); ++i) {
+        for (U j=0; j<sizeof(rows)/sizeof(*rows); ++j) {
+            Matrix m = {.kind=66, .depth=1, .width=widths[i], .rows=rows[j]};
+            m.stride = packed_row_bytes(m.kind, m.width);
+            U p[PARAMS] = {2, ARENA-4*m.rows, m.width, m.rows, 4, 66};
+            assert(tile4_projection(m, p));
+            p[1] = p[0]+4*m.width;
+            assert(tile4_projection(m, p));
+            MUST_FAIL(p[1]--; tile4_projection(m, p));
+            p[1] = ARENA-4*m.rows;
+            MUST_FAIL(p[1]++; tile4_projection(m, p));
+            MUST_FAIL(p[0] = 1; tile4_projection(m, p));
+            MUST_FAIL(p[0] = UINT32_MAX; tile4_projection(m, p));
+            MUST_FAIL(p[2]++; tile4_projection(m, p));
+            MUST_FAIL(p[3]++; tile4_projection(m, p));
+            MUST_FAIL(p[4] = 3; tile4_projection(m, p));
+            MUST_FAIL(p[5] = 68; tile4_projection(m, p));
+            MUST_FAIL(p[7] = 8; tile4_projection(m, p));
+            MUST_FAIL(p[10] = 1; tile4_projection(m, p));
+            MUST_FAIL(p[13] = 1; tile4_projection(m, p));
+            MUST_FAIL(m.stride--; tile4_projection(m, p));
+            MUST_FAIL(m.depth++; tile4_projection(m, p));
+            MUST_FAIL(m.rows = VOCAB+1; p[3] = m.rows; tile4_projection(m, p));
+            m.rows = 8191;
+            assert(!tile4_projection(m, NULL));
+            m.rows = VOCAB;
+            m.kind = 68;
+            assert(!tile4_projection(m, NULL));
+            m.kind = 66;
+            m.width = 512;
+            assert(!tile4_projection(m, NULL));
+        }
+    }
+}
+
 static void grid_geometry(void) {
     const U rows[] = {8192, 8193, 12288, 131072, 131073, 207360, VOCAB};
     for (U i = 0; i < sizeof(rows)/sizeof(*rows); ++i) {
@@ -274,15 +314,19 @@ static void grid_geometry(void) {
     MUST_FAIL(tile_grid(2048));
     MUST_FAIL(tile_grid(8191));
     MUST_FAIL(tile_grid(VOCAB+1));
-    for (U rows = 512; rows <= 2048; rows *= 4) {
-        ze_group_count_t grid = {rows, 1, 24};
-        MUST_FAIL(grid.groupCountX++; fold_experts(&grid, rows));
-        MUST_FAIL(grid.groupCountY++; fold_experts(&grid, rows));
-        MUST_FAIL(grid.groupCountZ--; fold_experts(&grid, rows));
-        MUST_FAIL(grid.groupCountX = 1024; fold_experts(&grid, 1024));
-        fold_experts(&grid, rows);
-        assert(grid.groupCountX == rows && grid.groupCountY == 1 && grid.groupCountZ == 12);
-        MUST_FAIL(fold_experts(&grid, rows));
+    for (U batch = 3; batch <= 4; ++batch) {
+        for (U rows = 512; rows <= 2048; rows *= 4) {
+            ze_group_count_t grid = {rows, 1, 8*batch};
+            MUST_FAIL(grid.groupCountX++; fold_experts(&grid, rows, batch));
+            MUST_FAIL(grid.groupCountY++; fold_experts(&grid, rows, batch));
+            MUST_FAIL(grid.groupCountZ--; fold_experts(&grid, rows, batch));
+            MUST_FAIL(grid.groupCountX = 1024; fold_experts(&grid, 1024, batch));
+            MUST_FAIL(fold_experts(&grid, rows, 2));
+            MUST_FAIL(fold_experts(&grid, rows, 5));
+            fold_experts(&grid, rows, batch);
+            assert(grid.groupCountX == rows && grid.groupCountY == 1 && grid.groupCountZ == 4*batch);
+            MUST_FAIL(fold_experts(&grid, rows, batch));
+        }
     }
 }
 
@@ -300,9 +344,25 @@ static void invalid_frames(void) {
     MUST_FAIL(engine.chosen = REUSE_PAIR; bs_frames(&engine, 3*FRAME));
     MUST_FAIL(engine.chosen = TRACE_REUSE; bs_frames(&engine, 3*FRAME));
     MUST_FAIL(engine.chosen = QUAD_DELTA; bs_frames(&engine, 3*FRAME));
+    MUST_FAIL(engine.chosen = QUAD_BOTH; bs_frames(&engine, 3*FRAME));
     unsigned char *stale = bs_frames(&engine, 3*FRAME);
     bs_reset(&engine, NULL, 0, KV16);
     MUST_FAIL(bs_frames(&engine, 3*FRAME));
+    MUST_FAIL(bs_step(&engine, 1, UINT32_MAX, stale, ids, hidden));
+    seed(QUAD_BOTH);
+    assert(bs_frames(&engine, 4*FRAME) == frames);
+    MUST_FAIL(bs_frames(&engine, 0));
+    MUST_FAIL(bs_frames(&engine, 3*FRAME));
+    MUST_FAIL(bs_frames(&engine, 4*FRAME-1));
+    MUST_FAIL(bs_frames(&engine, 4*FRAME+1));
+    MUST_FAIL(engine.frames = NULL; bs_frames(&engine, 4*FRAME));
+    MUST_FAIL(engine.lists[KV16] = NULL; bs_frames(&engine, 4*FRAME));
+    MUST_FAIL(engine.lists[QUAD_BOTH] = NULL; bs_frames(&engine, 4*FRAME));
+    MUST_FAIL(engine.chosen = QUAD_DELTA; bs_frames(&engine, 4*FRAME));
+    MUST_FAIL(engine.chosen = REUSE_BOTH; bs_frames(&engine, 4*FRAME));
+    MUST_FAIL(engine.chosen = TRIPLE_BOTH; bs_frames(&engine, 4*FRAME));
+    stale = bs_frames(&engine, 4*FRAME);
+    bs_reset(&engine, NULL, 0, KV16);
     MUST_FAIL(bs_step(&engine, 1, UINT32_MAX, stale, ids, hidden));
 }
 
@@ -420,19 +480,21 @@ int main(void) {
     engine.winners = 2+4*HIDDEN;
     for (U i=0; i<LISTS; ++i) engine.lists[i] = (ze_command_list_handle_t)(uintptr_t)(i+1);
     for (U v=0; v<ALL_LISTS; ++v) {
-        U expected = v == QUAD_DELTA ? 4 : v >= TRIPLE_BASE && v <= TRACE_TRIPLE_BOTH ? 3 : 0;
+        U expected = (v == QUAD_DELTA || v == QUAD_BOTH) ? 4 : v >= TRIPLE_BASE && v <= TRACE_TRIPLE_BOTH ? 3 : 0;
         assert(delta16_width(v) == expected);
     }
     assert(is_quad(QUAD_DELTA) && !is_trace(QUAD_DELTA));
+    assert(is_quad(QUAD_BOTH) && !is_trace(QUAD_BOTH));
     delta_geometry(3);
     delta_geometry(4);
     signed_cache();
     projection_geometry();
+    tile4_geometry();
     grid_geometry();
     invalid_frames();
     trace_reads();
     invalid_calls();
-    const U variants[] = {ORACLE4, REUSE_DOWN, REUSE_GU, REUSE_BOTH, QUAD_DELTA};
+    const U variants[] = {ORACLE4, REUSE_DOWN, REUSE_GU, REUSE_BOTH, QUAD_DELTA, QUAD_BOTH};
     for (U v=0; v<sizeof(variants)/sizeof(*variants); ++v) mixed_rejections(variants[v], 4);
     mixed_rejections(REUSE_TRIPLE, 3);
     for (U v=TRIPLE_BASE; v<=TRACE_TRIPLE_BOTH; ++v) mixed_rejections(v, 3);
