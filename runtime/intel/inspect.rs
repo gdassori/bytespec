@@ -10,6 +10,8 @@ fn run() -> io::Result<()> {
     let core = File::open(&paths[0])?;
     let table = File::open(&paths[1])?;
     let mut model = Model::load(&core, &table)?;
+    let draft = b3::draft::Draft::load(&core, &model.core)?;
+    println!("draft_commands={} draft_weights={}", draft.program.len(), draft.weights.len());
     let mut frame = [0; 3456];
     model.gather.frame(&[b3::SEED], &mut frame)?;
     println!("core_tensors={} ple_scale={} seed_frame_bytes={}",
