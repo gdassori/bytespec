@@ -26,6 +26,10 @@ class SignedU27Tests(unittest.TestCase):
         for fn, args, result in (
                 (cls.host.pack, [U, U, U, ptr, ptr], None),
                 (cls.host.repack_signed, [ptr, ptr, U, ct.c_size_t], ct.c_int),
+                (cls.host.repack_planes, [ptr, ptr, U, ct.c_size_t, ct.c_size_t, ct.c_size_t], ct.c_int),
+                (cls.host.simulate_tile3_planes, [ptr]*3, U),
+                (cls.host.simulate_tile3_qkv, [ptr]*3, U),
+                (cls.host.simulate_tile3_mixer, [ptr]*3, U),
                 (cls.host.unpack_signed_lane, [U, U, ptr], None),
                 (cls.host.simulate_dense3, [ptr]*3, None),
                 (cls.host.simulate_dense3_signed, [ptr]*3, None),
@@ -98,6 +102,21 @@ class SignedU27Tests(unittest.TestCase):
         ct.memset(control, 0xff, ct.sizeof(control))
         control[x:x+3*width] = [rng.uniform(-1, 1) for _ in range(3*width)]
         result = type(control).from_buffer_copy(control)
+        if tiled and width in (256, 2048) and rows >= 8192:
+            planar = type(control).from_buffer_copy(control)
+            self.assertEqual(self.host.repack_planes(original, signed, width, rows, 0, rows), 1)
+            self.assertEqual(self.host.simulate_tile3_planes(planar, p, signed), (rows+1)//2)
+            for dims, fn in (((2048, 12288), self.host.simulate_tile3_qkv),
+                             ((256, 8192), self.host.simulate_tile3_mixer)):
+                if (width, rows) == dims:
+                    fixed = type(control).from_buffer_copy(control)
+                    self.assertEqual(fn(fixed, p, signed), rows//2)
+                    self.assertEqual(bytes(fixed), bytes(planar))
+                else:
+                    self.assertEqual(fn(None, p, None), 0)
+            self.assertEqual(self.host.repack_signed(original, signed, width, rows), 1)
+        else:
+            planar = None
         if tiled:
             self.assertEqual(self.host.simulate_tile3(control, p, original), (rows+1)//2)
             self.assertEqual(self.host.simulate_tile3_signed(result, p, signed), (rows+1)//2)
@@ -106,6 +125,8 @@ class SignedU27Tests(unittest.TestCase):
             self.host.simulate_dense3_signed(result, p, signed)
         self.assertTrue(all(math.isfinite(control[i]) for i in range(y, y+3*rows)))
         self.assertTrue(bytes(control) == bytes(result))
+        if planar is not None:
+            self.assertTrue(bytes(control) == bytes(planar))
 
     def test_dense3_signed(self):
         for width, rows in ((256, 1), (512, 2048), (2048, 64), (2048, 512),
@@ -134,3 +155,16 @@ class SignedU27Tests(unittest.TestCase):
                 if (field, value) in common:
                     self.host.simulate_dense3_signed(None, p, None)
                 self.assertEqual(self.host.simulate_tile3_signed(None, p, None), 0)
+                self.assertEqual(self.host.simulate_tile3_planes(None, p, None), 0)
+
+    def test_fixed_plane_guards(self):
+        for width, rows, fn in ((2048, 12288, self.host.simulate_tile3_qkv),
+                                (256, 8192, self.host.simulate_tile3_mixer)):
+            stride = width//128*82
+            for field, value in ((2, width//2), (3, rows-1), (3, rows+1),
+                                 (4, 2), (4, 4), (5, 67), (6, stride-1), (7, 8),
+                                 (10, 1), (11, 0), (11, 2), (13, 1)):
+                with self.subTest(width=width, field=field, value=value):
+                    p = (U*32)(0, 3*width, width, rows, 3, 66, stride, 0, 0, 0, 0, 1, 256)
+                    p[field] = value
+                    self.assertEqual(fn(None, p, None), 0)

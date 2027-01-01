@@ -229,7 +229,77 @@ three widths group exactly 16, 24 and 32 expert slots per layer. Measure host fr
 proposal generation, target queue time and draft cache repair. All of
 these costs remain in the 64-token wall clock.
 
-### Correcting the second MTP input from prior blocks
+### Verifier campaign scope
+
+The `causal_mtp3_qkv_fp16` receipt retains the serial and grouped
+controls, real MTP depth study, four-arm B3 crossover, prefix checks,
+GPU replays, route checks and post-timing draft ranks. All four arms use
+serial KV16 for the final one or two positions. The controller limits are
+unchanged. The supervisor rejects mixed schemas, including any archived
+side section in the new receipt.
+
+### Archived final-pair study
+
+The first matched comparison on the ThinkPad rejected the extra proposal.
+Across four ABBA cycles it added 22.02 ms to the median tail (165.92 vs
+143.90 ms), losing six of eight trials. The final pair still has separate
+offline checks for acceptance, rollback and discarded predictions.
+
+The last archived panel compared `fixed2` against `down4_pair` with the same
+final pair. Both use direct input, delta16 and FP16 KV. With exactly
+two positions left, each makes one real MTP proposal and submits
+the existing grouped two-position list with its original recurrence.
+The two lists share the same persistent arena and four recurrent slots.
+A rejection commits one position and leaves one serial KV16 step. An
+acceptance commits both and includes the usual cache repair. With zero
+or one position left the tail policies are identical.
+
+The supervisor checks every full B3 block against the depth control,
+including discarded winners. It checks the optional pair against the
+clean one-step teacher, independent replay, committed hidden states
+and serial final state. Even a discarded second winner must match across
+the two lists. The queue total includes any final pair. Keep
+that mixed total separate from the full-width B3 profile.
+
+### Relating B3 trial costs to GT clocks
+
+After validating a private controller archive and the complete Intel
+session, use its trusted native-decode.json digest to join passive GPU
+samples to the actual TG64 windows.
+
+    python3 -m benchmarks.native_runtime.intel_mtp_clocks native-decode.json mtp4.json --sha256 "$NATIVE_SHA256"
+
+The offline report checks the link to mtp4.json and reconstructs the
+scheduled trials and their queue costs. Each window includes its start
+and excludes its end. The default threshold is 800 MHz. Counts below
+it are sample counts. Slower trials can contribute more readings.
+The output distinguishes missing readings from zero and retains every
+trial in the medians, including trials without telemetry. Queue time per
+full block excludes serial steps. End-to-end rates include them. Clock
+correlation alone cannot identify a power limit or a thermal cause.
+
+### Archived MTP hidden normalization comparison
+
+The active MTP path normalizes each 2,048-element residual lane separately.
+The paired and quad variants change how the projection is scheduled. Both
+use the same normalization for proposals and KV repair.
+
+Revision `686ba39fe4e0dc71ded6aa8268d2615cffc4b9a2` also tested a single
+8,192-element RMS reduction before splitting the residual into lanes.
+The extra panel compared the two normalization axes with paired ingress
+and the same QKV verifier in four ABBA cycles. Each arm had to reproduce
+its own drafts, including discarded proposals, and match the same greedy
+target and final state. On the pinned T-Qwen4 TG64 workload the global
+variant needed more verification blocks and lost all eight pairs. The
+result is specific to this checkpoint and workload.
+
+For that revision, use its original session validator for the full receipt.
+The current offline diagnostic still reads the archived `norm` section
+with `--arm qkv_planes` or `--arm qkv_global`. The three recorded FP32
+gain digests identify those vectors only. They cannot establish the origin
+of the entire prediction head.
+
+### Archived correction of the second MTP input
 
 The `correction` study uses the same B3 verifier, 123 tiled projections,
 compact experts, shared frames and FP16 target KV in both arms. Four
@@ -276,7 +346,25 @@ out-of-shortlist counts by depth. These describe candidate coverage on the
 recorded prefix. They cannot measure acceptance or speed of a branching
 verifier. Neither the score reads nor the reference tokens enter timed runs.
 
-### Four-position recurrence comparison
+### Decision on matched B4 verification
+
+Keep B3 for optimization on this checkpoint and device. In the matched
+T-Qwen4 TG64 experiment on the ThinkPad 255H at revision
+`d16b0f2f178d49a3b772f19c9e616cdcd5a0f35f`, both widths used real MTP,
+direct input, tiled projections, compact experts, delta16 and FP16 KV.
+Across four ABBA cycles B4 lost seven of eight paired trials.
+
+| Width | Median tok/s | Median queue ms per block | Accepted proposals | Full passes | Serial steps |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| B3 | 23.94 | 75.00 | 33 of 58 | 29 | 2 |
+| B4 | 20.82 | 83.94 | 33 of 87 | 29 | 2 |
+
+Only one of nine reachable third proposals matched. The extra position
+increased verification time without reducing submissions. These results
+cover a single continuation. Retain the existing width checks and revisit
+the matched comparison if the proposer or verifier cost changes materially.
+
+### Archived four-position recurrence comparison
 
 Four ABBA cycles in `mtp4.json` under `delta4` compare the grouped
 four-position verifier (`op9`) with `delta16` on all 30 recurrent layers.
@@ -301,36 +389,84 @@ the original reduction tree and all four rollback slots. The slower
 wide3 experiment has been removed. The single-token wide66 is unchanged.
 
 The B3 baseline uses dense3 on 415 U27_1 products, router3 on 80 FP32
-and FP16 router projections, and delta16 on 30 recurrent updates. All
-four arms retain the same 1,625 dispatches and the same FP32 reduction
-order. The shared-input crossover has these arms.
+and FP16 router projections, and delta16 on 30 recurrent updates. Use
+a four-arm Williams square and its reverse for eight trials per arm.
 
-| Arm | Dense projections | Expert grids |
+| Arm | Dense projections | Dispatches |
 | --- | --- | --- |
-| base | dense3 | 24 Z groups per row |
-| tile | tile3 on 123 large products | 24 Z groups per row |
-| signed | tile3_signed on 123 large products, dense3_signed on 292 others | 12 Z groups per row |
-| both | tile3 on 123 large products | 12 Z groups per row |
+| base | dense3 with sparse expert groups | 1,625 |
+| qkv_planes | signed planar QKV, lists 54 and 55 | 1,625 minus shared transforms |
+| qkv_tile | original QKV with per-lane reads, lists 56 and 57 | 1,625 minus shared transforms |
+| selective4 | original QKV with subgroup block reads, lists 52 and 53 | 1,625 minus shared transforms |
+
+The three compact arms differ only in the 30 recurrent QKV projections
+(2,048 inputs and 12,288 outputs). They use tile3_planes, tile3 and
+tile3_block respectively. All keep tile3_planes for 81 mixer up matrices,
+tile3_block for the 12 other large products, dense3 for 292 remaining
+U27 matrices, paired expert gate/up and four-row expert down. The sparse
+base supplies the reference routes and predictions. Compare both QKV
+candidates with the same selective4 control.
+
+In the preceding study, selective4 beat siblings across all eight paired
+TG64 trials. Its QKV stage took 9.51 vs 9.31 ms in a single replay per
+arm. Earlier comparisons of those QKV layouts showed the opposite sign.
+A replay contains multiple blocks along one continuation. Their timings
+may share clock or memory conditions. Repeat the compact profiles in
+reverse order to check whether the difference persists.
+
+In an earlier comparison, specializing both QKV and mixer up increased
+the median full verification time from 71.61 to 72.20 ms, losing seven of
+eight TG64 trials. The active comparison excludes those fixed kernels.
+Archived lists 46 and 47 use the same weights,
+transforms and dispatch grids as lists 44 and 45. They specialize the
+30 recurrent QKV projections (2,048 inputs and 12,288 outputs) and
+81 mixer up projections (256 inputs and 8,192 outputs). Both shapes
+have an even row count and an even number of 128-column blocks. Compile
+the plane offsets and input strides as constants and unroll two blocks
+at a time. Keep the scale FMA sequence and all six FP32 accumulators
+in the original order. The other 12 tiled products use tile3_planes.
+
+Adjacent projections of a common input can consume one signed Hadamard
+transform when their block size,
+sign pointer, input range, shape and output allocation all agree.
+Keep the last transform buffer and redirect only the matrix inputs.
+The projection outputs and the surviving transform cover all previous
+temporaries. The source and sign vector must stay outside that area.
+
+The scheduler can remove up to 40 shared expert transforms, 30 recurrent
+transforms, 20 attention transforms and one PLE transform. Unmatched
+commands keep their original order. The receipt checks the actual count
+against the full-block dispatch budget and the separate timestamped
+replay. A count of zero means the pass left the graph unchanged.
 
 The tile3 kernel maps two SIMD16 subgroups to four rows in a 32-lane
 workgroup. Each subgroup applies one load of the three input activations
 to two consecutive rows. It updates six independent MAD chains and keeps
 the original FP32 order of weights, scales and reductions for each row.
-An odd final row uses the dense3 row function. The 123 large products
+An odd final row in tile3 uses the dense3 row function. The 123 large products
 have 256 or 2,048 input columns and at least 8,192 output rows. This mapping
 halves logical activation requests on complete pairs. The change in
 physical memory traffic depends on cache behavior.
 
-Compare `signed` directly with `both`. Their routing, grid dimensions
-and accumulation order match. The candidate precomputes centered U27
+The archived `siblings` and `fused3` arms use the same paired experts.
+Their transforms, dense input loads and weight encodings differ. The
+signed layout precomputes centered U27
 digits in the range −13 through 13 and stores eight consecutive signed
 five-bit fields per lane. The first six fit in the low word, the seventh
 spans the word and the high byte, and the eighth occupies the remaining
 five bits. This replaces the separate high-bit lookup and subtraction
 for each digit. Scales and total bytes per projection are unchanged.
 
-For the crossover both encodings remain resident. The extra copy for
-415 matrices occupies 1,407,471,616 bytes, recorded as `signed_bytes`.
+Each signed tiled matrix uses three contiguous planes. For N
+blocks the first 64N bytes store low words, the next 16N bytes store
+high bytes, and the final 2N bytes store binary16 scales. Every SIMD16
+low-word load starts at a 64-byte boundary. An unpaired final row
+reuses its own addresses and stores only its three live outputs.
+All signed projections share a cache regardless of recording order.
+
+For the QKV comparison both encodings remain resident. The extra copy for
+81 mixer up matrices (108,822,528 bytes) and 30 QKV matrices (483,655,680
+bytes) occupies 592,478,208 bytes, recorded as `signed_bytes`.
 It is built once during command list preparation and shared with the
 timestamped replay. This allocation is separate from the logical bytes
 read by a single verification block. The throughput clock excludes setup
@@ -344,8 +480,36 @@ groups. Each group checks ranks Z and Z+12 independently. Zero entries
 skip only their own rank. This halves the expert workgroup count and
 preserves the number of live dot products. Command counts stay fixed.
 
+In the earlier eight-arm experiment the down2 arm used lists 25 and 29. Only the down projections change
+relative to both. Each SIMD16 subgroup loads one 512-element activation
+per member, then accumulates two adjacent P5 rows with independent scales
+and reductions. X drops from 2,048 to 1,024 while Z stays at 12. This
+halves logical down activation reads. The packed weights, live outputs
+and 512 gate/up rows are unchanged. The archived tile arm used sparse
+descriptors. All current B3 variants except base use compact descriptors.
+
+Archived lists 48 and 49 keep the same signed weights, shared transforms and
+projection kernels as 46 and 47 except for the 40 expert down calls.
+Each SIMD16 subgroup in reuse_down4 consumes one activation tile for
+four adjacent P5 rows. The two pairs use offsets (0, 1) and (2, 3) with
+their own scales and reductions. The grid changes from 1,024 to 512 X
+groups per rank. A block has 40 layers with three tokens and eight slots
+each. For the down stage this reduces logical activation reads from
+2,013,265,920 to 1,006,632,960 bytes. Neither figure measures DRAM traffic.
+Keep all 24 routes, including followers sharing one expert, and check
+the folded descriptors against the sparse replay.
+
+The gu2 kernel in all three compact variants reads one activation for
+two gate and two up coefficients.
+Each output retains its own scale, accumulator and SIMD16 reduction. Both
+tiers keep the packed row layout. The X grid drops from 512 to 256.
+The tile3_block kernel uses three subgroup block reads of eight words per lane
+for each full tile of 128 inputs across three positions. The number of
+logical activation bytes stays constant. The final odd row uses dense3.
+Measure any benefit using the stage clocks and the end-to-end trials.
+
 Before the MTP study the worker runs a known three-token prefix on
-all four timed and all four timestamped lists. Require matching greedy
+all four timed and all four timestamped B3 lists. Require matching greedy
 winners and bitwise agreement across all three hidden rows. Reset the
 engine before each replay or trial. No timed trial uses these test inputs
 as proposals.
@@ -354,9 +518,14 @@ Each arm has eight timed continuations with two MTP proposals, followed
 by a separate correctness replay. Compare every proposed token, winner
 and accepted prefix with the depth study, including the discarded suffix.
 After all timing and state checks, replay the same real proposal blocks
-on four separately recorded lists with device timestamps. Report stage
-times for full blocks only. The throughput trials include draft generation,
-cache repair and any serial tail, with no timestamp writes.
+on four separately recorded lists with device timestamps. Record the base
+once, then qkv_planes, qkv_tile and selective4 in `profiles`. Repeat the
+three compact lists in reverse order in `mirror_profiles`, resetting each
+list and its state first. The supervisor checks timestamps, dispatches,
+cursors, routing digests and every winner in both passes. It reports the
+second pass separately under `triple.profiles.mirror`. Report stage times
+for full blocks only. The eight throughput trials per arm include draft
+generation, cache repair and any serial tail, with no timestamp writes.
 
 The parallelism study fills each packed input directly in the existing
 Level Zero shared allocation with positional file reads. The worker
@@ -365,8 +534,9 @@ borrows views only between synchronous submissions. It writes one
 token and PLE frames for the target. This eliminates input staging in
 Python and the final frame copy. Residual transfers, file reads and
 driver synchronization still cost time. No DRM command buffers are
-constructed by the application. A separate ABBA comparison runs the
-same baseline list with buffered inputs (mtp3) and shared inputs (base).
+constructed by the application. Previous receipts can include `memory_trials`.
+Both arms in that study selected the same direct input buffers through
+the same list number. Exclude its ratio from staging speedup claims.
 
 The base profile records selected expert IDs and membership words for
 all 40 layers. For every block the supervisor checks the other profiles

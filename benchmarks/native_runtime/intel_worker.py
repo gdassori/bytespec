@@ -12,7 +12,7 @@ from time import perf_counter_ns, sleep
 
 from benchmarks.native_runtime import (
     intel_factor, intel_graph, intel_imc, intel_kv, intel_lookup, intel_mtp, intel_oracle, intel_reuse,
-    intel_reuse_session, intel_session,
+    intel_reuse_session, intel_session, intel_siblings,
 )
 from benchmarks.native_runtime.intel_route import FUSED_GU, optimize
 from benchmarks.native_runtime.intel_schedule import (
@@ -52,7 +52,9 @@ def bind(path):
         (lib.bs_step, Q, [P, U, U, P, P, P]),
         (lib.bs_verify4, Q, [P, U, P, P, P, P, P]),
         (lib.bs_mtp_record, U, [P, U, U, P]),
+        (lib.bs_mtp_record_both, U, [P, U, U, P]),
         (lib.bs_mtp_reset, None, [P, P, ct.c_size_t]),
+        (lib.bs_mtp_reset_mode, None, [P, P, ct.c_size_t, U]),
         (lib.bs_mtp_step, Q, [P, U, U, P, P, P, P]),
         (lib.bs_mtp_corrected, Q, [P, U, P, P, P, P, P, P]),
         (lib.bs_mtp_rank, U, [P, U, U, U]),
@@ -376,7 +378,8 @@ class Target:
 
     def record_widths(self):
         """Record only the candidate positions used by each shorter MTP rollout."""
-        triples = (*intel_mtp.TRIPLES.values(), *intel_mtp.TRACES.values())
+        # Both draft modes share a single recorded QKV target.
+        triples = tuple(dict.fromkeys((*intel_mtp.TRIPLES.values(), *intel_mtp.TRACES.values())))
         for batch, variants in ((2, (REUSE_PAIR,)), (3, triples)):
             ops, routing = optimize(self.graph, batch)
             expected = dict(self.routing, skipped_groups=batch*self.routing["skipped_groups"])
@@ -385,12 +388,21 @@ class Target:
             if routing != expected or [k for k in labels if k != "expert_groups"] != self.labels[KV16]:
                 raise ValueError("Changed short verification schedule")
             program = commands(self.graph, batch, self.gather.scale, self.indices, grouped)
+            if len(program) != 1625 or len(labels) != len(program):
+                raise ValueError("Invalid short verification dispatch count")
+            shorter, reduced = program, labels
+            if batch == 3:
+                shared = intel_siblings.share(grouped)
+                reduced = intel_reuse.labels(shared, batch=3)
+                intel_siblings.validate(labels, reduced)
+                shorter = commands(self.graph, batch, self.gather.scale, self.indices, shared)
+                if len(shorter) != len(reduced):
+                    raise ValueError("Changed sibling dispatch count")
             for variant in variants:
-                self.record(variant, program)
+                reuse = variant in intel_mtp.SHORT_LISTS
+                self.record(variant, shorter if reuse else program)
                 if variant in intel_mtp.TRACES.values():
-                    self.labels[variant] = labels
-                if self.counts[variant] != 1625:
-                    raise ValueError("Invalid short verification dispatch count")
+                    self.labels[variant] = reduced if reuse else labels
 
     def reuse(self, ops, greedy, output):
         """Cross gate/up and down reuse on the same four-position graph."""
@@ -403,11 +415,14 @@ class Target:
             timed, replay = VERIFY_LISTS[arm]
             self.record(timed, program)
             self.labels[replay] = labels
-        # Bind the same grouped commands as REUSE_BOTH. Only the native
-        # recurrence changes in the separate causal four-position crossover.
-        self.record(QUAD_DELTA, program)
-        if self.counts[QUAD_DELTA] != 1625:
-            raise ValueError("Invalid four-position delta dispatch count")
+        # Keep timestamp writes off both timed lists. The sparse and compact
+        # traces receive identical proposals, including discarded positions.
+        for variant in (QUAD_DELTA, intel_mtp.QUAD_BOTH, *intel_mtp.QUAD_TRACES.values()):
+            self.record(variant, program)
+            if self.counts[variant] != 1625:
+                raise ValueError("Invalid four-position delta dispatch count")
+            if variant in intel_mtp.QUAD_TRACES.values():
+                self.labels[variant] = labels
         inputs = [greedy["first_token"], *greedy["tokens"][:-1]]
         trials = [self.oracle_trial(arm, inputs) for arm in intel_reuse_session.ORDER]
         routes, replays = [], {}

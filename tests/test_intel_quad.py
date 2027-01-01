@@ -30,6 +30,8 @@ class QuadTests(unittest.TestCase):
                 (cls.host.simulate_triple, [ptr, ptr, ptr], None),
                 (cls.host.simulate_dense3, [ptr, ptr, ptr], None),
                 (cls.host.simulate_tile3, [ptr, ptr, ptr], U),
+                (cls.host.simulate_tile3_block, [ptr, ptr, ptr], U),
+                (cls.host.simulate_tile4, [ptr, ptr, ptr], U),
                 (cls.host.simulate_quad, [ptr, ptr, ptr], None),
                 (cls.host.simulate_gu, [ptr]*6, None)):
             fn.argtypes, fn.restype = args, result
@@ -128,6 +130,29 @@ class QuadTests(unittest.TestCase):
                 self.assertEqual(self.host.simulate_tile3(result, p, buf), (rows + 1) // 2)
                 self.check_output(control, result, y, 3*rows)
 
+    def test_tile3_block_matches_tile3(self):
+        # Cover every residue modulo 16 bytes and either subgroup's odd tail.
+        for width, rows, x in ((256, 8192, 16), (2048, 12288, 17), (2048, 8193, 18),
+                               (256, 8194, 19), (256, 8195, 17), (2048, 8195, 19)):
+            with self.subTest(width=width, rows=rows, x=x):
+                buf = self.packed(66, width, rows)
+                y = x + 3*width + 9
+                control = (F * (y + 3*rows + 16))()
+                ct.memset(control, 0xff, ct.sizeof(control))
+                control[x:x+3*width] = [self.rng.uniform(-1, 1) for _ in range(3*width)]
+                result = type(control).from_buffer_copy(control)
+                p = (U*32)(x, y, width, rows, 3, 66, self.host.packed_bytes(66, width),
+                           0, 0, 0, 0, 1, 256)
+                self.assertEqual(self.host.simulate_tile3(control, p, buf), (rows+1)//2)
+                self.assertEqual(self.host.simulate_tile3_block(result, p, buf), (rows+1)//2)
+                self.check_output(control, result, y, 3*rows)
+
+    def test_tile3_block_rejects_medium_projections(self):
+        for width in (512, 2048, 4096):
+            p = (U*32)(0, 3*width, width, 2048, 3, 66, self.host.packed_bytes(66, width),
+                       0, 0, 0, 0, 1, 256)
+            self.assertEqual(self.host.simulate_tile3_block(None, p, None), 0)
+
     def test_tile3_guards_before_reads(self):
         for width, rows in ((256, 2048), (8192, 2048), (512, 2047), (512, 2049),
                             (2048, 2047), (2048, 2049), (4096, 2047), (4096, 2049)):
@@ -135,6 +160,7 @@ class QuadTests(unittest.TestCase):
                 p = (U*32)(0, 3*width, width, rows, 3, 66, self.host.packed_bytes(66, width),
                            0, 0, 0, 0, 1, 256)
                 self.assertEqual(self.host.simulate_tile3(None, p, None), 0)
+                self.assertEqual(self.host.simulate_tile3_block(None, p, None), 0)
         for field, value in ((2, 512), (2, 4096), (3, 0), (3, 8191), (3, 248321),
                              (4, 2), (4, 4), (5, 68), (6, 163), (7, 8), (10, 1),
                              (11, 0), (11, 2), (13, 1)):
@@ -144,6 +170,34 @@ class QuadTests(unittest.TestCase):
                 if field == 2:
                     p[6] = self.host.packed_bytes(66, value)
                 self.assertEqual(self.host.simulate_tile3(None, p, None), 0)
+                self.assertEqual(self.host.simulate_tile3_block(None, p, None), 0)
+
+    def test_tile4_matches_quad(self):
+        for width, rows in ((256, 8192), (256, 8193), (256, 8194), (256, 8195),
+                            (2048, 8193)):
+            with self.subTest(width=width, rows=rows):
+                buf = self.packed(66, width, rows)
+                x, y = 20, 20 + 4*width + 9
+                control = (F * (y + 4*rows + 16))()
+                control[x:x+4*width] = [self.rng.uniform(-1, 1) for _ in range(4*width)]
+                control[y:] = [1.e6] * (len(control)-y)
+                result = type(control).from_buffer_copy(control)
+                p = (U*32)(x, y, width, rows, 4, 66, self.host.packed_bytes(66, width),
+                           0, 0, 0, 0, 1, 256)
+                self.host.simulate_quad(control, p, buf)
+                self.assertEqual(self.host.simulate_tile4(result, p, buf), (rows+1)//2)
+                self.check_output(control, result, y, 4*rows)
+
+    def test_tile4_guards_before_reads(self):
+        for field, value in ((2, 0), (2, 512), (2, 4096), (3, 0), (3, 8191), (3, 248321),
+                             (4, 2), (4, 3), (5, 68), (6, 163), (7, 8), (10, 1),
+                             (11, 0), (11, 2), (13, 1)):
+            with self.subTest(field=field, value=value):
+                p = (U*32)(0, 1024, 256, 8192, 4, 66, 164, 0, 0, 0, 0, 1, 256)
+                p[field] = value
+                if field == 2:
+                    p[6] = self.host.packed_bytes(66, value) if value else 0
+                self.assertEqual(self.host.simulate_tile4(None, p, None), 0)
 
     def test_all_32_routed_slots(self):
         rows, width, experts, k = 3, 2048, 11, 8

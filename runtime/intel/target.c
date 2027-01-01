@@ -12,7 +12,9 @@ enum { ARENA = 66u*1024*1024, FRAME = 3456, HIDDEN = 8192, VOCAB = 248320,
        DENSE66 = 90, WIDE66 = 91, QUAD_MAT = 92, GROUP = 93,
        GROUP_DOWN = 94, GROUP_GU = 95, MTP_PAIR = 96,
        TRIPLE_MAT = 97, DELTA16 = 98, DENSE3 = 99, ROUTER3 = 100, TILE3 = 101,
-       DENSE3_SIGNED = 102, TILE3_SIGNED = 103, KERNELS = TILE3_SIGNED,
+       DENSE3_SIGNED = 102, TILE3_PLANES = 103, TILE4 = 104, GROUP_DOWN2 = 105,
+       GROUP_GU2 = 106, TILE3_BLOCK = 107, TILE3_QKV = 108, TILE3_MIXER = 109,
+       GROUP_DOWN4 = 110, GROUP_GU2_BLOCK = 111, MAT8_QUAD = 112, KERNELS = MAT8_QUAD,
        SIGNED_LIMIT = 1536u*1024*1024,
        LAYERS = 40, ROUTE_WORDS = 64*LAYERS,
        EMBED = 17, WINNER = 18, CONTROL = 19, MAT_BASE = 20 };
@@ -22,34 +24,89 @@ enum { BASELINE, PAIRED, TUNED, HALF_INPUT, KV16, RESTORE_SHARED, RESTORE_MIXER,
        TRACE_BASELINE, TRACE_TUNED, TRACE_KV16, TRACE_SHARED, TRACE_MIXER, TRACE_BOTH,
        ORACLE4, TRACE_ORACLE4, REUSE_DOWN, REUSE_GU, REUSE_BOTH,
        TRACE_DOWN, TRACE_GU, TRACE_REUSE, REUSE_TRIPLE, REUSE_PAIR,
-       TRIPLE_BASE, TRIPLE_TILE, TRIPLE_SIGNED, TRIPLE_BOTH,
-       TRACE_BASE3, TRACE_TILE, TRACE_SIGNED, TRACE_TRIPLE_BOTH, QUAD_DELTA, LISTS,
-       MTP_FULL = LISTS, MTP_PRIME, ALL_LISTS };
+       TRIPLE_BASE, TRIPLE_DOWN2, TRIPLE_SIGNED, TRIPLE_BOTH,
+       TRACE_BASE3, TRACE_DOWN2, TRACE_SIGNED, TRACE_TRIPLE_BOTH, QUAD_DELTA, QUAD_BOTH,
+       TRACE_QUAD_BOTH, TRACE_QUAD_DELTA,
+       TRIPLE_GU2, TRIPLE_BLOCK, TRIPLE_EXPERTS2, TRIPLE_FUSED3,
+       TRACE_GU2, TRACE_BLOCK, TRACE_EXPERTS2, TRACE_FUSED3,
+       TRIPLE_SIBLINGS, TRACE_SIBLINGS, TRIPLE_FIXED, TRACE_FIXED,
+       TRIPLE_DOWN4, TRACE_DOWN4, TRIPLE_SELECTIVE, TRACE_SELECTIVE,
+       TRIPLE_SELECTIVE4, TRACE_SELECTIVE4, TRIPLE_QKV_PLANES, TRACE_QKV_PLANES,
+       TRIPLE_QKV_TILE, TRACE_QKV_TILE, TRIPLE_GU2_BLOCK, TRACE_GU2_BLOCK, LISTS,
+       MTP_FULL = LISTS, MTP_PRIME, MTP_QUAD_FULL, MTP_QUAD_PRIME, ALL_LISTS };
 enum { MTP_PREFIX = 12, MTP_COMMANDS = 41, MTP_ROW = 1280, MTP_ROWS = 40960,
        MTP_HC_BYTES = HIDDEN*sizeof(float), MTP_FRAME_BYTES = MTP_ROW+3*MTP_HC_BYTES };
 _Static_assert(MTP_FRAME_BYTES >= 4*FRAME && MTP_ROW % 64 == 0 && sizeof(float) == 4,
                "Invalid shared frame layout");
 
+static int is_quad_trace(U variant) {
+    return variant == TRACE_QUAD_BOTH || variant == TRACE_QUAD_DELTA;
+}
+
+static int is_quad_both(U variant) {
+    return variant == QUAD_BOTH || variant == TRACE_QUAD_BOTH;
+}
+
 static int is_quad(U variant) {
-    return (variant >= ORACLE4 && variant <= TRACE_REUSE) || variant == QUAD_DELTA;
+    return (variant >= ORACLE4 && variant <= TRACE_REUSE) ||
+           variant == QUAD_DELTA || variant == QUAD_BOTH || is_quad_trace(variant);
 }
 
 static int is_triple_trace(U variant) {
-    return variant >= TRACE_BASE3 && variant <= TRACE_TRIPLE_BOTH;
+    return (variant >= TRACE_BASE3 && variant <= TRACE_TRIPLE_BOTH) ||
+           (variant >= TRACE_GU2 && variant <= TRACE_FUSED3) ||
+           variant == TRACE_SIBLINGS || variant == TRACE_FIXED || variant == TRACE_DOWN4 ||
+           variant == TRACE_SELECTIVE || variant == TRACE_SELECTIVE4 ||
+           variant == TRACE_QKV_PLANES || variant == TRACE_QKV_TILE || variant == TRACE_GU2_BLOCK;
+}
+
+static int is_triple(U variant) {
+    return (variant >= TRIPLE_BASE && variant <= TRACE_TRIPLE_BOTH) ||
+           (variant >= TRIPLE_GU2 && variant <= TRACE_GU2_BLOCK);
+}
+
+static int is_down4(U variant) {
+    return variant == TRIPLE_DOWN4 || variant == TRACE_DOWN4 ||
+           (variant >= TRIPLE_SELECTIVE4 && variant <= TRACE_GU2_BLOCK);
+}
+
+static int is_fixed(U variant) {
+    return variant >= TRIPLE_FIXED && variant <= TRACE_DOWN4;
+}
+
+static int is_selective(U variant) {
+    return variant >= TRIPLE_SELECTIVE && variant <= TRACE_GU2_BLOCK;
+}
+
+static int is_block_gate_up(U variant) {
+    return variant == TRIPLE_GU2_BLOCK || variant == TRACE_GU2_BLOCK;
+}
+
+static U triple_mode(U variant) {
+    // All selective lists share the fused3 defaults and paired gate/up.
+    if (is_selective(variant)) return TRIPLE_FUSED3;
+    if (variant == TRIPLE_SIBLINGS || variant == TRACE_SIBLINGS || is_fixed(variant))
+        return TRIPLE_SIGNED;
+    if (!is_triple_trace(variant)) return variant;
+    return variant >= TRACE_GU2 ? TRIPLE_GU2 + (variant - TRACE_GU2) :
+                                  TRIPLE_BASE + (variant - TRACE_BASE3);
+}
+
+static int is_verification_trace(U variant) {
+    return is_triple_trace(variant) || is_quad_trace(variant);
 }
 
 // Grouped KV16 pairs are distinct from the original FP32 PAIRED control.
 static U verification_width(U variant) {
     if (is_quad(variant)) return 4;
-    if (variant == REUSE_TRIPLE || (variant >= TRIPLE_BASE && variant <= TRIPLE_BOTH) ||
-        is_triple_trace(variant)) return 3;
+    if (variant == REUSE_TRIPLE || is_triple(variant)) return 3;
     if (variant == REUSE_PAIR) return 2;
     return 0;
 }
 
 static int is_trace(U variant) {
     return (variant >= TRACE_BASELINE && variant <= TRACE_BOTH) || variant == TRACE_ORACLE4 ||
-           (variant >= TRACE_DOWN && variant <= TRACE_REUSE) || is_triple_trace(variant);
+           (variant >= TRACE_DOWN && variant <= TRACE_REUSE) || is_verification_trace(variant);
 }
 extern const unsigned char _binary_target_bin_start[], _binary_target_bin_end[];
 
@@ -73,7 +130,7 @@ typedef struct {
     Matrix matrices[MAX_MAT];
     void *signed_weights[MAX_MAT];
     U count, ordinal, hidden, winners, cursor, chosen, last_target, verifying, dispatches[ALL_LISTS];
-    U mtp_perm, mtp_scores, mtp_updates, mtp_last_update;
+    U mtp_perm, mtp_scores, mtp_updates, mtp_last_update, mtp_quad;
     Command mtp_prefix[MTP_PREFIX];
     uint64_t *timestamps;
     U *params, *routes;
@@ -163,6 +220,14 @@ uint64_t bs_weight(Engine *e, int fd, uint64_t offset, uint64_t bytes,
     return e->resident;
 }
 
+static int planar_tile3(U op) {
+    return op == TILE3_PLANES || op == TILE3_QKV || op == TILE3_MIXER;
+}
+
+static int tiled_triple(U op) {
+    return op == TILE3 || op == TILE3_BLOCK || planar_tile3(op);
+}
+
 static ze_kernel_handle_t get_kernel(Engine *e, U op) {
     if (op > KERNELS || op == 16) fail("Unknown target operation");
     if (!e->kernels[op]) {
@@ -180,16 +245,25 @@ static ze_kernel_handle_t get_kernel(Engine *e, U op) {
         else if (op == ROUTER3) strcpy(name, "router3");
         else if (op == TILE3) strcpy(name, "tile3");
         else if (op == DENSE3_SIGNED) strcpy(name, "dense3_signed");
-        else if (op == TILE3_SIGNED) strcpy(name, "tile3_signed");
+        else if (op == TILE3_PLANES) strcpy(name, "tile3_planes");
+        else if (op == TILE3_QKV) strcpy(name, "tile3_qkv");
+        else if (op == TILE3_MIXER) strcpy(name, "tile3_mixer");
+        else if (op == TILE4) strcpy(name, "tile4");
         else if (op == GROUP) strcpy(name, "expert_groups");
         else if (op == GROUP_DOWN) strcpy(name, "reuse_down");
+        else if (op == GROUP_DOWN2) strcpy(name, "reuse_down2");
+        else if (op == GROUP_DOWN4) strcpy(name, "reuse_down4");
         else if (op == GROUP_GU) strcpy(name, "reuse_gu");
+        else if (op == GROUP_GU2) strcpy(name, "reuse_gu2");
+        else if (op == GROUP_GU2_BLOCK) strcpy(name, "reuse_gu2_block");
+        else if (op == TILE3_BLOCK) strcpy(name, "tile3_block");
         else if (op == MTP_PAIR) strcpy(name, "mtp_pair");
+        else if (op == MAT8_QUAD) strcpy(name, "mat8_quad");
         else if (op >= MAT_BASE) snprintf(name, sizeof(name), "mat%u", op-MAT_BASE);
         else snprintf(name, sizeof(name), "op%u", op);
         ze_kernel_desc_t desc = {.stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName=name};
         ZE(zeKernelCreate(e->module, &desc, &e->kernels[op]));
-        U size = op == WINNER ? 1 : (op == GROUP || op == TILE3 || op == TILE3_SIGNED) ? 32 :
+        U size = op == WINNER ? 1 : (op == GROUP || tiled_triple(op) || op == TILE4) ? 32 :
                  op == WIDE66 || op == MTP_PAIR || op < CONTROL ? 128 : 16;
         ZE(zeKernelSetGroupSize(e->kernels[op], size, 1, 1));
         ZE(zeKernelSetArgumentValue(e->kernels[op], 0, sizeof(e->arena), &e->arena));
@@ -204,14 +278,17 @@ static ze_kernel_handle_t bind_kernel(Engine *e, U op, U *p, void *weight) {
     return kernel;
 }
 
-static ze_kernel_handle_t bind_gate_up(Engine *e, const Command *cmd, U *p, U batch, U *members) {
+static ze_kernel_handle_t bind_gate_up(Engine *e, const Command *cmd, U *p, U batch, U *members, int paired, int block_input) {
     if (!p[2] || p[2] % 512 || !p[3] || p[3] > 32768 || p[4] != batch ||
         p[5] != 67 || p[7] != 8 || p[10] || p[12] != 256 ||
         !p[11] || p[11] >= 256 || p[15] != 256-p[11] ||
         cmd->x != p[3] || cmd->y != 1 || cmd->z != p[7]*batch)
         fail("Invalid fused gate/up geometry");
     const U ids[] = {cmd->weight, p[17], p[18], p[19]};
-    ze_kernel_handle_t kernel = bind_kernel(e, members ? GROUP_GU : ROUTE_GU, p, NULL);
+    if (block_input && (!paired || !members)) fail("Invalid block gate/up binding");
+    const U op = paired ? (block_input ? GROUP_GU2_BLOCK : GROUP_GU2) :
+                         members ? GROUP_GU : ROUTE_GU;
+    ze_kernel_handle_t kernel = bind_kernel(e, op, p, NULL);
     for (U j=0; j<4; j++) {
         if (ids[j] >= e->count) fail("Missing expert plane");
         Matrix m = e->matrices[ids[j]];
@@ -323,7 +400,8 @@ static void check_mtp(const Engine *e, const Command *c, U count) {
 // Only the new grouped quad and specialized triples use SIMD16 recurrence.
 // Derive the expected width from the list, independently of the command.
 static U delta16_width(U variant) {
-    if (variant == QUAD_DELTA || (variant >= TRIPLE_BASE && variant <= TRACE_TRIPLE_BOTH))
+    if (variant == QUAD_DELTA || variant == QUAD_BOTH || is_quad_trace(variant) ||
+        is_triple(variant))
         return verification_width(variant);
     return 0;
 }
@@ -341,16 +419,40 @@ static void check_delta16(const Command *cmd, U width) {
         !span(p[7], width*4096)) fail("Invalid SIMD16 delta geometry");
 }
 
+static int mixer_up(U width, U rows) {
+    return width == 256 && rows == 8192;
+}
+
+static int ssm_qkv(U width, U rows) {
+    return width == 2048 && rows == 12288;
+}
+
+// Both cache preparation and kernel binding must select the same layout.
+static U selective_tile(U variant, U width, U rows) {
+    if (mixer_up(width, rows)) return TILE3_PLANES;
+    if (ssm_qkv(width, rows)) {
+        if (variant == TRIPLE_QKV_PLANES || variant == TRACE_QKV_PLANES ||
+            is_block_gate_up(variant)) return TILE3_PLANES;
+        if (variant == TRIPLE_QKV_TILE || variant == TRACE_QKV_TILE) return TILE3;
+    }
+    return TILE3_BLOCK;
+}
+
 // A specialized matrix still consumes three contiguous FP32 vectors.
 // The U81 high vocabulary tier always uses the original triple kernel.
-static U triple_projection(U mode, Matrix m, const U *p) {
+static U triple_projection(U variant, Matrix m, const U *p) {
+    const U mode = triple_mode(variant);
     U op = TRIPLE_MAT;
     if (m.kind == 66) {
         if (m.width != 256 && m.width != 512 && m.width != 2048 &&
             m.width != 4096 && m.width != 8192) fail("Invalid dense3 input width");
         const int large = (m.width == 256 || m.width == 2048) && m.rows >= 8192;
-        if (mode == TRIPLE_SIGNED) op = large ? TILE3_SIGNED : DENSE3_SIGNED;
-        else op = large && (mode == TRIPLE_TILE || mode == TRIPLE_BOTH) ? TILE3 : DENSE3;
+        if (is_fixed(variant) && ssm_qkv(m.width, m.rows)) op = TILE3_QKV;
+        else if (is_fixed(variant) && mixer_up(m.width, m.rows)) op = TILE3_MIXER;
+        else if (is_selective(variant) && large) op = selective_tile(variant, m.width, m.rows);
+        else if (mode == TRIPLE_SIGNED) op = large ? TILE3_PLANES : DENSE3_SIGNED;
+        else if (large && (mode == TRIPLE_BLOCK || mode == TRIPLE_FUSED3)) op = TILE3_BLOCK;
+        else op = large && is_triple(mode) && mode != TRIPLE_BASE ? TILE3 : DENSE3;
     } else if (m.kind == 0 || m.kind == 1) {
         if (m.width != 2048 || m.rows != (m.kind ? 256u : 1u)) fail("Invalid router3 shape");
         op = ROUTER3;
@@ -360,6 +462,19 @@ static U triple_projection(U mode, Matrix m, const U *p) {
          (p[0] < p[1]+3*m.rows && p[1] < p[0]+3*m.width) ||
          m.stride != packed_row_bytes(m.kind, m.width))) fail("Invalid triple buffers");
     return op;
+}
+
+// A tiled quad keeps every non-selected projection on the existing kernel.
+// Validate the full four-position input/output spans before choosing tile4.
+static int tile4_projection(Matrix m, const U *p) {
+    if (m.kind != 66 || (m.width != 256 && m.width != 2048) || m.rows < 8192)
+        return 0;
+    if (m.rows > VOCAB || m.depth != 1 || p[2] != m.width || p[3] != m.rows ||
+        p[4] != 4 || p[5] != 66 || p[7] || p[10] || p[13] ||
+        !span(p[0], 4*m.width) || !span(p[1], 4*m.rows) ||
+        (p[0] < p[1]+4*m.rows && p[1] < p[0]+4*m.width) ||
+        m.stride != packed_row_bytes(m.kind, m.width)) fail("Invalid tile4 buffers");
+    return 1;
 }
 
 // The paired control must retain its original weights. Build one copy
@@ -373,7 +488,7 @@ static void cache_signed(Engine *e, const Command *cmd) {
         cmd->x != m.rows || cmd->y != 1 || cmd->z != 1 ||
         p[2] != m.width || p[3] != m.rows || p[4] != 3 || p[5] != 66 || p[7] || p[13])
         fail("Invalid signed U27 geometry");
-    (void)triple_projection(TRIPLE_SIGNED, m, p);
+    const int planar = triple_projection(TRIPLE_SIGNED, m, p) == TILE3_PLANES;
     if (e->signed_weights[id]) return;
     if (!m.stride || m.rows > SIGNED_LIMIT/m.stride) fail("Oversized signed U27 tensor");
     const size_t bytes = (size_t)m.rows*m.stride;
@@ -384,7 +499,8 @@ static void cache_signed(Engine *e, const Command *cmd) {
     #pragma omp parallel for num_threads(4) schedule(static) if (bytes >= 262144) reduction(&:valid)
     for (size_t i = 0; i < m.rows; i += 64) {
         const size_t n = m.rows-i < 64 ? m.rows-i : 64;
-        valid &= bs_signed_u27_rows(src+i*m.stride, dst+i*m.stride, m.width, n);
+        if (planar) valid &= bs_signed_u27_planes(src, dst, m.width, m.rows, i, n);
+        else valid &= bs_signed_u27_rows(src+i*m.stride, dst+i*m.stride, m.width, n);
     }
     if (!valid) fail("Invalid packed U27 digit");
     e->signed_weights[id] = dst;
@@ -405,17 +521,46 @@ static ze_group_count_t tile_grid(U rows) {
     return (ze_group_count_t){(groups+y-1)/y, y, 1};
 }
 
-// Compact B3 maps two possible descriptors onto each of twelve Z groups.
+// Compact B3/B4 maps two possible descriptors onto each Z group.
 // Keep the rest of the launch geometry and the packed row strides intact.
-static void fold_experts(ze_group_count_t *groups, U rows) {
-    if ((rows != 512 && rows != 2048) || groups->groupCountX != rows ||
-        groups->groupCountY != 1 || groups->groupCountZ != 24)
+static void fold_experts(ze_group_count_t *groups, U rows, U batch) {
+    if ((batch != 3 && batch != 4) || (rows != 512 && rows != 2048) ||
+        groups->groupCountX != rows || groups->groupCountY != 1 || groups->groupCountZ != 8*batch)
         fail("Invalid compact expert grid");
-    groups->groupCountZ = 12;
+    groups->groupCountZ = 4*batch;
+}
+
+// Each subgroup writes two or four adjacent rows of the same P5 expert.
+static void multirow_down_grid(ze_group_count_t *groups, U batch, Matrix m, U op) {
+    if ((op != GROUP_DOWN2 && op != GROUP_DOWN4) ||
+        batch != 3 || m.kind != 64 || m.width != 512 || m.rows != 2048 ||
+        m.depth != 256 || m.stride != 200 || groups->groupCountX != 2048 ||
+        groups->groupCountY != 1 || groups->groupCountZ != 12)
+        fail("Invalid multirow down grid");
+    groups->groupCountX /= op == GROUP_DOWN4 ? 4 : 2;
+}
+
+// The logical graph remains the validated two-pair schedule. Fuse only the
+// two adjacent, independent ingress projections, after checking the whole
+// four-lane input/output ranges and the exact shared matrix descriptor.
+static void check_mtp_quad(const Engine *e, const Command *commands) {
+    const Command *a = commands+1, *b = commands+2;
+    if (a->weight >= e->count || a->weight != b->weight)
+        fail("Invalid quad ingress weights");
+    const Matrix m = e->matrices[a->weight];
+    if (m.kind != 8 || m.width != 4096 || m.rows != 2048 || m.depth != 1 ||
+        m.stride != 4352 || a->p[6] != m.stride || b->p[6] != m.stride ||
+        !span(a->p[0], 4*4096) || !span(a->p[1], 4*2048) ||
+        b->p[0] != a->p[0]+2*4096 || b->p[1] != a->p[1]+2*2048 ||
+        !(a->p[0]+4*4096 <= a->p[1] || a->p[1]+4*2048 <= a->p[0]))
+        fail("Invalid quad ingress layout");
+    for (U j=7; j<PARAMS; ++j)
+        if (a->p[j] || b->p[j]) fail("Unexpected quad ingress parameter");
 }
 
 static U record_list(Engine *e, U variant, U count, const Command *commands) {
     const int mtp = variant >= LISTS;
+    const int quad_ingress = variant == MTP_QUAD_FULL || variant == MTP_QUAD_PRIME;
     const U width = verification_width(variant);
     const U batch = width ? width : variant == PAIRED ? 2 : 1;
     U tracing = is_trace(variant);
@@ -424,12 +569,18 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
     const int gu = reuse && variant != REUSE_DOWN && variant != TRACE_DOWN;
     const int down = reuse && variant != REUSE_GU && variant != TRACE_GU;
     // Traces use the same projection and recurrence bindings as timed lists.
-    const U mode = is_triple_trace(variant) ? TRIPLE_BASE + (variant-TRACE_BASE3) : variant;
-    const int specialized = mode >= TRIPLE_BASE && mode <= TRIPLE_BOTH;
+    const U mode = triple_mode(variant);
+    const int specialized = is_triple(mode);
     const U delta_width = delta16_width(variant);
-    const int folded = mode == TRIPLE_SIGNED || mode == TRIPLE_BOTH;
-    const U expected_tiles = (mode == TRIPLE_TILE || folded) ? 123u : 0u;
+    const int quad_tiled = is_quad_both(variant);
+    const int paired = mode == TRIPLE_SIGNED || mode == TRIPLE_EXPERTS2 || mode == TRIPLE_FUSED3;
+    const U down_op = is_down4(variant) ? GROUP_DOWN4 :
+                      (mode == TRIPLE_DOWN2 || paired) ? GROUP_DOWN2 : GROUP_DOWN;
+    const int gu2 = mode == TRIPLE_GU2 || paired;
+    const int folded = (specialized && mode != TRIPLE_BASE) || quad_tiled;
+    const U expected_tiles = folded ? 123u : 0u;
     U delta_count = 0, dense_count = 0, tile_count = 0, routers[2] = {0};
+    U qkv_count = 0, mixer_count = 0, block_count = 0;
     U fused = 0, grouped = 0, projected = 0, selection = 0;
     U *members = NULL;
     ze_command_list_desc_t desc = {.stype=ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC,
@@ -437,6 +588,7 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
     ze_command_list_handle_t list;
     ZE(zeCommandListCreate(e->ctx, e->dev, &desc, &list));
     for (U i=0; i<count; i++) {
+        if (quad_ingress && i == 2) continue;
         const Command *cmd = commands+i;
         U *p = e->params + (variant*MAX_OP+i)*PARAMS;
         memcpy(p, cmd->p, PARAMS*sizeof(U));
@@ -468,8 +620,15 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
                 fail("Missing gate/up route group");
             if (p[20]) fail("Unexpected gate/up mode");
             p[20] = folded;
-            if (folded) fold_experts(&groups, 512);
-            kernel = bind_gate_up(e, cmd, p, batch, gu ? members : NULL);
+            if (folded) fold_experts(&groups, 512, batch);
+            kernel = bind_gate_up(e, cmd, p, batch, gu ? members : NULL, gu2,
+                                  is_block_gate_up(variant));
+            if (gu2) {
+                if (!gu || !members || batch != 3 || p[6] != 528 || p[14] != 800 ||
+                    groups.groupCountX != 512 || groups.groupCountY != 1 || groups.groupCountZ != 12)
+                    fail("Invalid paired gate/up grid");
+                groups.groupCountX /= 2;
+            }
             fused++;
         } else if (op == 16 || op == DENSE66 || op == WIDE66) {
             if (cmd->weight >= e->count) fail("Missing matrix");
@@ -486,10 +645,19 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
                 op = p[7] || batch == 2 ? MAT_BASE + m.kind :
                      batch == 3 ? TRIPLE_MAT : QUAD_MAT;
                 if (op == TRIPLE_MAT && specialized) {
-                    op = triple_projection(mode, m, p);
+                    op = triple_projection(variant, m, p);
                     if (m.kind == 66) dense_count++;
-                    if (op == TILE3 || op == TILE3_SIGNED) tile_count++;
+                    if (tiled_triple(op)) tile_count++;
+                    if (op == TILE3_QKV || (is_selective(variant) && tiled_triple(op) &&
+                                            ssm_qkv(m.width, m.rows))) qkv_count++;
+                    else if (op == TILE3_MIXER || (op == TILE3_PLANES && is_selective(variant)))
+                        mixer_count++;
+                    else if (op == TILE3_BLOCK) block_count++;
                     if (op == ROUTER3) routers[m.kind]++;
+                }
+                if (op == QUAD_MAT && quad_tiled && tile4_projection(m, p)) {
+                    op = TILE4;
+                    tile_count++;
                 }
                 if (reuse && p[7]) {
                     if (grouped != projected+1 || grouped != fused || p[8] != selection ||
@@ -497,12 +665,16 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
                         fail("Missing down route group");
                     if (p[20]) fail("Unexpected down mode");
                     p[20] = folded;
-                    if (folded) fold_experts(&groups, 2048);
-                    if (down) op = GROUP_DOWN;
+                    if (folded) fold_experts(&groups, 2048, batch);
+                    if (down) op = down_op;
                     projected++;
                 }
             } else if (op == 16) {
                 op = MAT_BASE + m.kind;
+                if (quad_ingress && i == 1) {
+                    op = MAT8_QUAD;
+                    p[4] = 4;
+                }
             } else {
                 if ((variant != TUNED && variant != TRACE_TUNED && variant != HALF_INPUT && !compact) ||
                     m.kind != 66 || p[7] || m.width % 256 || m.width > 8192 || p[13] > 1 ||
@@ -512,14 +684,15 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
                               !cmd[-1].p[7] || cmd[-1].p[1] != p[0] || cmd[-1].p[2] != m.width))
                     fail("Missing half input producer");
             }
-            data = op == DENSE3_SIGNED || op == TILE3_SIGNED ? e->signed_weights[cmd->weight] : m.data;
+            data = op == DENSE3_SIGNED || planar_tile3(op) ? e->signed_weights[cmd->weight] : m.data;
             if (!data) fail("Missing projection data");
             p[6] = m.stride;
             p[11] = m.depth;
             p[12] = 256;
             groups.groupCountX = m.rows < 32768 ? m.rows : 32768;
             groups.groupCountY = (m.rows + groups.groupCountX-1) / groups.groupCountX;
-            if (op == TILE3 || op == TILE3_SIGNED) groups = tile_grid(m.rows);
+            if (tiled_triple(op) || op == TILE4) groups = tile_grid(m.rows);
+            if (op == GROUP_DOWN2 || op == GROUP_DOWN4) multirow_down_grid(&groups, batch, m, op);
         } else if (op == 4 && p[7]) {
             if (variant != HALF_INPUT || p[7] != 1 || i+1 >= count ||
                 (cmd[1].op != DENSE66 && cmd[1].op != WIDE66) || !cmd[1].p[13])
@@ -542,7 +715,7 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
             !groups.groupCountY || groups.groupCountY > 65535 ||
             !groups.groupCountZ || groups.groupCountZ > 8*batch) fail("Invalid dispatch");
         if (!kernel) kernel = bind_kernel(e, op, p, data);
-        if (op == GROUP_DOWN)
+        if (op == GROUP_DOWN || op == GROUP_DOWN2 || op == GROUP_DOWN4)
             ZE(zeKernelSetArgumentValue(kernel, 3, sizeof(members), &members));
         ZE(zeCommandListAppendBarrier(list, NULL, 0, NULL));
         if (tracing) {
@@ -556,30 +729,48 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
     if (specialized && (dense_count != 415 || tile_count != expected_tiles ||
                         routers[0] != LAYERS || routers[1] != LAYERS))
         fail("Incomplete triple specialization");
+    // Each decoder layer has two mixers, and the output head has one.
+    if (is_fixed(variant) && (qkv_count != 30 || mixer_count != 2*LAYERS+1))
+        fail("Incomplete fixed projection schedule");
+    if (is_selective(variant) && (mixer_count != 2*LAYERS+1 || qkv_count != 30 ||
+                                  block_count+mixer_count+qkv_count != expected_tiles))
+        fail("Incomplete selective projection schedule");
+    if (quad_tiled && tile_count != expected_tiles) fail("Incomplete tile4 specialization");
     ZE(zeCommandListAppendBarrier(list, NULL, 0, NULL));
     if (tracing) ZE(zeCommandListAppendWriteGlobalTimestamp(list, e->timestamps+count, NULL, 0, NULL));
     ZE(zeCommandListClose(list));
     e->lists[variant] = list;
-    e->dispatches[variant] = count;
+    e->dispatches[variant] = count - (U)quad_ingress;
     return fused;
+}
+
+// The same weight ID can be used by a full signed list and by a selective
+// list. Pack only the projections that this list reads in signed form.
+static void cache_projections(Engine *e, U variant, U count, const Command *commands) {
+    const int selective = is_selective(variant);
+    if (!selective && triple_mode(variant) != TRIPLE_SIGNED) return;
+    for (U i=0; i<count; ++i) {
+        const Command *cmd = commands+i;
+        if (cmd->op == 16 && cmd->p[5] == 66 &&
+            (!selective || selective_tile(variant, cmd->p[2], cmd->p[3]) == TILE3_PLANES))
+            cache_signed(e, cmd);
+    }
 }
 
 U bs_record(Engine *e, U variant, U count, const Command *commands) {
     if (!e || !commands || variant >= LISTS || count < 2 || count > MAX_OP ||
         commands[0].op != EMBED || commands[count-1].op != WINNER ||
         e->lists[variant] || e->lists[MTP_FULL] || e->lists[MTP_PRIME]) fail("Invalid graph");
-    if (variant == TRIPLE_SIGNED || variant == TRACE_SIGNED) {
-        for (U i=0; i<count; ++i)
-            if (commands[i].op == 16 && commands[i].p[5] == 66) cache_signed(e, commands+i);
-    }
+    cache_projections(e, variant, count, commands);
     return record_list(e, variant, count, commands);
 }
 
-U bs_mtp_record(Engine *e, U prime, U count, const Command *commands) {
+static U mtp_record(Engine *e, U prime, U count, const Command *commands, int both) {
     if (!e || !commands || prime > 1 || count != (prime ? MTP_PREFIX : MTP_COMMANDS) ||
         e->lists[MTP_FULL+prime]) fail("Invalid MTP recording");
     for (U i=0; i<LISTS; ++i) if (e->lists[i]) fail("Target and draft engines must differ");
     check_mtp(e, commands, count);
+    if (both) check_mtp_quad(e, commands);
     if (e->lists[MTP_FULL] || e->lists[MTP_PRIME]) {
         if (memcmp(e->mtp_prefix, commands, sizeof(e->mtp_prefix))) fail("Mismatched MTP prefix");
     } else {
@@ -590,7 +781,21 @@ U bs_mtp_record(Engine *e, U prime, U count, const Command *commands) {
         e->mtp_scores = commands[count-2].p[0];
     }
     record_list(e, MTP_FULL+prime, count, commands);
+    if (both) {
+        record_list(e, MTP_QUAD_FULL+prime, count, commands);
+        return e->dispatches[MTP_QUAD_FULL+prime];
+    }
     return count;
+}
+
+U bs_mtp_record(Engine *e, U prime, U count, const Command *commands) {
+    return mtp_record(e, prime, count, commands, 0);
+}
+
+// Record the control and candidate from the very same immutable input.
+// The additional list shares the engine, matrix allocations and arena.
+U bs_mtp_record_both(Engine *e, U prime, U count, const Command *commands) {
+    return mtp_record(e, prime, count, commands, 1);
 }
 
 static void reset_state(Engine *e, const float *initial, size_t n, U variant) {
@@ -610,10 +815,23 @@ void bs_reset(Engine *e, const float *initial, size_t n, U variant) {
     reset_state(e, initial, n, variant);
 }
 
-void bs_mtp_reset(Engine *e, const float *initial, size_t n) {
-    if (!e || !initial || !e->lists[MTP_FULL] || !e->lists[MTP_PRIME] ||
+void bs_mtp_reset_mode(Engine *e, const float *initial, size_t n, U quad) {
+    if (!e || !initial || quad > 1 || !e->lists[MTP_FULL] || !e->lists[MTP_PRIME] ||
+        (quad && (!e->lists[MTP_QUAD_FULL] || !e->lists[MTP_QUAD_PRIME])) ||
         n < e->mtp_perm+VOCAB || n > ARENA) fail("Invalid MTP initial state");
     reset_state(e, initial, n, MTP_FULL);
+    e->mtp_quad = quad;
+}
+
+void bs_mtp_reset(Engine *e, const float *initial, size_t n) {
+    bs_mtp_reset_mode(e, initial, n, 0);
+}
+
+// Only the matched native candidates support direct target input staging.
+static U direct_frame_bytes(U variant) {
+    if (is_triple(variant)) return 3*FRAME;
+    if (variant == QUAD_BOTH || is_quad_trace(variant)) return 4*FRAME;
+    return 0;
 }
 
 // Borrow the synchronous queue's existing shared upload buffer. The caller
@@ -621,11 +839,12 @@ void bs_mtp_reset(Engine *e, const float *initial, size_t n) {
 unsigned char *bs_frames(Engine *e, U bytes) {
     if (!e || !e->frames) fail("Missing shared input buffer");
     if (e->chosen == MTP_FULL) {
-        if (bytes != MTP_ROW || !e->lists[MTP_FULL] || !e->lists[MTP_PRIME])
+        if (bytes != MTP_ROW || !e->lists[MTP_FULL] || !e->lists[MTP_PRIME] ||
+            (e->mtp_quad && (!e->lists[MTP_QUAD_FULL] || !e->lists[MTP_QUAD_PRIME])))
             fail("Invalid MTP input buffer");
-    } else if (e->chosen < TRIPLE_BASE || e->chosen > TRACE_TRIPLE_BOTH ||
-               bytes != 3*FRAME || !e->lists[e->chosen] || !e->lists[KV16]) {
-        fail("Invalid triple input buffer");
+    } else if (!direct_frame_bytes(e->chosen) || bytes != direct_frame_bytes(e->chosen) ||
+               !e->lists[e->chosen] || !e->lists[KV16]) {
+        fail("Invalid target input buffer");
     }
     return e->frames;
 }
@@ -642,11 +861,20 @@ static U winner_id(const float *winner) {
     return (U)winner[1];
 }
 
+// A verified B3 prefix can leave two slots at the end of the context.
+// Reuse the grouped FP16-KV pair without changing the chosen B3 list.
+static int final_pair(const Engine *e, U batch) {
+    return (e->chosen == TRIPLE_BOTH || e->chosen == TRIPLE_SIBLINGS ||
+            e->chosen == TRIPLE_FIXED || e->chosen == TRIPLE_DOWN4) &&
+           e->verifying && batch == 2 && e->cursor == 65-2;
+}
+
 static uint64_t predict(Engine *e, U batch, const unsigned char *raw, U *ids) {
     U selected = verification_width(e->chosen) && batch == 1 ? KV16 :
-                 e->chosen == PAIRED && batch == 1 ? BASELINE : e->chosen;
+                 e->chosen == PAIRED && batch == 1 ? BASELINE :
+                 final_pair(e, batch) ? REUSE_PAIR : e->chosen;
     if (!raw || !ids || selected >= LISTS || !e->lists[selected]) fail("Invalid decode request");
-    if (raw == e->frames) (void)bs_frames(e, 3*FRAME);
+    if (raw == e->frames) (void)bs_frames(e, direct_frame_bytes(e->chosen));
     else memcpy(e->frames, raw, batch*FRAME);
     e->arena[0] = (float)e->cursor;
     e->arena[1] = (float)(e->cursor % 4);
@@ -668,17 +896,20 @@ static void commit(Engine *e, U committed, float *hidden) {
 // overwrites the current row. Attention never sees rows beyond it.
 static uint64_t mtp_step(Engine *e, U position, U prime, const unsigned char *token_row,
                          const float *hc, U *id, float *out, float update) {
-    if (!e || !e->arena || !e->frames || e->chosen != MTP_FULL || prime > 1 || !e->lists[MTP_FULL+prime] ||
+    if (!e || !e->arena || !e->frames || e->chosen != MTP_FULL || prime > 1 ||
         position > e->cursor || position >= 64 || !token_row || !hc ||
         (prime ? id != NULL || out != NULL : !id || !out))
         fail("Invalid MTP step");
+    const U selected = (e->mtp_quad ? MTP_QUAD_FULL : MTP_FULL)+prime;
+    if (!e->lists[selected]) fail("Missing MTP command list");
     for (U i=0; i<HIDDEN; ++i) if (!isfinite(hc[i])) fail("Invalid MTP input residual");
     if (token_row != e->frames) memcpy(e->frames, token_row, MTP_ROW);
     memcpy(e->arena+e->hidden, hc, HIDDEN*sizeof(float));
     e->arena[0] = (float)position;
     e->arena[1] = update;
     e->cursor = position;
-    uint64_t elapsed = submit(e, MTP_FULL+prime);
+    uint64_t elapsed = submit(e, selected);
+    // Keep logical full/prime identity for rank and correction guards.
     e->last_target = MTP_FULL+prime;
     if (prime) {
         ++e->cursor;
@@ -763,10 +994,11 @@ U bs_mtp_rank(Engine *e, U position, U proposal, U target) {
 }
 
 uint64_t bs_step(Engine *e, U batch, U draft, const unsigned char *raw, U *ids, float *hidden) {
-    // Perfect-draft replay accepts complete quartets after the seed. Shorter
-    // verification lists can only advance through bs_verify4 after seeding.
+    // Legacy oracle replays accept complete quartets. Causal traces must
+    // advance through bs_verify4 after seeding, including rejected prefixes.
     if (!e || e->verifying || (batch != 1 && batch != 2 && batch != 4) || e->cursor > 65-batch ||
-        (e->cursor && !is_quad(e->chosen) && verification_width(e->chosen)) ||
+        (e->cursor && verification_width(e->chosen) &&
+         (!is_quad(e->chosen) || is_quad_trace(e->chosen))) ||
         (is_quad(e->chosen) ? batch != (e->cursor ? 4u : 1u) : batch == 4) ||
         (batch == 2 && e->chosen != PAIRED) || (!e->cursor && batch != 1) ||
         (batch == 2 ? draft >= VOCAB : draft != UINT32_MAX)) fail("Invalid decode cursor");
@@ -780,8 +1012,9 @@ uint64_t bs_step(Engine *e, U batch, U draft, const unsigned char *raw, U *ids, 
 uint64_t bs_verify4(Engine *e, U batch, const U *drafts, const unsigned char *raw,
                     U *ids, float *hidden, U *accepted) {
     const U width = e ? verification_width(e->chosen) : 0;
-    if (!width || (is_trace(e->chosen) && !is_triple_trace(e->chosen)) || !e->cursor ||
-        (!e->verifying && e->cursor != 1) || (batch != 1 && batch != width) ||
+    if (!width || (is_trace(e->chosen) && !is_verification_trace(e->chosen)) || !e->cursor ||
+        (!e->verifying && e->cursor != 1) ||
+        (batch != 1 && batch != width && !final_pair(e, batch)) ||
         e->cursor > 65-batch || (batch == 1 ? drafts != NULL : drafts == NULL) ||
         !accepted) fail("Invalid verification request");
     U proposals[3];
@@ -810,11 +1043,11 @@ const float *bs_state(Engine *e, U offset, U count) {
 }
 
 void bs_routes(Engine *e, U *records, U count) {
-    // A B3 pass may commit only one token. Its row grouping still describes
-    // all 24 candidate slots. A later serial tail invalidates that snapshot.
+    // Even a one-token commit leaves all 24 or 32 candidate slots available.
+    // A later serial tail invalidates that snapshot.
     if (!e || !records || !e->routes || count != ROUTE_WORDS || e->last_target != e->chosen ||
         !((e->chosen == TRACE_REUSE && e->cursor >= 5) ||
-          (is_triple_trace(e->chosen) && e->cursor > 1)))
+          (is_verification_trace(e->chosen) && e->verifying && e->cursor > 1)))
         fail("Invalid route replay read");
     memcpy(records, e->routes, ROUTE_WORDS*sizeof(U));
 }

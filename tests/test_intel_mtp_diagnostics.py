@@ -38,8 +38,9 @@ def fixture():
 
 
 class DiagnosticsTests(unittest.TestCase):
-    def test_signed_and_archived_layouts_have_the_same_contract(self):
-        for arm in ("signed", "extended", "compact"):
+    def test_triple_and_archived_layouts_have_the_same_contract(self):
+        for arm in ("base", "down2", "planes", "gu2", "block", "experts2", "fused3",
+                    "tile", "signed", "extended", "compact"):
             with self.subTest(arm=arm):
                 data = fixture()
                 triple = data["triple"]
@@ -47,6 +48,14 @@ class DiagnosticsTests(unittest.TestCase):
                 for trial in triple["trials"]:
                     trial["arm"] = arm
                 self.assertEqual(summarize(data, "triple", arm)["median_discarded_predict_ns"], 20)
+
+    def test_verifier_only_receipt(self):
+        data = fixture()
+        data["method"] = "causal_mtp3_verifier_fp16"
+        self.assertEqual(summarize(data, "triple", "both")["median_discarded_predict_ns"], 20)
+        for section, arm in (("matched", "both"), ("delta4", "delta16"), ("correction", "corrected")):
+            with self.assertRaisesRegex(ValueError, "Unsupported MTP experiment"):
+                summarize(data, section, arm)
 
     def test_reached_and_discarded_are_distinct(self):
         report = summarize(fixture(), "triple", "both")
@@ -63,6 +72,55 @@ class DiagnosticsTests(unittest.TestCase):
                                                   "both_wrong")), row["reached"])
         self.assertEqual(report["median_discarded_predict_ns"], 20)
         self.assertEqual(report["median_total_predict_ns"], 30 * report["full_blocks"])
+
+    def test_acceptance_denominators_exclude_the_serial_tail(self):
+        report = summarize(fixture(), "triple", "both")
+        first, second = report["positions"]
+        # 1, 2, then twenty full 3-token commits, followed by a serial token.
+        self.assertEqual(report["full_blocks"], 22)
+        self.assertEqual(report["serial_tokens"], 1)
+        self.assertEqual(report["proposals"], 44)
+        self.assertEqual(report["accepted"], 41)
+        self.assertEqual(report["draft_acceptance"], 41 / 44)
+        self.assertEqual(report["tokens_per_full_block"], 63 / 22)
+        self.assertEqual(first["accepted"], 21)
+        self.assertEqual(second["accepted"], 20)
+        self.assertEqual(second["accepted_per_block"], 20 / 22)
+        self.assertEqual(second["accepted_when_reached"], 20 / 21)
+
+    def test_never_reached_has_no_conditional_rate(self):
+        data = fixture()
+        replay = data["triple"]["replays"]["both"]
+        replay["teacher"] = data["mtp"]["teacher"] = [100] * 64
+        replay["blocks"] = [
+            dict(cursor=i, proposals=[100, 101], winners=[i, i + 1, i + 2],
+                 committed=1, predict_ns=[10, 20]) for i in range(62)
+        ]
+        data["triple"]["trials"] = [dict(deepcopy(replay), arm="both") for _ in range(8)]
+        report = summarize(data, "triple", "both")
+        first, second = report["positions"]
+        self.assertEqual(first["accepted_when_reached"], 0)
+        self.assertIsNone(second["accepted_when_reached"])
+        self.assertEqual(second["accepted_per_block"], 0)
+        self.assertEqual(report["draft_acceptance"], 0)
+        self.assertEqual(report["tokens_per_full_block"], 1)
+        self.assertEqual(report["serial_tokens"], 2)
+
+    def test_global_norm_uses_its_own_teacher_but_keeps_target_state(self):
+        data = fixture()
+        panel = data["norm"] = data.pop("triple")
+        replay = panel["replays"]["qkv_global"] = panel["replays"].pop("both")
+        for trial in panel["trials"]:
+            trial["arm"] = "qkv_global"
+        with self.assertRaisesRegex(ValueError, "Unsupported"):
+            summarize(data, "norm", "qkv_global")
+        data["method"] = "causal_mtp3_qkv_norm_fp16"
+        data["mtp"]["teacher"][0] = 99
+        report = summarize(data, "norm", "qkv_global")
+        self.assertEqual(report["accepted"], 41)
+        replay["state_sha256"] = "mismatch"
+        with self.assertRaisesRegex(ValueError, "replay control"):
+            summarize(data, "norm", "qkv_global")
 
     def test_four_position_suffix(self):
         tokens = list(range(64))
@@ -91,6 +149,10 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual([r["discarded"] for r in report["positions"]], [0, 1, 2])
         self.assertEqual(report["positions"][2]["teacher_only"], 1)
         self.assertEqual(report["median_discarded_predict_ns"], 80)
+        self.assertEqual(report["proposals"], len(blocks) * 3)
+        self.assertEqual(report["accepted"], cursor - len(blocks))
+        self.assertEqual(report["tokens_per_full_block"], cursor / len(blocks))
+        self.assertEqual(report["serial_tokens"], 64 - cursor)
 
     def test_cli_requires_exact_digest(self):
         with TemporaryDirectory() as directory:

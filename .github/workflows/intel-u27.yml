@@ -127,6 +127,10 @@ jobs:
             -lm -o verify4_host
           ./verify4_host
           cc -std=c11 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror -fopenmp \
+            -ffunction-sections -fdata-sections -Wl,--gc-sections "$root/tests/down_record.c" \
+            -lm -o down_record
+          ./down_record
+          cc -std=c11 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror -fopenmp \
             -ffunction-sections -fdata-sections -Wl,--gc-sections "$root/tests/mtp_host.c" \
             -lm -o mtp_host
           PYTHONPATH="$GITHUB_WORKSPACE:$GITHUB_WORKSPACE/tests" python3 -B -c \
@@ -137,7 +141,7 @@ jobs:
           ocloc validate -file target.bin
           python3 "$root/check_target.py" target.bin
           ocloc disasm -file target.bin -dump disassembly
-          for kernel in mat8 mat67 control67 route_gu dense66 wide66 dense3 tile3 router3 triple quad reuse_down reuse_gu; do
+          for kernel in mat8 mat67 control67 route_gu dense66 wide66 dense3 tile3 tile3_planes tile3_qkv tile3_mixer tile3_block tile4 router3 triple quad reuse_down reuse_down2 reuse_down4 reuse_gu reuse_gu2; do
             asm="disassembly/.text.$kernel.asm"
             test -s "$asm"
             awk -v kernel="$kernel" '

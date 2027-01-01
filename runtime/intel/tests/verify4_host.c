@@ -5,13 +5,28 @@
 #include "../target.c"
 
 _Static_assert(ARENA == 66u*1024*1024, "Four recurrent state slots must fit");
+_Static_assert(GROUP_DOWN4 == 110 && GROUP_GU2_BLOCK == 111, "Expert kernel ABI changed");
+_Static_assert(MAT8_QUAD == 112 && KERNELS == MAT8_QUAD, "Draft kernel ABI changed");
+_Static_assert(TILE3_QKV == 108 && TILE3_MIXER == 109, "Fixed kernel ABI changed");
 _Static_assert(REUSE_TRIPLE == 22 && REUSE_PAIR == 23, "Verification ABI changed");
-_Static_assert(TRIPLE_BASE == 24 && TRIPLE_TILE == 25 && TRIPLE_SIGNED == 26 &&
+_Static_assert(TRIPLE_BASE == 24 && TRIPLE_DOWN2 == 25 && TRIPLE_SIGNED == 26 &&
                TRIPLE_BOTH == 27, "Triple ABI changed");
-_Static_assert(TRACE_BASE3 == 28 && TRACE_TILE == 29 && TRACE_SIGNED == 30 &&
+_Static_assert(TRACE_BASE3 == 28 && TRACE_DOWN2 == 29 && TRACE_SIGNED == 30 &&
                TRACE_TRIPLE_BOTH == 31, "Triple trace ABI changed");
-_Static_assert(QUAD_DELTA == 32 && LISTS == 33 && MTP_FULL == LISTS &&
-               MTP_PRIME == LISTS+1 && ALL_LISTS == LISTS+2, "Quad and draft lists overlap");
+_Static_assert(QUAD_DELTA == 32 && QUAD_BOTH == 33 && TRACE_QUAD_BOTH == 34 &&
+               TRACE_QUAD_DELTA == 35 && TRIPLE_GU2 == 36 && TRIPLE_BLOCK == 37 &&
+               TRIPLE_EXPERTS2 == 38 && TRIPLE_FUSED3 == 39 && TRACE_GU2 == 40 &&
+               TRACE_BLOCK == 41 && TRACE_EXPERTS2 == 42 && TRACE_FUSED3 == 43 &&
+               TRIPLE_SIBLINGS == 44 && TRACE_SIBLINGS == 45 &&
+               TRIPLE_FIXED == 46 && TRACE_FIXED == 47 && TRIPLE_DOWN4 == 48 &&
+               TRACE_DOWN4 == 49 && TRIPLE_SELECTIVE == 50 && TRACE_SELECTIVE == 51 &&
+               TRIPLE_SELECTIVE4 == 52 && TRACE_SELECTIVE4 == 53 &&
+               TRIPLE_QKV_PLANES == 54 && TRACE_QKV_PLANES == 55 &&
+               TRIPLE_QKV_TILE == 56 && TRACE_QKV_TILE == 57 &&
+               TRIPLE_GU2_BLOCK == 58 && TRACE_GU2_BLOCK == 59 &&
+               LISTS == 60 && MTP_FULL == LISTS &&
+               MTP_PRIME == LISTS+1 && MTP_QUAD_FULL == LISTS+2 &&
+               MTP_QUAD_PRIME == LISTS+3 && ALL_LISTS == LISTS+4, "Quad and draft lists overlap");
 
 static Engine engine;
 static float arena[ARENA], hidden[4*HIDDEN+1];
@@ -65,8 +80,13 @@ static void check(int copied) {
 }
 
 static const unsigned char *upload(void) {
-    if (engine.chosen < TRIPLE_BASE || engine.chosen > TRACE_TRIPLE_BOTH) return raw;
-    unsigned char *direct = bs_frames(&engine, 3*FRAME);
+    U bytes;
+    if (engine.chosen == QUAD_BOTH || engine.chosen == TRACE_QUAD_BOTH ||
+        engine.chosen == TRACE_QUAD_DELTA) bytes = 4*FRAME;
+    else if ((engine.chosen >= TRIPLE_BASE && engine.chosen <= TRACE_TRIPLE_BOTH) ||
+             (engine.chosen >= TRIPLE_GU2 && engine.chosen <= TRACE_GU2_BLOCK)) bytes = 3*FRAME;
+    else return raw;
+    unsigned char *direct = bs_frames(&engine, bytes);
     assert(direct == frames);
     memcpy(direct, raw, batch*FRAME);
     return direct;
@@ -142,14 +162,29 @@ static void delta_geometry(U width) {
 // from the normal weights. The second list must reuse this allocation.
 enum { SIGNED_ROWS = 65, SIGNED_STRIDE = 164 };
 static _Alignas(64) unsigned char signed_dst[SIGNED_ROWS*SIGNED_STRIDE+1];
-static U allocations;
+enum { PLANE_ROWS = 8193, PLANE_BLOCKS = 2*PLANE_ROWS };
+static _Alignas(64) unsigned char plane_dst[PLANE_ROWS*SIGNED_STRIDE+1];
+static _Alignas(64) unsigned char mixer_dst[8192*SIGNED_STRIDE];
+static _Alignas(64) unsigned char qkv_dst[12288*1312];
+static U allocations, plane_allocations, mixer_allocations, qkv_allocations;
 
 ze_result_t zeMemAllocShared(ze_context_handle_t ctx, const ze_device_mem_alloc_desc_t *device,
                              const ze_host_mem_alloc_desc_t *host, size_t bytes, size_t alignment,
                              ze_device_handle_t dev, void **ptr) {
-    assert(!ctx && !dev && device && host && alignment == 64 && bytes == sizeof(signed_dst)-1);
-    assert(!allocations++);
-    *ptr = signed_dst;
+    assert(!ctx && !dev && device && host && alignment == 64);
+    if (bytes == sizeof(qkv_dst)) {
+        assert(!qkv_allocations++);
+        *ptr = qkv_dst;
+    } else if (bytes == sizeof(mixer_dst)) {
+        assert(!mixer_allocations++);
+        *ptr = mixer_dst;
+    } else if (bytes == sizeof(plane_dst)-1) {
+        assert(!plane_allocations++);
+        *ptr = plane_dst;
+    } else {
+        assert(bytes == sizeof(signed_dst)-1 && !allocations++);
+        *ptr = signed_dst;
+    }
     return ZE_RESULT_SUCCESS;
 }
 
@@ -212,6 +247,123 @@ static void signed_cache(void) {
     }
 }
 
+// The final one-row chunk must use global block indices, even when the
+// preceding chunks have been distributed among several packing threads.
+static void planar_cache(void) {
+    static unsigned char src[PLANE_ROWS*SIGNED_STRIDE], original[sizeof(src)];
+    unsigned char values[128], reference[SIGNED_STRIDE];
+    for (U row=0; row<PLANE_ROWS; ++row) {
+        unsigned char *base = src + row*SIGNED_STRIDE;
+        for (U b=0; b<2; ++b) {
+            for (U j=0; j<128; ++j) values[j] = (row+11*b+j)%27;
+            bs_store_codes(66, values, base+80*b);
+            uint16_t scale = (uint16_t)(2*row+b);
+            memcpy(base+160+2*b, &scale, sizeof(scale));
+        }
+    }
+    memcpy(original, src, sizeof(src));
+    memset(plane_dst, 0xf1, sizeof(plane_dst));
+    Engine test = {0};
+    test.props.maxMemAllocSize = sizeof(src);
+    test.count = 2;
+    test.signed_weights[0] = signed_dst;
+    test.signed_bytes = sizeof(signed_dst)-1;
+    test.resident = test.signed_bytes+sizeof(src);
+    test.matrices[1] = (Matrix){src, 66, 256, PLANE_ROWS, 1, SIGNED_STRIDE};
+    Command c = {.op=16, .x=PLANE_ROWS, .y=1, .z=1, .weight=1,
+                 .p={2, 770, 256, PLANE_ROWS, 3, 66}};
+    MUST_FAIL(test.props.maxMemAllocSize--; cache_signed(&test, &c));
+    MUST_FAIL(test.signed_bytes = SIGNED_LIMIT-sizeof(src)+1; cache_signed(&test, &c));
+    MUST_FAIL(test.matrices[1].stride--; cache_signed(&test, &c));
+    MUST_FAIL(c.p[1] = 769; cache_signed(&test, &c));
+    unsigned char *last = src + (PLANE_ROWS-1)*SIGNED_STRIDE + 80;
+    MUST_FAIL(last[63] |= 0xf0; last[79] |= 0x80; cache_signed(&test, &c));
+    cache_signed(&test, &c);
+    cache_signed(&test, &c);
+    assert(plane_allocations == 1 && test.signed_weights[1] == plane_dst);
+    assert(test.signed_weights[0] == signed_dst && allocations == 1);
+    assert(bs_signed_bytes(&test) == sizeof(src)+sizeof(signed_dst)-1);
+    assert(test.resident == sizeof(src)+sizeof(signed_dst)-1);
+    assert(!memcmp(src, original, sizeof(src)) && plane_dst[sizeof(src)] == 0xf1);
+    for (U row=0; row<PLANE_ROWS; ++row) {
+        assert(bs_signed_u27_rows(src+row*SIGNED_STRIDE, reference, 256, 1));
+        for (U b=0; b<2; ++b) {
+            U index = 2*row+b;
+            assert(!memcmp(plane_dst+64*index, reference+80*b, 64));
+            assert(!memcmp(plane_dst+64*PLANE_BLOCKS+16*index, reference+80*b+64, 16));
+            assert(!memcmp(plane_dst+80*PLANE_BLOCKS+2*index, reference+160+2*b, 2));
+        }
+    }
+}
+
+// In either recording order the mixer shares its planar copy with siblings.
+// A nearby tiled shape and a small dense matrix are unsigned on selective lists.
+static void selective_cache(void) {
+    static unsigned char src[PLANE_ROWS*SIGNED_STRIDE];
+    const U rows[] = {8192, PLANE_ROWS, SIGNED_ROWS};
+    const U orders[][6] = {
+        {TRACE_SELECTIVE4, TRIPLE_SELECTIVE, TRACE_SELECTIVE, TRIPLE_SELECTIVE4,
+         TRIPLE_SIBLINGS, TRACE_SIBLINGS},
+        {TRACE_SIBLINGS, TRIPLE_SELECTIVE4, TRACE_SELECTIVE, TRACE_SELECTIVE4,
+         TRIPLE_SELECTIVE, TRIPLE_SIBLINGS},
+    };
+    for (U i=0; i<sizeof(orders)/sizeof(*orders); ++i) {
+        Engine test = {0};
+        Command commands[3];
+        allocations = plane_allocations = mixer_allocations = 0;
+        test.count = 3;
+        test.props.maxMemAllocSize = sizeof(src);
+        for (U j=0; j<3; ++j) {
+            test.matrices[j] = (Matrix){src, 66, 256, rows[j], 1, SIGNED_STRIDE};
+            commands[j] = (Command){16, rows[j], 1, 1, j, {2, 770, 256, rows[j], 3, 66}};
+        }
+        cache_projections(&test, TRIPLE_FUSED3, 3, commands);
+        assert(!bs_signed_bytes(&test));
+        U full = 0;
+        for (U j=0; j<6; ++j) {
+            U v = orders[i][j];
+            cache_projections(&test, v, 3, commands);
+            if (v == TRIPLE_SIBLINGS || v == TRACE_SIBLINGS) full = 1;
+            assert(mixer_allocations == 1 && allocations == full && plane_allocations == full);
+            assert(test.signed_weights[0] == mixer_dst);
+            assert(test.signed_weights[1] == (full ? plane_dst : NULL));
+            assert(test.signed_weights[2] == (full ? signed_dst : NULL));
+            assert(bs_signed_bytes(&test) == sizeof(mixer_dst)+
+                   full*(PLANE_ROWS+SIGNED_ROWS)*SIGNED_STRIDE);
+        }
+    }
+}
+
+// Raw QKV lists must not allocate the planar copy, even if recorded first.
+// The planes lists reuse the same copy as the original signed control.
+static void qkv_cache(void) {
+    static unsigned char src[sizeof(qkv_dst)];
+    const U orders[][8] = {
+        {TRIPLE_QKV_TILE, TRACE_QKV_TILE, TRIPLE_SELECTIVE4, TRACE_SELECTIVE4,
+         TRACE_QKV_PLANES, TRIPLE_QKV_PLANES, TRIPLE_SIBLINGS, TRACE_SIBLINGS},
+        {TRACE_SIBLINGS, TRIPLE_QKV_PLANES, TRIPLE_QKV_TILE, TRACE_SELECTIVE4,
+         TRIPLE_SIBLINGS, TRIPLE_SELECTIVE4, TRACE_QKV_TILE, TRACE_QKV_PLANES},
+    };
+    for (U i=0; i<sizeof(orders)/sizeof(*orders); ++i) {
+        Engine test = {0};
+        test.count = 1;
+        test.props.maxMemAllocSize = sizeof(src);
+        test.matrices[0] = (Matrix){src, 66, 2048, 12288, 1, 1312};
+        Command c = {16, 12288, 1, 1, 0, {2, 6146, 2048, 12288, 3, 66}};
+        qkv_allocations = 0;
+        U packed = 0;
+        for (U j=0; j<8; ++j) {
+            U v = orders[i][j];
+            cache_projections(&test, v, 1, &c);
+            if (v == TRIPLE_SIBLINGS || v == TRACE_SIBLINGS ||
+                v == TRIPLE_QKV_PLANES || v == TRACE_QKV_PLANES) packed = 1;
+            assert(qkv_allocations == packed && bs_signed_bytes(&test) == packed*sizeof(src));
+            assert(test.signed_weights[0] == (packed ? qkv_dst : NULL));
+            assert(test.matrices[0].data == src);
+        }
+    }
+}
+
 static void projection_geometry(void) {
     const U widths[] = {256, 512, 2048, 4096, 8192};
     U p[PARAMS] = {2, ARENA-3*8192};
@@ -221,13 +373,13 @@ static void projection_geometry(void) {
         m.stride = packed_row_bytes(m.kind, m.width);
         U op = (m.width == 256 || m.width == 2048) ? TILE3 : DENSE3;
         assert(triple_projection(TRIPLE_BASE, m, p) == DENSE3);
-        assert(triple_projection(TRIPLE_TILE, m, p) == op);
-        assert(triple_projection(TRIPLE_SIGNED, m, p) == (op == TILE3 ? TILE3_SIGNED : DENSE3_SIGNED));
+        assert(triple_projection(TRIPLE_DOWN2, m, p) == op);
+        assert(triple_projection(TRIPLE_SIGNED, m, p) == (op == TILE3 ? TILE3_PLANES : DENSE3_SIGNED));
         assert(triple_projection(TRIPLE_BOTH, m, p) == op);
         for (U rows=2047; rows<=2049; ++rows) {
             m.rows = rows;
             assert(triple_projection(TRIPLE_BASE, m, p) == DENSE3);
-            assert(triple_projection(TRIPLE_TILE, m, p) == DENSE3);
+            assert(triple_projection(TRIPLE_DOWN2, m, p) == DENSE3);
             assert(triple_projection(TRIPLE_BOTH, m, p) == DENSE3);
             assert(triple_projection(TRIPLE_SIGNED, m, p) == DENSE3_SIGNED);
         }
@@ -236,9 +388,9 @@ static void projection_geometry(void) {
         assert(triple_projection(TRIPLE_SIGNED, m, p) == DENSE3_SIGNED);
         m.rows = 8192;
     }
-    MUST_FAIL(m.stride--; triple_projection(TRIPLE_TILE, m, p));
-    MUST_FAIL(p[1]++; triple_projection(TRIPLE_TILE, m, p));
-    MUST_FAIL(p[0] = p[1]-1; triple_projection(TRIPLE_TILE, m, p));
+    MUST_FAIL(m.stride--; triple_projection(TRIPLE_DOWN2, m, p));
+    MUST_FAIL(p[1]++; triple_projection(TRIPLE_DOWN2, m, p));
+    MUST_FAIL(p[0] = p[1]-1; triple_projection(TRIPLE_DOWN2, m, p));
     MUST_FAIL(m.width = 1024; m.stride = packed_row_bytes(66, 1024);
               triple_projection(TRIPLE_BOTH, m, p));
     m.width = 2048;
@@ -246,7 +398,7 @@ static void projection_geometry(void) {
         m.stride = packed_row_bytes(m.kind, m.width);
         m.rows = m.kind ? 256 : 1;
         assert(triple_projection(TRIPLE_BASE, m, p) == ROUTER3);
-        assert(triple_projection(TRIPLE_TILE, m, p) == ROUTER3);
+        assert(triple_projection(TRIPLE_DOWN2, m, p) == ROUTER3);
         assert(triple_projection(TRIPLE_SIGNED, m, p) == ROUTER3);
         assert(triple_projection(TRIPLE_BOTH, m, p) == ROUTER3);
         MUST_FAIL(p[10] = 1; triple_projection(TRIPLE_SIGNED, m, p));
@@ -262,6 +414,155 @@ static void projection_geometry(void) {
     assert(triple_projection(TRIPLE_SIGNED, m, p) == TRIPLE_MAT);
 }
 
+// Check the actual entry point, group size and arena binding for each
+// tested kernel. These calls require neither a module nor a GPU.
+static U binding_op, binding_calls;
+static const char *binding_name;
+
+ze_result_t zeKernelCreate(ze_module_handle_t module, const ze_kernel_desc_t *desc,
+                           ze_kernel_handle_t *handle) {
+    assert(!module && !strcmp(desc->pKernelName, binding_name));
+    *handle = (ze_kernel_handle_t)(uintptr_t)binding_op;
+    ++binding_calls;
+    return ZE_RESULT_SUCCESS;
+}
+
+ze_result_t zeKernelSetGroupSize(ze_kernel_handle_t handle, U x, U y, U z) {
+    U size = binding_op == GROUP_DOWN2 || binding_op == GROUP_DOWN4 ? 16 : 32;
+    assert((uintptr_t)handle == binding_op && x == size && y == 1 && z == 1);
+    ++binding_calls;
+    return ZE_RESULT_SUCCESS;
+}
+
+ze_result_t zeKernelSetArgumentValue(ze_kernel_handle_t handle, U index, size_t size,
+                                     const void *value) {
+    assert((uintptr_t)handle == binding_op && !index && size == sizeof(engine.arena));
+    assert(!memcmp(value, &engine.arena, size));
+    ++binding_calls;
+    return ZE_RESULT_SUCCESS;
+}
+
+static void fixed_geometry(void) {
+    const struct { U width, rows, op; const char *name; } tiles[] = {
+        {2048, 12288, TILE3_QKV, "tile3_qkv"},
+        {256, 8192, TILE3_MIXER, "tile3_mixer"},
+        {2048, 8192, TILE3_PLANES, "tile3_planes"},
+    };
+    U p[PARAMS] = {2, 8192};
+    for (U i=0; i<sizeof(tiles)/sizeof(*tiles); ++i) {
+        Matrix m = {.kind=66, .depth=1, .width=tiles[i].width, .rows=tiles[i].rows};
+        m.stride = packed_row_bytes(m.kind, m.width);
+        binding_op = tiles[i].op;
+        binding_name = tiles[i].name;
+        binding_calls = 0;
+        assert(planar_tile3(binding_op) && tiled_triple(binding_op));
+        ze_kernel_handle_t k = get_kernel(&engine, binding_op);
+        assert((uintptr_t)k == binding_op && get_kernel(&engine, binding_op) == k);
+        assert(binding_calls == 3);
+        ze_group_count_t grid = tile_grid(m.rows);
+        assert(grid.groupCountX == m.rows/4 && grid.groupCountY == 1 && grid.groupCountZ == 1);
+        for (U v=TRIPLE_SIGNED; v<LISTS; ++v) {
+            if (triple_mode(v) != TRIPLE_SIGNED) continue;
+            U expected = (v == TRIPLE_FIXED || v == TRACE_FIXED ||
+                          v == TRIPLE_DOWN4 || v == TRACE_DOWN4) ? tiles[i].op : TILE3_PLANES;
+            assert(triple_projection(v, m, p) == expected);
+        }
+        MUST_FAIL(m.stride--; triple_projection(TRIPLE_FIXED, m, p));
+        MUST_FAIL(p[1] = p[0]+3*m.width-1; triple_projection(TRACE_FIXED, m, p));
+        m.rows++;
+        assert(triple_projection(TRIPLE_FIXED, m, p) == TILE3_PLANES);
+        m.rows -= 2;
+        assert(triple_projection(TRACE_FIXED, m, p) ==
+               (m.rows < 8192 ? DENSE3_SIGNED : TILE3_PLANES));
+        m.rows++;
+        m.kind = 68;
+        assert(triple_projection(TRIPLE_FIXED, m, p) == TRIPLE_MAT);
+        m.kind = 66;
+        m.width = 512;
+        m.stride = packed_row_bytes(m.kind, m.width);
+        assert(triple_projection(TRACE_FIXED, m, p) == DENSE3_SIGNED);
+    }
+}
+
+static void selective_geometry(void) {
+    const struct { U kind, width, rows, op; } shapes[] = {
+        {66, 256, 8191, DENSE3}, {66, 256, 8192, TILE3_PLANES},
+        {66, 256, 8193, TILE3_BLOCK}, {66, 512, 8192, DENSE3},
+        {66, 2048, 8192, TILE3_BLOCK}, {66, 2048, 12287, TILE3_BLOCK},
+        {66, 2048, 12288, TILE3_BLOCK}, {66, 2048, 12289, TILE3_BLOCK},
+        {66, 256, 12288, TILE3_BLOCK},
+        {66, 2048, 207360, TILE3_BLOCK}, {66, 8192, 2048, DENSE3},
+        {68, 2048, 40960, TRIPLE_MAT}, {0, 2048, 1, ROUTER3}, {1, 2048, 256, ROUTER3},
+    };
+    binding_op = TILE3_BLOCK;
+    binding_name = "tile3_block";
+    binding_calls = 0;
+    assert((uintptr_t)get_kernel(&engine, binding_op) == binding_op && binding_calls == 3);
+    binding_op = TILE3;
+    binding_name = "tile3";
+    binding_calls = 0;
+    assert((uintptr_t)get_kernel(&engine, binding_op) == binding_op && binding_calls == 3);
+    for (U i=0; i<sizeof(shapes)/sizeof(*shapes); ++i) {
+        Matrix m = {.kind=shapes[i].kind, .width=shapes[i].width, .rows=shapes[i].rows, .depth=1};
+        m.stride = packed_row_bytes(m.kind, m.width);
+        U p[PARAMS] = {2, ARENA-3*m.rows, m.width, m.rows, 3, m.kind};
+        U op = shapes[i].op;
+        assert(triple_projection(TRIPLE_FUSED3, m, p) == (op == TILE3_PLANES ? TILE3_BLOCK : op));
+        for (U v=TRIPLE_SELECTIVE; v<=TRACE_GU2_BLOCK; ++v) {
+            U expected = op;
+            if (m.width == 2048 && m.rows == 12288) {
+                if (v == TRIPLE_QKV_PLANES || v == TRACE_QKV_PLANES ||
+                    v == TRIPLE_GU2_BLOCK || v == TRACE_GU2_BLOCK) expected = TILE3_PLANES;
+                if (v == TRIPLE_QKV_TILE || v == TRACE_QKV_TILE) expected = TILE3;
+            }
+            assert(triple_projection(v, m, p) == expected);
+            if (expected == TILE3_PLANES || expected == TILE3) {
+                MUST_FAIL(m.stride--; triple_projection(v, m, p));
+                MUST_FAIL(p[1]++; triple_projection(v, m, p));
+                MUST_FAIL(p[10] = 1; triple_projection(v, m, p));
+            }
+        }
+    }
+}
+
+static void tile4_geometry(void) {
+    const U widths[] = {256, 2048};
+    const U rows[] = {8192, 8193, 8194, 8195, 131071, 131072, 131073, 207360, VOCAB};
+    for (U i=0; i<sizeof(widths)/sizeof(*widths); ++i) {
+        for (U j=0; j<sizeof(rows)/sizeof(*rows); ++j) {
+            Matrix m = {.kind=66, .depth=1, .width=widths[i], .rows=rows[j]};
+            m.stride = packed_row_bytes(m.kind, m.width);
+            U p[PARAMS] = {2, ARENA-4*m.rows, m.width, m.rows, 4, 66};
+            assert(tile4_projection(m, p));
+            p[1] = p[0]+4*m.width;
+            assert(tile4_projection(m, p));
+            MUST_FAIL(p[1]--; tile4_projection(m, p));
+            p[1] = ARENA-4*m.rows;
+            MUST_FAIL(p[1]++; tile4_projection(m, p));
+            MUST_FAIL(p[0] = 1; tile4_projection(m, p));
+            MUST_FAIL(p[0] = UINT32_MAX; tile4_projection(m, p));
+            MUST_FAIL(p[2]++; tile4_projection(m, p));
+            MUST_FAIL(p[3]++; tile4_projection(m, p));
+            MUST_FAIL(p[4] = 3; tile4_projection(m, p));
+            MUST_FAIL(p[5] = 68; tile4_projection(m, p));
+            MUST_FAIL(p[7] = 8; tile4_projection(m, p));
+            MUST_FAIL(p[10] = 1; tile4_projection(m, p));
+            MUST_FAIL(p[13] = 1; tile4_projection(m, p));
+            MUST_FAIL(m.stride--; tile4_projection(m, p));
+            MUST_FAIL(m.depth++; tile4_projection(m, p));
+            MUST_FAIL(m.rows = VOCAB+1; p[3] = m.rows; tile4_projection(m, p));
+            m.rows = 8191;
+            assert(!tile4_projection(m, NULL));
+            m.rows = VOCAB;
+            m.kind = 68;
+            assert(!tile4_projection(m, NULL));
+            m.kind = 66;
+            m.width = 512;
+            assert(!tile4_projection(m, NULL));
+        }
+    }
+}
+
 static void grid_geometry(void) {
     const U rows[] = {8192, 8193, 12288, 131072, 131073, 207360, VOCAB};
     for (U i = 0; i < sizeof(rows)/sizeof(*rows); ++i) {
@@ -274,15 +575,44 @@ static void grid_geometry(void) {
     MUST_FAIL(tile_grid(2048));
     MUST_FAIL(tile_grid(8191));
     MUST_FAIL(tile_grid(VOCAB+1));
-    for (U rows = 512; rows <= 2048; rows *= 4) {
-        ze_group_count_t grid = {rows, 1, 24};
-        MUST_FAIL(grid.groupCountX++; fold_experts(&grid, rows));
-        MUST_FAIL(grid.groupCountY++; fold_experts(&grid, rows));
-        MUST_FAIL(grid.groupCountZ--; fold_experts(&grid, rows));
-        MUST_FAIL(grid.groupCountX = 1024; fold_experts(&grid, 1024));
-        fold_experts(&grid, rows);
-        assert(grid.groupCountX == rows && grid.groupCountY == 1 && grid.groupCountZ == 12);
-        MUST_FAIL(fold_experts(&grid, rows));
+    Matrix m = {NULL, 64, 512, 2048, 256, 200};
+    const U ops[] = {GROUP_DOWN2, GROUP_DOWN4};
+    for (U i=0; i<sizeof(ops)/sizeof(*ops); ++i) {
+        U op = ops[i];
+        binding_op = op;
+        binding_name = i ? "reuse_down4" : "reuse_down2";
+        binding_calls = 0;
+        ze_kernel_handle_t k = get_kernel(&engine, op);
+        assert((uintptr_t)k == op && get_kernel(&engine, op) == k && binding_calls == 3);
+        ze_group_count_t grid = {2048, 1, 12};
+        MUST_FAIL(multirow_down_grid(&grid, 3, m, GROUP_DOWN));
+        MUST_FAIL(multirow_down_grid(&grid, 2, m, op));
+        MUST_FAIL(multirow_down_grid(&grid, 4, m, op));
+        MUST_FAIL(m.kind++; multirow_down_grid(&grid, 3, m, op));
+        MUST_FAIL(m.width++; multirow_down_grid(&grid, 3, m, op));
+        MUST_FAIL(m.rows--; multirow_down_grid(&grid, 3, m, op));
+        MUST_FAIL(m.depth--; multirow_down_grid(&grid, 3, m, op));
+        MUST_FAIL(m.stride++; multirow_down_grid(&grid, 3, m, op));
+        MUST_FAIL(grid.groupCountX--; multirow_down_grid(&grid, 3, m, op));
+        MUST_FAIL(grid.groupCountY++; multirow_down_grid(&grid, 3, m, op));
+        MUST_FAIL(grid.groupCountZ++; multirow_down_grid(&grid, 3, m, op));
+        multirow_down_grid(&grid, 3, m, op);
+        assert(grid.groupCountX == (i ? 512u : 1024u) && grid.groupCountY == 1 && grid.groupCountZ == 12);
+        MUST_FAIL(multirow_down_grid(&grid, 3, m, op));
+    }
+    for (U batch = 3; batch <= 4; ++batch) {
+        for (U rows = 512; rows <= 2048; rows *= 4) {
+            ze_group_count_t grid = {rows, 1, 8*batch};
+            MUST_FAIL(grid.groupCountX++; fold_experts(&grid, rows, batch));
+            MUST_FAIL(grid.groupCountY++; fold_experts(&grid, rows, batch));
+            MUST_FAIL(grid.groupCountZ--; fold_experts(&grid, rows, batch));
+            MUST_FAIL(grid.groupCountX = 1024; fold_experts(&grid, 1024, batch));
+            MUST_FAIL(fold_experts(&grid, rows, 2));
+            MUST_FAIL(fold_experts(&grid, rows, 5));
+            fold_experts(&grid, rows, batch);
+            assert(grid.groupCountX == rows && grid.groupCountY == 1 && grid.groupCountZ == 4*batch);
+            MUST_FAIL(fold_experts(&grid, rows, batch));
+        }
     }
 }
 
@@ -300,9 +630,25 @@ static void invalid_frames(void) {
     MUST_FAIL(engine.chosen = REUSE_PAIR; bs_frames(&engine, 3*FRAME));
     MUST_FAIL(engine.chosen = TRACE_REUSE; bs_frames(&engine, 3*FRAME));
     MUST_FAIL(engine.chosen = QUAD_DELTA; bs_frames(&engine, 3*FRAME));
+    MUST_FAIL(engine.chosen = QUAD_BOTH; bs_frames(&engine, 3*FRAME));
     unsigned char *stale = bs_frames(&engine, 3*FRAME);
     bs_reset(&engine, NULL, 0, KV16);
     MUST_FAIL(bs_frames(&engine, 3*FRAME));
+    MUST_FAIL(bs_step(&engine, 1, UINT32_MAX, stale, ids, hidden));
+    seed(QUAD_BOTH);
+    assert(bs_frames(&engine, 4*FRAME) == frames);
+    MUST_FAIL(bs_frames(&engine, 0));
+    MUST_FAIL(bs_frames(&engine, 3*FRAME));
+    MUST_FAIL(bs_frames(&engine, 4*FRAME-1));
+    MUST_FAIL(bs_frames(&engine, 4*FRAME+1));
+    MUST_FAIL(engine.frames = NULL; bs_frames(&engine, 4*FRAME));
+    MUST_FAIL(engine.lists[KV16] = NULL; bs_frames(&engine, 4*FRAME));
+    MUST_FAIL(engine.lists[QUAD_BOTH] = NULL; bs_frames(&engine, 4*FRAME));
+    MUST_FAIL(engine.chosen = QUAD_DELTA; bs_frames(&engine, 4*FRAME));
+    MUST_FAIL(engine.chosen = REUSE_BOTH; bs_frames(&engine, 4*FRAME));
+    MUST_FAIL(engine.chosen = TRIPLE_BOTH; bs_frames(&engine, 4*FRAME));
+    stale = bs_frames(&engine, 4*FRAME);
+    bs_reset(&engine, NULL, 0, KV16);
     MUST_FAIL(bs_step(&engine, 1, UINT32_MAX, stale, ids, hidden));
 }
 
@@ -312,12 +658,24 @@ static void trace_reads(void) {
     U routes[ROUTE_WORDS], records[ROUTE_WORDS];
     engine.routes = routes;
     for (U i=0; i<ROUTE_WORDS; ++i) routes[i] = i;
-    for (U v=TRACE_BASE3; v<=TRACE_TRIPLE_BOTH; ++v) {
+    const U traces[] = {TRACE_BASE3, TRACE_DOWN2, TRACE_SIGNED, TRACE_TRIPLE_BOTH,
+                        TRACE_QUAD_BOTH, TRACE_QUAD_DELTA, TRACE_GU2, TRACE_BLOCK,
+                        TRACE_EXPERTS2, TRACE_FUSED3, TRACE_SIBLINGS, TRACE_FIXED, TRACE_DOWN4,
+                        TRACE_SELECTIVE, TRACE_SELECTIVE4, TRACE_QKV_PLANES, TRACE_QKV_TILE,
+                        TRACE_GU2_BLOCK};
+    for (U i=0; i<sizeof(traces)/sizeof(*traces); ++i) {
+        U v = traces[i];
+        U width = (v == TRACE_QUAD_BOTH || v == TRACE_QUAD_DELTA) ? 4 : 3;
         engine.dispatches[v] = 2;
         seed(v);
+        assert(bs_frames(&engine, width*FRAME) == frames);
+        MUST_FAIL(bs_frames(&engine, (7-width)*FRAME));
+        MUST_FAIL(engine.lists[v] = NULL; bs_frames(&engine, width*FRAME));
+        MUST_FAIL(bs_step(&engine, 4, UINT32_MAX, raw, ids, hidden));
         MUST_FAIL(bs_timestamps(&engine, out, 3));
         MUST_FAIL(bs_routes(&engine, records, ROUTE_WORDS));
-        verify(3, 1);
+        verify(width, 1);
+        memset(records, 0xff, sizeof(records));
         bs_routes(&engine, records, ROUTE_WORDS);
         assert(!memcmp(records, routes, sizeof(routes)));
         MUST_FAIL(bs_routes(&engine, records, ROUTE_WORDS-1));
@@ -329,19 +687,28 @@ static void trace_reads(void) {
         verify(1, 1);
         MUST_FAIL(bs_timestamps(&engine, out, 3));
         MUST_FAIL(bs_routes(&engine, records, ROUTE_WORDS));
-        verify(3, 3);
+        verify(width, width);
         bs_timestamps(&engine, out, 3);
+        bs_routes(&engine, records, ROUTE_WORDS);
         bs_reset(&engine, NULL, 0, v);
         MUST_FAIL(bs_timestamps(&engine, out, 3));
+        MUST_FAIL(bs_routes(&engine, records, ROUTE_WORDS));
     }
-    seed(TRIPLE_BASE);
-    verify(3, 3);
-    MUST_FAIL(bs_timestamps(&engine, out, 1));
-    MUST_FAIL(bs_routes(&engine, records, ROUTE_WORDS));
-    seed(QUAD_DELTA);
-    verify(4, 4);
-    MUST_FAIL(bs_timestamps(&engine, out, 1));
-    MUST_FAIL(bs_routes(&engine, records, ROUTE_WORDS));
+    const U timed[] = {TRIPLE_BASE, TRIPLE_SIGNED, TRIPLE_SIBLINGS, TRIPLE_FIXED, TRIPLE_DOWN4,
+                       TRIPLE_SELECTIVE, TRIPLE_SELECTIVE4, TRIPLE_QKV_PLANES, TRIPLE_QKV_TILE,
+                       TRIPLE_GU2_BLOCK};
+    for (U i=0; i<sizeof(timed)/sizeof(*timed); ++i) {
+        seed(timed[i]);
+        verify(3, 3);
+        MUST_FAIL(bs_timestamps(&engine, out, 1));
+        MUST_FAIL(bs_routes(&engine, records, ROUTE_WORDS));
+    }
+    for (U v=QUAD_DELTA; v<=QUAD_BOTH; ++v) {
+        seed(v);
+        verify(4, 4);
+        MUST_FAIL(bs_timestamps(&engine, out, 1));
+        MUST_FAIL(bs_routes(&engine, records, ROUTE_WORDS));
+    }
     seed(TRACE_REUSE);
     MUST_FAIL(bs_routes(&engine, records, ROUTE_WORDS));
     prepare(TRACE_REUSE, 4, 4);
@@ -379,6 +746,51 @@ static void invalid_calls(void) {
     MUST_FAIL(bs_step(&engine, 4, UINT32_MAX, raw, ids, NULL));
     MUST_FAIL(engine.cursor = 62; VERIFY);
     #undef VERIFY
+}
+
+// Enter the final pair with rejected B3 rows still in scratch. The list
+// changes for one submission only. The direct upload retains B3 capacity.
+static void verify_final_pair(U variant, U committed) {
+    seed(variant);
+    while (position < 61) verify(3, 3);
+    if (committed == 2) verify(3, 1);
+    verify(3, 63-position);
+    assert(position == 63 && engine.verifying && engine.last_target == variant);
+    prepare(REUSE_PAIR, 2, committed);
+    U draft = committed == 2 ? 700+position : VOCAB-1;
+    #define PAIR_CALL bs_verify4(&engine, 2, &draft, raw, ids, hidden, &accepted)
+    if (committed == 1) {
+        MUST_FAIL(engine.cursor--; PAIR_CALL);
+        MUST_FAIL(engine.cursor++; PAIR_CALL);
+        MUST_FAIL(engine.verifying = 0; PAIR_CALL);
+        MUST_FAIL(engine.lists[REUSE_PAIR] = NULL; PAIR_CALL);
+        MUST_FAIL(draft = VOCAB; PAIR_CALL);
+        MUST_FAIL(fault = BAD_SCORE; PAIR_CALL);
+        MUST_FAIL(fault = BAD_TOKEN; PAIR_CALL);
+        MUST_FAIL(fault = BAD_HIDDEN; PAIR_CALL);
+        MUST_FAIL(bs_verify4(&engine, 2, NULL, raw, ids, hidden, &accepted));
+        MUST_FAIL(bs_verify4(&engine, 2, &draft, raw, ids, hidden, NULL));
+        MUST_FAIL(bs_step(&engine, 2, draft, raw, ids, hidden));
+        MUST_FAIL(bs_frames(&engine, 2*FRAME));
+        for (U v=0; v<LISTS; ++v) {
+            if (v == TRIPLE_BOTH || v == TRIPLE_SIBLINGS || v == TRIPLE_FIXED ||
+                v == TRIPLE_DOWN4 || v == REUSE_PAIR) continue;
+            MUST_FAIL(engine.chosen = v; PAIR_CALL);
+        }
+    }
+    if (committed == 1) PAIR_CALL;
+    else bs_verify4(&engine, 2, &draft, upload(), ids, hidden, &accepted);
+    assert(engine.chosen == variant && engine.last_target == REUSE_PAIR);
+    assert(engine.verifying && accepted == committed);
+    check(1);
+    MUST_FAIL(PAIR_CALL);
+    #undef PAIR_CALL
+    if (committed == 1) {
+        MUST_FAIL(bs_state(&engine, 2, 1));
+        verify(1, 1);
+        assert(engine.last_target == KV16 && engine.chosen == variant);
+    }
+    assert(position == 65 && bs_state(&engine, 2, 1) == arena+2);
 }
 
 static void mixed_rejections(U variant, U width) {
@@ -420,22 +832,67 @@ int main(void) {
     engine.winners = 2+4*HIDDEN;
     for (U i=0; i<LISTS; ++i) engine.lists[i] = (ze_command_list_handle_t)(uintptr_t)(i+1);
     for (U v=0; v<ALL_LISTS; ++v) {
-        U expected = v == QUAD_DELTA ? 4 : v >= TRIPLE_BASE && v <= TRACE_TRIPLE_BOTH ? 3 : 0;
+        U expected = (v == QUAD_DELTA || v == QUAD_BOTH ||
+                      v == TRACE_QUAD_BOTH || v == TRACE_QUAD_DELTA) ? 4 :
+                     (v >= TRIPLE_BASE && v <= TRACE_TRIPLE_BOTH) ||
+                     (v >= TRIPLE_GU2 && v <= TRACE_GU2_BLOCK) ? 3 : 0;
         assert(delta16_width(v) == expected);
+        int qkv = v == TRIPLE_QKV_PLANES || v == TRACE_QKV_PLANES ||
+                  v == TRIPLE_QKV_TILE || v == TRACE_QKV_TILE ||
+                  v == TRIPLE_GU2_BLOCK || v == TRACE_GU2_BLOCK;
+        assert(is_block_gate_up(v) == (v == TRIPLE_GU2_BLOCK || v == TRACE_GU2_BLOCK));
+        assert(is_down4(v) == (v == TRIPLE_DOWN4 || v == TRACE_DOWN4 ||
+                               v == TRIPLE_SELECTIVE4 || v == TRACE_SELECTIVE4 || qkv));
+        assert(is_selective(v) == (v == TRIPLE_SELECTIVE || v == TRACE_SELECTIVE ||
+                                   v == TRIPLE_SELECTIVE4 || v == TRACE_SELECTIVE4 || qkv));
     }
     assert(is_quad(QUAD_DELTA) && !is_trace(QUAD_DELTA));
+    assert(is_quad(QUAD_BOTH) && !is_trace(QUAD_BOTH));
+    assert(is_quad(TRACE_QUAD_BOTH) && is_trace(TRACE_QUAD_BOTH));
+    assert(is_quad(TRACE_QUAD_DELTA) && is_trace(TRACE_QUAD_DELTA));
+    assert(is_quad_both(QUAD_BOTH) && is_quad_both(TRACE_QUAD_BOTH));
+    assert(!is_quad_both(QUAD_DELTA) && !is_quad_both(TRACE_QUAD_DELTA));
     delta_geometry(3);
     delta_geometry(4);
     signed_cache();
     projection_geometry();
+    fixed_geometry();
+    selective_geometry();
+    tile4_geometry();
     grid_geometry();
     invalid_frames();
     trace_reads();
     invalid_calls();
-    const U variants[] = {ORACLE4, REUSE_DOWN, REUSE_GU, REUSE_BOTH, QUAD_DELTA};
+    for (U committed=1; committed<=2; ++committed) {
+        verify_final_pair(TRIPLE_BOTH, committed);
+        verify_final_pair(TRIPLE_SIBLINGS, committed);
+        verify_final_pair(TRIPLE_FIXED, committed);
+        verify_final_pair(TRIPLE_DOWN4, committed);
+    }
+    const U variants[] = {ORACLE4, REUSE_DOWN, REUSE_GU, REUSE_BOTH, QUAD_DELTA, QUAD_BOTH};
     for (U v=0; v<sizeof(variants)/sizeof(*variants); ++v) mixed_rejections(variants[v], 4);
+    mixed_rejections(TRACE_QUAD_BOTH, 4);
+    mixed_rejections(TRACE_QUAD_DELTA, 4);
     mixed_rejections(REUSE_TRIPLE, 3);
     for (U v=TRIPLE_BASE; v<=TRACE_TRIPLE_BOTH; ++v) mixed_rejections(v, 3);
+    for (U v=TRIPLE_GU2; v<=TRACE_FUSED3; ++v) {
+        assert(triple_mode(v) == TRIPLE_GU2 + (v-TRIPLE_GU2)%4);
+        assert(is_trace(v) == (v >= TRACE_GU2));
+        mixed_rejections(v, 3);
+    }
+    assert(triple_mode(TRIPLE_SIGNED) == TRIPLE_SIGNED);
+    assert(triple_mode(TRACE_SIGNED) == TRIPLE_SIGNED);
+    for (U v=TRIPLE_SIBLINGS; v<=TRACE_DOWN4; ++v) {
+        assert(triple_mode(v) == TRIPLE_SIGNED);
+        assert(is_trace(v) == (v == TRACE_SIBLINGS || v == TRACE_FIXED || v == TRACE_DOWN4));
+        mixed_rejections(v, 3);
+    }
+    for (U v=TRIPLE_SELECTIVE; v<=TRACE_GU2_BLOCK; ++v) {
+        assert(triple_mode(v) == TRIPLE_FUSED3 && !is_fixed(v));
+        assert(is_trace(v) == (v == TRACE_SELECTIVE || v == TRACE_SELECTIVE4 ||
+                               v == TRACE_QKV_PLANES || v == TRACE_QKV_TILE || v == TRACE_GU2_BLOCK));
+        mixed_rejections(v, 3);
+    }
     mixed_rejections(REUSE_PAIR, 2);
     MUST_FAIL(bs_verify4(&engine, 1, NULL, raw, ids, NULL, &accepted));
     MUST_FAIL(bs_state(&engine, ARENA-1, 2));
@@ -457,6 +914,10 @@ int main(void) {
         bs_step(&engine, 2, n == 1 ? 0 : 700+position, raw, ids, hidden);
         check(1);
     }
-    puts("Verified 2/3/4-position acceptance, serial tails, malformed inputs and legacy replays.");
+    // Do not fork further guard checks after the parallel cache build.
+    planar_cache();
+    selective_cache();
+    qkv_cache();
+    puts("Verified 2/3/4-position acceptance, serial tails, planar cache and legacy replays.");
     return 0;
 }
