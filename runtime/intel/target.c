@@ -31,7 +31,8 @@ enum { BASELINE, PAIRED, TUNED, HALF_INPUT, KV16, RESTORE_SHARED, RESTORE_MIXER,
        TRACE_GU2, TRACE_BLOCK, TRACE_EXPERTS2, TRACE_FUSED3,
        TRIPLE_SIBLINGS, TRACE_SIBLINGS, TRIPLE_FIXED, TRACE_FIXED,
        TRIPLE_DOWN4, TRACE_DOWN4, TRIPLE_SELECTIVE, TRACE_SELECTIVE,
-       TRIPLE_SELECTIVE4, TRACE_SELECTIVE4, LISTS,
+       TRIPLE_SELECTIVE4, TRACE_SELECTIVE4, TRIPLE_QKV_PLANES, TRACE_QKV_PLANES,
+       TRIPLE_QKV_TILE, TRACE_QKV_TILE, LISTS,
        MTP_FULL = LISTS, MTP_PRIME, MTP_QUAD_FULL, MTP_QUAD_PRIME, ALL_LISTS };
 enum { MTP_PREFIX = 12, MTP_COMMANDS = 41, MTP_ROW = 1280, MTP_ROWS = 40960,
        MTP_HC_BYTES = HIDDEN*sizeof(float), MTP_FRAME_BYTES = MTP_ROW+3*MTP_HC_BYTES };
@@ -55,17 +56,18 @@ static int is_triple_trace(U variant) {
     return (variant >= TRACE_BASE3 && variant <= TRACE_TRIPLE_BOTH) ||
            (variant >= TRACE_GU2 && variant <= TRACE_FUSED3) ||
            variant == TRACE_SIBLINGS || variant == TRACE_FIXED || variant == TRACE_DOWN4 ||
-           variant == TRACE_SELECTIVE || variant == TRACE_SELECTIVE4;
+           variant == TRACE_SELECTIVE || variant == TRACE_SELECTIVE4 ||
+           variant == TRACE_QKV_PLANES || variant == TRACE_QKV_TILE;
 }
 
 static int is_triple(U variant) {
     return (variant >= TRIPLE_BASE && variant <= TRACE_TRIPLE_BOTH) ||
-           (variant >= TRIPLE_GU2 && variant <= TRACE_SELECTIVE4);
+           (variant >= TRIPLE_GU2 && variant <= TRACE_QKV_TILE);
 }
 
 static int is_down4(U variant) {
     return variant == TRIPLE_DOWN4 || variant == TRACE_DOWN4 ||
-           variant == TRIPLE_SELECTIVE4 || variant == TRACE_SELECTIVE4;
+           (variant >= TRIPLE_SELECTIVE4 && variant <= TRACE_QKV_TILE);
 }
 
 static int is_fixed(U variant) {
@@ -73,11 +75,11 @@ static int is_fixed(U variant) {
 }
 
 static int is_selective(U variant) {
-    return variant >= TRIPLE_SELECTIVE && variant <= TRACE_SELECTIVE4;
+    return variant >= TRIPLE_SELECTIVE && variant <= TRACE_QKV_TILE;
 }
 
 static U triple_mode(U variant) {
-    // Selective lists retain the fused kernels outside the mixer-up projections.
+    // All selective lists share the fused3 defaults and paired gate/up.
     if (is_selective(variant)) return TRIPLE_FUSED3;
     if (variant == TRIPLE_SIBLINGS || variant == TRACE_SIBLINGS || is_fixed(variant))
         return TRIPLE_SIGNED;
@@ -413,6 +415,20 @@ static int mixer_up(U width, U rows) {
     return width == 256 && rows == 8192;
 }
 
+static int ssm_qkv(U width, U rows) {
+    return width == 2048 && rows == 12288;
+}
+
+// Both cache preparation and kernel binding must select the same layout.
+static U selective_tile(U variant, U width, U rows) {
+    if (mixer_up(width, rows)) return TILE3_PLANES;
+    if (ssm_qkv(width, rows)) {
+        if (variant == TRIPLE_QKV_PLANES || variant == TRACE_QKV_PLANES) return TILE3_PLANES;
+        if (variant == TRIPLE_QKV_TILE || variant == TRACE_QKV_TILE) return TILE3;
+    }
+    return TILE3_BLOCK;
+}
+
 // A specialized matrix still consumes three contiguous FP32 vectors.
 // The U81 high vocabulary tier always uses the original triple kernel.
 static U triple_projection(U variant, Matrix m, const U *p) {
@@ -422,9 +438,9 @@ static U triple_projection(U variant, Matrix m, const U *p) {
         if (m.width != 256 && m.width != 512 && m.width != 2048 &&
             m.width != 4096 && m.width != 8192) fail("Invalid dense3 input width");
         const int large = (m.width == 256 || m.width == 2048) && m.rows >= 8192;
-        if (is_fixed(variant) && m.width == 2048 && m.rows == 12288) op = TILE3_QKV;
+        if (is_fixed(variant) && ssm_qkv(m.width, m.rows)) op = TILE3_QKV;
         else if (is_fixed(variant) && mixer_up(m.width, m.rows)) op = TILE3_MIXER;
-        else if (is_selective(variant) && mixer_up(m.width, m.rows)) op = TILE3_PLANES;
+        else if (is_selective(variant) && large) op = selective_tile(variant, m.width, m.rows);
         else if (mode == TRIPLE_SIGNED) op = large ? TILE3_PLANES : DENSE3_SIGNED;
         else if (large && (mode == TRIPLE_BLOCK || mode == TRIPLE_FUSED3)) op = TILE3_BLOCK;
         else op = large && is_triple(mode) && mode != TRIPLE_BASE ? TILE3 : DENSE3;
@@ -622,10 +638,11 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
                     op = triple_projection(variant, m, p);
                     if (m.kind == 66) dense_count++;
                     if (tiled_triple(op)) tile_count++;
-                    if (op == TILE3_QKV) qkv_count++;
-                    if (op == TILE3_MIXER || (op == TILE3_PLANES && is_selective(variant)))
+                    if (op == TILE3_QKV || (is_selective(variant) && tiled_triple(op) &&
+                                            ssm_qkv(m.width, m.rows))) qkv_count++;
+                    else if (op == TILE3_MIXER || (op == TILE3_PLANES && is_selective(variant)))
                         mixer_count++;
-                    if (op == TILE3_BLOCK) block_count++;
+                    else if (op == TILE3_BLOCK) block_count++;
                     if (op == ROUTER3) routers[m.kind]++;
                 }
                 if (op == QUAD_MAT && quad_tiled && tile4_projection(m, p)) {
@@ -705,8 +722,8 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
     // Each decoder layer has two mixers, and the output head has one.
     if (is_fixed(variant) && (qkv_count != 30 || mixer_count != 2*LAYERS+1))
         fail("Incomplete fixed projection schedule");
-    if (is_selective(variant) && (mixer_count != 2*LAYERS+1 ||
-                                  block_count+mixer_count != expected_tiles))
+    if (is_selective(variant) && (mixer_count != 2*LAYERS+1 || qkv_count != 30 ||
+                                  block_count+mixer_count+qkv_count != expected_tiles))
         fail("Incomplete selective projection schedule");
     if (quad_tiled && tile_count != expected_tiles) fail("Incomplete tile4 specialization");
     ZE(zeCommandListAppendBarrier(list, NULL, 0, NULL));
@@ -725,7 +742,7 @@ static void cache_projections(Engine *e, U variant, U count, const Command *comm
     for (U i=0; i<count; ++i) {
         const Command *cmd = commands+i;
         if (cmd->op == 16 && cmd->p[5] == 66 &&
-            (!selective || mixer_up(cmd->p[2], cmd->p[3])))
+            (!selective || selective_tile(variant, cmd->p[2], cmd->p[3]) == TILE3_PLANES))
             cache_signed(e, cmd);
     }
 }

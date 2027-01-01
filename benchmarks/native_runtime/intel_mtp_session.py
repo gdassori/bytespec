@@ -166,8 +166,7 @@ def _profiles(output, report, data, previous, replay_stats, *, width):
         variants, sparse = mtp.TRACES, "base"
         traces = data["profiles"]
         reference = data["triple"]["replays"]["base"]
-    if (checksum != report["reuse4"]["sha256"] or not isinstance(traces, dict) or
-            set(traces) != set(variants)):
+    if checksum != report["reuse4"]["sha256"]:
         raise ValueError(f"Changed B{width} profile controls")
     calls = base["replays"]["both"]["dispatches"]
     if sum(calls.values()) != 1625 or (width == 3 and calls.get("hadamard") != 411):
@@ -175,36 +174,48 @@ def _profiles(output, report, data, previous, replay_stats, *, width):
     blocks = reference["blocks"]
     control = dict(first_token=reference["first_token"],
                    tokens=[b["winners"][b["committed"]-1] for b in blocks])
-    stages, clocks = {}, {}
-    for arm in variants:
-        trace = traces[arm]
-        expected = calls.copy()
-        if arm in mtp.SHORT_ARMS:
-            expected["hadamard"] -= data["shared_transforms"]
-        fields = _SAMPLE | ({"routes"} if arm == sparse else {"route_sha256"})
-        if (not isinstance(trace, dict) or set(trace) != _PROFILE or
-                not positive(trace["start_ns"]) or trace["start_ns"] < previous or
-                trace["dispatches"] != expected or not isinstance(trace["samples"], list) or
-                any(not isinstance(s, dict) or set(s) != fields for s in trace["samples"])):
-            raise ValueError(f"Invalid B{width} profile order or dispatches")
-        stage, clock, wall = replay_stats({arm: trace}, control, {arm: sum(expected.values())},
-                                          report["frequency_hz"], report["timestamp_bits"], len(blocks))
-        for sample, block in zip(trace["samples"], blocks, strict=True):
-            if (type(sample["cursor"]) is not int or sample["cursor"] != block["cursor"] or
-                    sample["winners"] != block["winners"] or not all(map(valid_token, sample["winners"]))):
-                raise ValueError(f"Changed B{width} profile winners or cursor")
-        previous = trace["start_ns"] + wall
-        stages.update(stage)
-        clocks.update(clock)
+    saved = data["shared_transforms"] if width == 3 else 0
+
+    def check_pass(panel, order, previous):
+        """Require one complete trace per listed arm in the specified time order."""
+        if not isinstance(panel, dict) or set(panel) != set(order):
+            raise ValueError(f"Changed B{width} profile controls")
+        stages, clocks = {}, {}
+        for arm in order:
+            trace = panel[arm]
+            expected = calls.copy()
+            if arm in mtp.SHORT_ARMS:
+                expected["hadamard"] -= saved
+            fields = _SAMPLE | ({"routes"} if arm == sparse else {"route_sha256"})
+            if (not isinstance(trace, dict) or set(trace) != _PROFILE or
+                    not positive(trace["start_ns"]) or trace["start_ns"] < previous or
+                    trace["dispatches"] != expected or not isinstance(trace["samples"], list) or
+                    any(not isinstance(s, dict) or set(s) != fields for s in trace["samples"])):
+                raise ValueError(f"Invalid B{width} profile order or dispatches")
+            stage, clock, wall = replay_stats({arm: trace}, control, {arm: sum(expected.values())},
+                                              report["frequency_hz"], report["timestamp_bits"], len(blocks))
+            for sample, block in zip(trace["samples"], blocks, strict=True):
+                if (type(sample["cursor"]) is not int or sample["cursor"] != block["cursor"] or
+                        sample["winners"] != block["winners"] or not all(map(valid_token, sample["winners"]))):
+                    raise ValueError(f"Changed B{width} profile winners or cursor")
+            previous = trace["start_ns"] + wall
+            stages.update(stage)
+            clocks.update(clock)
+        return dict(median_stage_ns=stages, replay_clocks=clocks), previous
+
+    result, previous = check_pass(traces, variants, previous)
+    compact = [(arm, traces[arm]) for arm in variants if arm != sparse]
+    if width == 3:
+        mirror = data["mirror_profiles"]
+        result["mirror"], previous = check_pass(mirror, mtp.MIRROR_ORDER, previous)
+        compact.extend((arm, mirror[arm]) for arm in mtp.MIRROR_ORDER)
     routes = [sample["routes"] for sample in traces[sparse]["samples"]]
     weights = intel_reuse.active_weights(routes, base["tiers"], len(blocks), data["matrix_bytes"], batch=width)
     if weights["dense_bytes_per_block"] != 1_524_453_376:
         raise ValueError("Unexpected dense matrix footprint")
     digests = [_compact_digest(reference, width*8) for reference in routes]
-    for arm in variants:
-        if arm == sparse:
-            continue
-        for sample, digest in zip(traces[arm]["samples"], digests, strict=True):
+    for arm, trace in compact:
+        for sample, digest in zip(trace["samples"], digests, strict=True):
             if sample["route_sha256"] != digest:
                 raise ValueError(f"Changed expert routes for {arm} at cursor {sample['cursor']}")
     counts = weights["routes"]
@@ -213,8 +224,7 @@ def _profiles(output, report, data, previous, replay_stats, *, width):
     if width == 3:
         groups["paired"] = counts["assignments"] * (256+1024) // 2
         groups["down4"] = counts["assignments"] * (256+512) // 2
-    result = dict(median_stage_ns=stages, replay_clocks=clocks, active_weights=weights,
-                  expert_workgroups=groups)
+    result.update(active_weights=weights, expert_workgroups=groups)
     if width == 3:
         result["signed_bytes"] = data["signed_bytes"]
         result["shared_transforms"] = data["shared_transforms"]
@@ -271,7 +281,7 @@ def _rank_summary(ranking, replays, previous):
 def validate(output, report, replay_stats):
     data, digest = read_result(output / FILE)
     control, checksum = read_result(output / intel_lookup.FILE)
-    fields = {"method", "profiles", "ranking", "matrix_bytes", "signed_bytes", "seed", "backend",
+    fields = {"method", "profiles", "mirror_profiles", "ranking", "matrix_bytes", "signed_bytes", "seed", "backend",
               "draft_rows", "weight_bytes", "full", "prime", "setup_ns", "trials", "grouped", "mtp",
               "depth", "triple", "shared_transforms"}
     if (not isinstance(data, dict) or set(data) != fields or
@@ -329,7 +339,7 @@ def validate(output, report, replay_stats):
     triple, previous, _ = _crossover(
         data["triple"], expected, teacher, previous, report["oracle4"], order=mtp.TRIPLE_ORDER,
         widths=dict.fromkeys(mtp.TRIPLES, 3), signatures=dict.fromkeys(mtp.TRIPLES, signatures["mtp3"]),
-        controls={"base": "base", "siblings": "siblings", "selective": "selective"},
+        controls={"base": "base", "selective4": "selective4"},
         saved=data["shared_transforms"])
     triple["profiles"], previous = _profiles(output, report, data, previous, replay_stats, width=3)
     ranks, previous = _rank_summary(data.get("ranking"), data["depth"]["replays"], previous)
