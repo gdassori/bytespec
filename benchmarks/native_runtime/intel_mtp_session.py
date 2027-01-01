@@ -106,61 +106,71 @@ def _crossover(data, expected, teacher, previous, oracle, *, order, widths, sign
     return result, previous, signatures
 
 
-def _route_digest(routes, compact):
-    """Rebuild the device record from validated sparse B3 descriptors."""
+def _route_digest(routes, compact, slots):
+    """Rebuild the device record from validated sparse descriptors."""
     words = []
-    for i in range(0, len(routes), 48):
-        ids, descriptors = routes[i:i+24], routes[i+24:i+48]
+    for i in range(0, len(routes), 2*slots):
+        ids, descriptors = routes[i:i+slots], routes[i+slots:i+2*slots]
         words.extend(ids)
         if compact:
             live = [v for v in descriptors if v]
             n = len(live)
-            words.extend(live + [0]*(24-n))
+            words.extend(live + [0]*(slots-n))
         else:
             words.extend(descriptors)
     return sha256(struct.pack(f"<{len(words)}I", *words)).hexdigest()
 
 
-def _profiles(output, report, data, previous, replay_stats):
-    # Timestamped replays include complete three-position submissions only.
-    # Verify every prediction, including the discarded suffix after rejection.
+def _profiles(output, report, data, previous, replay_stats, *, width):
+    # Reproduce every prediction, including discarded winners after rejection.
     base, checksum = read_result(output / intel_reuse_session.FILE)
-    traces = data["profiles"]
-    if checksum != report["reuse4"]["sha256"] or set(traces) != set(mtp.TRACES):
-        raise ValueError("Changed B3 profile controls")
+    if width == 4:
+        variants, sparse = mtp.QUAD_TRACES, "delta16"
+        traces = data["quad_profiles"]
+        reference = data["matched"]["replays"]["quad_both"]
+    else:
+        variants, sparse = mtp.TRACES, "base"
+        traces = data["profiles"]
+        reference = data["triple"]["replays"]["base"]
+    if checksum != report["reuse4"]["sha256"] or set(traces) != set(variants):
+        raise ValueError(f"Changed B{width} profile controls")
     calls = base["replays"]["both"]["dispatches"]
-    reference = data["triple"]["replays"]["base"]
     blocks = reference["blocks"]
     control = dict(first_token=reference["first_token"],
                    tokens=[b["winners"][b["committed"]-1] for b in blocks])
     stages, clocks = {}, {}
-    for arm in mtp.TRACES:
+    for arm in variants:
         trace = traces[arm]
         if (not positive(trace["start_ns"]) or trace["start_ns"] < previous or
                 trace["dispatches"] != calls):
-            raise ValueError("Invalid B3 profile order or dispatches")
+            raise ValueError(f"Invalid B{width} profile order or dispatches")
         stage, clock, wall = replay_stats({arm: trace}, control, {arm: 1625},
                                           report["frequency_hz"], report["timestamp_bits"], len(blocks))
         for sample, block in zip(trace["samples"], blocks, strict=True):
             if (type(sample["cursor"]) is not int or sample["cursor"] != block["cursor"] or
                     sample["winners"] != block["winners"] or not all(map(valid_token, sample["winners"]))):
-                raise ValueError("Changed B3 profile winners or cursor")
+                raise ValueError(f"Changed B{width} profile winners or cursor")
         previous = trace["start_ns"] + wall
         stages.update(stage)
         clocks.update(clock)
-    routes = [sample["routes"] for sample in traces["base"]["samples"]]
-    weights = intel_reuse.active_weights(routes, base["tiers"], len(blocks), data["matrix_bytes"])
+    routes = [sample["routes"] for sample in traces[sparse]["samples"]]
+    weights = intel_reuse.active_weights(routes, base["tiers"], len(blocks), data["matrix_bytes"], batch=width)
     if weights["dense_bytes_per_block"] != 1_524_453_376:
         raise ValueError("Unexpected dense matrix footprint")
-    for arm in ("tile", "signed", "both"):
+    for arm in variants:
+        if arm == sparse:
+            continue
         for sample, reference in zip(traces[arm]["samples"], routes, strict=True):
-            if sample.get("route_sha256") != _route_digest(reference, arm != "tile"):
+            if sample.get("route_sha256") != _route_digest(reference, arm != "tile", width*8):
                 raise ValueError(f"Changed expert routes for {arm} at cursor {sample['cursor']}")
     counts = weights["routes"]
     groups = dict(direct=counts["assignments"]*2560, compact=counts["assignments"]*1280,
                   live_rows=counts["unique"]*2560)
-    return dict(median_stage_ns=stages, replay_clocks=clocks, active_weights=weights,
-                expert_workgroups=groups, signed_bytes=data["signed_bytes"]), previous
+    result = dict(median_stage_ns=stages, replay_clocks=clocks, active_weights=weights,
+                  expert_workgroups=groups)
+    if width == 3:
+        result["signed_bytes"] = data["signed_bytes"]
+    return result, previous
 
 
 def _memory(trials, expected, teacher, previous, signature):
@@ -301,7 +311,13 @@ def validate(output, report, replay_stats):
     if compared["corrected"][0] != compared["both"][0]:
         raise ValueError("MTP correction changed the initial block")
     memory, previous = _memory(data["memory_trials"], expected, teacher, previous, signatures["mtp3"])
-    triple["profiles"], previous = _profiles(output, report, data, previous, replay_stats)
+    # Match each width to its own control, including all rejected winners.
+    matched, previous, _ = _crossover(
+        data["matched"], expected, teacher, previous, report["oracle4"], order=mtp.MATCHED_ORDER,
+        widths=mtp.MATCHED_WIDTHS, signatures={"both": signatures["mtp3"], "quad_both": signature},
+        controls={"both": "both"})
+    matched["quad_profiles"], previous = _profiles(output, report, data, previous, replay_stats, width=4)
+    triple["profiles"], previous = _profiles(output, report, data, previous, replay_stats, width=3)
     ranks, previous = _rank_summary(data.get("ranking"), data["depth"]["replays"], previous)
     if previous > report["worker_start_ns"] + report["worker_wall_ns"]:
         raise ValueError("MTP replay exceeds worker lifetime")
@@ -310,4 +326,4 @@ def validate(output, report, replay_stats):
                 speedup={arm: rate/medians["fp16"] for arm, rate in medians.items()},
                 teacher_matches=sum(a == b for a, b in zip(teacher, expected[1:], strict=True)),
                 mtp=stats, times=times, depth=depth, delta4=delta4, triple=triple, memory=memory,
-                proposal_ranks=ranks, correction=correction)
+                proposal_ranks=ranks, correction=correction, matched=matched)

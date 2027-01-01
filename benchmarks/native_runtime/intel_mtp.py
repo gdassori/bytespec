@@ -10,7 +10,7 @@ from benchmarks.native_runtime.decode_session import valid_token
 from benchmarks.native_runtime.decode_worker import COUNT, NO_DRAFT, SEED
 from benchmarks.native_runtime.intel_schedule import (
     KV16, QUAD_BOTH, QUAD_DELTA, REUSE_BOTH, REUSE_PAIR, TRIPLE_BASE, TRIPLE_TILE, TRIPLE_SIGNED, TRIPLE_BOTH,
-    TRACE_BASE3, TRACE_TILE, TRACE_SIGNED, TRACE_TRIPLE_BOTH,
+    TRACE_BASE3, TRACE_TILE, TRACE_SIGNED, TRACE_TRIPLE_BOTH, TRACE_QUAD_DELTA, TRACE_QUAD_BOTH,
 )
 
 U, Q = ct.c_uint32, ct.c_uint64
@@ -52,6 +52,7 @@ QUADS = {"op9": REUSE_BOTH, "delta16": QUAD_DELTA}
 QUAD_ORDER = ("op9", "delta16", "delta16", "op9") * 4
 MATCHED_WIDTHS = {"both": 3, "quad_both": 4}
 MATCHED_ORDER = ("both", "quad_both", "quad_both", "both") * 4
+QUAD_TRACES = {"delta16": TRACE_QUAD_DELTA, "quad_both": TRACE_QUAD_BOTH}
 CORRECTION_ORDER = ("both", "corrected", "corrected", "both") * 4
 
 
@@ -286,56 +287,60 @@ def matched_widths(target, draft):
 
 def check_prefix(target, greedy):
     """Check both timed and timestamped lists before measuring real speculation."""
-    ids, keep, states = (U*3)(), U(), (HC*3)()
-    tokens = [greedy["first_token"], *greedy["tokens"][:2]]
-    proposals = (U*2)(*tokens[1:])
-    reference = None
-    for name, variant in (*TRIPLES.items(), *TRACES.items()):
+    reference = []
+    lists = (*TRIPLES.items(), *TRACES.items(), *QUAD_TRACES.items(), ("quad_both", QUAD_BOTH))
+    for name, variant in lists:
+        width = 4 if variant in (*QUAD_TRACES.values(), QUAD_BOTH) else 3
+        ids, keep, states = (U*width)(), U(), (HC*width)()
+        tokens = [greedy["first_token"], *greedy["tokens"][:width-1]]
+        proposals = (U*(width-1))(*tokens[1:])
         target.reset(variant)
-        frames = _shared(target, 3*FRAME)
+        frames = _shared(target, width*FRAME)
         target.lib.bs_step(target.engine, 1, NO_DRAFT, _frames(target, [SEED], frames), ids, None)
         label = f"{name} list {variant}"
         if ids[0] != tokens[0]:
-            raise ValueError(f"B3 prefix seed changed for {label}")
-        target.lib.bs_verify4(target.engine, 3, proposals, _frames(target, tokens, frames),
+            raise ValueError(f"B{width} prefix seed changed for {label}")
+        target.lib.bs_verify4(target.engine, width, proposals, _frames(target, tokens, frames),
                               ids, states, ct.byref(keep))
-        if keep.value != 3 or list(ids) != greedy["tokens"][:3]:
-            raise ValueError(f"B3 prefix winners for {label} at cursor 0: "
-                             f"{list(ids)} vs {greedy['tokens'][:3]}, committed={keep.value}")
-        current = [sha256(row).digest() for row in states]
-        if reference is None:
-            reference = current
-        for pos, (got, expected) in enumerate(zip(current, reference, strict=True)):
-            if got != expected:
-                raise ValueError(f"B3 prefix hidden state changed for {label} at position {pos}")
+        if keep.value != width or list(ids) != greedy["tokens"][:width]:
+            raise ValueError(f"B{width} prefix winners for {label} at cursor 0: "
+                             f"{list(ids)} vs {greedy['tokens'][:width]}, committed={keep.value}")
+        # The sparse delta16 trace supplies the fourth reference row.
+        for pos, row in enumerate(states):
+            digest = sha256(row).digest()
+            if pos == len(reference):
+                reference.append(digest)
+            elif digest != reference[pos]:
+                raise ValueError(f"B{width} prefix hidden state changed for {label} at position {pos}")
 
 
 def _profile(target, variant, reference):
     """Replay the same real proposal blocks on a separate timestamped list."""
+    width = 4 if variant in QUAD_TRACES.values() else 3
     labels = target.labels[variant]
     stamps = (Q*(len(labels)+1))()
     mask = (1 << target.info[4])-1
     target.reset(variant)
-    shared = _shared(target, 3*FRAME)
-    seed = (U*3)()
+    shared = _shared(target, width*FRAME)
+    seed = (U*width)()
     target.lib.bs_step(target.engine, 1, NO_DRAFT, _frames(target, [SEED], shared), seed, None)
     first = seed[0]
     if first != reference["first_token"]:
-        raise ValueError("Changed B3 profiling seed")
-    ids, committed = (U*3)(), U()
+        raise ValueError(f"Changed B{width} profiling seed")
+    ids, committed = (U*width)(), U()
     samples = []
     record = (U*intel_reuse.WORDS)()
     start = perf_counter_ns()
     for block in reference["blocks"]:
         pos = block["cursor"]
         if len(target.history) != pos+1:
-            raise ValueError("Stale B3 profiling history")
+            raise ValueError(f"Stale B{width} profiling history")
         token = reference["tokens"][pos-1] if pos else first
-        proposals = (U*2)(*block["proposals"])
+        proposals = (U*(width-1))(*block["proposals"])
         raw = _frames(target, (token, *proposals), shared)
-        duration = target.lib.bs_verify4(target.engine, 3, proposals, raw, ids, None, ct.byref(committed))
+        duration = target.lib.bs_verify4(target.engine, width, proposals, raw, ids, None, ct.byref(committed))
         if committed.value != block["committed"] or list(ids) != block["winners"]:
-            raise ValueError(f"Profiled B3 winners changed on list {variant} at cursor {pos}: "
+            raise ValueError(f"Profiled B{width} winners changed on list {variant} at cursor {pos}: "
                              f"{list(ids)} vs {block['winners']}, "
                              f"committed={committed.value} vs {block['committed']}")
         del target.history[pos+1+committed.value:]
@@ -347,13 +352,13 @@ def _profile(target, variant, reference):
                             queue_ns=duration, ticks=dict(totals),
                             begin_tick=stamps[0] & mask, end_tick=stamps[-1] & mask))
         target.lib.bs_routes(target.engine, record, len(record))
-        # Keep a single full reference trace. Other arms attest all
-        # 24 original IDs and all 24 descriptor words, excluding padding.
+        # Retain sparse IDs and descriptors, excluding unused B3 slots.
+        slots = width*8
         words = []
         for i in range(0, len(record), 64):
-            words.extend(record[i:i+24])
-            words.extend(record[i+32:i+56])
-        if variant == TRACE_BASE3:
+            words.extend(record[i:i+slots])
+            words.extend(record[i+32:i+32+slots])
+        if variant in (TRACE_BASE3, TRACE_QUAD_DELTA):
             samples[-1]["routes"] = words
         else:
             samples[-1]["route_sha256"] = sha256(struct.pack(f"<{len(words)}I", *words)).hexdigest()
@@ -400,6 +405,9 @@ def run(target, core_path, core, command_type):
         correction_replays = {arm: decode(target, draft, arm=arm, replay=True)
                               for arm in ("both", "corrected")}
         memory_trials = [decode(target, draft, arm=arm) for arm in MEMORY_ORDER]
+        matched = matched_widths(target, draft)
+        quad_profiles = {arm: _profile(target, variant, matched["replays"]["quad_both"])
+                         for arm, variant in QUAD_TRACES.items()}
         profiles = {arm: _profile(target, variant, triple_replays["base"])
                     for arm, variant in TRACES.items()}
         begin = perf_counter_ns()
@@ -409,7 +417,7 @@ def run(target, core_path, core, command_type):
                     matrix_bytes=target.bytes, signed_bytes=signed_bytes,
                     seed=SEED, backend="level_zero", draft_rows=DRAFT_ROWS,
                     weight_bytes=resident, full=FULL, prime=PRIME, setup_ns=setup,
-                    trials=trials, grouped=grouped, mtp=mtp,
+                    trials=trials, grouped=grouped, mtp=mtp, matched=matched, quad_profiles=quad_profiles,
                     depth=dict(trials=depth_trials, replays=replays),
                     delta4=dict(trials=quad_trials, replays=quad_replays),
                     correction=dict(trials=correction_trials, replays=correction_replays),

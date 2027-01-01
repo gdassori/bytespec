@@ -190,9 +190,9 @@ def summarize(blocks, tiers, *, batch=4, block_count=BLOCKS):
                     total=_traffic(gu_before+down_before, gu_after+down_after)))
 
 
-def active_weights(blocks, tiers, count, resident_bytes):
+def active_weights(blocks, tiers, count, resident_bytes, *, batch=3):
     """Account for one logical read per selected packed row, before caches."""
-    routing = summarize(blocks, tiers, batch=3, block_count=count)
+    routing = summarize(blocks, tiers, batch=batch, block_count=count)
     experts = sum(_GATE_UP[kind] + _DOWN for layer in tiers for kind in layer)
     if type(resident_bytes) is not int or resident_bytes <= experts:
         raise ValueError("Invalid target matrix footprint")

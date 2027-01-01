@@ -403,11 +403,14 @@ class Target:
             timed, replay = VERIFY_LISTS[arm]
             self.record(timed, program)
             self.labels[replay] = labels
-        # Bind the same grouped commands as REUSE_BOTH. Only the native
-        # recurrence changes in the separate causal four-position crossover.
-        self.record(QUAD_DELTA, program)
-        if self.counts[QUAD_DELTA] != 1625:
-            raise ValueError("Invalid four-position delta dispatch count")
+        # Keep timestamp writes off both timed lists. The sparse and compact
+        # traces receive identical proposals, including discarded positions.
+        for variant in (QUAD_DELTA, intel_mtp.QUAD_BOTH, *intel_mtp.QUAD_TRACES.values()):
+            self.record(variant, program)
+            if self.counts[variant] != 1625:
+                raise ValueError("Invalid four-position delta dispatch count")
+            if variant in intel_mtp.QUAD_TRACES.values():
+                self.labels[variant] = labels
         inputs = [greedy["first_token"], *greedy["tokens"][:-1]]
         trials = [self.oracle_trial(arm, inputs) for arm in intel_reuse_session.ORDER]
         routes, replays = [], {}
