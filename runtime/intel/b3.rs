@@ -11,6 +11,7 @@ pub mod tiers;
 pub mod prism;
 pub mod projection;
 pub mod target;
+mod schedule;
 use std::{ffi::c_void, ptr, time::Instant};
 
 pub const SEED: u32 = 248044;
@@ -53,6 +54,9 @@ pub struct Step {
     pub prime_ns: [u64; 2],
     pub verify_ns: u64,
     pub wall_ns: u128,
+    pub draft_wall_ns: u64,
+    pub gather_ns: u64,
+    pub prime_wall_ns: u64,
 }
 
 pub struct Trial {
@@ -61,6 +65,7 @@ pub struct Trial {
     pub steps: Vec<Step>,
     pub elapsed_ns: u128,
     pub warm_ns: u128,
+    pub start_ns: u64,
 }
 
 /// Run one TG64 trial. Reset both engines before retrying any error.
@@ -87,9 +92,9 @@ pub unsafe fn decode<G: Gather>(
         return Err(Error::InvalidToken);
     }
     let (mut pos, mut token, mut last) = (0, first, 0);
-    let start = Instant::now();
+    let start_ns = monotonic_ns();
     while pos < COUNT {
-        let before = Instant::now();
+        let before = monotonic_ns();
         let batch = if COUNT - pos >= 3 { 3 } else { 1 };
         let mut step = Step { cursor: pos, batch, ..Step::default() };
         let mut candidate = token;
@@ -105,6 +110,8 @@ pub unsafe fn decode<G: Gather>(
             step.proposals[j] = candidate;
             hc = output.as_ptr();
         }
+        let after_draft = monotonic_ns();
+        step.draft_wall_ns = after_draft - before;
         // Overwrite rejected inputs at the committed cursor. Each frame sees
         // its causal prefix, including the seed and its own input token.
         inputs[pos + 1] = token;
@@ -112,6 +119,7 @@ pub unsafe fn decode<G: Gather>(
         for (j, frame) in frames.iter_mut().take(batch).enumerate() {
             gather.frame(&inputs[..pos + 2 + j], frame).map_err(Error::Gather)?;
         }
+        step.gather_ns = monotonic_ns() - after_draft;
         let proposals = if batch == 1 { ptr::null() } else { step.proposals.as_ptr() };
         let mut n = 0;
         step.verify_ns = bs_verify4(target, batch as u32, proposals, frames.as_ptr().cast(),
@@ -129,18 +137,20 @@ pub unsafe fn decode<G: Gather>(
         step.committed = expected;
         tokens[pos..pos + expected].copy_from_slice(&step.winners[..expected]);
         // Repair accepted successors with verified predecessor states only.
+        let before_prime = monotonic_ns();
         for j in 1..expected {
             gather.row(step.winners[j - 1], row).map_err(Error::Gather)?;
             step.prime_ns[j - 1] = bs_mtp_step(draft, (pos + j) as u32, 1, row.as_ptr(),
                                                history[j - 1].as_ptr(), ptr::null_mut(), ptr::null_mut());
         }
+        step.prime_wall_ns = monotonic_ns() - before_prime;
         last = expected - 1;
         token = step.winners[last];
         pos += expected;
-        step.wall_ns = before.elapsed().as_nanos();
+        step.wall_ns = (monotonic_ns() - before) as u128;
         steps.push(step);
     }
-    Ok(Trial { first, tokens, steps, warm_ns, elapsed_ns: start.elapsed().as_nanos() })
+    Ok(Trial { first, tokens, steps, warm_ns, start_ns, elapsed_ns: (monotonic_ns() - start_ns) as u128 })
 }
 
 #[cfg(test)]
@@ -162,4 +172,14 @@ impl Trial {
     pub fn tokens_per_second(&self) -> Option<f64> {
         (self.elapsed_ns != 0).then(|| COUNT as f64 * 1e9 / self.elapsed_ns as f64)
     }
+}
+
+fn monotonic_ns() -> u64 {
+    #[repr(C)]
+    struct Timespec { seconds: i64, nanos: i64 }
+    extern "C" { fn clock_gettime(clock: i32, ts: *mut Timespec) -> i32; }
+    let mut ts = Timespec { seconds: 0, nanos: 0 };
+    // Linux x86_64 CLOCK_MONOTONIC shares the supervisor's time domain.
+    assert_eq!(unsafe { clock_gettime(1, &mut ts) }, 0);
+    ts.seconds as u64 * 1_000_000_000 + ts.nanos as u64
 }

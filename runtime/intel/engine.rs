@@ -22,9 +22,9 @@ extern "C" {
     fn bs_weight(engine: *mut c_void, fd: i32, offset: u64, bytes: u64,
                  kind: u32, width: u32, rows: u32, depth: u32) -> u64;
     fn bs_record(engine: *mut c_void, variant: u32, count: u32, program: *const Command) -> u32;
-    fn bs_mtp_record(engine: *mut c_void, prime: u32, count: u32, program: *const Command) -> u32;
+    fn bs_mtp_record_both(engine: *mut c_void, prime: u32, count: u32, program: *const Command) -> u32;
     fn bs_reset(engine: *mut c_void, initial: *const f32, count: usize, variant: u32);
-    fn bs_mtp_reset(engine: *mut c_void, initial: *const f32, count: usize);
+    fn bs_mtp_reset_mode(engine: *mut c_void, initial: *const f32, count: usize, quad: u32);
     fn bs_frames(engine: *mut c_void, bytes: u32) -> *mut u8;
 }
 
@@ -81,7 +81,7 @@ impl<'a> Session<'a> {
     /// # Safety
     /// Graphs must be validated for target.c, with matching arena spans,
     /// matrix order and offsets for this immutable core. Both target lists
-    /// must share the target matrix index and the draft must use ordinary MTP.
+    /// must share the target matrix index and the draft must use quad ingress MTP.
     pub unsafe fn prepare(file: &File, dir: &Directory, main: Graph<'a>, mtp: Graph<'a>,
                           verifier: &[Command], fused_layers: u32)
         -> io::Result<Self>
@@ -101,7 +101,7 @@ impl<'a> Session<'a> {
             }
         }
         for (prime, count) in [(0, 41), (1, 12)] {
-            if bs_mtp_record(draft.0.as_ptr(), prime, count, mtp.program.as_ptr()) != count {
+            if bs_mtp_record_both(draft.0.as_ptr(), prime, count, mtp.program.as_ptr()) != count - 1 {
                 return Err(invalid());
             }
         }
@@ -115,7 +115,7 @@ impl<'a> Session<'a> {
         // The exclusive session borrow keeps both alive until decode returns.
         unsafe {
             bs_reset(target, self.initial.as_ptr(), self.initial.len(), TRIPLE_DELTA_MIXER);
-            bs_mtp_reset(draft, self.mtp_initial.as_ptr(), self.mtp_initial.len());
+            bs_mtp_reset_mode(draft, self.mtp_initial.as_ptr(), self.mtp_initial.len(), 1);
             let frames = bs_frames(target, size_of::<[Frame; 3]>() as u32).cast::<[Frame; 3]>();
             let row = bs_frames(draft, size_of::<Row>() as u32).cast::<Row>();
             assert!(!frames.is_null() && !row.is_null());

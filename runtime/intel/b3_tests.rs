@@ -153,9 +153,9 @@ unsafe extern "C" fn bs_record(e: *mut c_void, arm: u32, count: u32, _: *const C
 }
 
 #[no_mangle]
-unsafe extern "C" fn bs_mtp_record(e: *mut c_void, prime: u32, count: u32, _: *const Command) -> u32 {
+unsafe extern "C" fn bs_mtp_record_both(e: *mut c_void, prime: u32, count: u32, _: *const Command) -> u32 {
     (*e.cast::<Mock>()).recorded.push((prime, count));
-    count
+    count - 1
 }
 
 #[no_mangle]
@@ -166,9 +166,9 @@ unsafe extern "C" fn bs_reset(e: *mut c_void, _: *const f32, _: usize, arm: u32)
 }
 
 #[no_mangle]
-unsafe extern "C" fn bs_mtp_reset(e: *mut c_void, _: *const f32, _: usize) {
+unsafe extern "C" fn bs_mtp_reset_mode(e: *mut c_void, _: *const f32, _: usize, quad: u32) {
     let m = &mut *e.cast::<Mock>();
-    m.bad = m.recorded != [(0, 41), (1, 12)];
+    m.bad = quad != 1 || m.recorded != [(0, 41), (1, 12)];
 }
 
 #[no_mangle]
@@ -200,6 +200,10 @@ fn session_records_both_widths_resets_and_releases() {
     let first = session.trial(&mut Source).unwrap();
     let mut second = session.trial(&mut Source).unwrap();
     assert_eq!(first.tokens, second.tokens);
+    assert!(second.start_ns >= first.start_ns + first.elapsed_ns as u64);
+    for s in &first.steps {
+        assert!(s.wall_ns >= u128::from(s.draft_wall_ns + s.gather_ns + s.prime_wall_ns));
+    }
     assert!(first.matches_replay(&second));
     second.steps[0].winners[2] += 1;
     assert!(!first.matches_replay(&second));
