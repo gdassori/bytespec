@@ -106,6 +106,22 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(report["tokens_per_full_block"], 1)
         self.assertEqual(report["serial_tokens"], 2)
 
+    def test_global_norm_uses_its_own_teacher_but_keeps_target_state(self):
+        data = fixture()
+        panel = data["norm"] = data.pop("triple")
+        replay = panel["replays"]["qkv_global"] = panel["replays"].pop("both")
+        for trial in panel["trials"]:
+            trial["arm"] = "qkv_global"
+        with self.assertRaisesRegex(ValueError, "Unsupported"):
+            summarize(data, "norm", "qkv_global")
+        data["method"] = "causal_mtp3_qkv_norm_fp16"
+        data["mtp"]["teacher"][0] = 99
+        report = summarize(data, "norm", "qkv_global")
+        self.assertEqual(report["accepted"], 41)
+        replay["state_sha256"] = "mismatch"
+        with self.assertRaisesRegex(ValueError, "replay control"):
+            summarize(data, "norm", "qkv_global")
+
     def test_four_position_suffix(self):
         tokens = list(range(64))
         teacher = tokens.copy()

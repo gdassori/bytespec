@@ -43,7 +43,7 @@ def _schedule(method, receipt):
     arms = set(receipt["tok_s"])
     if method in _EIGHT_METHODS:
         layouts = (_EIGHT,)
-    elif method == "causal_mtp3_qkv_quad_fp16":
+    elif method in ("causal_mtp3_qkv_quad_fp16", "causal_mtp3_qkv_norm_fp16"):
         layouts = (("base", "qkv_planes", "qkv_quad", "selective4"),)
     elif method == "causal_mtp3_gu2_block_fp16":
         layouts = (("base", "qkv_planes", "gu2_block", "selective4"),)

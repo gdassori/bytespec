@@ -68,6 +68,14 @@ class MtpTests(unittest.TestCase):
         lib.bs_destroy = lambda *_: None
         lib.bs_mtp_reset = self.reset
         self.quad_resets = []
+        self.global_resets = []
+
+        def reset_global(engine, address, size):
+            self.global_resets.append(self.recordings[-1])
+            self.reset(engine, address, size)
+            self.global_norm = True
+
+        lib.bs_mtp_reset_global = reset_global
 
         def reset_quad(engine, address, size, mode):
             self.assertEqual(mode, 1)
@@ -152,6 +160,7 @@ class MtpTests(unittest.TestCase):
 
     def reset(self, *args):
         self.kv = []
+        self.global_norm = False
 
     def step(self, engine, pos, prime, row, hc, result, output):
         token, = struct.unpack_from("<I", row)
@@ -171,6 +180,9 @@ class MtpTests(unittest.TestCase):
             self.assertIsNone(output)
         else:
             correct = self.mode == "all" or (self.mode == "mixed" and pos % 5 not in (0, 3))
+            if self.mode == "mixed" and self.global_norm:
+                # Alter both teacher and speculative proposals to move block boundaries.
+                correct = pos % 4 != 1
             if self.mode == "pairs":
                 correct = pos % 2 == 0
             self.last = self.base.tokens[pos+1] if correct else 999
@@ -193,6 +205,7 @@ class MtpTests(unittest.TestCase):
         return duration
 
     def rank(self, engine, pos, proposal, target):
+        self.profile_history = self.target.history.copy()
         self.assertEqual(self.recordings[-1], mtp.TRACES["qkv_planes"])
         self.assertEqual((engine, pos+1), (123, len(self.kv)))
         self.assertEqual(proposal, self.last)
@@ -261,6 +274,8 @@ class MtpTests(unittest.TestCase):
         self.assertEqual(calls[0][3], calls[1][3])
         resets = []
         lib.bs_mtp_reset_mode = lambda *args: resets.append(args)
+        with self.assertRaisesRegex(ValueError, "paired ingress"):
+            draft.reset(quad=True, global_norm=True)
         draft.reset(direct=True, quad=True)
         self.assertEqual(resets, [(123, *graph.arena.buffer_info(), 1)])
         self.assertEqual(ct.addressof(draft.row), ct.addressof(self.buffers[123]))
@@ -283,9 +298,11 @@ class MtpTests(unittest.TestCase):
             with self.subTest(mode=mode):
                 self.anchor_calls.clear()
                 self.quad_resets.clear()
+                self.global_resets.clear()
                 data, report = self.record()
                 result = self.validate(data, report)
                 self.assertEqual(self.quad_resets, [mtp.TRIPLE_QKV_PLANES]*9)
+                self.assertEqual(self.global_resets, [mtp.TRIPLE_QKV_PLANES]*10)
                 depth = result["depth"]
                 self.assertEqual(set(depth["tok_s"]), set(mtp.DEPTH_ARMS))
                 self.assertTrue(all(len(rates) == 8 for rates in depth["tok_s"].values()))
@@ -302,15 +319,18 @@ class MtpTests(unittest.TestCase):
                 self.assertEqual(depth["stats"]["mtp4"], result["mtp"])
                 self.assertEqual(mtp.VARIANTS[3], 24)
                 self.assertEqual(result["triple"]["profiles"]["signed_bytes"], 592_478_208)
-                self.assertEqual(data["method"], "causal_mtp3_qkv_quad_fp16")
+                self.assertEqual(data["method"], "causal_mtp3_qkv_norm_fp16")
                 self.assertEqual(result["method"], data["method"])
                 self.assertEqual(set(data), {"method", "profiles", "mirror_profiles", "ranking", "matrix_bytes",
                                             "signed_bytes", "seed", "backend", "draft_rows",
                                             "weight_bytes", "full", "prime", "setup_ns", "trials",
-                                            "grouped", "mtp", "depth", "triple", "shared_transforms"})
+                                            "grouped", "mtp", "depth", "triple", "norm", "norm_sha256",
+                                            "shared_transforms"})
                 self.assertEqual(set(result), {"method", "sha256", "tok_s", "median_tok_s", "speedup",
                                                "teacher_matches", "mtp", "times", "depth", "triple",
-                                               "proposal_ranks"})
+                                               "proposal_ranks", "norm", "norm_sha256"})
+                self.assertEqual(set(result["norm_sha256"]), {"hc_attn_norm", "hc_ffn_norm", "nextn.hnorm"})
+                self.assertEqual(result["norm_sha256"], data["norm_sha256"])
                 self.assertEqual(tuple(t["arm"] for t in data["trials"]), mtp.ORDER)
                 self.assertEqual(tuple(t["arm"] for t in data["depth"]["trials"]), mtp.DEPTH_ORDER)
                 self.assertEqual(tuple(data["depth"]["replays"]), ("mtp2", "mtp3", "mtp4"))
@@ -335,6 +355,7 @@ class MtpTests(unittest.TestCase):
                 order.extend(mtp.TRIPLES[arm] for arm in (*mtp.TRIPLE_ORDER, *mtp.TRIPLES))
                 order.extend(mtp.TRACES.values())
                 order.extend((53, 55, 55))
+                order.extend([mtp.TRIPLE_QKV_PLANES] * 18)
                 self.assertEqual(self.recordings, order)
                 self.assertEqual(self.anchor_calls, [])
                 triple = result["triple"]
@@ -396,7 +417,25 @@ class MtpTests(unittest.TestCase):
                     self.assertEqual((stats["submissions"], stats["serial_steps"]), (64, 3))
                 self.assertEqual(data["mtp"]["tokens"], self.base.tokens[1:])
                 committed = 64-depth["stats"]["mtp3"]["serial_steps"]
-                self.assertEqual(self.target.history, [worker.SEED, *self.base.tokens[:committed]])
+                self.assertEqual(self.profile_history, [worker.SEED, *self.base.tokens[:committed]])
+                self.assertEqual(self.target.history, [worker.SEED, *self.base.tokens[:64]])
+                norm = result["norm"]
+                self.assertEqual(mtp.NORM_ARMS, ("qkv_planes", "qkv_global"))
+                self.assertEqual(mtp.NORM_ORDER, ("qkv_planes", "qkv_global", "qkv_global", "qkv_planes")*4)
+                self.assertEqual(tuple(t["arm"] for t in data["norm"]["trials"]), mtp.NORM_ORDER)
+                self.assertEqual(tuple(data["norm"]["replays"]), mtp.NORM_ARMS)
+                self.assertEqual(norm["stats"]["qkv_planes"], depth["stats"]["mtp3"])
+                for arm in mtp.NORM_ARMS:
+                    diagnostic = summarize(data, "norm", arm)
+                    self.assertEqual(diagnostic["accepted"], norm["stats"][arm]["accepted"])
+                    self.assertEqual(diagnostic["serial_tokens"], norm["stats"][arm]["serial_steps"])
+                    self.assertEqual(len(norm["tok_s"][arm]), 8)
+                    self.assertEqual(len(norm["times"][arm]), 8)
+                    self.assertEqual(norm["speedup_vs_qkv_planes"][arm],
+                                     norm["median_tok_s"][arm]/norm["median_tok_s"]["qkv_planes"])
+                if mode == "mixed":
+                    self.assertNotEqual(norm["stats"]["qkv_planes"], norm["stats"]["qkv_global"])
+                    self.assertNotEqual(data["norm"]["replays"]["qkv_global"]["teacher"], data["mtp"]["teacher"])
 
     def pair_panel(self):
         # Keep the archived pair experiment independent of the live receipt.
@@ -632,7 +671,25 @@ class MtpTests(unittest.TestCase):
         qkv_quad = ("triple", "trials", mtp.TRIPLE_ORDER.index("qkv_quad"))
         selective4 = ("triple", "trials", mtp.TRIPLE_ORDER.index("selective4"))
         base = ("triple", "replays", "base")
+        norm_trial = ("norm", "trials", 1)
+        norm_replay = ("norm", "replays", "qkv_global")
         for path, value in [
+                (("method",), "causal_mtp3_qkv_quad_fp16"),
+                (("norm_sha256",), None), (("norm_sha256",), {}),
+                (("norm_sha256", "extra"), "1"*64), (("norm_sha256", "nextn.hnorm"), "a"*63),
+                (("norm_sha256", "hc_attn_norm"), "A"*64), (("norm_sha256", "hc_ffn_norm"), True),
+                (("norm_sha256", "nextn.hnorm"), "g"*64),
+                (("norm", "trials"), data["norm"]["trials"][:-1]),
+                (("norm", "trials", 0, "start_ns"), data["ranking"]["start_ns"]),
+                (norm_trial + ("arm",), "qkv_planes"), (norm_trial + ("tokens", 4), 999),
+                (norm_trial + ("dispatches",), 1), (norm_trial + ("draft_dispatches",), 1),
+                (norm_trial + ("blocks", 2, "proposals", 1), 729),
+                (norm_replay + ("blocks", 1, "winners", 2), 705),
+                (norm_replay + ("teacher",), data["mtp"]["teacher"]),
+                (norm_replay + ("teacher",), []), (norm_replay + ("teacher", 63), False),
+                (norm_replay + ("state_sha256",), "a"*64), (norm_replay + ("hidden_sha256",), "b"*64),
+                (norm_replay + ("elapsed_ns",), 10**16),
+                (("norm", "replays", "qkv_planes", "teacher", 63), 777),
                 (("shared_transforms",), -1), (("shared_transforms",), 92),
                 (("shared_transforms",), 91.0), (("shared_transforms",), 90),
                 (("profiles", "selective4", "dispatches", "hadamard"), 411),
@@ -723,3 +780,13 @@ class MtpTests(unittest.TestCase):
                 obj[path[-1]] = value
                 with self.assertRaises(ValueError):
                     self.validate(changed, report)
+
+        # A consistent mutation to every discarded control proposal must
+        # still disagree with the original three-position rollout.
+        norm = data["norm"]
+        control = [t for t in norm["trials"] if t["arm"] == "qkv_planes"]
+        for row in (*control, norm["replays"]["qkv_planes"]):
+            self.assertEqual(row["blocks"][0]["committed"], 1)
+            row["blocks"][0]["proposals"][1] = 772
+        with self.assertRaisesRegex(ValueError, "MTP rollout changed"):
+            self.validate(data, report)

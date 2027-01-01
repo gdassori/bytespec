@@ -1,5 +1,6 @@
 """Check the next-token graph at full dimensions without loading matrix payloads."""
 from array import array
+from hashlib import sha256
 from io import BytesIO
 from math import prod
 from types import SimpleNamespace
@@ -65,6 +66,17 @@ def fixture():
 
 
 class DraftGraphTests(unittest.TestCase):
+    def test_draft_gain_digests_match_loaded_vectors(self):
+        stream, directory = _core()
+        expected = {}
+        for i, name in enumerate(("nextn.hnorm", "hc_attn_norm", "hc_ffn_norm"), 1):
+            tensor = next(t for t in directory.tensors if t.name == "blk.40." + name + ".weight")
+            values = array("f", [float(i)]) * 8192
+            stream.seek(tensor.offset)
+            stream.write(values)
+            expected[name] = sha256(values).hexdigest()
+        self.assertEqual(mtp._Draft(stream, directory, lambda: None).build().norm_sha256, expected)
+
     def test_ingress_lanes_and_prime_cut(self):
         plan = fixture()
         full, prime = plan.programs
