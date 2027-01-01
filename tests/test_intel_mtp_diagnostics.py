@@ -73,6 +73,39 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(report["median_discarded_predict_ns"], 20)
         self.assertEqual(report["median_total_predict_ns"], 30 * report["full_blocks"])
 
+    def test_acceptance_denominators_exclude_the_serial_tail(self):
+        report = summarize(fixture(), "triple", "both")
+        first, second = report["positions"]
+        # 1, 2, then twenty full 3-token commits, followed by a serial token.
+        self.assertEqual(report["full_blocks"], 22)
+        self.assertEqual(report["serial_tokens"], 1)
+        self.assertEqual(report["proposals"], 44)
+        self.assertEqual(report["accepted"], 41)
+        self.assertEqual(report["draft_acceptance"], 41 / 44)
+        self.assertEqual(report["tokens_per_full_block"], 63 / 22)
+        self.assertEqual(first["accepted"], 21)
+        self.assertEqual(second["accepted"], 20)
+        self.assertEqual(second["accepted_per_block"], 20 / 22)
+        self.assertEqual(second["accepted_when_reached"], 20 / 21)
+
+    def test_never_reached_has_no_conditional_rate(self):
+        data = fixture()
+        replay = data["triple"]["replays"]["both"]
+        replay["teacher"] = data["mtp"]["teacher"] = [100] * 64
+        replay["blocks"] = [
+            dict(cursor=i, proposals=[100, 101], winners=[i, i + 1, i + 2],
+                 committed=1, predict_ns=[10, 20]) for i in range(62)
+        ]
+        data["triple"]["trials"] = [dict(deepcopy(replay), arm="both") for _ in range(8)]
+        report = summarize(data, "triple", "both")
+        first, second = report["positions"]
+        self.assertEqual(first["accepted_when_reached"], 0)
+        self.assertIsNone(second["accepted_when_reached"])
+        self.assertEqual(second["accepted_per_block"], 0)
+        self.assertEqual(report["draft_acceptance"], 0)
+        self.assertEqual(report["tokens_per_full_block"], 1)
+        self.assertEqual(report["serial_tokens"], 2)
+
     def test_four_position_suffix(self):
         tokens = list(range(64))
         teacher = tokens.copy()
@@ -100,6 +133,10 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual([r["discarded"] for r in report["positions"]], [0, 1, 2])
         self.assertEqual(report["positions"][2]["teacher_only"], 1)
         self.assertEqual(report["median_discarded_predict_ns"], 80)
+        self.assertEqual(report["proposals"], len(blocks) * 3)
+        self.assertEqual(report["accepted"], cursor - len(blocks))
+        self.assertEqual(report["tokens_per_full_block"], cursor / len(blocks))
+        self.assertEqual(report["serial_tokens"], 64 - cursor)
 
     def test_cli_requires_exact_digest(self):
         with TemporaryDirectory() as directory:

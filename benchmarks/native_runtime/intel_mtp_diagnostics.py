@@ -104,10 +104,25 @@ def summarize(data, section, arm):
                     wasted[j] += ns
         totals.append(total)
         wastes.append(wasted)
+    # Count one rollout. Timed repetitions must agree with it and do not
+    # supply additional independent observations of proposal quality.
+    blocks = len(signature)
+    generated = blocks * (width - 1)
+    accepted = 0
     for j, row in enumerate(rows):
+        hits = row["both_correct"] + row["causal_only"]
+        accepted += hits
+        row["accepted"] = hits
+        # Per-block rates include discarded slots. Conditional rates only
+        # consider prefixes that survived all previous proposals.
+        row["accepted_per_block"] = hits / blocks
+        row["accepted_when_reached"] = hits / row["reached"] if row["reached"] else None
         row["median_predict_ns"] = median(t[j] for t in totals)
         row["median_discarded_predict_ns"] = median(t[j] for t in wastes)
-    return dict(section=section, arm=arm, full_blocks=len(signature), timed_trials=8,
+    committed = blocks + accepted
+    return dict(section=section, arm=arm, full_blocks=blocks, timed_trials=8,
+                proposals=generated, accepted=accepted, draft_acceptance=accepted / generated,
+                tokens_per_full_block=committed / blocks, serial_tokens=EMISSIONS - committed,
                 positions=rows, median_total_predict_ns=median(map(sum, totals)),
                 median_discarded_predict_ns=median(map(sum, wastes)))
 
