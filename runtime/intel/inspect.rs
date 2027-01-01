@@ -14,6 +14,8 @@ fn run() -> io::Result<()> {
     println!("draft_commands={} draft_weights={}", draft.program.len(), draft.weights.len());
     let basis = b3::prism::Basis::load(&model.core)?;
     println!("prism_weights={}", basis.blocks.len());
+    let target = b3::target::Target::load(&core, &model.core, &basis)?;
+    println!("target_matrices={} target_ops={}", target.weights.len(), target.triple.len());
     let mut stacks = 0;
     for layer in 0..40 {
         for down in [false, true] {

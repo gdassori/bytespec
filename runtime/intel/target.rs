@@ -1,0 +1,331 @@
+//! Qwen4 target graph. Offsets use FP32 arena elements, not bytes.
+use super::{arena::Arena, draft::scalar, engine::Command, gguf::Directory, prism::Basis,
+            projection::{Projection, Recorder}, tiers, VOCAB};
+use std::{fs::File, io};
+
+fn bad() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "invalid fixed B3 target graph")
+}
+
+pub struct Target {
+    pub arena: Arena,
+    pub hidden: u32,
+    pub winners: u32,
+    pub weights: Vec<String>,
+    pub serial: Vec<Command>,
+    pub triple: Vec<Command>,
+}
+
+struct Builder<'a> {
+    r: Recorder<'a>,
+    file: &'a File,
+    hidden: u32,
+    lookup: u32,
+    winners: u32,
+    perm: u32,
+    eps: u32,
+    scale: u32,
+    taps: u32,
+    width: u32,
+    kernel: u32,
+    order: u32,
+    ple: usize,
+    recurrent: Vec<u8>,
+}
+
+impl Builder<'_> {
+    fn temp(&mut self, width: u32) -> io::Result<u32> {
+        self.r.arena.scratch(width as usize, self.r.batch as usize, 1)
+    }
+
+    fn vector(&mut self, name: &str, n: u32) -> io::Result<u32> {
+        self.r.arena.vector(self.file, self.r.dir, name, n as usize)
+    }
+
+    fn op(&mut self, op: u32, x: u32, y: u32, args: &[u32]) {
+        let mut cmd = Command { op, x, y, z: 1, ..Command::default() };
+        cmd.params[..args.len()].copy_from_slice(args);
+        self.r.program.push(cmd);
+    }
+
+    fn dense(&mut self, stem: &str, input: u32, width: u32, rows: u32) -> io::Result<u32> {
+        let output = self.temp(rows)?;
+        self.r.project(Projection { name: &format!("{stem}.weight"), input, output, width,
+            rows, depth: 1, selection: 0, mapping: 0, per_slot: false })?;
+        Ok(output)
+    }
+
+    fn mix(&mut self, stem: &str, head: bool) -> io::Result<(u32, u32)> {
+        let batch = self.r.batch;
+        let rows = if head { 256 } else { 260 };
+        let flat = self.temp(8192)?;
+        let norm = self.vector(&format!("{stem}norm.weight"), 8192)?;
+        self.op(0, 4, batch, &[self.hidden, flat, norm, 2048, 4, self.eps]);
+        let suffix = if head { "down" } else { "down_inject" };
+        let down = self.dense(&format!("{stem}{suffix}"), flat, 8192, rows)?;
+        let low = self.temp(256)?;
+        self.op(1, 2, batch, &[down, low, 256, rows, 4]);
+        let up = self.dense(&format!("{stem}up"), low, 256, 8192)?;
+        let x = self.temp(2048)?;
+        self.op(2, 16, batch, &[flat, up, x, 2048, 4]);
+        Ok((x, down))
+    }
+
+    fn inject(&mut self, result: u32, down: u32) {
+        self.op(3, 64, self.r.batch, &[self.hidden, result, down, 2048, 4, 256]);
+        self.r.arena.recycle();
+    }
+
+    fn ple(&mut self, p: &str) -> io::Result<()> {
+        let key = self.dense(&format!("{p}key"), self.lookup, 2048, 8192)?;
+        let value = self.dense(&format!("{p}value"), self.lookup, 2048, 2048)?;
+        let gated = self.temp(8192)?;
+        let rows = self.r.arena.state("ple", 65 * 8192)?;
+        let kn = self.vector(&format!("{p}norm_key.weight"), 8192)?;
+        let qn = self.vector(&format!("{p}norm_query.weight"), 8192)?;
+        let cn = self.vector(&format!("{p}norm_conv.weight"), 8192)?;
+        self.op(13, 4, self.r.batch, &[key, self.hidden, value, kn, qn, gated, rows, 2048, 4, self.eps, cn]);
+        let conv = self.vector(&format!("{p}conv1d.weight"), 8192 * self.kernel)?;
+        self.op(14, 64, self.r.batch, &[self.hidden, gated, rows, conv, 8192, self.kernel, self.order]);
+        self.r.arena.recycle();
+        Ok(())
+    }
+
+    fn attention(&mut self, p: &str, x: u32) -> io::Result<u32> {
+        let q = self.dense(&format!("{p}attn_q"), x, 2048, 8192)?;
+        let k = self.dense(&format!("{p}attn_k"), x, 2048, 512)?;
+        let v = self.dense(&format!("{p}attn_v"), x, 2048, 512)?;
+        let keys = self.r.arena.state(&format!("{p}keys"), 65 * 512)?;
+        let values = self.r.arena.state(&format!("{p}values"), 65 * 512)?;
+        let rot = self.temp(4096)?;
+        let result = self.temp(4096)?;
+        let qn = self.vector(&format!("{p}attn_q_norm.weight"), 256)?;
+        let kn = self.vector(&format!("{p}attn_k_norm.weight"), 256)?;
+        self.op(11, 18, self.r.batch, &[q,k,v,qn,kn,rot,keys,values,256,16,2,64,1e7f32.to_bits(),self.eps]);
+        self.op(12, 16, self.r.batch, &[rot,q,keys,values,result,256,16,2]);
+        self.dense(&format!("{p}attn_output"), result, 4096, 2048)
+    }
+
+    fn recurrent(&mut self, p: &str, x: u32) -> io::Result<u32> {
+        let (w, g, h, taps, batch) = (self.width,self.r.groups,self.r.ssm_heads,self.taps,self.r.batch);
+        let inner = h * w;
+        let channels = 2 * g * w + inner;
+        let combined = self.r.dir.tensors.contains_key(&format!("{p}attn_qkv_gate.weight"));
+        let stride = channels + if combined { inner } else { 0 };
+        let qname = if combined { "attn_qkv_gate" } else { "attn_qkv" };
+        let qkv = self.dense(&format!("{p}{qname}"), x, 2048, stride)?;
+        let z = if combined { qkv + channels } else { self.dense(&format!("{p}attn_gate"), x, 2048, inner)? };
+        let fused = self.r.dir.tensors.contains_key(&format!("{p}ssm_beta_alpha.weight"));
+        let ba = if fused { 2*h } else { h };
+        let bname = if fused { "ssm_beta_alpha" } else { "ssm_beta" };
+        let beta = self.dense(&format!("{p}{bname}"), x, 2048, ba)?;
+        let alpha = if fused { beta + h } else { self.dense(&format!("{p}ssm_alpha"), x, 2048, h)? };
+        let conv = self.temp(channels)?;
+        let raw = self.temp(inner)?;
+        let result = self.temp(inner)?;
+        let coeff = self.vector(&format!("{p}ssm_conv1d.weight"), taps * channels)?;
+        let ring = self.r.arena.state(&format!("{p}history"), ((taps + 2) * channels) as usize)?;
+        self.op(8, 2*g+h, 1, &[qkv,stride,coeff,ring,conv,w,g,h,taps,batch,self.eps]);
+        let rates = self.vector(&format!("{p}ssm_a"), h)?;
+        if self.r.arena.initial()[rates as usize..(rates+h) as usize].iter().any(|&v| v > 0.) {
+            return Err(bad());
+        }
+        let bias = self.vector(&format!("{p}ssm_dt.bias"), h)?;
+        let memory = self.r.arena.state(&format!("{p}memory"), (4 * inner * w) as usize)?;
+        self.op(9, inner, 1, &[conv,beta,alpha,ba,bias,rates,memory,raw,w,g,h,batch]);
+        let norm = self.vector(&format!("{p}ssm_norm.weight"), w)?;
+        self.op(10, h, batch, &[raw,z,if combined { stride } else { inner },norm,result,w,h,self.eps]);
+        self.dense(&format!("{p}ssm_out"), result, inner, 2048)
+    }
+
+    fn expert(&mut self, stem: &str, input: u32, width: u32, rows: u32,
+              selection: u32, planes: &[tiers::Tier], per_slot: bool) -> io::Result<u32> {
+        let output = self.temp(rows * 8)?;
+        for tier in planes {
+            let name = format!("{stem}_exps{}", tier.suffix);
+            let mapping = self.r.arena.constant(&format!("map/{name}"), &tier.ids)?;
+            self.r.project(Projection { name: &name, input, output, width, rows,
+                depth: tier.depth as u32, selection, mapping, per_slot })?;
+        }
+        Ok(output)
+    }
+
+    fn ffn(&mut self, i: usize, p: &str, x: u32) -> io::Result<u32> {
+        let batch = self.r.batch;
+        let logits = self.dense(&format!("{p}gate_inp"), x, 2048, 256)?;
+        let selection = self.temp(8)?;
+        let mass = self.temp(8)?;
+        self.op(5, 1, batch, &[logits,selection,mass,256,8,self.scale]);
+        let gu = tiers::load(self.file, self.r.dir, i, false)?;
+        let down = tiers::load(self.file, self.r.dir, i, true)?;
+        let active = self.temp(4096)?;
+        let (gate, up, stride) = if self.r.dir.tensors.contains_key(&format!("{p}gate_up_exps.weight")) {
+            if ["gate_exps", "up_exps", "gate_exps_hi"].iter()
+                .any(|s| self.r.dir.tensors.contains_key(&format!("{p}{s}.weight"))) { return Err(bad()); }
+            let gate = self.expert(&format!("{p}gate_up"), x, 2048, 1024, selection, &gu, false)?;
+            (gate, gate+512, 1024)
+        } else {
+            (self.expert(&format!("{p}gate"), x, 2048, 512, selection, &gu, false)?,
+             self.expert(&format!("{p}up"), x, 2048, 512, selection, &gu, false)?, 512)
+        };
+        self.op(6, 4, batch*8, &[gate,up,active,512,stride]);
+        let routed = self.expert(&format!("{p}down"), active, 512, 2048, selection, &down, true)?;
+        let gate = self.dense(&format!("{p}gate_shexp"), x, 2048, 512)?;
+        let up = self.dense(&format!("{p}up_shexp"), x, 2048, 512)?;
+        let common = self.temp(512)?;
+        self.op(6, 4, batch, &[gate,up,common,512,512]);
+        let y = self.dense(&format!("{p}down_shexp"), common, 512, 2048)?;
+        let score = self.dense(&format!("{p}gate_inp_shexp"), x, 2048, 1)?;
+        let result = self.temp(2048)?;
+        self.op(7, 16, batch, &[routed,mass,y,score,result,2048,8]);
+        Ok(result)
+    }
+
+    fn record(&mut self, batch: u32) -> io::Result<Vec<Command>> {
+        self.r.batch = batch;
+        for i in 0..40 {
+            let p = format!("blk.{i}.");
+            if i == self.ple { self.ple(&format!("{p}ple_"))?; }
+            let (x, down) = self.mix(&format!("{p}hc_attn_"), false)?;
+            let y = if self.recurrent[i] == 1 { self.recurrent(&p, x)? } else { self.attention(&p, x)? };
+            self.inject(y, down);
+            let (x, down) = self.mix(&format!("{p}hc_ffn_"), false)?;
+            let y = self.ffn(i, &format!("{p}ffn_"), x)?;
+            self.inject(y, down);
+        }
+        let (x, _) = self.mix("output_hc_", true)?;
+        let hi = self.dense("output_hi", x, 2048, 40960)?;
+        let lo = self.dense("output_lo", x, 2048, VOCAB-40960)?;
+        self.op(15, 256, batch, &[hi,lo,self.perm,self.winners,VOCAB,40960]);
+        self.r.arena.recycle();
+        Ok(std::mem::take(&mut self.r.program))
+    }
+}
+
+impl Target {
+    pub fn load(file: &File, dir: &Directory, basis: &Basis) -> io::Result<Self> {
+        let dim = |key: &str, max: u64| -> io::Result<u32> {
+            let v = dir.number(&format!("qwen4exp.{key}"))?;
+            if v == 0 || v > max { return Err(bad()); }
+            Ok(v as u32)
+        };
+        let width = dim("ssm.state_size",256)?;
+        let groups = dim("ssm.group_count",65536)?;
+        let heads = dim("ssm.time_step_rank",16384)?;
+        let order = dim("ple.ngram_size",8)?;
+        let ple = dir.array("qwen4exp.ple.layers",1)?[0];
+        let (9, raw) = dir.metadata.get("qwen4exp.attention.recurrent_layers").ok_or_else(bad)?
+            else { return Err(bad()); };
+        let context = dim("context_length",1<<24)?;
+        let top = dim("attention.indexer.top_k",context.into())?;
+        let ratios = dir.array("qwen4exp.attention.compress_ratios",41)?;
+        if raw.len()!=53 || raw[..4]!=7u32.to_le_bytes() || raw[4..12]!=41u64.to_le_bytes()
+            || raw[12..].iter().any(|&v| v>1) || raw[52]!=0 || ple>=40 || raw[12+ple as usize]!=1
+            || heads%groups!=0 || heads*width!=dim("ssm.inner_size",16384)? || order<2
+            || dim("attention.value_length",256)?!=256 || dim("rope.dimension_count",64)?!=64
+            || dir.array("qwen4exp.rope.dimension_sections",4)?!=[11,11,10,0]
+            || top<65 || ratios[40]==0 || ratios.iter().enumerate().any(|(i,&r)| r!=0 &&
+                (raw[12+i]!=0 || !(2..=64).contains(&r) || r!=ratios[40] || top as u64%r!=0))
+        { return Err(bad()); }
+        let mut arena = Arena::default();
+        let hidden = arena.reserve(8192*4)?;
+        let lookup = arena.reserve(2048*4)?;
+        let winners = arena.reserve(512*4)?;
+        if dir.tensors.contains_key("output.weight") || ["token_embd.weight","output_hi.weight",
+            "output_lo.weight","output_inv_perm"].iter().any(|k| basis.blocks.contains_key(*k))
+            || dir.tensors.get("output_lo.weight").ok_or_else(bad)?.kind!=66 { return Err(bad()); }
+        let perm = super::draft::permutation(file, dir, &mut arena)?;
+        let r = Recorder { dir,basis,arena,weights:vec![],program:vec![],batch:3,ssm_heads:heads,groups };
+        let scale = scalar(dir,"expert_weights_scale",Some(1.))?;
+        let eps = scalar(dir,"attention.layer_norm_rms_epsilon",None)?;
+        if !scale.is_finite() || !eps.is_finite() || eps<=0. { return Err(bad()); }
+        let mut b = Builder { r,file,hidden,lookup,winners,perm,eps:eps.to_bits(),
+            scale:(if scale==0. {1.} else {scale}).to_bits(), taps:dim("ssm.conv_kernel",64)?,
+            width,kernel:dim("ple.conv_kernel",1024)?,order,ple:ple as usize,recurrent:raw[12..].to_vec() };
+        let triple = b.record(3)?;
+        let n = b.r.weights.len();
+        let serial = b.record(1)?;
+        if n!=b.r.weights.len() || n>1024 || serial.len()!=triple.len() { return Err(bad()); }
+        Ok(Self { arena:b.r.arena, hidden,winners,weights:b.r.weights,serial,triple })
+    }
+}
+
+#[test]
+fn records_all_layers_in_both_widths() -> io::Result<()> {
+    use super::gguf::Tensor;
+    use std::{env, fs, process, os::unix::fs::FileExt};
+    let path = env::temp_dir().join(format!("b3-main-{}", process::id()));
+    let file = File::options().create_new(true).read(true).write(true).open(&path)?;
+    fs::remove_file(path)?;
+    let perm: Vec<_> = (0..VOCAB).flat_map(u32::to_le_bytes).collect();
+    file.write_all_at(&perm,0)?;
+    file.set_len(perm.len() as u64 + 65536)?;
+    let mut dir = Directory { tensors: Default::default(), metadata: Default::default(), base: 0 };
+    for (key,n) in [
+        ("ssm.state_size",16u32),("ssm.group_count",2),("ssm.time_step_rank",4),
+        ("ssm.inner_size",64),("ple.ngram_size",2),("context_length",8192),
+        ("attention.indexer.top_k",128),("attention.value_length",256),
+        ("rope.dimension_count",64),("ssm.conv_kernel",4),("ple.conv_kernel",1),
+    ] {
+        dir.metadata.insert(format!("qwen4exp.{key}"),(4,n.to_le_bytes().to_vec()));
+    }
+    dir.metadata.insert("qwen4exp.attention.layer_norm_rms_epsilon".into(),(6,1e-6f32.to_le_bytes().to_vec()));
+    let mut rec = vec![0;41];
+    rec[0] = 1;
+    let mut ratios = vec![2;41];
+    ratios[0] = 0;
+    for (key,kind,values) in [
+        ("attention.recurrent_layers",7u32,rec),("attention.compress_ratios",0,ratios),
+        ("ple.layers",0,vec![0]),("rope.dimension_sections",0,vec![11,11,10,0]),
+    ] {
+        let raw = [kind.to_le_bytes().as_slice(), &(values.len() as u64).to_le_bytes(), &values].concat();
+        dir.metadata.insert(format!("qwen4exp.{key}"),(9,raw));
+    }
+    dir.tensors.insert("output_inv_perm".into(), Tensor {
+        kind:26, shape:vec![VOCAB.into()], bytes:perm.len() as u64, offset:0,
+    });
+    let mut insert = |key: String, shape: Vec<u64>, kind: u32| {
+        let n = shape.iter().product::<u64>();
+        dir.tensors.insert(key,Tensor { shape,kind,offset:perm.len() as u64,
+            bytes:match kind { 66=>n/128*80,68=>n/128*108,_=>n*4 } });
+    };
+    for i in 0..40 {
+        let mut vectors = vec![("hc_attn_norm.weight",8192),("hc_ffn_norm.weight",8192)];
+        let mut mats = vec![
+            ("hc_attn_down_inject",8192,260),("hc_attn_up",256,8192),
+            ("hc_ffn_down_inject",8192,260),("hc_ffn_up",256,8192),
+            ("ffn_gate_inp",2048,256),("ffn_gate_shexp",2048,512),
+            ("ffn_up_shexp",2048,512),("ffn_down_shexp",512,2048),("ffn_gate_inp_shexp",2048,1),
+        ];
+        if i==0 {
+            vectors.extend([("ple_norm_key.weight",8192),("ple_norm_query.weight",8192),
+                ("ple_norm_conv.weight",8192),("ple_conv1d.weight",8192),("ssm_conv1d.weight",512),
+                ("ssm_a",4),("ssm_dt.bias",4),("ssm_norm.weight",16)]);
+            mats.extend([("ple_key",2048,8192),("ple_value",2048,2048),
+                ("attn_qkv_gate",2048,192),("ssm_beta_alpha",2048,8),("ssm_out",64,2048)]);
+        } else {
+            vectors.extend([("attn_q_norm.weight",256),("attn_k_norm.weight",256)]);
+            mats.extend([("attn_q",2048,8192),("attn_k",2048,512),("attn_v",2048,512),("attn_output",4096,2048)]);
+        }
+        for (key,n) in vectors { insert(format!("blk.{i}.{key}"),vec![n],0); }
+        for (key,w,h) in mats { insert(format!("blk.{i}.{key}.weight"),vec![w,h],0); }
+        for (key,w,h) in [("gate",2048,512),("up",2048,512),("down",512,2048)] {
+            insert(format!("blk.{i}.ffn_{key}_exps.weight"),vec![w,h,256],66);
+        }
+    }
+    insert("output_hc_norm.weight".into(),vec![8192],0);
+    insert("output_hc_down.weight".into(),vec![8192,256],0);
+    insert("output_hc_up.weight".into(),vec![256,8192],0);
+    insert("output_hi.weight".into(),vec![2048,40960],68);
+    insert("output_lo.weight".into(),vec![2048,207360],66);
+    let g = Target::load(&file,&dir,&Basis::default())?;
+    assert_eq!(g.arena.states().len(),81);
+    assert_eq!(g.weights.len(),645);
+    for (a,b) in g.serial.iter().zip(&g.triple) {
+        assert_eq!((a.op,a.weight),(b.op,b.weight));
+        if a.op==16 { assert_eq!((a.params[4],b.params[4]),(1,3)); }
+    }
+    assert_eq!(g.serial.iter().filter(|c| c.op==5).count(),40);
+    assert_eq!(g.triple.last().unwrap().op,15);
+    Ok(())
+}
