@@ -1,10 +1,14 @@
 //! Isolated native TG64 worker. The supervisor verifies all inputs before launch.
 mod guard;
 pub mod record;
-use b3::{draft::Draft, engine::{Graph, Session}, model::Model, prism::Basis, target::Target};
+use b3::{draft::Draft, engine::{Graph, Session, WaitMode}, model::Model, prism::Basis, target::Target};
 use std::{env, io, process::ExitCode};
 
-const ORDER: [&str;4] = ["delta_mixer","gu_wg32","gu_wg32","delta_mixer"];
+use WaitMode::{Synchronous as S, Immediate as I, Sleep45 as P};
+const ORDER: [WaitMode; 18] = [S,I,P, P,I,S, I,P,S, S,P,I, P,S,I, I,S,P];
+fn label(mode:WaitMode) -> &'static str {
+    match mode { S=>"delta_mixer", I=>"async_wait", P=>"async_sleep45" }
+}
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "failed B3 validation")
 }
@@ -56,22 +60,29 @@ fn run() -> io::Result<()> {
     if replay.first!=reference[0] || replay.tokens!=reference[1..] { return Err(invalid()); }
     let mut state = Vec::new();
     if !session.state_matches(target.arena.states(), &mut state)? { return Err(invalid()); }
-    eprintln!("timing four balanced ABBA rounds");
+    eprintln!("timing balanced verification wait modes");
     let mut trials = Vec::new();
     let mut cpu_ns = Vec::new();
-    for i in 0..16 {
+    for mode in ORDER {
+        session.wait_mode(mode);
+        let wall_start = std::time::Instant::now();
         let before = thread_clock()?;
-        let trial = session.paired_trial(&mut model.gather, ORDER[i%4]=="gu_wg32").map_err(|_| invalid())?;
-        cpu_ns.push(thread_clock()?.checked_sub(before).ok_or_else(invalid)?);
+        let trial = session.trial(&mut model.gather).map_err(|_| invalid())?;
+        let used=thread_clock()?.checked_sub(before).ok_or_else(invalid)?;
+        cpu_ns.push((used, wall_start.elapsed().as_nanos()));
         if !trial.matches_replay(&replay) || trial.elapsed_ns==0 { return Err(invalid()); }
         trials.push(trial);
     }
     eprintln!("checking final replay and state spans");
-    let candidate = session.paired_trial(&mut model.gather,true).map_err(|_| invalid())?;
-    if !candidate.matches_replay(&replay) || !session.state_matches(target.arena.states(), &mut state)? {
-        return Err(invalid());
+    for mode in [I,P] {
+        session.wait_mode(mode);
+        let candidate=session.trial(&mut model.gather).map_err(|_| invalid())?;
+        if !candidate.matches_replay(&replay) || !session.state_matches(target.arena.states(), &mut state)? {
+            return Err(invalid());
+        }
     }
-    let after = session.trial(&mut model.gather).map_err(|_| invalid())?;
+    session.wait_mode(S);
+    let after=session.trial(&mut model.gather).map_err(|_|invalid())?;
     if !after.matches_replay(&replay) || !session.state_matches(target.arena.states(), &mut state)? {
         return Err(invalid());
     }
@@ -79,13 +90,13 @@ fn run() -> io::Result<()> {
     eprintln!("validating timing records");
     write_evidence(&trials, &reference, teacher, serial.len(), triple.len(), session.device[2])?;
     for (i, trial) in trials.iter().enumerate() {
-        println!("trial={} submitting_thread_cpu_ns={} thread_cpu_percent={:.2}",
-                 i,cpu_ns[i],100. * cpu_ns[i] as f64 / trial.elapsed_ns as f64);
+        println!("trial={} arm={} submitting_thread_cpu_ns={} session_wall_ns={} thread_cpu_percent={:.2}",
+                 i,label(ORDER[i]),cpu_ns[i].0,cpu_ns[i].1,100. * cpu_ns[i].0 as f64 / cpu_ns[i].1 as f64);
         let blocks = trial.steps.iter().filter(|s| s.batch==3).count();
         let accepted: usize = trial.steps.iter().map(|s| s.committed-1).sum();
         let queue: u64 = trial.steps.iter().map(|s| s.verify_ns).sum();
         println!("trial={} tokens=64 elapsed_ns={} tok_s={:.5} blocks={} accepted={} target_queue_ns={} arm={}",
-                 i,trial.elapsed_ns,trial.tokens_per_second().ok_or_else(invalid)?,blocks,accepted,queue,ORDER[i%4]);
+                 i,trial.elapsed_ns,trial.tokens_per_second().ok_or_else(invalid)?,blocks,accepted,queue,label(ORDER[i]));
     }
     Ok(())
 }
@@ -115,7 +126,7 @@ fn write_evidence(trials:&[b3::Trial], ids:&[u32;65], teacher:[u32;64],
     let reference=record::Reference {first:ids[0],tokens:ids[1..].try_into().unwrap(),teacher:Some(teacher)};
     let calls=record::Dispatches {serial:serial as u64,verify:verify as u64,draft:40,prime:11};
     record::write_labeled(&out.join("mtp4.json"),"causal_mtp3_delta_mixer_fp16",
-                  &ORDER.repeat(4),trials,&calls,&reference,0)?;
+                  &ORDER.map(label),trials,&calls,&reference,0)?;
     let mut receipt=File::create_new(out.join("native-decode.json"))?;
     writeln!(receipt,r#"{{"status":"ok","run_id":"{run}","frequency_hz":{frequency},"method":"rust_b3"}}"#)
 }

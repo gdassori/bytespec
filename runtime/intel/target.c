@@ -5,6 +5,7 @@
 #include "pack.h"
 #include <math.h>
 #include <unistd.h>
+#include <time.h>
 
 typedef uint32_t U;
 enum { ARENA = 66u*1024*1024, FRAME = 3456, HIDDEN = 8192, VOCAB = 248320,
@@ -137,7 +138,8 @@ typedef struct {
     ze_device_handle_t dev;
     ze_context_handle_t ctx;
     ze_module_handle_t module;
-    ze_command_queue_handle_t queue;
+    ze_command_queue_handle_t queue, verifier_queue;
+    U wait_mode;
     ze_command_list_handle_t lists[ALL_LISTS];
     ze_kernel_handle_t kernels[KERNELS+1];
     Matrix matrices[MAX_MAT];
@@ -870,9 +872,31 @@ unsigned char *bs_frames(Engine *e, U bytes) {
     return e->frames;
 }
 
+// Only the B3 verifier opts into this queue. Calls always return after
+// completion so that shared frame and recurrent state lifetimes are unchanged.
+void bs_wait_mode(Engine *e, U mode) {
+    if (!e || mode > 2) fail("Invalid verification wait mode");
+    if (mode && !e->verifier_queue) {
+        ze_command_queue_desc_t qd = {.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC,
+            .ordinal = e->ordinal, .mode = ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS};
+        ZE(zeCommandQueueCreate(e->ctx, e->dev, &qd, &e->verifier_queue));
+    }
+    e->wait_mode = mode;
+}
+
 static uint64_t submit(Engine *e, U selected) {
     uint64_t start = now_ns();
-    ZE(zeCommandQueueExecuteCommandLists(e->queue, 1, &e->lists[selected], NULL));
+    if (e->wait_mode && selected == TRIPLE_DELTA_MIXER) {
+        ZE(zeCommandQueueExecuteCommandLists(e->verifier_queue, 1, &e->lists[selected], NULL));
+        // Interruptions fall through to the same mandatory completion wait.
+        if (e->wait_mode == 2) {
+            const struct timespec pause = {.tv_nsec = 45000000};
+            (void)nanosleep(&pause, NULL);
+        }
+        ZE(zeCommandQueueSynchronize(e->verifier_queue, UINT64_MAX));
+    } else {
+        ZE(zeCommandQueueExecuteCommandLists(e->queue, 1, &e->lists[selected], NULL));
+    }
     return now_ns() - start;
 }
 
@@ -1083,6 +1107,7 @@ void bs_timestamps(Engine *e, uint64_t *timestamps, U count) {
 
 void bs_destroy(Engine *e) {
     for (U i=0; i<ALL_LISTS; i++) if (e->lists[i]) ZE(zeCommandListDestroy(e->lists[i]));
+    if (e->verifier_queue) ZE(zeCommandQueueDestroy(e->verifier_queue));
     ZE(zeCommandQueueDestroy(e->queue));
     for (U i=0; i<=KERNELS; i++) if (e->kernels[i]) ZE(zeKernelDestroy(e->kernels[i]));
     for (U i=0; i<e->count; i++) {

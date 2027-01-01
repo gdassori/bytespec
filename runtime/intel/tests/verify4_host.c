@@ -41,10 +41,17 @@ static int fault;
 
 // Supply deterministic GPU outputs through the actual synchronous queue ABI.
 // Invalid speculative rows must never leak into the returned hidden prefix.
+static U waits;
+ze_result_t zeCommandQueueSynchronize(ze_command_queue_handle_t queue, uint64_t timeout) {
+    assert(queue == engine.verifier_queue && timeout == UINT64_MAX);
+    ++waits;
+    return ZE_RESULT_SUCCESS;
+}
+
 ze_result_t zeCommandQueueExecuteCommandLists(ze_command_queue_handle_t queue, U count,
                                               ze_command_list_handle_t *lists,
                                               ze_fence_handle_t fence) {
-    assert(queue == engine.queue && count == 1 && !fence && *lists == engine.lists[selected]);
+    assert(queue == (engine.wait_mode && selected == TRIPLE_DELTA_MIXER ? engine.verifier_queue : engine.queue) && count == 1 && !fence && *lists == engine.lists[selected]);
     assert(engine.cursor == position && arena[0] == position && arena[1] == position%4);
     assert(!memcmp(raw, frames, batch*FRAME));
     if (batch < 4) assert(frames[batch*FRAME] == 0xff);
@@ -915,6 +922,12 @@ int main(void) {
                                v == TRACE_MIXER_READS || v == TRACE_DELTA_MIXER));
         mixed_rejections(v, 3);
     }
+    assert(!waits);
+    engine.verifier_queue = (ze_command_queue_handle_t)(uintptr_t)42;
+    engine.wait_mode = 1;
+    mixed_rejections(TRIPLE_DELTA_MIXER, 3);
+    assert(waits > 0);
+    engine.wait_mode = 0;
     mixed_rejections(REUSE_PAIR, 2);
     MUST_FAIL(bs_verify4(&engine, 1, NULL, raw, ids, NULL, &accepted));
     MUST_FAIL(bs_state(&engine, ARENA-1, 2));

@@ -311,3 +311,17 @@ impl Session<'_> {
         Ok((replay,ids))
     }
 }
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+#[repr(u32)]
+pub enum WaitMode { Synchronous, Immediate, Sleep45 }
+
+extern "C" {
+    fn bs_wait_mode(e: *mut c_void, mode: u32);
+}
+
+impl Session<'_> {
+    pub fn wait_mode(&mut self, mode: WaitMode) {
+        unsafe { bs_wait_mode(self.target.0.as_ptr(), mode as u32); }
+    }
+}
