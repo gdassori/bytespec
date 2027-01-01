@@ -1,5 +1,6 @@
 //! Fixed-width B3 control loop for the synchronous Intel target.c ABI.
 //! Compile with rustc --edition=2021 --test b3.rs for CPU-only controls.
+pub mod gather;
 use std::{ffi::c_void, ptr, time::Instant};
 
 const SEED: u32 = 248044;
