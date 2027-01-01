@@ -12,6 +12,15 @@ fn run() -> io::Result<()> {
     let mut model = Model::load(&core, &table)?;
     let draft = b3::draft::Draft::load(&core, &model.core)?;
     println!("draft_commands={} draft_weights={}", draft.program.len(), draft.weights.len());
+    let basis = b3::prism::Basis::load(&model.core)?;
+    println!("prism_weights={}", basis.blocks.len());
+    let mut stacks = 0;
+    for layer in 0..40 {
+        for down in [false, true] {
+            stacks += b3::tiers::load(&core, &model.core, layer, down)?.len();
+        }
+    }
+    println!("expert_stacks={stacks}");
     let mut frame = [0; 3456];
     model.gather.frame(&[b3::SEED], &mut frame)?;
     println!("core_tensors={} ple_scale={} seed_frame_bytes={}",

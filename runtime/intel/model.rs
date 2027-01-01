@@ -9,7 +9,7 @@ fn bad() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "unexpected Qwen4 embedding metadata")
 }
 
-fn integer(kind: u32, bytes: &mut &[u8]) -> io::Result<u64> {
+pub(crate) fn integer(kind: u32, bytes: &mut &[u8]) -> io::Result<u64> {
     let n = match kind {
         0 | 1 => 1, 2 | 3 => 2, 4 | 5 => 4, 10 | 11 => 8,
         _ => return Err(bad()),
@@ -20,7 +20,7 @@ fn integer(kind: u32, bytes: &mut &[u8]) -> io::Result<u64> {
     Ok(u64::from_le_bytes(buf))
 }
 
-fn string<'a>(bytes: &mut &'a [u8]) -> io::Result<&'a str> {
+pub(crate) fn string<'a>(bytes: &mut &'a [u8]) -> io::Result<&'a str> {
     let n = usize::try_from(integer(10, bytes)?).map_err(|_| bad())?;
     let (head, tail) = bytes.split_at_checked(n).ok_or_else(bad)?;
     *bytes = tail;
@@ -33,7 +33,7 @@ impl Directory {
         integer(*ty, &mut raw.as_slice())
     }
 
-    fn array(&self, key: &str, count: usize) -> io::Result<Vec<u64>> {
+    pub(crate) fn array(&self, key: &str, count: usize) -> io::Result<Vec<u64>> {
         let (9, data) = self.metadata.get(key).ok_or_else(bad)? else { return Err(bad()); };
         let mut bytes = data.as_slice();
         let ty = integer(4, &mut bytes)? as u32;
