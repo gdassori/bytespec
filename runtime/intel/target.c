@@ -37,7 +37,8 @@ enum { BASELINE, PAIRED, TUNED, HALF_INPUT, KV16, RESTORE_SHARED, RESTORE_MIXER,
        TRIPLE_QKV_TILE, TRACE_QKV_TILE, TRIPLE_GU2_BLOCK, TRACE_GU2_BLOCK,
        TRIPLE_QKV_DELTA, TRACE_QKV_DELTA,
        TRIPLE_QKV_READS, TRACE_QKV_READS, TRIPLE_MIXER_READS, TRACE_MIXER_READS,
-       TRIPLE_DELTA_MIXER, TRACE_DELTA_MIXER, TRIPLE_GU_WG32, LISTS,
+       TRIPLE_DELTA_MIXER, TRACE_DELTA_MIXER, TRIPLE_GU_WG32,
+       TRIPLE_DM_QKV_FIXED, TRIPLE_DM_QKV_BLOCK, LISTS,
        MTP_FULL = LISTS, MTP_PRIME, MTP_QUAD_FULL, MTP_QUAD_PRIME, ALL_LISTS };
 enum { MTP_PREFIX = 12, MTP_COMMANDS = 41, MTP_ROW = 1280, MTP_ROWS = 40960,
        MTP_HC_BYTES = HIDDEN*sizeof(float), MTP_FRAME_BYTES = MTP_ROW+3*MTP_HC_BYTES };
@@ -70,12 +71,12 @@ static int is_triple_trace(U variant) {
 
 static int is_triple(U variant) {
     return (variant >= TRIPLE_BASE && variant <= TRACE_TRIPLE_BOTH) ||
-           (variant >= TRIPLE_GU2 && variant <= TRIPLE_GU_WG32);
+           (variant >= TRIPLE_GU2 && variant <= TRIPLE_DM_QKV_BLOCK);
 }
 
 static int is_down4(U variant) {
     return variant == TRIPLE_DOWN4 || variant == TRACE_DOWN4 ||
-           (variant >= TRIPLE_SELECTIVE4 && variant <= TRIPLE_GU_WG32);
+           (variant >= TRIPLE_SELECTIVE4 && variant <= TRIPLE_DM_QKV_BLOCK);
 }
 
 static int is_fixed(U variant) {
@@ -83,13 +84,13 @@ static int is_fixed(U variant) {
 }
 
 static int is_selective(U variant) {
-    return variant >= TRIPLE_SELECTIVE && variant <= TRIPLE_GU_WG32;
+    return variant >= TRIPLE_SELECTIVE && variant <= TRIPLE_DM_QKV_BLOCK;
 }
 
 static int uses_fixed_delta(U variant) {
     return variant == TRIPLE_QKV_DELTA || variant == TRACE_QKV_DELTA ||
            variant == TRIPLE_DELTA_MIXER || variant == TRACE_DELTA_MIXER ||
-           variant == TRIPLE_GU_WG32;
+           variant == TRIPLE_GU_WG32 || variant == TRIPLE_DM_QKV_FIXED || variant == TRIPLE_DM_QKV_BLOCK;
 }
 
 static int is_block_gate_up(U variant) {
@@ -450,10 +451,11 @@ static int ssm_qkv(U width, U rows) {
 static U selective_tile(U variant, U width, U rows) {
     const int mixer_reads = variant == TRIPLE_MIXER_READS || variant == TRACE_MIXER_READS ||
                             variant == TRIPLE_DELTA_MIXER || variant == TRACE_DELTA_MIXER ||
-           variant == TRIPLE_GU_WG32;
+           variant == TRIPLE_GU_WG32 || variant == TRIPLE_DM_QKV_FIXED || variant == TRIPLE_DM_QKV_BLOCK;
     if (mixer_up(width, rows)) return mixer_reads ? TILE3_PLANES_BLOCK : TILE3_PLANES;
     if (ssm_qkv(width, rows)) {
-        if (variant == TRIPLE_QKV_READS || variant == TRACE_QKV_READS) return TILE3_PLANES_BLOCK;
+        if (variant == TRIPLE_DM_QKV_FIXED) return TILE3_QKV;
+        if (variant == TRIPLE_DM_QKV_BLOCK || variant == TRIPLE_QKV_READS || variant == TRACE_QKV_READS) return TILE3_PLANES_BLOCK;
         if (mixer_reads || variant == TRIPLE_QKV_PLANES || variant == TRACE_QKV_PLANES ||
             uses_fixed_delta(variant) || is_block_gate_up(variant)) return TILE3_PLANES;
         if (variant == TRIPLE_QKV_TILE || variant == TRACE_QKV_TILE) return TILE3;
