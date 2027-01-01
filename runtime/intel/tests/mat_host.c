@@ -182,6 +182,13 @@ uint simulate_tile3_mixer(float *arena, uint *p, const uchar *weights) {
     return simulate_tiles(arena, p, weights, tile3_mixer, 3);
 }
 
+uint simulate_tile3_planes_block(float *arena, uint *p, const uchar *weights) {
+    block_reads = 0;
+    uint active = simulate_tiles(arena, p, weights, tile3_planes_block, 3);
+    // Planar odd tails still read one activation tile for the last row.
+    return block_reads == active*(p[2]/128)*3*16 ? active : UINT32_MAX;
+}
+
 uint simulate_tile3_planes(float *arena, uint *p, const uchar *weights) {
     return simulate_tiles(arena, p, weights, tile3_planes, 3);
 }

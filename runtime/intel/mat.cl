@@ -520,7 +520,8 @@ kernel void dense3_signed(global float *a, global const uint *p, global const uc
 // activation load feeds both adjacent rows and six independent MAD chains.
 // The reductions remain private to each row and preserve FP32 block order.
 BS_MAT_INLINE void bs_tile3(global float *a, global const uint *p, global const uchar *w,
-                            int signed5, int planar, uint fixed_width, uint fixed_rows) {
+                            int signed5, int planar, uint fixed_width, uint fixed_rows,
+                            int block_input) {
     const uint tile = get_group_id(0) + get_num_groups(0) * get_group_id(1);
     const uint row = 4*tile + 2*get_sub_group_id(), lane = get_sub_group_local_id();
     const uint width = fixed_width ? fixed_width : p[2];
@@ -564,14 +565,27 @@ BS_MAT_INLINE void bs_tile3(global float *a, global const uint *p, global const 
             const float ls = bs_half_load(planar ? w + 80*total + 2*li : left + 80*blocks + 2*b);
             const float rs = bs_half_load(planar ? w + 80*total + 2*ri : right + 80*blocks + 2*b);
             global const float *v = x + 128*b;
+            // The block address is uniform across all 16 lanes. Component
+            // j corresponds to the same column as v[16*j] in the control.
+            uint8 x0, x1, x2;
+            if (block_input) {
+                global const uint *base = (global const uint *)(a + p[0] + 128*b);
+                x0 = intel_sub_group_block_read8(base);
+                x1 = intel_sub_group_block_read8(base + width);
+                x2 = intel_sub_group_block_read8(base + 2*width);
+            }
             const float wl = bs_u27_weight3(ll, lh, 0, signed5);
             const float wr = bs_u27_weight3(rl, rh, 0, signed5);
-            const float a0 = v[0], a1 = v[width], a2 = v[2*width];
+            const float a0 = block_input ? as_float(x0[0]) : v[0];
+            const float a1 = block_input ? as_float(x1[0]) : v[width];
+            const float a2 = block_input ? as_float(x2[0]) : v[2*width];
             float dl0 = wl*a0, dl1 = wl*a1, dl2 = wl*a2;
             float dr0 = wr*a0, dr1 = wr*a1, dr2 = wr*a2;
             #pragma unroll 7
             for (uint j = 1; j < 8; ++j) {
-                const float u0 = v[16*j], u1 = v[width+16*j], u2 = v[2*width+16*j];
+                const float u0 = block_input ? as_float(x0[j]) : v[16*j];
+                const float u1 = block_input ? as_float(x1[j]) : v[width+16*j];
+                const float u2 = block_input ? as_float(x2[j]) : v[2*width+16*j];
                 const float gl = bs_u27_weight3(ll, lh, j, signed5);
                 const float gr = bs_u27_weight3(rl, rh, j, signed5);
                 dl0 = bs_mad16(gl, u0, dl0);
@@ -612,29 +626,34 @@ BS_MAT_INLINE void bs_tile3(global float *a, global const uint *p, global const 
 
 __attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(32, 1, 1)))
 kernel void tile3(global float *a, global const uint *p, global const uchar *w) {
-    bs_tile3(a, p, w, 0, 0, 0, 0);
+    bs_tile3(a, p, w, 0, 0, 0, 0, 0);
 }
 
 __attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(32, 1, 1)))
 kernel void tile3_signed(global float *a, global const uint *p, global const uchar *w) {
-    bs_tile3(a, p, w, 1, 0, 0, 0);
+    bs_tile3(a, p, w, 1, 0, 0, 0, 0);
 }
 
 __attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(32, 1, 1)))
 kernel void tile3_planes(global float *a, global const uint *p, global const uchar *w) {
-    bs_tile3(a, p, w, 1, 1, 0, 0);
+    bs_tile3(a, p, w, 1, 1, 0, 0, 0);
+}
+
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(32, 1, 1)))
+kernel void tile3_planes_block(global float *a, global const uint *p, global const uchar *w) {
+    bs_tile3(a, p, w, 1, 1, 0, 0, 1);
 }
 
 // Keep both plane offsets and the two row pitches constant in the hot
 // loops. These are the only shapes admitted by the fixed B3 recorder.
 __attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(32, 1, 1)))
 kernel void tile3_qkv(global float *a, global const uint *p, global const uchar *w) {
-    bs_tile3(a, p, w, 1, 1, 2048, 12288);
+    bs_tile3(a, p, w, 1, 1, 2048, 12288, 0);
 }
 
 __attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(32, 1, 1)))
 kernel void tile3_mixer(global float *a, global const uint *p, global const uchar *w) {
-    bs_tile3(a, p, w, 1, 1, 256, 8192);
+    bs_tile3(a, p, w, 1, 1, 256, 8192, 0);
 }
 
 // Read exactly 128 FP32 values per position and subgroup. The base must

@@ -30,6 +30,9 @@ class QuadTests(unittest.TestCase):
                 (cls.host.simulate_triple, [ptr, ptr, ptr], None),
                 (cls.host.simulate_dense3, [ptr, ptr, ptr], None),
                 (cls.host.simulate_tile3, [ptr, ptr, ptr], U),
+                (cls.host.simulate_tile3_planes, [ptr]*3, U),
+                (cls.host.simulate_tile3_planes_block, [ptr]*3, U),
+                (cls.host.repack_planes, [ptr, ptr, U, ct.c_size_t, ct.c_size_t, ct.c_size_t], ct.c_int),
                 (cls.host.simulate_tile3_block, [ptr, ptr, ptr], U),
                 (cls.host.simulate_tile4, [ptr, ptr, ptr], U),
                 (cls.host.simulate_quad, [ptr, ptr, ptr], None),
@@ -146,6 +149,25 @@ class QuadTests(unittest.TestCase):
                 self.assertEqual(self.host.simulate_tile3(control, p, buf), (rows+1)//2)
                 self.assertEqual(self.host.simulate_tile3_block(result, p, buf), (rows+1)//2)
                 self.check_output(control, result, y, 3*rows)
+
+    def test_planar_activation_reads(self):
+        for width, rows, x in ((2048, 12288, 17), (256, 8192, 18), (256, 8195, 19)):
+            with self.subTest(width=width, rows=rows):
+                weights = self.packed(66, width, rows)
+                planes = ct.create_string_buffer(len(weights))
+                self.assertEqual(self.host.repack_planes(weights, planes, width, rows, 0, rows), 1)
+                y = x + 3*width + 9
+                control = (F * (y + 3*rows + 16))()
+                ct.memset(control, 0xff, ct.sizeof(control))
+                control[x:x+3*width] = [self.rng.uniform(-1, 1) for _ in range(3*width)]
+                result = type(control).from_buffer_copy(control)
+                p = (U*32)(x, y, width, rows, 3, 66, self.host.packed_bytes(66, width),
+                           0, 0, 0, 0, 1, 256)
+                self.assertEqual(self.host.simulate_tile3_planes(control, p, planes), (rows+1)//2)
+                self.assertEqual(self.host.simulate_tile3_planes_block(result, p, planes), (rows+1)//2)
+                self.check_output(control, result, y, 3*rows)
+                p[4] = 4
+                self.assertEqual(self.host.simulate_tile3_planes_block(None, p, None), 0)
 
     def test_tile3_block_rejects_medium_projections(self):
         for width in (512, 2048, 4096):

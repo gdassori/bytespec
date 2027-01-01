@@ -15,7 +15,7 @@ enum { ARENA = 66u*1024*1024, FRAME = 3456, HIDDEN = 8192, VOCAB = 248320,
        DENSE3_SIGNED = 102, TILE3_PLANES = 103, TILE4 = 104, GROUP_DOWN2 = 105,
        GROUP_GU2 = 106, TILE3_BLOCK = 107, TILE3_QKV = 108, TILE3_MIXER = 109,
        GROUP_DOWN4 = 110, GROUP_GU2_BLOCK = 111, MAT8_QUAD = 112,
-       DELTA16_B3 = 113, KERNELS = DELTA16_B3,
+       DELTA16_B3 = 113, TILE3_PLANES_BLOCK = 114, KERNELS = TILE3_PLANES_BLOCK,
        SIGNED_LIMIT = 1536u*1024*1024,
        LAYERS = 40, ROUTE_WORDS = 64*LAYERS,
        EMBED = 17, WINNER = 18, CONTROL = 19, MAT_BASE = 20 };
@@ -34,7 +34,8 @@ enum { BASELINE, PAIRED, TUNED, HALF_INPUT, KV16, RESTORE_SHARED, RESTORE_MIXER,
        TRIPLE_DOWN4, TRACE_DOWN4, TRIPLE_SELECTIVE, TRACE_SELECTIVE,
        TRIPLE_SELECTIVE4, TRACE_SELECTIVE4, TRIPLE_QKV_PLANES, TRACE_QKV_PLANES,
        TRIPLE_QKV_TILE, TRACE_QKV_TILE, TRIPLE_GU2_BLOCK, TRACE_GU2_BLOCK,
-       TRIPLE_QKV_DELTA, TRACE_QKV_DELTA, LISTS,
+       TRIPLE_QKV_DELTA, TRACE_QKV_DELTA,
+       TRIPLE_QKV_READS, TRACE_QKV_READS, TRIPLE_MIXER_READS, TRACE_MIXER_READS, LISTS,
        MTP_FULL = LISTS, MTP_PRIME, MTP_QUAD_FULL, MTP_QUAD_PRIME, ALL_LISTS };
 enum { MTP_PREFIX = 12, MTP_COMMANDS = 41, MTP_ROW = 1280, MTP_ROWS = 40960,
        MTP_HC_BYTES = HIDDEN*sizeof(float), MTP_FRAME_BYTES = MTP_ROW+3*MTP_HC_BYTES };
@@ -60,17 +61,18 @@ static int is_triple_trace(U variant) {
            variant == TRACE_SIBLINGS || variant == TRACE_FIXED || variant == TRACE_DOWN4 ||
            variant == TRACE_SELECTIVE || variant == TRACE_SELECTIVE4 ||
            variant == TRACE_QKV_PLANES || variant == TRACE_QKV_TILE ||
-           variant == TRACE_GU2_BLOCK || variant == TRACE_QKV_DELTA;
+           variant == TRACE_GU2_BLOCK || variant == TRACE_QKV_DELTA ||
+           variant == TRACE_QKV_READS || variant == TRACE_MIXER_READS;
 }
 
 static int is_triple(U variant) {
     return (variant >= TRIPLE_BASE && variant <= TRACE_TRIPLE_BOTH) ||
-           (variant >= TRIPLE_GU2 && variant <= TRACE_QKV_DELTA);
+           (variant >= TRIPLE_GU2 && variant <= TRACE_MIXER_READS);
 }
 
 static int is_down4(U variant) {
     return variant == TRIPLE_DOWN4 || variant == TRACE_DOWN4 ||
-           (variant >= TRIPLE_SELECTIVE4 && variant <= TRACE_QKV_DELTA);
+           (variant >= TRIPLE_SELECTIVE4 && variant <= TRACE_MIXER_READS);
 }
 
 static int is_fixed(U variant) {
@@ -78,7 +80,7 @@ static int is_fixed(U variant) {
 }
 
 static int is_selective(U variant) {
-    return variant >= TRIPLE_SELECTIVE && variant <= TRACE_QKV_DELTA;
+    return variant >= TRIPLE_SELECTIVE && variant <= TRACE_MIXER_READS;
 }
 
 static int uses_fixed_delta(U variant) {
@@ -228,7 +230,7 @@ uint64_t bs_weight(Engine *e, int fd, uint64_t offset, uint64_t bytes,
 }
 
 static int planar_tile3(U op) {
-    return op == TILE3_PLANES || op == TILE3_QKV || op == TILE3_MIXER;
+    return op == TILE3_PLANES || op == TILE3_PLANES_BLOCK || op == TILE3_QKV || op == TILE3_MIXER;
 }
 
 static int tiled_triple(U op) {
@@ -254,6 +256,7 @@ static ze_kernel_handle_t get_kernel(Engine *e, U op) {
         else if (op == TILE3) strcpy(name, "tile3");
         else if (op == DENSE3_SIGNED) strcpy(name, "dense3_signed");
         else if (op == TILE3_PLANES) strcpy(name, "tile3_planes");
+        else if (op == TILE3_PLANES_BLOCK) strcpy(name, "tile3_planes_block");
         else if (op == TILE3_QKV) strcpy(name, "tile3_qkv");
         else if (op == TILE3_MIXER) strcpy(name, "tile3_mixer");
         else if (op == TILE4) strcpy(name, "tile4");
@@ -437,9 +440,11 @@ static int ssm_qkv(U width, U rows) {
 
 // Both cache preparation and kernel binding must select the same layout.
 static U selective_tile(U variant, U width, U rows) {
-    if (mixer_up(width, rows)) return TILE3_PLANES;
+    const int mixer_reads = variant == TRIPLE_MIXER_READS || variant == TRACE_MIXER_READS;
+    if (mixer_up(width, rows)) return mixer_reads ? TILE3_PLANES_BLOCK : TILE3_PLANES;
     if (ssm_qkv(width, rows)) {
-        if (variant == TRIPLE_QKV_PLANES || variant == TRACE_QKV_PLANES ||
+        if (variant == TRIPLE_QKV_READS || variant == TRACE_QKV_READS) return TILE3_PLANES_BLOCK;
+        if (mixer_reads || variant == TRIPLE_QKV_PLANES || variant == TRACE_QKV_PLANES ||
             uses_fixed_delta(variant) || is_block_gate_up(variant)) return TILE3_PLANES;
         if (variant == TRIPLE_QKV_TILE || variant == TRACE_QKV_TILE) return TILE3;
     }
@@ -658,7 +663,7 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
                     if (tiled_triple(op)) tile_count++;
                     if (op == TILE3_QKV || (is_selective(variant) && tiled_triple(op) &&
                                             ssm_qkv(m.width, m.rows))) qkv_count++;
-                    else if (op == TILE3_MIXER || (op == TILE3_PLANES && is_selective(variant)))
+                    else if (op == TILE3_MIXER || (planar_tile3(op) && is_selective(variant)))
                         mixer_count++;
                     else if (op == TILE3_BLOCK) block_count++;
                     if (op == ROUTER3) routers[m.kind]++;
@@ -760,7 +765,7 @@ static void cache_projections(Engine *e, U variant, U count, const Command *comm
     for (U i=0; i<count; ++i) {
         const Command *cmd = commands+i;
         if (cmd->op == 16 && cmd->p[5] == 66 &&
-            (!selective || selective_tile(variant, cmd->p[2], cmd->p[3]) == TILE3_PLANES))
+            (!selective || planar_tile3(selective_tile(variant, cmd->p[2], cmd->p[3]))))
             cache_signed(e, cmd);
     }
 }
