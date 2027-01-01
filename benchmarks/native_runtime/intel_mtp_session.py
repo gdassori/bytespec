@@ -9,6 +9,10 @@ from benchmarks.native_runtime.decode_worker import SEED
 
 FILE = mtp.FILE
 _TIMED = intel_kv._FIELDS - {"inputs"}
+_REPLAY = {"first_token", "tokens", "blocks", "start_ns", "elapsed_ns",
+           "state_sha256", "hidden_sha256", "teacher"}
+_PROFILE = {"first_token", "dispatches", "samples", "start_ns", "wall_ns"}
+_SAMPLE = {"token", "cursor", "winners", "queue_ns", "ticks", "begin_tick", "end_tick"}
 
 
 def _check_draft(record, expected, teacher, timed, width=4):
@@ -67,16 +71,19 @@ def _check_draft(record, expected, teacher, timed, width=4):
 
 
 def _crossover(data, expected, teacher, previous, oracle, *, order, widths, signatures, controls):
+    if not isinstance(data, dict) or set(data) != {"trials", "replays"}:
+        raise ValueError("Invalid MTP crossover fields")
     trials, replays = data["trials"], data["replays"]
-    if (set(data) != {"trials", "replays"} or not isinstance(trials, list) or
-            len(trials) != len(order) or set(replays) != set(widths)):
-        raise ValueError("Invalid MTP depth design")
+    if (not isinstance(trials, list) or len(trials) != len(order) or
+            not isinstance(replays, dict) or set(replays) != set(widths)):
+        raise ValueError("Invalid MTP crossover design")
     rates = {arm: [] for arm in order}
     times = {arm: [] for arm in widths}
     signatures, stats = dict(signatures), {}
     for arm, trial in zip(order, trials, strict=True):
         fields = _TIMED if arm == "fp16" else _TIMED | {"blocks", "draft_dispatches"}
-        if set(trial) != fields or trial["arm"] != arm or intel_kv._predictions(trial) != expected:
+        if (not isinstance(trial, dict) or set(trial) != fields or trial["arm"] != arm or
+                intel_kv._predictions(trial) != expected):
             raise ValueError("Invalid depth trial order or greedy output")
         count, extra = EMISSIONS, 0
         if arm != "fp16":
@@ -90,7 +97,8 @@ def _crossover(data, expected, teacher, previous, oracle, *, order, widths, sign
         rates[arm].append(trial["tok_s"])
     for arm, width in widths.items():
         replay = replays[arm]
-        if (not positive(replay["start_ns"]) or replay["start_ns"] < previous or
+        if (not isinstance(replay, dict) or set(replay) != _REPLAY or
+                not positive(replay["start_ns"]) or replay["start_ns"] < previous or
                 not positive(replay["elapsed_ns"]) or intel_kv._predictions(replay) != expected or
                 not intel_kv._tokens(replay["teacher"]) or replay["teacher"] != teacher or
                 any(replay[k] != oracle[k] for k in ("hidden_sha256", "state_sha256"))):
@@ -128,7 +136,8 @@ def _profiles(output, report, data, previous, replay_stats, *, width):
         variants, sparse = mtp.TRACES, "base"
         traces = data["profiles"]
         reference = data["triple"]["replays"]["base"]
-    if checksum != report["reuse4"]["sha256"] or set(traces) != set(variants):
+    if (checksum != report["reuse4"]["sha256"] or not isinstance(traces, dict) or
+            set(traces) != set(variants)):
         raise ValueError(f"Changed B{width} profile controls")
     calls = base["replays"]["both"]["dispatches"]
     blocks = reference["blocks"]
@@ -137,8 +146,11 @@ def _profiles(output, report, data, previous, replay_stats, *, width):
     stages, clocks = {}, {}
     for arm in variants:
         trace = traces[arm]
-        if (not positive(trace["start_ns"]) or trace["start_ns"] < previous or
-                trace["dispatches"] != calls):
+        fields = _SAMPLE | ({"routes"} if arm == sparse else {"route_sha256"})
+        if (not isinstance(trace, dict) or set(trace) != _PROFILE or
+                not positive(trace["start_ns"]) or trace["start_ns"] < previous or
+                trace["dispatches"] != calls or not isinstance(trace["samples"], list) or
+                any(not isinstance(s, dict) or set(s) != fields for s in trace["samples"])):
             raise ValueError(f"Invalid B{width} profile order or dispatches")
         stage, clock, wall = replay_stats({arm: trace}, control, {arm: 1625},
                                           report["frequency_hz"], report["timestamp_bits"], len(blocks))
@@ -153,18 +165,23 @@ def _profiles(output, report, data, previous, replay_stats, *, width):
     weights = intel_reuse.active_weights(routes, base["tiers"], len(blocks), data["matrix_bytes"], batch=width)
     if weights["dense_bytes_per_block"] != 1_524_453_376:
         raise ValueError("Unexpected dense matrix footprint")
+    digests = [_compact_digest(reference, width*8) for reference in routes]
     for arm in variants:
         if arm == sparse:
             continue
-        for sample, reference in zip(traces[arm]["samples"], routes, strict=True):
-            if sample.get("route_sha256") != _compact_digest(reference, width*8):
+        for sample, digest in zip(traces[arm]["samples"], digests, strict=True):
+            if sample["route_sha256"] != digest:
                 raise ValueError(f"Changed expert routes for {arm} at cursor {sample['cursor']}")
     counts = weights["routes"]
     groups = dict(direct=counts["assignments"]*2560, compact=counts["assignments"]*1280,
                   live_rows=counts["unique"]*2560)
     if width == 3:
-        # Twelve compact ranks times 512 gate/up and 1,024 paired down rows.
-        groups["down2"] = counts["assignments"] // 2 * (512 + 1024)
+        # Twelve compact ranks per layer. Pairing halves the X grid of its
+        # respective expert kernel. Block reads only affect dense projections.
+        ranks = counts["assignments"] // 2
+        groups.update(down2=ranks*(512 + 1024), gu2=ranks*(256 + 2048),
+                      block=groups["compact"], experts2=ranks*(256 + 1024),
+                      fused3=ranks*(256 + 1024))
     result = dict(median_stage_ns=stages, replay_clocks=clocks, active_weights=weights,
                   expert_workgroups=groups)
     if width == 3:

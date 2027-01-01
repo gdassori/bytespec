@@ -12,8 +12,8 @@ def check(path):
         raise ValueError("Expected ARL-H B0, IP 12.74.4")
     sections = subprocess.check_output(["readelf", "-W", "-S", path], text=True).split()
     required = {"embed", "winner", "control67", "route_gu", "dense66", "wide66", "triple", "quad", "stream_read", "dispatch_marker",
-                "delta16", "dense3", "tile3", "tile4", "dense3_signed", "tile3_signed", "tile3_planes",
-                "router3", "expert_groups", "reuse_down", "reuse_down2", "reuse_gu", "mtp_pair", *(f"op{i}" for i in range(16)),
+                "delta16", "dense3", "tile3", "tile4", "dense3_signed", "tile3_signed", "tile3_planes", "tile3_block",
+                "router3", "expert_groups", "reuse_down", "reuse_down2", "reuse_gu", "reuse_gu2", "mtp_pair", *(f"op{i}" for i in range(16)),
                 *(f"mat{i}" for i in (0, 1, 8, 64, 66, 67, 68))}
     found = {name[6:] for name in sections if name.startswith(".text.")}
     # IGC emits this empty symbol-table entry for the constant T3 scale table.

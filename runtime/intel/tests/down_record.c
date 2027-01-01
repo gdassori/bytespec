@@ -12,8 +12,26 @@ static U recording, dispatch, barriers, stamps;
 static U tiles, deltas, sel, ups, downs, dense, routers, changes;
 _Static_assert(TRIPLE_DOWN2 == 25 && TRIPLE_BOTH == 27 &&
                TRACE_DOWN2 == 29 && TRACE_TRIPLE_BOTH == 31, "B3 ABI");
+_Static_assert(TRIPLE_GU2 == 36 && TRIPLE_BLOCK == 37 &&
+               TRIPLE_EXPERTS2 == 38 && TRIPLE_FUSED3 == 39 &&
+               TRACE_GU2 == 40 && TRACE_BLOCK == 41 &&
+               TRACE_EXPERTS2 == 42 && TRACE_FUSED3 == 43, "Extended B3 ABI");
 static unsigned char source_weights[9][64];
 static float arena[256];
+
+// Expectations are independent of the production variant predicates.
+typedef struct {
+    U timed, trace, gu2, down2, block;
+} ListCase;
+static const ListCase cases[] = {
+    {TRIPLE_BOTH,     TRACE_TRIPLE_BOTH, 0, 0, 0},
+    {TRIPLE_DOWN2,    TRACE_DOWN2,       0, 1, 0},
+    {TRIPLE_GU2,      TRACE_GU2,         1, 0, 0},
+    {TRIPLE_BLOCK,    TRACE_BLOCK,       0, 0, 1},
+    {TRIPLE_EXPERTS2, TRACE_EXPERTS2,    1, 1, 0},
+    {TRIPLE_FUSED3,   TRACE_FUSED3,      1, 1, 1},
+};
+static const ListCase *expected;
 
 enum { DISPATCHES = 1625 };
 static Command commands[DISPATCHES];
@@ -62,8 +80,7 @@ ze_result_t zeCommandListAppendBarrier(ze_command_list_handle_t list, ze_event_h
     return ZE_RESULT_SUCCESS;
 }
 
-static int traced(void) { return recording == TRACE_DOWN2 || recording == TRACE_TRIPLE_BOTH; }
-static int paired(void) { return recording == TRIPLE_DOWN2 || recording == TRACE_DOWN2; }
+static int traced(void) { return recording == expected->trace; }
 
 typedef struct {
     U size, x, y, z, p[PARAMS];
@@ -93,7 +110,8 @@ ze_result_t zeCommandListAppendLaunchKernel(ze_command_list_handle_t list, ze_ke
         assert(k->args[2] == source_weights[c->weight]);
         assert(groups->groupCountY == 1 && groups->groupCountZ == 1);
         if (c->weight == 0) {
-            assert(!strcmp(k->name, "tile3") && groups->groupCountX == 2048 && k->size == 32);
+            assert(!strcmp(k->name, expected->block ? "tile3_block" : "tile3"));
+            assert(groups->groupCountX == 2048 && k->size == 32);
             ++tiles;
         } else if (c->weight == 4) {
             assert(!strcmp(k->name, "dense3") && groups->groupCountX == c->x && k->size == 16);
@@ -112,21 +130,24 @@ ze_result_t zeCommandListAppendLaunchKernel(ze_command_list_handle_t list, ze_ke
         ++deltas;
     } else if (c->op == ROUTE_GU || c->op == 16) {
         const int gu = c->op == ROUTE_GU;
+        const U paired = gu ? expected->gu2 : expected->down2;
         U *index = gu ? &ups : &downs;
-        assert(!strcmp(k->name, gu ? "reuse_gu" : paired() ? "reuse_down2" : "reuse_down"));
         assert(p[20] == 1 && p[4] == 3 && groups->groupCountZ == 12 && groups->groupCountY == 1);
-        assert(k->size == 16 && groups->groupCountX == (gu ? 512u : paired() ? 1024u : 2048u));
+        assert(k->size == 16 && groups->groupCountX == (gu ? 512u : 2048u) / (paired ? 2 : 1));
         assert(k->args[gu ? 6 : 3] == routes+64*(*index)+32);
         assert(k->args[2] == source_weights[c->weight]);
         if (gu) {
-            for (U j=0; j<3; ++j) assert(k->args[j+3] == source_weights[p[j+17]]);
+            assert(!strcmp(k->name, paired ? "reuse_gu2" : "reuse_gu"));
+            assert(p[2] == 2048 && p[3] == 512 && p[6] == 528 && p[14] == 800);
+            for (U j=0; j<3; ++j) assert(k->args[j+3] == source_weights[c->p[j+17]]);
         } else {
+            assert(!strcmp(k->name, paired ? "reuse_down2" : "reuse_down"));
             assert(p[2] == 512 && p[3] == 2048 && p[6] == 200 && p[7] == 8);
             assert(p[10] == 1 && p[11] == 256 && p[12] == 256);
         }
         ++*index;
     }
-    // The paired kernel name and X grid are the only allowed differences.
+    // Only paired experts change X. The block kernel keeps the tile grid.
     // Each parameter pointer is list-local, so compare the pointed-to words.
     Snapshot *ref = control + dispatch;
     if (recording == TRIPLE_BOTH) {
@@ -138,8 +159,13 @@ ze_result_t zeCommandListAppendLaunchKernel(ze_command_list_handle_t list, ze_ke
         memcpy(ref->p, p, sizeof(ref->p));
         memcpy(ref->args, k->args+2, sizeof(ref->args));
     } else {
-        if (paired() && c->op == 16 && c->p[7]) {
-            assert(!strcmp(ref->name, "reuse_down") && groups->groupCountX*2 == ref->x);
+        if ((expected->gu2 && c->op == ROUTE_GU) ||
+            (expected->down2 && c->op == 16 && c->p[7])) {
+            assert(!strcmp(ref->name, c->op == ROUTE_GU ? "reuse_gu" : "reuse_down"));
+            assert(groups->groupCountX*2 == ref->x);
+            ++changes;
+        } else if (expected->block && c->op == 16 && c->weight == 0) {
+            assert(!strcmp(ref->name, "tile3") && groups->groupCountX == ref->x);
             ++changes;
         } else {
             assert(!strcmp(ref->name, k->name) && groups->groupCountX == ref->x);
@@ -158,7 +184,7 @@ ze_result_t zeCommandListClose(ze_command_list_handle_t list) {
     assert(barriers == (traced() ? DISPATCHES*2+1 : DISPATCHES+1));
     assert(tiles == 123 && dense == 292 && routers == 80 && deltas == 30);
     assert(sel == LAYERS && ups == LAYERS && downs == LAYERS);
-    assert(changes == (paired() ? LAYERS : 0u));
+    assert(changes == (expected->gu2 + expected->down2)*LAYERS + expected->block*123);
     return ZE_RESULT_SUCCESS;
 }
 
@@ -220,14 +246,16 @@ static void prepare(void) {
 
 int main(void) {
     prepare();
-    const U variants[] = {TRIPLE_BOTH, TRACE_TRIPLE_BOTH, TRIPLE_DOWN2, TRACE_DOWN2};
-    for (U i=0; i<sizeof(variants)/sizeof(variants[0]); ++i) {
-        recording = variants[i];
-        U fused = bs_record(&engine, recording, DISPATCHES, commands);
-        assert(fused == LAYERS && engine.dispatches[recording] == DISPATCHES);
-        assert((uintptr_t)engine.lists[recording] == recording);
-        printf("List %u: %u dispatches, %u timestamps, %u barriers, %u downs, %u paired grids\n",
-               recording, dispatch, stamps, barriers, downs, changes);
+    for (U i=0; i<sizeof(cases)/sizeof(cases[0]); ++i) {
+        expected = cases+i;
+        for (U trace=0; trace<2; ++trace) {
+            recording = trace ? expected->trace : expected->timed;
+            U fused = bs_record(&engine, recording, DISPATCHES, commands);
+            assert(fused == LAYERS && engine.dispatches[recording] == DISPATCHES);
+            assert((uintptr_t)engine.lists[recording] == recording);
+            printf("List %u: %u dispatches, %u timestamps, %u barriers, %u kernel changes\n",
+                   recording, dispatch, stamps, barriers, changes);
+        }
     }
     return 0;
 }

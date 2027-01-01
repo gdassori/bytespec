@@ -1,6 +1,7 @@
 // Offline simulator for the storage and arithmetic surrounding the vISA
 // intrinsic. Only the physical ThinkPad run tests the instruction itself.
 #include "../pack.h"
+#include <assert.h>
 #include <math.h>
 
 typedef unsigned char uchar;
@@ -20,16 +21,16 @@ typedef uint16_t half;
 #define get_group_id(i) group[i]
 #define get_num_groups(i) grid[i]
 typedef uint uint8 __attribute__((vector_size(32)));
+static uint block_reads;
 #define BLOCK_WORD(ptr, i) ((ptr)[get_sub_group_local_id() + 16*(i)])
-#define intel_sub_group_block_read8(ptr) ((uint8){ \
+#define intel_sub_group_block_read8(ptr) (++block_reads, (uint8){ \
     BLOCK_WORD(ptr, 0), BLOCK_WORD(ptr, 1), BLOCK_WORD(ptr, 2), BLOCK_WORD(ptr, 3), \
     BLOCK_WORD(ptr, 4), BLOCK_WORD(ptr, 5), BLOCK_WORD(ptr, 6), BLOCK_WORD(ptr, 7)})
 #define barrier(flags) do { if (filling) return; } while (0)
 static uint active_lane, group[3], grid[3], result_index;
 static int filling;
-// A compact B3/B4 workgroup can visit two gate/up descriptors, each
-// accumulating one pair per token. Reductions remain separate by rank.
-static float accumulators[16];
+// Paired B3 uses two ranks, up to three members and two gate/up rows.
+static float accumulators[2*3*2*2];
 static float vload_half(uint i, const half *x);
 static float as_float(uint bits) {
     float value;
@@ -42,6 +43,7 @@ static uint as_uint(float value) {
     return bits;
 }
 static float sub_group_reduce_add(float value) {
+    assert(result_index < sizeof(accumulators)/sizeof(*accumulators));
     return accumulators[result_index++] += value;
 }
 #include "../mat.cl"
@@ -155,6 +157,15 @@ uint simulate_tile3(float *arena, uint *p, const uchar *weights) {
     return simulate_tiles(arena, p, weights, tile3, 3);
 }
 
+uint simulate_tile3_block(float *arena, uint *p, const uchar *weights) {
+    block_reads = 0;
+    uint active = simulate_tiles(arena, p, weights, tile3_block, 3);
+    // Each full pair executes three reads per block in all 16 lanes.
+    // The odd tail uses dense3 and inactive groups must not read at all.
+    uint expected = active ? (p[3]/2)*(p[2]/128)*3*16 : 0;
+    return block_reads == expected ? active : UINT32_MAX;
+}
+
 uint simulate_tile3_signed(float *arena, uint *p, const uchar *weights) {
     return simulate_tiles(arena, p, weights, tile3_signed, 3);
 }
@@ -180,9 +191,11 @@ void simulate_reuse_down(float *arena, uint *p, const uchar *weights, const uint
     simulate_groups(arena, p, weights, 0, NULL, NULL, NULL, NULL, members);
 }
 
-uint simulate_reuse_down2(float *arena, const uint *p, const uchar *weights, const uint *members) {
+static uint simulate_reuse_pairs(float *arena, const uint *p, const uchar *lo, const uchar *hi,
+                                 const uchar *up_lo, const uchar *up_hi, const uint *members,
+                                 int gate_up) {
     // Keep launch geometry independent of the descriptor under test.
-    grid[0] = 1024;
+    grid[0] = gate_up ? 256 : 1024;
     grid[1] = 1;
     grid[2] = 12;
     uint reductions = 0;
@@ -192,12 +205,22 @@ uint simulate_reuse_down2(float *arena, const uint *p, const uchar *weights, con
             memset(accumulators, 0, sizeof(accumulators));
             for (active_lane = 16; active_lane--;) {
                 result_index = 0;
-                reuse_down2(arena, p, weights, members);
+                if (gate_up) reuse_gu2(arena, p, lo, hi, up_lo, up_hi, members);
+                else reuse_down2(arena, p, lo, members);
             }
             // Lane zero consumes one reduction per output row and slot.
             reductions += result_index;
         }
     return reductions;
+}
+
+uint simulate_reuse_down2(float *arena, const uint *p, const uchar *weights, const uint *members) {
+    return simulate_reuse_pairs(arena, p, weights, NULL, NULL, NULL, members, 0);
+}
+
+uint simulate_reuse_gu2(float *arena, const uint *p, const uchar *gate_lo, const uchar *gate_hi,
+                        const uchar *up_lo, const uchar *up_hi, const uint *members) {
+    return simulate_reuse_pairs(arena, p, gate_lo, gate_hi, up_lo, up_hi, members, 1);
 }
 
 void probe_down2_grid(const uint *p, uint x, uint y, uint z) {
@@ -206,6 +229,14 @@ void probe_down2_grid(const uint *p, uint x, uint y, uint z) {
     grid[2] = z;
     group[0] = group[1] = group[2] = active_lane = 0;
     reuse_down2(NULL, p, NULL, NULL);
+}
+
+void probe_gu2_grid(const uint *p, uint x, uint y, uint z) {
+    grid[0] = x;
+    grid[1] = y;
+    grid[2] = z;
+    group[0] = group[1] = group[2] = active_lane = 0;
+    reuse_gu2(NULL, p, NULL, NULL, NULL, NULL, NULL);
 }
 
 uint reuse_stride(uint batch, uint compact, uint groups_z) {

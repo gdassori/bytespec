@@ -13,7 +13,7 @@ enum { ARENA = 66u*1024*1024, FRAME = 3456, HIDDEN = 8192, VOCAB = 248320,
        GROUP_DOWN = 94, GROUP_GU = 95, MTP_PAIR = 96,
        TRIPLE_MAT = 97, DELTA16 = 98, DENSE3 = 99, ROUTER3 = 100, TILE3 = 101,
        DENSE3_SIGNED = 102, TILE3_PLANES = 103, TILE4 = 104, GROUP_DOWN2 = 105,
-       KERNELS = GROUP_DOWN2,
+       GROUP_GU2 = 106, TILE3_BLOCK = 107, KERNELS = TILE3_BLOCK,
        SIGNED_LIMIT = 1536u*1024*1024,
        LAYERS = 40, ROUTE_WORDS = 64*LAYERS,
        EMBED = 17, WINNER = 18, CONTROL = 19, MAT_BASE = 20 };
@@ -25,7 +25,9 @@ enum { BASELINE, PAIRED, TUNED, HALF_INPUT, KV16, RESTORE_SHARED, RESTORE_MIXER,
        TRACE_DOWN, TRACE_GU, TRACE_REUSE, REUSE_TRIPLE, REUSE_PAIR,
        TRIPLE_BASE, TRIPLE_DOWN2, TRIPLE_SIGNED, TRIPLE_BOTH,
        TRACE_BASE3, TRACE_DOWN2, TRACE_SIGNED, TRACE_TRIPLE_BOTH, QUAD_DELTA, QUAD_BOTH,
-       TRACE_QUAD_BOTH, TRACE_QUAD_DELTA, LISTS,
+       TRACE_QUAD_BOTH, TRACE_QUAD_DELTA,
+       TRIPLE_GU2, TRIPLE_BLOCK, TRIPLE_EXPERTS2, TRIPLE_FUSED3,
+       TRACE_GU2, TRACE_BLOCK, TRACE_EXPERTS2, TRACE_FUSED3, LISTS,
        MTP_FULL = LISTS, MTP_PRIME, ALL_LISTS };
 enum { MTP_PREFIX = 12, MTP_COMMANDS = 41, MTP_ROW = 1280, MTP_ROWS = 40960,
        MTP_HC_BYTES = HIDDEN*sizeof(float), MTP_FRAME_BYTES = MTP_ROW+3*MTP_HC_BYTES };
@@ -46,7 +48,19 @@ static int is_quad(U variant) {
 }
 
 static int is_triple_trace(U variant) {
-    return variant >= TRACE_BASE3 && variant <= TRACE_TRIPLE_BOTH;
+    return (variant >= TRACE_BASE3 && variant <= TRACE_TRIPLE_BOTH) ||
+           (variant >= TRACE_GU2 && variant <= TRACE_FUSED3);
+}
+
+static int is_triple(U variant) {
+    return (variant >= TRIPLE_BASE && variant <= TRACE_TRIPLE_BOTH) ||
+           (variant >= TRIPLE_GU2 && variant <= TRACE_FUSED3);
+}
+
+static U triple_mode(U variant) {
+    if (!is_triple_trace(variant)) return variant;
+    return variant >= TRACE_GU2 ? TRIPLE_GU2 + (variant - TRACE_GU2) :
+                                  TRIPLE_BASE + (variant - TRACE_BASE3);
 }
 
 static int is_verification_trace(U variant) {
@@ -56,8 +70,7 @@ static int is_verification_trace(U variant) {
 // Grouped KV16 pairs are distinct from the original FP32 PAIRED control.
 static U verification_width(U variant) {
     if (is_quad(variant)) return 4;
-    if (variant == REUSE_TRIPLE || (variant >= TRIPLE_BASE && variant <= TRIPLE_BOTH) ||
-        is_triple_trace(variant)) return 3;
+    if (variant == REUSE_TRIPLE || is_triple(variant)) return 3;
     if (variant == REUSE_PAIR) return 2;
     return 0;
 }
@@ -201,12 +214,14 @@ static ze_kernel_handle_t get_kernel(Engine *e, U op) {
         else if (op == GROUP_DOWN) strcpy(name, "reuse_down");
         else if (op == GROUP_DOWN2) strcpy(name, "reuse_down2");
         else if (op == GROUP_GU) strcpy(name, "reuse_gu");
+        else if (op == GROUP_GU2) strcpy(name, "reuse_gu2");
+        else if (op == TILE3_BLOCK) strcpy(name, "tile3_block");
         else if (op == MTP_PAIR) strcpy(name, "mtp_pair");
         else if (op >= MAT_BASE) snprintf(name, sizeof(name), "mat%u", op-MAT_BASE);
         else snprintf(name, sizeof(name), "op%u", op);
         ze_kernel_desc_t desc = {.stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName=name};
         ZE(zeKernelCreate(e->module, &desc, &e->kernels[op]));
-        U size = op == WINNER ? 1 : (op == GROUP || op == TILE3 || op == TILE3_PLANES || op == TILE4) ? 32 :
+        U size = op == WINNER ? 1 : (op == GROUP || op == TILE3 || op == TILE3_BLOCK || op == TILE3_PLANES || op == TILE4) ? 32 :
                  op == WIDE66 || op == MTP_PAIR || op < CONTROL ? 128 : 16;
         ZE(zeKernelSetGroupSize(e->kernels[op], size, 1, 1));
         ZE(zeKernelSetArgumentValue(e->kernels[op], 0, sizeof(e->arena), &e->arena));
@@ -221,14 +236,14 @@ static ze_kernel_handle_t bind_kernel(Engine *e, U op, U *p, void *weight) {
     return kernel;
 }
 
-static ze_kernel_handle_t bind_gate_up(Engine *e, const Command *cmd, U *p, U batch, U *members) {
+static ze_kernel_handle_t bind_gate_up(Engine *e, const Command *cmd, U *p, U batch, U *members, int paired) {
     if (!p[2] || p[2] % 512 || !p[3] || p[3] > 32768 || p[4] != batch ||
         p[5] != 67 || p[7] != 8 || p[10] || p[12] != 256 ||
         !p[11] || p[11] >= 256 || p[15] != 256-p[11] ||
         cmd->x != p[3] || cmd->y != 1 || cmd->z != p[7]*batch)
         fail("Invalid fused gate/up geometry");
     const U ids[] = {cmd->weight, p[17], p[18], p[19]};
-    ze_kernel_handle_t kernel = bind_kernel(e, members ? GROUP_GU : ROUTE_GU, p, NULL);
+    ze_kernel_handle_t kernel = bind_kernel(e, paired ? GROUP_GU2 : members ? GROUP_GU : ROUTE_GU, p, NULL);
     for (U j=0; j<4; j++) {
         if (ids[j] >= e->count) fail("Missing expert plane");
         Matrix m = e->matrices[ids[j]];
@@ -341,7 +356,7 @@ static void check_mtp(const Engine *e, const Command *c, U count) {
 // Derive the expected width from the list, independently of the command.
 static U delta16_width(U variant) {
     if (variant == QUAD_DELTA || variant == QUAD_BOTH || is_quad_trace(variant) ||
-        (variant >= TRIPLE_BASE && variant <= TRACE_TRIPLE_BOTH))
+        is_triple(variant))
         return verification_width(variant);
     return 0;
 }
@@ -368,7 +383,8 @@ static U triple_projection(U mode, Matrix m, const U *p) {
             m.width != 4096 && m.width != 8192) fail("Invalid dense3 input width");
         const int large = (m.width == 256 || m.width == 2048) && m.rows >= 8192;
         if (mode == TRIPLE_SIGNED) op = large ? TILE3_PLANES : DENSE3_SIGNED;
-        else op = large && (mode == TRIPLE_DOWN2 || mode == TRIPLE_BOTH) ? TILE3 : DENSE3;
+        else if (large && (mode == TRIPLE_BLOCK || mode == TRIPLE_FUSED3)) op = TILE3_BLOCK;
+        else op = large && is_triple(mode) && mode != TRIPLE_BASE ? TILE3 : DENSE3;
     } else if (m.kind == 0 || m.kind == 1) {
         if (m.width != 2048 || m.rows != (m.kind ? 256u : 1u)) fail("Invalid router3 shape");
         op = ROUTER3;
@@ -465,12 +481,14 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
     const int gu = reuse && variant != REUSE_DOWN && variant != TRACE_DOWN;
     const int down = reuse && variant != REUSE_GU && variant != TRACE_GU;
     // Traces use the same projection and recurrence bindings as timed lists.
-    const U mode = is_triple_trace(variant) ? TRIPLE_BASE + (variant-TRACE_BASE3) : variant;
-    const int specialized = mode >= TRIPLE_BASE && mode <= TRIPLE_BOTH;
+    const U mode = triple_mode(variant);
+    const int specialized = is_triple(mode);
     const U delta_width = delta16_width(variant);
     const int quad_tiled = is_quad_both(variant);
-    const int down2 = mode == TRIPLE_DOWN2;
-    const int folded = down2 || mode == TRIPLE_SIGNED || mode == TRIPLE_BOTH || quad_tiled;
+    const int paired = mode == TRIPLE_EXPERTS2 || mode == TRIPLE_FUSED3;
+    const int down2 = mode == TRIPLE_DOWN2 || paired;
+    const int gu2 = mode == TRIPLE_GU2 || paired;
+    const int folded = (specialized && mode != TRIPLE_BASE) || quad_tiled;
     const U expected_tiles = folded ? 123u : 0u;
     U delta_count = 0, dense_count = 0, tile_count = 0, routers[2] = {0};
     U fused = 0, grouped = 0, projected = 0, selection = 0;
@@ -512,7 +530,13 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
             if (p[20]) fail("Unexpected gate/up mode");
             p[20] = folded;
             if (folded) fold_experts(&groups, 512, batch);
-            kernel = bind_gate_up(e, cmd, p, batch, gu ? members : NULL);
+            kernel = bind_gate_up(e, cmd, p, batch, gu ? members : NULL, gu2);
+            if (gu2) {
+                if (!gu || !members || batch != 3 || p[6] != 528 || p[14] != 800 ||
+                    groups.groupCountX != 512 || groups.groupCountY != 1 || groups.groupCountZ != 12)
+                    fail("Invalid paired gate/up grid");
+                groups.groupCountX /= 2;
+            }
             fused++;
         } else if (op == 16 || op == DENSE66 || op == WIDE66) {
             if (cmd->weight >= e->count) fail("Missing matrix");
@@ -531,7 +555,7 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
                 if (op == TRIPLE_MAT && specialized) {
                     op = triple_projection(mode, m, p);
                     if (m.kind == 66) dense_count++;
-                    if (op == TILE3 || op == TILE3_PLANES) tile_count++;
+                    if (op == TILE3 || op == TILE3_BLOCK || op == TILE3_PLANES) tile_count++;
                     if (op == ROUTER3) routers[m.kind]++;
                 }
                 if (op == QUAD_MAT && quad_tiled && tile4_projection(m, p)) {
@@ -566,7 +590,7 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
             p[12] = 256;
             groups.groupCountX = m.rows < 32768 ? m.rows : 32768;
             groups.groupCountY = (m.rows + groups.groupCountX-1) / groups.groupCountX;
-            if (op == TILE3 || op == TILE3_PLANES || op == TILE4) groups = tile_grid(m.rows);
+            if (op == TILE3 || op == TILE3_BLOCK || op == TILE3_PLANES || op == TILE4) groups = tile_grid(m.rows);
             if (op == GROUP_DOWN2) pair_down_grid(&groups, batch, m);
         } else if (op == 4 && p[7]) {
             if (variant != HALF_INPUT || p[7] != 1 || i+1 >= count ||
@@ -667,7 +691,7 @@ void bs_mtp_reset(Engine *e, const float *initial, size_t n) {
 
 // Only the matched native candidates support direct target input staging.
 static U direct_frame_bytes(U variant) {
-    if (variant >= TRIPLE_BASE && variant <= TRACE_TRIPLE_BOTH) return 3*FRAME;
+    if (is_triple(variant)) return 3*FRAME;
     if (variant == QUAD_BOTH || is_quad_trace(variant)) return 4*FRAME;
     return 0;
 }

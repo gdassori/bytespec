@@ -11,7 +11,10 @@ _Static_assert(TRIPLE_BASE == 24 && TRIPLE_DOWN2 == 25 && TRIPLE_SIGNED == 26 &&
 _Static_assert(TRACE_BASE3 == 28 && TRACE_DOWN2 == 29 && TRACE_SIGNED == 30 &&
                TRACE_TRIPLE_BOTH == 31, "Triple trace ABI changed");
 _Static_assert(QUAD_DELTA == 32 && QUAD_BOTH == 33 && TRACE_QUAD_BOTH == 34 &&
-               TRACE_QUAD_DELTA == 35 && LISTS == 36 && MTP_FULL == LISTS &&
+               TRACE_QUAD_DELTA == 35 && TRIPLE_GU2 == 36 && TRIPLE_BLOCK == 37 &&
+               TRIPLE_EXPERTS2 == 38 && TRIPLE_FUSED3 == 39 && TRACE_GU2 == 40 &&
+               TRACE_BLOCK == 41 && TRACE_EXPERTS2 == 42 && TRACE_FUSED3 == 43 &&
+               LISTS == 44 && MTP_FULL == LISTS &&
                MTP_PRIME == LISTS+1 && ALL_LISTS == LISTS+2, "Quad and draft lists overlap");
 
 static Engine engine;
@@ -69,7 +72,8 @@ static const unsigned char *upload(void) {
     U bytes;
     if (engine.chosen == QUAD_BOTH || engine.chosen == TRACE_QUAD_BOTH ||
         engine.chosen == TRACE_QUAD_DELTA) bytes = 4*FRAME;
-    else if (engine.chosen >= TRIPLE_BASE && engine.chosen <= TRACE_TRIPLE_BOTH) bytes = 3*FRAME;
+    else if ((engine.chosen >= TRIPLE_BASE && engine.chosen <= TRACE_TRIPLE_BOTH) ||
+             (engine.chosen >= TRIPLE_GU2 && engine.chosen <= TRACE_FUSED3)) bytes = 3*FRAME;
     else return raw;
     unsigned char *direct = bs_frames(&engine, bytes);
     assert(direct == frames);
@@ -447,7 +451,8 @@ static void trace_reads(void) {
     engine.routes = routes;
     for (U i=0; i<ROUTE_WORDS; ++i) routes[i] = i;
     const U traces[] = {TRACE_BASE3, TRACE_DOWN2, TRACE_SIGNED, TRACE_TRIPLE_BOTH,
-                        TRACE_QUAD_BOTH, TRACE_QUAD_DELTA};
+                        TRACE_QUAD_BOTH, TRACE_QUAD_DELTA, TRACE_GU2, TRACE_BLOCK,
+                        TRACE_EXPERTS2, TRACE_FUSED3};
     for (U i=0; i<sizeof(traces)/sizeof(*traces); ++i) {
         U v = traces[i];
         U width = (v == TRACE_QUAD_BOTH || v == TRACE_QUAD_DELTA) ? 4 : 3;
@@ -569,7 +574,8 @@ int main(void) {
     for (U v=0; v<ALL_LISTS; ++v) {
         U expected = (v == QUAD_DELTA || v == QUAD_BOTH ||
                       v == TRACE_QUAD_BOTH || v == TRACE_QUAD_DELTA) ? 4 :
-                     v >= TRIPLE_BASE && v <= TRACE_TRIPLE_BOTH ? 3 : 0;
+                     (v >= TRIPLE_BASE && v <= TRACE_TRIPLE_BOTH) ||
+                     (v >= TRIPLE_GU2 && v <= TRACE_FUSED3) ? 3 : 0;
         assert(delta16_width(v) == expected);
     }
     assert(is_quad(QUAD_DELTA) && !is_trace(QUAD_DELTA));
@@ -593,6 +599,11 @@ int main(void) {
     mixed_rejections(TRACE_QUAD_DELTA, 4);
     mixed_rejections(REUSE_TRIPLE, 3);
     for (U v=TRIPLE_BASE; v<=TRACE_TRIPLE_BOTH; ++v) mixed_rejections(v, 3);
+    for (U v=TRIPLE_GU2; v<=TRACE_FUSED3; ++v) {
+        assert(triple_mode(v) == TRIPLE_GU2 + (v-TRIPLE_GU2)%4);
+        assert(is_trace(v) == (v >= TRACE_GU2));
+        mixed_rejections(v, 3);
+    }
     mixed_rejections(REUSE_PAIR, 2);
     MUST_FAIL(bs_verify4(&engine, 1, NULL, raw, ids, NULL, &accepted));
     MUST_FAIL(bs_state(&engine, ARENA-1, 2));
