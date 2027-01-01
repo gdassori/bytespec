@@ -4,6 +4,7 @@ from statistics import median
 import struct
 
 from benchmarks.native_runtime import intel_kv, intel_lookup, intel_mtp as mtp, intel_reuse, intel_reuse_session
+from benchmarks.native_runtime.intel_siblings import MAX_SAVED
 from benchmarks.native_runtime.decode_session import EMISSIONS, positive, read_result, valid_token
 from benchmarks.native_runtime.decode_worker import SEED
 
@@ -78,7 +79,7 @@ def _check_draft(record, expected, teacher, timed, width=4, *, pair_tail=False):
     return stats, signature, times
 
 
-def _crossover(data, expected, teacher, previous, oracle, *, order, widths, signatures, controls):
+def _crossover(data, expected, teacher, previous, oracle, *, order, widths, signatures, controls, saved=0):
     if not isinstance(data, dict) or set(data) != {"trials", "replays"}:
         raise ValueError("Invalid MTP crossover fields")
     trials, replays = data["trials"], data["replays"]
@@ -101,7 +102,10 @@ def _crossover(data, expected, teacher, previous, oracle, *, order, widths, sign
                 raise ValueError("MTP rollout changed between trials")
             stats[arm] = measured
             times[arm].append(costs)
-            count, extra = measured["submissions"], 40*len(blocks)
+            count = measured["submissions"]
+            # Each full step adds 40 routing groups to the serial baseline.
+            # The shortened graph also removes redundant input transforms.
+            extra = (40 - (saved if arm == "siblings" else 0))*len(blocks)
         previous = intel_kv._timing(trial, 1585, previous, submissions=count, extra_dispatches=extra)
         rates[arm].append(trial["tok_s"])
     for arm, width in widths.items():
@@ -150,19 +154,24 @@ def _profiles(output, report, data, previous, replay_stats, *, width):
             set(traces) != set(variants)):
         raise ValueError(f"Changed B{width} profile controls")
     calls = base["replays"]["both"]["dispatches"]
+    if sum(calls.values()) != 1625 or (width == 3 and calls.get("hadamard") != 411):
+        raise ValueError("Changed reference dispatch counts")
     blocks = reference["blocks"]
     control = dict(first_token=reference["first_token"],
                    tokens=[b["winners"][b["committed"]-1] for b in blocks])
     stages, clocks = {}, {}
     for arm in variants:
         trace = traces[arm]
+        expected = calls.copy()
+        if arm == "siblings":
+            expected["hadamard"] -= data["shared_transforms"]
         fields = _SAMPLE | ({"routes"} if arm == sparse else {"route_sha256"})
         if (not isinstance(trace, dict) or set(trace) != _PROFILE or
                 not positive(trace["start_ns"]) or trace["start_ns"] < previous or
-                trace["dispatches"] != calls or not isinstance(trace["samples"], list) or
+                trace["dispatches"] != expected or not isinstance(trace["samples"], list) or
                 any(not isinstance(s, dict) or set(s) != fields for s in trace["samples"])):
             raise ValueError(f"Invalid B{width} profile order or dispatches")
-        stage, clock, wall = replay_stats({arm: trace}, control, {arm: 1625},
+        stage, clock, wall = replay_stats({arm: trace}, control, {arm: sum(expected.values())},
                                           report["frequency_hz"], report["timestamp_bits"], len(blocks))
         for sample, block in zip(trace["samples"], blocks, strict=True):
             if (type(sample["cursor"]) is not int or sample["cursor"] != block["cursor"] or
@@ -185,17 +194,11 @@ def _profiles(output, report, data, previous, replay_stats, *, width):
     counts = weights["routes"]
     groups = dict(direct=counts["assignments"]*2560, compact=counts["assignments"]*1280,
                   live_rows=counts["unique"]*2560)
-    if width == 3:
-        # Twelve compact ranks per layer. Pairing halves the X grid of its
-        # respective expert kernel. Block reads only affect dense projections.
-        ranks = counts["assignments"] // 2
-        groups.update(down2=ranks*(512 + 1024), gu2=ranks*(256 + 2048),
-                      block=groups["compact"], experts2=ranks*(256 + 1024),
-                      fused3=ranks*(256 + 1024))
     result = dict(median_stage_ns=stages, replay_clocks=clocks, active_weights=weights,
                   expert_workgroups=groups)
     if width == 3:
         result["signed_bytes"] = data["signed_bytes"]
+        result["shared_transforms"] = data["shared_transforms"]
     return result, previous
 
 
@@ -251,8 +254,9 @@ def validate(output, report, replay_stats):
     control, checksum = read_result(output / intel_lookup.FILE)
     fields = {"method", "profiles", "ranking", "matrix_bytes", "signed_bytes", "seed", "backend",
               "draft_rows", "weight_bytes", "full", "prime", "setup_ns", "trials", "grouped", "mtp",
-              "depth", "triple", "tail"}
+              "depth", "triple", "tail", "shared_transforms"}
     if (not isinstance(data, dict) or set(data) != fields or
+            type(data["shared_transforms"]) is not int or not 0 <= data["shared_transforms"] <= MAX_SAVED or
             checksum != report["lookup4"]["sha256"] or data["method"] != mtp.METHOD or
             type(data["seed"]) is not int or data["seed"] != SEED or data["backend"] != "level_zero" or
             not positive(data["setup_ns"]) or any(not positive(data[k]) or data[k] != v for k, v in
@@ -306,7 +310,7 @@ def validate(output, report, replay_stats):
     triple, previous, _ = _crossover(
         data["triple"], expected, teacher, previous, report["oracle4"], order=mtp.TRIPLE_ORDER,
         widths=dict.fromkeys(mtp.TRIPLES, 3), signatures=dict.fromkeys(mtp.TRIPLES, signatures["mtp3"]),
-        controls={"base": "base", "both": "both"})
+        controls={"base": "base", "both": "both"}, saved=data["shared_transforms"])
     tail, previous, rollouts = _crossover(
         data["tail"], expected, teacher, previous, report["oracle4"], order=mtp.TAIL_ORDER,
         widths=dict.fromkeys(mtp.TAIL_ARMS, 3), signatures={"both": signatures["mtp3"]},

@@ -11,8 +11,12 @@ from unittest.mock import patch
 from benchmarks.native_runtime import intel_mtp_clocks as clocks
 
 
-def fixture(archived=False):
-    if archived:
+def fixture(archived=False, siblings=False):
+    if siblings:
+        method = "causal_mtp3_siblings_fp16"
+        arms = ("base", "planes", "siblings", "both")
+        offsets = (0, 1, 3, 2)
+    elif archived:
         method = "causal_mtp3_grouped_fp16"
         arms = ("base", "tile", "signed", "both")
         offsets = (0, 1, 3, 2)
@@ -22,7 +26,7 @@ def fixture(archived=False):
         offsets = (0, 1, 7, 2, 6, 3, 5, 4)
     n = len(arms)
     order = [arms[(i+j) % n] for i in range(n) for j in offsets]
-    if archived:
+    if archived or siblings:
         order += order[::-1]
     blocks = [dict(cursor=i, committed=3) for i in range(0, 63, 3)]
     trials = []
@@ -105,6 +109,12 @@ class ClockTests(unittest.TestCase):
             digest = self.write(native, data)
             with self.assertRaises(ValueError):
                 clocks.analyze(self.native, self.mtp, digest)
+
+    def test_mirrored_siblings_schedule(self):
+        digest = self.write(*fixture(siblings=True))
+        result = clocks.analyze(self.native, self.mtp, digest)
+        self.assertEqual(result["arms"]["siblings"]["trials"], 8)
+        self.assertEqual(len(result["trials"]), 32)
 
     def test_chain_of_digests(self):
         digest = self.write(*fixture())

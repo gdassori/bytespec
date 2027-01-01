@@ -12,6 +12,8 @@ from pathlib import Path
 from statistics import median
 
 
+_SHARED = "causal_mtp3_siblings_fp16"
+_REDUCED = ("base", "planes", "siblings", "both")
 _ARCHIVED = "causal_mtp3_grouped_fp16"
 _EIGHT_METHODS = ("causal_mtp3_verifier_fp16", "causal_mtp3_tail_fp16")
 _EIGHT = ("base", "down2", "planes", "gu2", "block", "experts2", "fused3", "both")
@@ -38,11 +40,15 @@ def _read(path, expected):
 
 def _schedule(method, receipt):
     arms = set(receipt["tok_s"])
-    if method in _EIGHT_METHODS and arms != set(_EIGHT):
-        raise ValueError("Incomplete verifier crossover")
-    if method not in (*_EIGHT_METHODS, _ARCHIVED):
+    if method in _EIGHT_METHODS:
+        layouts = (_EIGHT,)
+    elif method == _SHARED:
+        layouts = (_REDUCED,)
+    elif method == _ARCHIVED:
+        layouts = _FOUR
+    else:
         raise ValueError("Unknown MTP method")
-    for layout in ((_EIGHT,) if method in _EIGHT_METHODS else _FOUR):
+    for layout in layouts:
         if arms == set(layout):
             n = len(layout)
             offsets = (0, 1, 3, 2) if n == 4 else (0, 1, 7, 2, 6, 3, 5, 4)
