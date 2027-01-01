@@ -11,8 +11,8 @@ from benchmarks.native_runtime.decode_worker import COUNT, NO_DRAFT, SEED
 from benchmarks.native_runtime.intel_schedule import (
     KV16, QUAD_BOTH, QUAD_DELTA, REUSE_BOTH, REUSE_PAIR,
     TRIPLE_BASE, TRIPLE_BOTH, TRIPLE_FIXED, TRIPLE_DOWN4,
-    TRIPLE_QKV_PLANES, TRIPLE_QKV_TILE, TRIPLE_SELECTIVE4,
-    TRACE_BASE3, TRACE_QKV_PLANES, TRACE_QKV_TILE, TRACE_SELECTIVE4, TRACE_QUAD_DELTA, TRACE_QUAD_BOTH,
+    TRIPLE_QKV_PLANES, TRIPLE_GU2_BLOCK, TRIPLE_SELECTIVE4,
+    TRACE_BASE3, TRACE_QKV_PLANES, TRACE_GU2_BLOCK, TRACE_SELECTIVE4, TRACE_QUAD_DELTA, TRACE_QUAD_BOTH,
 )
 
 U, Q = ct.c_uint32, ct.c_uint64
@@ -42,7 +42,7 @@ def commands(graph, indices, command_type):
 
 
 FILE = "mtp4.json"
-METHOD = "causal_mtp3_qkv_fp16"
+METHOD = "causal_mtp3_gu2_block_fp16"
 # Archived final-pair comparison. The active trial uses a serial tail.
 TAIL_LISTS = {"fixed2": TRIPLE_FIXED, "down4_pair": TRIPLE_DOWN4}
 TAIL_ARMS = tuple(TAIL_LISTS)
@@ -53,10 +53,10 @@ WIDTHS = {"mtp2": 2, "mtp3": 3, "mtp4": 4}
 VARIANTS = {2: REUSE_PAIR, 3: TRIPLE_BASE, 4: REUSE_BOTH}
 DEPTH_ARMS = ("fp16", *WIDTHS)
 TRIPLES = {"base": TRIPLE_BASE, "qkv_planes": TRIPLE_QKV_PLANES,
-           "qkv_tile": TRIPLE_QKV_TILE, "selective4": TRIPLE_SELECTIVE4}
+           "gu2_block": TRIPLE_GU2_BLOCK, "selective4": TRIPLE_SELECTIVE4}
 TRACES = {"base": TRACE_BASE3, "qkv_planes": TRACE_QKV_PLANES,
-          "qkv_tile": TRACE_QKV_TILE, "selective4": TRACE_SELECTIVE4}
-SHORT_ARMS = ("qkv_planes", "qkv_tile", "selective4")
+          "gu2_block": TRACE_GU2_BLOCK, "selective4": TRACE_SELECTIVE4}
+SHORT_ARMS = ("qkv_planes", "gu2_block", "selective4")
 MIRROR_ORDER = SHORT_ARMS[::-1]
 SHORT_LISTS = frozenset(table[arm] for table in (TRIPLES, TRACES) for arm in SHORT_ARMS)
 QUADS = {"op9": REUSE_BOTH, "delta16": QUAD_DELTA}
