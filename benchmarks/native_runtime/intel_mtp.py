@@ -9,10 +9,9 @@ from benchmarks.native_runtime import intel_graph, intel_lookup, intel_reuse
 from benchmarks.native_runtime.decode_session import valid_token
 from benchmarks.native_runtime.decode_worker import COUNT, NO_DRAFT, SEED
 from benchmarks.native_runtime.intel_schedule import (
-    KV16, QUAD_BOTH, QUAD_DELTA, REUSE_BOTH, REUSE_PAIR, TRIPLE_BASE, TRIPLE_DOWN2, TRIPLE_SIGNED, TRIPLE_BOTH,
-    TRIPLE_GU2, TRIPLE_BLOCK, TRIPLE_EXPERTS2, TRIPLE_FUSED3,
-    TRACE_BASE3, TRACE_DOWN2, TRACE_SIGNED, TRACE_TRIPLE_BOTH, TRACE_QUAD_DELTA, TRACE_QUAD_BOTH,
-    TRACE_GU2, TRACE_BLOCK, TRACE_EXPERTS2, TRACE_FUSED3,
+    KV16, QUAD_BOTH, QUAD_DELTA, REUSE_BOTH, REUSE_PAIR,
+    TRIPLE_BASE, TRIPLE_BOTH, TRIPLE_SIGNED, TRIPLE_SIBLINGS,
+    TRACE_BASE3, TRACE_TRIPLE_BOTH, TRACE_SIGNED, TRACE_SIBLINGS, TRACE_QUAD_DELTA, TRACE_QUAD_BOTH,
 )
 
 U, Q = ct.c_uint32, ct.c_uint64
@@ -42,7 +41,7 @@ def commands(graph, indices, command_type):
 
 
 FILE = "mtp4.json"
-METHOD = "causal_mtp3_tail_fp16"
+METHOD = "causal_mtp3_siblings_fp16"
 TAIL_ARMS = ("both", "tail2")
 TAIL_ORDER = ("both", "tail2", "tail2", "both") * 4
 ARMS = ("fp16", "lookup", "grouped", "mtp")
@@ -50,12 +49,8 @@ ORDER = tuple(ARMS[(i+j) % 4] for i in range(4) for j in (0, 1, 3, 2))
 WIDTHS = {"mtp2": 2, "mtp3": 3, "mtp4": 4}
 VARIANTS = {2: REUSE_PAIR, 3: TRIPLE_BASE, 4: REUSE_BOTH}
 DEPTH_ARMS = ("fp16", *WIDTHS)
-TRIPLES = {"base": TRIPLE_BASE, "down2": TRIPLE_DOWN2, "planes": TRIPLE_SIGNED,
-           "gu2": TRIPLE_GU2, "block": TRIPLE_BLOCK, "experts2": TRIPLE_EXPERTS2,
-           "fused3": TRIPLE_FUSED3, "both": TRIPLE_BOTH}
-TRACES = {"base": TRACE_BASE3, "down2": TRACE_DOWN2, "planes": TRACE_SIGNED,
-          "gu2": TRACE_GU2, "block": TRACE_BLOCK, "experts2": TRACE_EXPERTS2,
-          "fused3": TRACE_FUSED3, "both": TRACE_TRIPLE_BOTH}
+TRIPLES = {"base": TRIPLE_BASE, "planes": TRIPLE_SIGNED, "siblings": TRIPLE_SIBLINGS, "both": TRIPLE_BOTH}
+TRACES = {"base": TRACE_BASE3, "planes": TRACE_SIGNED, "siblings": TRACE_SIBLINGS, "both": TRACE_TRIPLE_BOTH}
 QUADS = {"op9": REUSE_BOTH, "delta16": QUAD_DELTA}
 MATCHED_WIDTHS = {"both": 3, "quad_both": 4}
 MATCHED_ORDER = ("both", "quad_both", "quad_both", "both") * 4
@@ -64,11 +59,11 @@ QUAD_TRACES = {"delta16": TRACE_QUAD_DELTA, "quad_both": TRACE_QUAD_BOTH}
 
 def _balanced(arms):
     # Each Williams square covers every ordered pair once within rows.
-    # Mirror only the depth square to retain eight trials per arm.
+    # Mirror each four-arm square to collect eight trials per arm.
     n = len(arms)
-    offsets = {4: (0, 1, 3, 2), 8: (0, 1, 7, 2, 6, 3, 5, 4)}[n]
+    offsets = (0, 1, 3, 2)
     cycle = tuple(arms[(i+j) % n] for i in range(n) for j in offsets)
-    return cycle + cycle[::-1] if n == 4 else cycle
+    return cycle + cycle[::-1]
 
 
 DEPTH_ORDER = _balanced(DEPTH_ARMS)
@@ -418,6 +413,7 @@ def run(target, core_path, core, command_type):
         ranks = {arm: _rank_replay(draft, replays[arm], states) for arm in ("mtp3", "mtp4")}
         ranking = dict(start_ns=begin, elapsed_ns=perf_counter_ns()-begin, rows=ranks)
         return dict(method=METHOD, profiles=profiles, ranking=ranking,
+                    shared_transforms=target.counts[TRIPLE_BOTH]-target.counts[TRIPLE_SIBLINGS],
                     matrix_bytes=target.bytes, signed_bytes=signed_bytes,
                     seed=SEED, backend="level_zero", draft_rows=DRAFT_ROWS,
                     weight_bytes=resident, full=FULL, prime=PRIME, setup_ns=setup,

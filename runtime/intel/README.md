@@ -231,8 +231,8 @@ these costs remain in the 64-token wall clock.
 
 ### Verifier campaign scope
 
-The `causal_mtp3_tail_fp16` receipt retains the serial and grouped
-controls, real MTP depth study, eight-arm B3 crossover, prefix checks,
+The `causal_mtp3_siblings_fp16` receipt retains the serial and grouped
+controls, real MTP depth study, four-arm B3 crossover, prefix checks,
 GPU replays, route checks and post-timing draft ranks. The new study adds
 16 timed trials and two replays. The controller limits are unchanged. The
 supervisor rejects mixed schemas, including any archived side section
@@ -344,26 +344,29 @@ the original reduction tree and all four rollback slots. The slower
 wide3 experiment has been removed. The single-token wide66 is unchanged.
 
 The B3 baseline uses dense3 on 415 U27_1 products, router3 on 80 FP32
-and FP16 router projections, and delta16 on 30 recurrent updates. All
-eight arms retain the same 1,625 dispatches and the same FP32 reduction
-order. The shared-input crossover has these arms.
+and FP16 router projections, and delta16 on 30 recurrent updates. Use
+a four-arm Williams square and its reverse for eight trials per arm.
 
-| Arm | Dense projections | Expert grids |
+| Arm | Dense projections | Dispatches |
 | --- | --- | --- |
-| base | dense3 | 24 Z groups per row |
-| down2 | tile3 on 123 large products | 12 Z groups, two down rows per subgroup |
-| planes | tile3_planes on 123 large products, dense3_signed on 292 others | 12 Z groups per row |
-| gu2 | tile3 on 123 large products | 12 Z groups, two gate/up rows per subgroup |
-| block | tile3_block on 123 large products | 12 Z groups per row |
-| experts2 | tile3 on 123 large products | 12 Z groups, paired gate/up and down |
-| fused3 | tile3_block on 123 large products | 12 Z groups, paired gate/up and down |
-| both | tile3 on 123 large products | 12 Z groups per row |
+| base | dense3 with sparse expert groups | 1,625 |
+| planes | signed U27 and tiled planes with compact experts | 1,625 |
+| siblings | tile3 with shared input transforms and compact experts | 1,625 minus shared transforms |
+| both | tile3 with compact experts | 1,625 |
 
-Use an eight-arm Williams square. Each arm appears once at each ordinal
-position and immediately follows each other arm once within rounds.
-Compare gu2, down2 and block individually against both. Compare experts2
-against gu2 and down2, then fused3 against experts2. The latter isolates
-the activation block reads when both expert optimizations are enabled.
+Compare `siblings` to `both`. Lists 44 and 45 use the same kernel
+bindings as the two control lists. Adjacent projections of a common
+input can consume one signed Hadamard transform when their block size,
+sign pointer, input range, shape and output allocation all agree.
+Keep the last transform buffer and redirect only the matrix inputs.
+The projection outputs and the surviving transform cover all previous
+temporaries. The source and sign vector must stay outside that area.
+
+The scheduler can remove up to 40 shared expert transforms, 30 recurrent
+transforms, 20 attention transforms and one PLE transform. Unmatched
+commands keep their original order. The receipt checks the actual count
+against the full-block dispatch budget and the separate timestamped
+replay. A count of zero means the pass left the graph unchanged.
 
 The tile3 kernel maps two SIMD16 subgroups to four rows in a 32-lane
 workgroup. Each subgroup applies one load of the three input activations
@@ -407,7 +410,7 @@ groups. Each group checks ranks Z and Z+12 independently. Zero entries
 skip only their own rank. This halves the expert workgroup count and
 preserves the number of live dot products. Command counts stay fixed.
 
-The down2 arm uses lists 25 and 29. Only the down projections change
+In the earlier eight-arm experiment the down2 arm used lists 25 and 29. Only the down projections change
 relative to both. Each SIMD16 subgroup loads one 512-element activation
 per member, then accumulates two adjacent P5 rows with independent scales
 and reductions. X drops from 2,048 to 1,024 while Z stays at 12. This
@@ -415,7 +418,7 @@ halves logical down activation reads. The packed weights, live outputs
 and 512 gate/up rows are unchanged. The archived tile arm used sparse
 descriptors. All current B3 variants except base use compact descriptors.
 
-The gu2 arm reads one activation for two gate and two up coefficients.
+The archived gu2 arm reads one activation for two gate and two up coefficients.
 Each output retains its own scale, accumulator and SIMD16 reduction. Both
 tiers keep the packed row layout. The X grid drops from 512 to 256.
 The block arm uses three subgroup block reads of eight words per lane
@@ -424,7 +427,7 @@ logical activation bytes stays constant. The final odd row uses dense3.
 Measure any benefit using the stage clocks and the end-to-end trials.
 
 Before the MTP study the worker runs a known three-token prefix on
-all eight timed and all eight timestamped B3 lists. Require matching greedy
+all four timed and all four timestamped B3 lists. Require matching greedy
 winners and bitwise agreement across all three hidden rows. Reset the
 engine before each replay or trial. No timed trial uses these test inputs
 as proposals.
@@ -433,7 +436,7 @@ Each arm has eight timed continuations with two MTP proposals, followed
 by a separate correctness replay. Compare every proposed token, winner
 and accepted prefix with the depth study, including the discarded suffix.
 After all timing and state checks, replay the same real proposal blocks
-on eight separately recorded lists with device timestamps. Report stage
+on four separately recorded lists with device timestamps. Report stage
 times for full blocks only. The throughput trials include draft generation,
 cache repair and any serial tail, with no timestamp writes.
 

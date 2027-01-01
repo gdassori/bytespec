@@ -27,7 +27,8 @@ enum { BASELINE, PAIRED, TUNED, HALF_INPUT, KV16, RESTORE_SHARED, RESTORE_MIXER,
        TRACE_BASE3, TRACE_DOWN2, TRACE_SIGNED, TRACE_TRIPLE_BOTH, QUAD_DELTA, QUAD_BOTH,
        TRACE_QUAD_BOTH, TRACE_QUAD_DELTA,
        TRIPLE_GU2, TRIPLE_BLOCK, TRIPLE_EXPERTS2, TRIPLE_FUSED3,
-       TRACE_GU2, TRACE_BLOCK, TRACE_EXPERTS2, TRACE_FUSED3, LISTS,
+       TRACE_GU2, TRACE_BLOCK, TRACE_EXPERTS2, TRACE_FUSED3,
+       TRIPLE_SIBLINGS, TRACE_SIBLINGS, LISTS,
        MTP_FULL = LISTS, MTP_PRIME, ALL_LISTS };
 enum { MTP_PREFIX = 12, MTP_COMMANDS = 41, MTP_ROW = 1280, MTP_ROWS = 40960,
        MTP_HC_BYTES = HIDDEN*sizeof(float), MTP_FRAME_BYTES = MTP_ROW+3*MTP_HC_BYTES };
@@ -49,15 +50,17 @@ static int is_quad(U variant) {
 
 static int is_triple_trace(U variant) {
     return (variant >= TRACE_BASE3 && variant <= TRACE_TRIPLE_BOTH) ||
-           (variant >= TRACE_GU2 && variant <= TRACE_FUSED3);
+           (variant >= TRACE_GU2 && variant <= TRACE_FUSED3) || variant == TRACE_SIBLINGS;
 }
 
 static int is_triple(U variant) {
     return (variant >= TRIPLE_BASE && variant <= TRACE_TRIPLE_BOTH) ||
-           (variant >= TRIPLE_GU2 && variant <= TRACE_FUSED3);
+           (variant >= TRIPLE_GU2 && variant <= TRACE_SIBLINGS);
 }
 
 static U triple_mode(U variant) {
+    // The shorter sibling schedule keeps the original B3 kernel bindings.
+    if (variant == TRIPLE_SIBLINGS || variant == TRACE_SIBLINGS) return TRIPLE_BOTH;
     if (!is_triple_trace(variant)) return variant;
     return variant >= TRACE_GU2 ? TRIPLE_GU2 + (variant - TRACE_GU2) :
                                   TRIPLE_BASE + (variant - TRACE_BASE3);
