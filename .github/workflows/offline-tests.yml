@@ -12,7 +12,7 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - run: python3 --version
-      - run: python3 -m unittest discover -s tests -v
+      - run: python3 .github/workflows/offline_suite.py
   cpu-numeric:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -31,9 +31,6 @@ jobs:
       - name: Run all offline controls without skips
         run: |
           .venv/bin/python - <<'PY'
-          import sys
-          import unittest
-
           import numpy
           import torch
 
@@ -41,10 +38,8 @@ jobs:
               raise RuntimeError("Unexpected numeric dependency versions")
           if torch.version.cuda is not None or torch.cuda.is_available():
               raise RuntimeError("Expected a CPU-only PyTorch build")
-          suite = unittest.defaultTestLoader.discover("tests")
-          result = unittest.TextTestRunner(verbosity=2).run(suite)
-          sys.exit(not (result.wasSuccessful() and result.testsRun and not result.skipped))
           PY
+          .venv/bin/python .github/workflows/offline_suite.py --strict
       - name: Record matched synthetic MoE policy evidence
         run: |
           report="$RUNNER_TEMP/cpu-moe-policies.json"
