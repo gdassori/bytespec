@@ -4,11 +4,11 @@ pub mod record;
 use b3::{draft::Draft, engine::{Graph, Session, Qkv}, model::Model, prism::Basis, target::Target};
 use std::{env, io, process::ExitCode};
 
-use Qkv::{Control as C, Stride3072 as F, Stride6144 as B};
+use Qkv::{Stride3072 as C, Mixer2048 as F, Mixer4096 as B};
 // Every ordering exactly once to balance position and drift.
 const ORDER: [Qkv; 18] = [C,F,B, B,F,C, F,B,C, C,B,F, B,C,F, F,C,B];
 fn label(mode: Qkv) -> &'static str {
-    match mode { C => "delta_mixer", F => "qkv2_s3072", B => "qkv2_s6144" }
+    match mode { Qkv::Control => "delta_mixer", C => "qkv2_s3072", F => "mix_s2048", B => "mix_s4096" }
 }
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "failed B3 validation")
@@ -61,7 +61,7 @@ fn run() -> io::Result<()> {
     if replay.first!=reference[0] || replay.tokens!=reference[1..] { return Err(invalid()); }
     let mut state = Vec::new();
     if !session.state_matches(target.arena.states(), &mut state)? { return Err(invalid()); }
-    eprintln!("timing balanced SSM QKV projections");
+    eprintln!("timing balanced mixer projections with QKV stride 3072");
     let mut trials = Vec::new();
     let mut cpu_ns = Vec::new();
     for mode in ORDER {
@@ -74,7 +74,7 @@ fn run() -> io::Result<()> {
         trials.push(trial);
     }
     eprintln!("checking final replay and state spans");
-    for mode in [F,B] {
+    for mode in [C,F,B] {
         let candidate=session.qkv_trial(&mut model.gather, mode).map_err(|_| invalid())?;
         if !candidate.matches_replay(&replay) || !session.state_matches(target.arena.states(), &mut state)? {
             return Err(invalid());
