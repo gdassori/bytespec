@@ -15,6 +15,11 @@ jobs:
         run: |
           rustc --edition=2021 -Dwarnings --test runtime/intel/b3.rs -o "$RUNNER_TEMP/b3-tests"
           "$RUNNER_TEMP/b3-tests"
+      - name: Check Rust trial records against the shared fixture
+        run: |
+          rustc --edition=2021 -Dwarnings --crate-type lib runtime/intel/b3.rs -o "$RUNNER_TEMP/libb3.rlib"
+          rustc --edition=2021 -Dwarnings --test --extern b3="$RUNNER_TEMP/libb3.rlib" runtime/intel/record.rs -o "$RUNNER_TEMP/record-tests"
+          "$RUNNER_TEMP/record-tests"
       - run: python3 --version
       - run: python3 .github/workflows/offline_suite.py
   cpu-numeric:
