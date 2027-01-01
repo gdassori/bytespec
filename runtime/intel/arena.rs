@@ -48,6 +48,14 @@ impl Arena {
         Ok(self.top as u32)
     }
 
+    // A transform buffer is dead immediately after its following projection.
+    pub(crate) fn temporary(&mut self, width: usize, batch: usize, count: usize) -> io::Result<u32> {
+        let top = self.top;
+        let base = self.scratch(width, batch, count)?;
+        self.top = top;
+        Ok(base)
+    }
+
     pub fn recycle(&mut self) { self.top = LIMIT; }
 
     pub fn state(&mut self, name: &str, n: usize) -> io::Result<u32> {
