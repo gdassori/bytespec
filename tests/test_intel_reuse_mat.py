@@ -39,6 +39,7 @@ class ReuseMatrixTests(unittest.TestCase):
         cls.host.simulate_reuse_down4.argtypes, cls.host.simulate_reuse_down4.restype = [ptr]*4, U
         cls.host.simulate_reuse_gu2.argtypes, cls.host.simulate_reuse_gu2.restype = [ptr]*7, U
         cls.host.simulate_reuse_gu2_block.argtypes, cls.host.simulate_reuse_gu2_block.restype = [ptr]*7, U
+        cls.host.simulate_reuse_gu2_wg32.argtypes, cls.host.simulate_reuse_gu2_wg32.restype = [ptr]*7, U
         for fn, args in (
                 (cls.host.pack, [U, U, U, ptr, ptr]),
                 (cls.host.simulate, [ptr, ptr, ptr, U]),
@@ -48,6 +49,7 @@ class ReuseMatrixTests(unittest.TestCase):
                 (cls.host.probe_down4_grid, [ptr, U, U, U]),
                 (cls.host.probe_gu2_grid, [ptr, U, U, U]),
                 (cls.host.probe_gu2_block_grid, [ptr, U, U, U]),
+                (cls.host.probe_gu2_wg32_grid, [ptr, U, U, U]),
                 (cls.host.simulate_reuse_gu, [ptr]*7)):
             fn.argtypes, fn.restype = args, None
 
@@ -162,7 +164,8 @@ class ReuseMatrixTests(unittest.TestCase):
             self.assertTrue(all(math.isfinite(v) and v != SENTINEL
                                 for v in expected[offset:offset+24*512]))
         self.gu[4], self.gu[20] = 3, 1
-        for simulate in (self.host.simulate_reuse_gu2, self.host.simulate_reuse_gu2_block):
+        for simulate in (self.host.simulate_reuse_gu2, self.host.simulate_reuse_gu2_block,
+                         self.host.simulate_reuse_gu2_wg32):
             with self.subTest(kernel=simulate.__name__):
                 result = type(self.arena).from_buffer_copy(self.arena)
                 count = simulate(result, self.gu, *weights, groups)
@@ -212,7 +215,8 @@ class ReuseMatrixTests(unittest.TestCase):
             for offset in (self.gate, self.up):
                 self.assertTrue(all(math.isfinite(v) and v != SENTINEL
                                     for v in expected[offset:offset+24*512]))
-            for simulate in (self.host.simulate_reuse_gu2, self.host.simulate_reuse_gu2_block):
+            for simulate in (self.host.simulate_reuse_gu2, self.host.simulate_reuse_gu2_block,
+                             self.host.simulate_reuse_gu2_wg32):
                 with self.subTest(kernel=simulate.__name__):
                     actual = type(self.arena).from_buffer_copy(self.arena)
                     self.assertEqual(simulate(actual, self.gu, *weights, groups), 2*24*512)
@@ -227,15 +231,20 @@ class ReuseMatrixTests(unittest.TestCase):
                 bad[field] = value
                 self.assertEqual(self.host.simulate_reuse_gu2(None, bad, *([None]*5)), 0)
                 self.assertEqual(self.host.simulate_reuse_gu2_block(None, bad, *([None]*5)), 0)
+                self.assertEqual(self.host.simulate_reuse_gu2_wg32(None, bad, *([None]*5)), 0)
         for lo, hi in ((0, 256), (256, 0)):
             bad = type(self.gu).from_buffer_copy(self.gu)
             bad[11], bad[15] = lo, hi
             self.assertEqual(self.host.simulate_reuse_gu2(None, bad, *([None]*5)), 0)
             self.assertEqual(self.host.simulate_reuse_gu2_block(None, bad, *([None]*5)), 0)
+            self.assertEqual(self.host.simulate_reuse_gu2_wg32(None, bad, *([None]*5)), 0)
         for grid in ((255, 1, 12), (257, 1, 12), (256, 2, 12), (256, 1, 11), (256, 1, 13)):
             with self.subTest(grid=grid):
                 self.host.probe_gu2_grid(self.gu, *grid)
                 self.host.probe_gu2_block_grid(self.gu, *grid)
+        for grid in ((127, 1, 12), (129, 1, 12), (128, 2, 12), (128, 1, 11), (128, 1, 13)):
+            with self.subTest(wg32_grid=grid):
+                self.host.probe_gu2_wg32_grid(self.gu, *grid)
 
     def test_gu2_rejects_bad_tier_indices_before_weight_reads(self):
         self.gu[4], self.gu[20] = 3, 1
@@ -248,6 +257,8 @@ class ReuseMatrixTests(unittest.TestCase):
                     count = self.host.simulate_reuse_gu2(self.arena, self.gu, *([None]*4), (U*24)(slot+1))
                     self.assertEqual(count, 0)
                     self.assertEqual(self.host.simulate_reuse_gu2_block(
+                        self.arena, self.gu, *([None]*4), (U*24)(slot+1)), 0)
+                    self.assertEqual(self.host.simulate_reuse_gu2_wg32(
                         self.arena, self.gu, *([None]*4), (U*24)(slot+1)), 0)
             self.arena[index] = original
 
@@ -372,6 +383,10 @@ class ReuseMatrixTests(unittest.TestCase):
                 self.assertEqual(self.host.simulate_reuse_gu2_block(
                     block, params, *buffers, compact), 2*11*512)
                 self.assertTrue(bytes(expected) == bytes(block))
+                wg32 = type(self.arena).from_buffer_copy(self.arena)
+                self.assertEqual(self.host.simulate_reuse_gu2_wg32(
+                    wg32, params, *buffers, compact), 2*11*512)
+                self.assertTrue(bytes(expected) == bytes(wg32))
             else:
                 count = self.host.simulate_reuse_down2(paired, params, weights, compact)
                 self.assertEqual(count, 11*2048)
@@ -394,6 +409,7 @@ class ReuseMatrixTests(unittest.TestCase):
             self.assertEqual(self.host.simulate_reuse_down4(None, self.down, None, members), 0)
             self.assertEqual(self.host.simulate_reuse_gu2(None, self.gu, *([None]*4), members), 0)
             self.assertEqual(self.host.simulate_reuse_gu2_block(None, self.gu, *([None]*4), members), 0)
+            self.assertEqual(self.host.simulate_reuse_gu2_wg32(None, self.gu, *([None]*4), members), 0)
 
     def test_b4_compact_second_rank_and_four_member_prefix(self):
         # One four-member group and 28 singletons fill all 32 slots,

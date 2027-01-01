@@ -258,6 +258,36 @@ uint simulate_reuse_gu2_block(float *arena, const uint *p, const uchar *gate_lo,
     return block_reads == reductions*64 ? reductions : UINT32_MAX;
 }
 
+uint simulate_reuse_gu2_wg32(float *arena, const uint *p, const uchar *gate_lo, const uchar *gate_hi,
+                             const uchar *up_lo, const uchar *up_hi, const uint *members) {
+    grid[0] = 128;
+    grid[1] = 1;
+    grid[2] = 12;
+    uint reductions = 0;
+    group[1] = 0;
+    for (group[2] = 0; group[2] < grid[2]; ++group[2])
+        for (group[0] = 0; group[0] < grid[0]; ++group[0])
+            for (active_lane = 32; active_lane--;) {
+                if (get_sub_group_local_id() == 15) memset(accumulators, 0, sizeof(accumulators));
+                result_index = 0;
+                reuse_gu2_wg32(arena, p, gate_lo, gate_hi, up_lo, up_hi, members);
+                if (!get_sub_group_local_id()) reductions += result_index;
+            }
+    return reductions;
+}
+
+void probe_gu2_wg32_grid(const uint *p, uint x, uint y, uint z) {
+    grid[0] = x;
+    grid[1] = y;
+    grid[2] = z;
+    group[0] = group[1] = group[2] = 0;
+    // Both subgroups must reject before any descriptor or arena read.
+    active_lane = 0;
+    reuse_gu2_wg32(NULL, p, NULL, NULL, NULL, NULL, NULL);
+    active_lane = 16;
+    reuse_gu2_wg32(NULL, p, NULL, NULL, NULL, NULL, NULL);
+}
+
 void probe_gu2_block_grid(const uint *p, uint x, uint y, uint z) {
     grid[0] = x;
     grid[1] = y;
