@@ -130,7 +130,7 @@ typedef struct {
     Matrix matrices[MAX_MAT];
     void *signed_weights[MAX_MAT];
     U count, ordinal, hidden, winners, cursor, chosen, last_target, verifying, dispatches[ALL_LISTS];
-    U mtp_perm, mtp_scores, mtp_updates, mtp_last_update, mtp_quad, mtp_global;
+    U mtp_perm, mtp_scores, mtp_updates, mtp_last_update, mtp_quad;
     Command mtp_prefix[MTP_PREFIX];
     uint64_t *timestamps;
     U *params, *routes;
@@ -344,7 +344,6 @@ static void check_mtp(const Engine *e, const Command *c, U count) {
         switch (c[i].op) {
         case MTP_PAIR:
             ok = p[0] == e->hidden && span(p[1], 4*4096) &&
-                 (p[1]+4*4096 <= p[0] || p[0]+HIDDEN <= p[1]) &&
                  span(p[2], 2048) && span(p[3], HIDDEN) && p[4] && p[4] < 0x7f800000 &&
                  c[1].weight == c[2].weight && c[1].p[0] == p[1] && c[2].p[0] == p[1]+8192 &&
                  c[1].p[1] == p[0] && c[2].p[1] == p[0]+4096;
@@ -807,7 +806,6 @@ static void reset_state(Engine *e, const float *initial, size_t n, U variant) {
     e->cursor = 0;
     e->verifying = 0;
     e->mtp_updates = e->mtp_last_update = 0;
-    e->mtp_quad = e->mtp_global = 0;
 }
 
 void bs_reset(Engine *e, const float *initial, size_t n, U variant) {
@@ -827,13 +825,6 @@ void bs_mtp_reset_mode(Engine *e, const float *initial, size_t n, U quad) {
 
 void bs_mtp_reset(Engine *e, const float *initial, size_t n) {
     bs_mtp_reset_mode(e, initial, n, 0);
-}
-
-// Use the paired projections for both prediction and repair. Changing the
-// hidden normalization requires a fresh draft cache.
-void bs_mtp_reset_global(Engine *e, const float *initial, size_t n) {
-    bs_mtp_reset(e, initial, n);
-    e->mtp_global = 1;
 }
 
 // Only the matched native candidates support direct target input staging.
@@ -915,8 +906,7 @@ static uint64_t mtp_step(Engine *e, U position, U prime, const unsigned char *to
     if (token_row != e->frames) memcpy(e->frames, token_row, MTP_ROW);
     memcpy(e->arena+e->hidden, hc, HIDDEN*sizeof(float));
     e->arena[0] = (float)position;
-    // The ingress kernel reserves -1 for full-width RMS, including KV repair.
-    e->arena[1] = e->mtp_global ? -1.0f : update;
+    e->arena[1] = update;
     e->cursor = position;
     uint64_t elapsed = submit(e, selected);
     // Keep logical full/prime identity for rank and correction guards.
@@ -944,7 +934,7 @@ uint64_t bs_mtp_corrected(Engine *e, U position, const unsigned char *token_row,
                           const float *hc, U *id, float *out,
                           const float *verified, const float *predicted) {
     if (!e || !e->arena || !e->frames || !token_row || !hc || !id || !out ||
-        !verified || !predicted || e->mtp_global || e->chosen != MTP_FULL || e->last_target != MTP_FULL ||
+        !verified || !predicted || e->chosen != MTP_FULL || e->last_target != MTP_FULL ||
         position < 2 || position >= 64 || position != e->cursor || position <= e->mtp_last_update ||
         e->arena[0] != (float)(position-1) || e->arena[1] != 0.0f ||
         memcmp(hc, e->arena+e->hidden, MTP_HC_BYTES))

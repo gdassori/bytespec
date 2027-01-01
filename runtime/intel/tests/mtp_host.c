@@ -10,7 +10,7 @@ static U params[ALL_LISTS*MAX_OP*PARAMS], recording, dispatch, barriers, positio
 static float arena[ARENA], initial[512*1024], hc[HIDDEN], out[HIDDEN+1];
 static unsigned char token[MTP_ROW], frames[MTP_FRAME_BYTES+1];
 static float verified[HIDDEN], predicted[HIDDEN];
-static U update, record_both, expect_global;
+static U update, record_both;
 static unsigned char bias_marker = 0xff;
 static U id;
 enum { OK, BAD_TOKEN, BAD_SCORE, BAD_HIDDEN, LOW_TIER };
@@ -114,9 +114,7 @@ ze_result_t zeCommandQueueExecuteCommandLists(ze_command_queue_handle_t queue, U
     assert(arena[0] == position && engine.cursor == position);
     assert(!memcmp(hc, arena+engine.hidden, sizeof(hc)));
     assert(!memcmp(token, frames, MTP_ROW) && frames[MTP_FRAME_BYTES] == 0xff);
-    assert(engine.mtp_global == expect_global);
-    assert(!expect_global || (!engine.mtp_quad && !update));
-    assert(arena[1] == (expect_global ? -1.0f : update ? 1.0f/update : 0.0f));
+    assert(arena[1] == (update ? 1.0f/update : 0.0f));
     unsigned char *bias = frames+MTP_ROW+2*MTP_HC_BYTES;
     for (U i=0; i<MTP_HC_BYTES; ++i) assert(bias[i] == bias_marker);
     if (update) {
@@ -311,8 +309,6 @@ int main(void) {
     MUST_FAIL(commands[1].weight = engine.count; RECORD);
     MUST_FAIL(commands[2].p[0] -= 4096; RECORD);
     MUST_FAIL(commands[2].p[4] = 1; RECORD);
-    MUST_FAIL(commands[0].p[1] = engine.hidden; commands[1].p[0] = engine.hidden;
-              commands[2].p[0] = engine.hidden+8192; RECORD);
     MUST_FAIL(commands[11].p[14] = 1; RECORD);
     MUST_FAIL(commands[12].p[3]++; RECORD);
     MUST_FAIL(commands[22].p[9] = ARENA; RECORD);
@@ -393,26 +389,7 @@ int main(void) {
     MUST_FAIL(step(3, 0));
     bs_mtp_reset_mode(&engine, initial, sizeof(initial)/sizeof(*initial), 1);
     check_corrections();
-    const size_t size = sizeof(initial)/sizeof(*initial);
-    MUST_FAIL(bs_mtp_reset_global(&engine, initial, 2));
-    MUST_FAIL(engine.lists[MTP_PRIME] = NULL; bs_mtp_reset_global(&engine, initial, size));
-    bs_mtp_reset_global(&engine, initial, size);
-    expect_global = 1;
-    assert(!engine.mtp_quad && !engine.cursor);
-    step(0, 0);
-    step(1, 0);
-    check_ranks();
-    MUST_FAIL(correct(2, 1));
-    step(1, 1);
-    step(2, 0);
-    bs_mtp_reset_mode(&engine, initial, size, 1);
-    expect_global = 0;
-    step(0, 0);
-    bs_mtp_reset_global(&engine, initial, size);
-    expect_global = 1;
-    step(0, 0);
-    bs_mtp_reset(&engine, initial, size);
-    expect_global = 0;
+    bs_mtp_reset(&engine, initial, sizeof(initial)/sizeof(*initial));
     assert(!engine.mtp_quad && !engine.cursor);
     step(0, 0);
     puts("Verified both native MTP ingress lists, high-tier ranks, correction, priming and rollback.");

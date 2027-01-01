@@ -278,6 +278,27 @@ trial in the medians, including trials without telemetry. Queue time per
 full block excludes serial steps. End-to-end rates include them. Clock
 correlation alone cannot identify a power limit or a thermal cause.
 
+### Archived MTP hidden normalization comparison
+
+The active MTP path normalizes each 2,048-element residual lane separately.
+The paired and quad variants change how the projection is scheduled. Both
+use the same normalization for proposals and KV repair.
+
+Revision `686ba39fe4e0dc71ded6aa8268d2615cffc4b9a2` also tested a single
+8,192-element RMS reduction before splitting the residual into lanes.
+The extra panel compared the two normalization axes with paired ingress
+and the same QKV verifier in four ABBA cycles. Each arm had to reproduce
+its own drafts, including discarded proposals, and match the same greedy
+target and final state. On the pinned T-Qwen4 TG64 workload the global
+variant needed more verification blocks and lost all eight pairs. The
+result is specific to this checkpoint and workload.
+
+For that revision, use its original session validator for the full receipt.
+The current offline diagnostic still reads the archived `norm` section
+with `--arm qkv_planes` or `--arm qkv_global`. The three recorded FP32
+gain digests identify those vectors only. They cannot establish the origin
+of the entire prediction head.
+
 ### Archived correction of the second MTP input
 
 The `correction` study uses the same B3 verifier, 123 tiled projections,

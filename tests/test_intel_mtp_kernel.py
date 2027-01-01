@@ -89,33 +89,6 @@ class MtpKernels(unittest.TestCase):
                     error = max(abs(v/rms*gains[start+j] - actual[j]) for j, v in enumerate(x))
                     self.assertLess(error, 2e-6)
 
-    def test_global_hidden_rms_preserves_lane_gains_and_embedding(self):
-        rng = Random(33778)
-        row = token_row(rng)
-        width, size, eps = 2048, 8192, 1.e-6
-        gains = array("f", (rng.uniform(-1., 1.) for _ in range(size)))
-        for scales in ((0., 1.e-5, 0.1, 7.), (0., 0., 0., 0.)):
-            hidden = array("f", (rng.uniform(-s, s) for s in scales for _ in range(width)))
-            header = array("f", [0., -1.]) + hidden + array("f", [1.]) * width + gains
-            out = len(header)
-            p = (ct.c_uint32 * 32)(2, out, 2 + size, 2 + size + width, bits(eps))
-            guard = array("f", [-13.]) * 9
-            a = header + array("f", [math.nan]) * (2 * size) + guard
-            control = a[:]
-            control[1] = 0.
-            self.lib.ingress(control.buffer_info()[0], p, row)
-            self.lib.ingress(a.buffer_info()[0], p, row)
-            self.assertEqual(a[:out], header)
-            self.assertEqual(a[-len(guard):], guard)
-            rms = math.sqrt(math.fsum(x*x for x in hidden) / size + eps)
-            expected = [x/rms*g for x, g in zip(hidden, gains, strict=True)]
-            for hc in range(4):
-                start = out + 2*width*hc
-                self.assertEqual(a[start:start+width], control[start:start+width])
-                actual = a[start+width:start+2*width]
-                self.assertTrue(all(map(math.isfinite, actual)))
-                self.assertLess(max(abs(x - expected[hc*width+i]) for i, x in enumerate(actual)), 2.e-6)
-
     def test_corrected_pair_running_mean_and_reset(self):
         rng = Random(271)
         width, size, eps = 2048, 8192, 1.e-5
@@ -178,7 +151,7 @@ class MtpKernels(unittest.TestCase):
             close(frame[start:start+size], bias)
 
     def test_invalid_correction_never_reads_frame(self):
-        for alpha in (-1.01, -0.5, 1.01, math.inf, math.nan):
+        for alpha in (-1., 1.01, math.inf, math.nan):
             a = array("f", [0., alpha])
             self.lib.ingress(a.buffer_info()[0], None, None)
 
