@@ -231,13 +231,30 @@ these costs remain in the 64-token wall clock.
 
 ### Verifier campaign scope
 
-The `causal_mtp3_verifier_fp16` receipt retains the serial and grouped
-controls, real MTP depth study, eight-arm B3 crossover, prefix checks,
-GPU replays, route checks and post-timing draft ranks. It drops 64 timed
-trials of older side studies and their extra replays to keep the worker
-within its existing budget. The controller limits are unchanged. The
+The `causal_mtp3_down4_fp16` receipt retains the serial and grouped
+controls, real MTP depth study, four-arm B3 crossover, prefix checks,
+GPU replays, route checks and post-timing draft ranks. The new study adds
+16 timed trials and two replays. The controller limits are unchanged. The
 supervisor rejects mixed schemas, including any archived side section
 in the new receipt.
+
+### Taking a final pair after B3
+
+Four ABBA cycles compare `fixed2` against `down4_pair` with the same
+final pair. Both use direct input, delta16 and FP16 KV. With exactly
+two positions left, each makes one real MTP proposal and submits
+the existing grouped two-position list with its original recurrence.
+The two lists share the same persistent arena and four recurrent slots.
+A rejection commits one position and leaves one serial KV16 step. An
+acceptance commits both and includes the usual cache repair. With zero
+or one position left the tail policies are identical.
+
+The supervisor checks every full B3 block against the depth control,
+including discarded winners. It checks the optional pair against the
+clean one-step teacher, independent replay, committed hidden states
+and serial final state. Even a discarded second winner must match across
+the two lists. The queue total includes any final pair. Keep
+that mixed total separate from the full-width B3 profile.
 
 ### Relating B3 trial costs to GT clocks
 
@@ -303,6 +320,24 @@ out-of-shortlist counts by depth. These describe candidate coverage on the
 recorded prefix. They cannot measure acceptance or speed of a branching
 verifier. Neither the score reads nor the reference tokens enter timed runs.
 
+### Decision on matched B4 verification
+
+Keep B3 for optimization on this checkpoint and device. In the matched
+T-Qwen4 TG64 experiment on the ThinkPad 255H at revision
+`d16b0f2f178d49a3b772f19c9e616cdcd5a0f35f`, both widths used real MTP,
+direct input, tiled projections, compact experts, delta16 and FP16 KV.
+Across four ABBA cycles B4 lost seven of eight paired trials.
+
+| Width | Median tok/s | Median queue ms per block | Accepted proposals | Full passes | Serial steps |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| B3 | 23.94 | 75.00 | 33 of 58 | 29 | 2 |
+| B4 | 20.82 | 83.94 | 33 of 87 | 29 | 2 |
+
+Only one of nine reachable third proposals matched. The extra position
+increased verification time without reducing submissions. These results
+cover a single continuation. Retain the existing width checks and revisit
+the matched comparison if the proposer or verifier cost changes materially.
+
 ### Archived four-position recurrence comparison
 
 Four ABBA cycles in `mtp4.json` under `delta4` compare the grouped
@@ -328,26 +363,37 @@ the original reduction tree and all four rollback slots. The slower
 wide3 experiment has been removed. The single-token wide66 is unchanged.
 
 The B3 baseline uses dense3 on 415 U27_1 products, router3 on 80 FP32
-and FP16 router projections, and delta16 on 30 recurrent updates. All
-eight arms retain the same 1,625 dispatches and the same FP32 reduction
-order. The shared-input crossover has these arms.
+and FP16 router projections, and delta16 on 30 recurrent updates. Use
+a four-arm Williams square and its reverse for eight trials per arm.
 
-| Arm | Dense projections | Expert grids |
+| Arm | Dense projections | Dispatches |
 | --- | --- | --- |
-| base | dense3 | 24 Z groups per row |
-| down2 | tile3 on 123 large products | 12 Z groups, two down rows per subgroup |
-| planes | tile3_planes on 123 large products, dense3_signed on 292 others | 12 Z groups per row |
-| gu2 | tile3 on 123 large products | 12 Z groups, two gate/up rows per subgroup |
-| block | tile3_block on 123 large products | 12 Z groups per row |
-| experts2 | tile3 on 123 large products | 12 Z groups, paired gate/up and down |
-| fused3 | tile3_block on 123 large products | 12 Z groups, paired gate/up and down |
-| both | tile3 on 123 large products | 12 Z groups per row |
+| base | dense3 with sparse expert groups | 1,625 |
+| fixed | fixed QKV and mixer with shared transforms | 1,625 minus shared transforms |
+| down4 | fixed with four expert down rows per subgroup | 1,625 minus shared transforms |
+| fused3 | tile3 block reads with paired experts | 1,625 |
 
-Use an eight-arm Williams square. Each arm appears once at each ordinal
-position and immediately follows each other arm once within rounds.
-Compare gu2, down2 and block individually against both. Compare experts2
-against gu2 and down2, then fused3 against experts2. The latter isolates
-the activation block reads when both expert optimizations are enabled.
+Compare `down4` to `fixed`. Lists 46 and 47 use the same weights,
+transforms and dispatch grids as lists 44 and 45. They specialize the
+30 recurrent QKV projections (2,048 inputs and 12,288 outputs) and
+81 mixer up projections (256 inputs and 8,192 outputs). Both shapes
+have an even row count and an even number of 128-column blocks. Compile
+the plane offsets and input strides as constants and unroll two blocks
+at a time. Keep the scale FMA sequence and all six FP32 accumulators
+in the original order. The other 12 tiled products use tile3_planes.
+
+Adjacent projections of a common input can consume one signed Hadamard
+transform when their block size,
+sign pointer, input range, shape and output allocation all agree.
+Keep the last transform buffer and redirect only the matrix inputs.
+The projection outputs and the surviving transform cover all previous
+temporaries. The source and sign vector must stay outside that area.
+
+The scheduler can remove up to 40 shared expert transforms, 30 recurrent
+transforms, 20 attention transforms and one PLE transform. Unmatched
+commands keep their original order. The receipt checks the actual count
+against the full-block dispatch budget and the separate timestamped
+replay. A count of zero means the pass left the graph unchanged.
 
 The tile3 kernel maps two SIMD16 subgroups to four rows in a 32-lane
 workgroup. Each subgroup applies one load of the three input activations
@@ -358,8 +404,9 @@ have 256 or 2,048 input columns and at least 8,192 output rows. This mapping
 halves logical activation requests on complete pairs. The change in
 physical memory traffic depends on cache behavior.
 
-Compare `planes` directly with `both`. Their routing, grid dimensions
-and accumulation order match. The candidate precomputes centered U27
+The `fixed` and `fused3` arms use the same paired expert projections.
+Their transforms, dense input loads and weight encodings differ. The
+signed layout precomputes centered U27
 digits in the range −13 through 13 and stores eight consecutive signed
 five-bit fields per lane. The first six fit in the low word, the seventh
 spans the word and the high byte, and the eighth occupies the remaining
@@ -372,9 +419,9 @@ high bytes, and the final 2N bytes store binary16 scales. Every SIMD16
 low-word load starts at a 64-byte boundary. An unpaired final row
 reuses its own addresses and stores only its three live outputs.
 The other 292 matrices retain the signed row layout. Lists 26 and 30
-now identify this experiment. Archived `signed` results used row layout
-throughout, so the same-run `both` comparison includes both recoding
-and layout changes.
+now pair expert rows. Archived `planes` receipts used a single expert
+row per subgroup. Both signed programs share the same weight cache
+regardless of which list is recorded first.
 
 For the crossover both encodings remain resident. The extra copy for
 415 matrices occupies 1,407,471,616 bytes, recorded as `signed_bytes`.
@@ -391,7 +438,7 @@ groups. Each group checks ranks Z and Z+12 independently. Zero entries
 skip only their own rank. This halves the expert workgroup count and
 preserves the number of live dot products. Command counts stay fixed.
 
-The down2 arm uses lists 25 and 29. Only the down projections change
+In the earlier eight-arm experiment the down2 arm used lists 25 and 29. Only the down projections change
 relative to both. Each SIMD16 subgroup loads one 512-element activation
 per member, then accumulates two adjacent P5 rows with independent scales
 and reductions. X drops from 2,048 to 1,024 while Z stays at 12. This
@@ -399,7 +446,19 @@ halves logical down activation reads. The packed weights, live outputs
 and 512 gate/up rows are unchanged. The archived tile arm used sparse
 descriptors. All current B3 variants except base use compact descriptors.
 
-The gu2 arm reads one activation for two gate and two up coefficients.
+Lists 48 and 49 keep the same signed weights, shared transforms and
+projection kernels as 46 and 47 except for the 40 expert down calls.
+Each SIMD16 subgroup in reuse_down4 consumes one activation tile for
+four adjacent P5 rows. The two pairs use offsets (0, 1) and (2, 3) with
+their own scales and reductions. The grid changes from 1,024 to 512 X
+groups per rank. A block has 40 layers with three tokens and eight slots
+each. For the down stage this reduces logical activation reads from
+2,013,265,920 to 1,006,632,960 bytes. Neither figure measures DRAM traffic.
+Keep all 24 routes, including followers sharing one expert, and check
+the folded descriptors against the sparse replay.
+
+The gu2 kernel in all three compact variants reads one activation for
+two gate and two up coefficients.
 Each output retains its own scale, accumulator and SIMD16 reduction. Both
 tiers keep the packed row layout. The X grid drops from 512 to 256.
 The block arm uses three subgroup block reads of eight words per lane
@@ -408,7 +467,7 @@ logical activation bytes stays constant. The final odd row uses dense3.
 Measure any benefit using the stage clocks and the end-to-end trials.
 
 Before the MTP study the worker runs a known three-token prefix on
-all eight timed and all eight timestamped B3 lists. Require matching greedy
+all four timed and all four timestamped B3 lists. Require matching greedy
 winners and bitwise agreement across all three hidden rows. Reset the
 engine before each replay or trial. No timed trial uses these test inputs
 as proposals.
@@ -417,7 +476,7 @@ Each arm has eight timed continuations with two MTP proposals, followed
 by a separate correctness replay. Compare every proposed token, winner
 and accepted prefix with the depth study, including the discarded suffix.
 After all timing and state checks, replay the same real proposal blocks
-on eight separately recorded lists with device timestamps. Report stage
+on four separately recorded lists with device timestamps. Report stage
 times for full blocks only. The throughput trials include draft generation,
 cache repair and any serial tail, with no timestamp writes.
 

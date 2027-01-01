@@ -9,10 +9,9 @@ from benchmarks.native_runtime import intel_graph, intel_lookup, intel_reuse
 from benchmarks.native_runtime.decode_session import valid_token
 from benchmarks.native_runtime.decode_worker import COUNT, NO_DRAFT, SEED
 from benchmarks.native_runtime.intel_schedule import (
-    KV16, QUAD_BOTH, QUAD_DELTA, REUSE_BOTH, REUSE_PAIR, TRIPLE_BASE, TRIPLE_DOWN2, TRIPLE_SIGNED, TRIPLE_BOTH,
-    TRIPLE_GU2, TRIPLE_BLOCK, TRIPLE_EXPERTS2, TRIPLE_FUSED3,
-    TRACE_BASE3, TRACE_DOWN2, TRACE_SIGNED, TRACE_TRIPLE_BOTH, TRACE_QUAD_DELTA, TRACE_QUAD_BOTH,
-    TRACE_GU2, TRACE_BLOCK, TRACE_EXPERTS2, TRACE_FUSED3,
+    KV16, QUAD_BOTH, QUAD_DELTA, REUSE_BOTH, REUSE_PAIR,
+    TRIPLE_BASE, TRIPLE_BOTH, TRIPLE_FIXED, TRIPLE_DOWN4, TRIPLE_FUSED3,
+    TRACE_BASE3, TRACE_FUSED3, TRACE_FIXED, TRACE_DOWN4, TRACE_QUAD_DELTA, TRACE_QUAD_BOTH,
 )
 
 U, Q = ct.c_uint32, ct.c_uint64
@@ -42,18 +41,17 @@ def commands(graph, indices, command_type):
 
 
 FILE = "mtp4.json"
-METHOD = "causal_mtp3_verifier_fp16"
+METHOD = "causal_mtp3_down4_fp16"
+TAIL_LISTS = {"fixed2": TRIPLE_FIXED, "down4_pair": TRIPLE_DOWN4}
+TAIL_ARMS = tuple(TAIL_LISTS)
+TAIL_ORDER = ("fixed2", "down4_pair", "down4_pair", "fixed2") * 4
 ARMS = ("fp16", "lookup", "grouped", "mtp")
 ORDER = tuple(ARMS[(i+j) % 4] for i in range(4) for j in (0, 1, 3, 2))
 WIDTHS = {"mtp2": 2, "mtp3": 3, "mtp4": 4}
 VARIANTS = {2: REUSE_PAIR, 3: TRIPLE_BASE, 4: REUSE_BOTH}
 DEPTH_ARMS = ("fp16", *WIDTHS)
-TRIPLES = {"base": TRIPLE_BASE, "down2": TRIPLE_DOWN2, "planes": TRIPLE_SIGNED,
-           "gu2": TRIPLE_GU2, "block": TRIPLE_BLOCK, "experts2": TRIPLE_EXPERTS2,
-           "fused3": TRIPLE_FUSED3, "both": TRIPLE_BOTH}
-TRACES = {"base": TRACE_BASE3, "down2": TRACE_DOWN2, "planes": TRACE_SIGNED,
-          "gu2": TRACE_GU2, "block": TRACE_BLOCK, "experts2": TRACE_EXPERTS2,
-          "fused3": TRACE_FUSED3, "both": TRACE_TRIPLE_BOTH}
+TRIPLES = {"base": TRIPLE_BASE, "fixed": TRIPLE_FIXED, "down4": TRIPLE_DOWN4, "fused3": TRIPLE_FUSED3}
+TRACES = {"base": TRACE_BASE3, "fixed": TRACE_FIXED, "down4": TRACE_DOWN4, "fused3": TRACE_FUSED3}
 QUADS = {"op9": REUSE_BOTH, "delta16": QUAD_DELTA}
 MATCHED_WIDTHS = {"both": 3, "quad_both": 4}
 MATCHED_ORDER = ("both", "quad_both", "quad_both", "both") * 4
@@ -62,18 +60,18 @@ QUAD_TRACES = {"delta16": TRACE_QUAD_DELTA, "quad_both": TRACE_QUAD_BOTH}
 
 def _balanced(arms):
     # Each Williams square covers every ordered pair once within rows.
-    # Mirror only the depth square to retain eight trials per arm.
+    # Mirror each four-arm square to collect eight trials per arm.
     n = len(arms)
-    offsets = {4: (0, 1, 3, 2), 8: (0, 1, 7, 2, 6, 3, 5, 4)}[n]
+    offsets = (0, 1, 3, 2)
     cycle = tuple(arms[(i+j) % n] for i in range(n) for j in offsets)
-    return cycle + cycle[::-1] if n == 4 else cycle
+    return cycle + cycle[::-1]
 
 
 DEPTH_ORDER = _balanced(DEPTH_ARMS)
 TRIPLE_ORDER = _balanced(tuple(TRIPLES))
 PACKED_BYTES = 987_115_520
 FULL, PRIME = 41, 12
-# The planes arm duplicates only U27_1 weights. The two routers per layer
+# Both signed arms share one copy of U27_1 weights. The two routers per layer
 # (FP32, FP16) and the high U81 vocabulary tier use the original buffers.
 SIGNED_BYTES = 1_524_453_376 - 40*2048*(4 + 2*256) - 40_960*16*114
 
@@ -184,7 +182,9 @@ def _rank_replay(draft, replay, states):
 
 def decode(target, draft, *, arm="mtp", replay=False, capture_states=None):
     """Generate from the seed. Only target winners may extend the committed prefix."""
-    if arm == "corrected":
+    if arm in TAIL_LISTS:
+        width, variant = 3, TAIL_LISTS[arm]
+    elif arm in ("both", "corrected"):
         width, variant = 3, TRIPLE_BOTH
     elif arm in TRIPLES:
         width, variant = 3, TRIPLES[arm]
@@ -197,7 +197,7 @@ def decode(target, draft, *, arm="mtp", replay=False, capture_states=None):
         variant = VARIANTS[width]
     target.reset(variant)
     shared = (_shared(target, width*FRAME)
-              if variant in (*TRIPLES.values(), QUAD_BOTH) else None)
+              if variant in (*TRIPLES.values(), TRIPLE_BOTH, QUAD_BOTH) else None)
     draft.reset(direct=shared is not None)
     ids, committed = (U*width)(), U()
     history = (HC*width)()
@@ -216,7 +216,10 @@ def decode(target, draft, *, arm="mtp", replay=False, capture_states=None):
         before = perf_counter_ns()
         pos = len(emitted)
         proposals, predict_ns, prime_ns = [], [], []
-        if pos + width <= COUNT:
+        # Only the remaining capacity can select the shorter verifier.
+        # Leave speculative state and the current target cursor intact.
+        span = min(width, COUNT-pos) if arm in TAIL_LISTS else width
+        if span >= 2 and pos + span <= COUNT:
             candidate, residual = token, hc
             # The first input of the previous block always committed. Save
             # its draft estimate before the next proposal overwrites it.
@@ -224,7 +227,7 @@ def decode(target, draft, *, arm="mtp", replay=False, capture_states=None):
             anchors = None
             if arm == "corrected" and pos:
                 anchors = history[0], HC.from_buffer_copy(tentative[0])
-            for j in range(width-1):
+            for j in range(span-1):
                 candidate, ns = draft.step(pos+j, candidate, residual, tentative[j],
                                            anchors=anchors if j == 1 else None)
                 proposals.append(candidate)
@@ -233,7 +236,7 @@ def decode(target, draft, *, arm="mtp", replay=False, capture_states=None):
         after_draft = perf_counter_ns()
         raw = _frames(target, (token, *proposals), shared)
         after_gather = perf_counter_ns()
-        proposal_ids = (U*(width-1))(*proposals) if proposals else None
+        proposal_ids = (U*len(proposals))(*proposals) if proposals else None
         batch = 1 + len(proposals)
         ns = target.lib.bs_verify4(target.engine, batch, proposal_ids, raw, ids, history,
                                    ct.byref(committed))
@@ -251,7 +254,7 @@ def decode(target, draft, *, arm="mtp", replay=False, capture_states=None):
             prime_ns.append(dt)
         after_prime = perf_counter_ns()
         if proposals:
-            blocks.append(dict(cursor=pos, proposals=proposals, winners=list(ids), committed=n,
+            blocks.append(dict(cursor=pos, proposals=proposals, winners=list(ids[:batch]), committed=n,
                                predict_ns=predict_ns, prime_ns=prime_ns, gather_ns=after_gather-after_draft,
                                draft_wall_ns=after_draft-before, prime_wall_ns=after_prime-before_prime))
         token, hc = ids[n-1], history[n-1]
@@ -270,7 +273,9 @@ def decode(target, draft, *, arm="mtp", replay=False, capture_states=None):
                     teacher=_rebuild(draft, [first, *emitted[:-1]], states))
     passes = len(blocks)
     target_calls = target.counts[variant]*passes + target.counts[KV16]*(len(steps)-passes)
-    draft_calls = (width-1)*FULL*passes + PRIME*sum(len(b["prime_ns"]) for b in blocks)
+    if arm in TAIL_LISTS and len(blocks[-1]["winners"]) == 2:
+        target_calls += target.counts[REUSE_PAIR] - target.counts[variant]
+    draft_calls = sum(FULL*len(b["predict_ns"]) + PRIME*len(b["prime_ns"]) for b in blocks)
     return dict(result, arm=arm, warm_ns=warm, step_ns=steps, queue_ns=queue,
                 submissions=len(steps), dispatches=target_calls, draft_dispatches=draft_calls,
                 tok_s=COUNT*1e9/elapsed)
@@ -403,17 +408,21 @@ def run(target, core_path, core, command_type):
         replays = {arm: decode(target, draft, arm=arm, replay=True) for arm in WIDTHS}
         triple_trials = [decode(target, draft, arm=arm) for arm in TRIPLE_ORDER]
         triple_replays = {arm: decode(target, draft, arm=arm, replay=True) for arm in TRIPLES}
+        tail_trials = [decode(target, draft, arm=arm) for arm in TAIL_ORDER]
+        tail_replays = {arm: decode(target, draft, arm=arm, replay=True) for arm in TAIL_ARMS}
         profiles = {arm: _profile(target, variant, triple_replays["base"])
                     for arm, variant in TRACES.items()}
         begin = perf_counter_ns()
         ranks = {arm: _rank_replay(draft, replays[arm], states) for arm in ("mtp3", "mtp4")}
         ranking = dict(start_ns=begin, elapsed_ns=perf_counter_ns()-begin, rows=ranks)
         return dict(method=METHOD, profiles=profiles, ranking=ranking,
+                    shared_transforms=target.counts[TRIPLE_FUSED3]-target.counts[TRIPLE_FIXED],
                     matrix_bytes=target.bytes, signed_bytes=signed_bytes,
                     seed=SEED, backend="level_zero", draft_rows=DRAFT_ROWS,
                     weight_bytes=resident, full=FULL, prime=PRIME, setup_ns=setup,
                     trials=trials, grouped=grouped, mtp=mtp,
                     depth=dict(trials=depth_trials, replays=replays),
-                    triple=dict(trials=triple_trials, replays=triple_replays))
+                    triple=dict(trials=triple_trials, replays=triple_replays),
+                    tail=dict(trials=tail_trials, replays=tail_replays))
     finally:
         lib.bs_destroy(engine)

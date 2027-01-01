@@ -12,7 +12,7 @@ from time import perf_counter_ns, sleep
 
 from benchmarks.native_runtime import (
     intel_factor, intel_graph, intel_imc, intel_kv, intel_lookup, intel_mtp, intel_oracle, intel_reuse,
-    intel_reuse_session, intel_session,
+    intel_reuse_session, intel_session, intel_siblings,
 )
 from benchmarks.native_runtime.intel_route import FUSED_GU, optimize
 from benchmarks.native_runtime.intel_schedule import (
@@ -385,12 +385,22 @@ class Target:
             if routing != expected or [k for k in labels if k != "expert_groups"] != self.labels[KV16]:
                 raise ValueError("Changed short verification schedule")
             program = commands(self.graph, batch, self.gather.scale, self.indices, grouped)
+            if len(program) != 1625 or len(labels) != len(program):
+                raise ValueError("Invalid short verification dispatch count")
+            shorter, reduced = program, labels
+            if batch == 3:
+                shared = intel_siblings.share(grouped)
+                reduced = intel_reuse.labels(shared, batch=3)
+                intel_siblings.validate(labels, reduced)
+                shorter = commands(self.graph, batch, self.gather.scale, self.indices, shared)
+                if len(shorter) != len(reduced):
+                    raise ValueError("Changed sibling dispatch count")
             for variant in variants:
-                self.record(variant, program)
+                reuse = variant in (intel_mtp.TRIPLE_DOWN4, intel_mtp.TRACE_DOWN4,
+                                    intel_mtp.TRIPLE_FIXED, intel_mtp.TRACE_FIXED)
+                self.record(variant, shorter if reuse else program)
                 if variant in intel_mtp.TRACES.values():
-                    self.labels[variant] = labels
-                if self.counts[variant] != 1625:
-                    raise ValueError("Invalid short verification dispatch count")
+                    self.labels[variant] = reduced if reuse else labels
 
     def reuse(self, ops, greedy, output):
         """Cross gate/up and down reuse on the same four-position graph."""
