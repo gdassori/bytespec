@@ -176,19 +176,7 @@ impl Draft {
         let hidden = arena.reserve(8192 * 4)?;
         arena.reserve(2048 * 4)?;
         let winners = arena.reserve(512 * 4)?;
-        let t = dir.tensors.get("output_inv_perm").ok_or_else(bad)?;
-        if t.kind != 26 || t.shape != [u64::from(VOCAB)] { return Err(bad()); }
-        let mut bytes = vec![0; VOCAB as usize * 4];
-        file.read_exact_at(&mut bytes, dir.base.checked_add(t.offset).ok_or_else(bad)?)?;
-        let mut seen = vec![false; VOCAB as usize];
-        let mut ids = Vec::with_capacity(seen.len());
-        for raw in bytes.chunks_exact(4) {
-            let id = u32::from_le_bytes(raw.try_into().map_err(|_| bad())?);
-            if id >= VOCAB || seen[id as usize] { return Err(bad()); }
-            seen[id as usize] = true;
-            ids.push(id as f32);
-        }
-        let perm = arena.constant("output_inv_perm", &ids)?;
+        let perm = permutation(file, dir, &mut arena)?;
         let graph = Self { arena, hidden, winners, weights: Vec::new(), program: Vec::new() };
         Builder { file, dir, graph, eps: epsilon.to_bits(),
                   scale: (if scale == 0. { 1. } else { scale }).to_bits() }.record(perm)
@@ -265,7 +253,7 @@ fn block_40_program() -> io::Result<()> {
     Ok(())
 }
 
-fn scalar(dir: &Directory, name: &str, default: Option<f32>) -> io::Result<f32> {
+pub(crate) fn scalar(dir: &Directory, name: &str, default: Option<f32>) -> io::Result<f32> {
     let key = format!("qwen4exp.{name}");
     match dir.metadata.get(&key) {
         None => default.ok_or_else(bad),
@@ -303,4 +291,19 @@ impl Draft {
         Self::build(file, dir, scalar(dir, "attention.layer_norm_rms_epsilon", None)?,
                     scalar(dir, "expert_weights_scale", Some(1.))?)
     }
+}
+pub(crate) fn permutation(file: &File, dir: &Directory, arena: &mut Arena) -> io::Result<u32> {
+    let t = dir.tensors.get("output_inv_perm").ok_or_else(bad)?;
+    if t.kind != 26 || t.shape != [u64::from(VOCAB)] { return Err(bad()); }
+    let mut bytes = vec![0; VOCAB as usize * 4];
+    file.read_exact_at(&mut bytes, dir.base.checked_add(t.offset).ok_or_else(bad)?)?;
+    let mut seen = vec![false; VOCAB as usize];
+    let mut ids = Vec::with_capacity(seen.len());
+    for raw in bytes.chunks_exact(4) {
+        let id = u32::from_le_bytes(raw.try_into().map_err(|_| bad())?);
+        if id >= VOCAB || seen[id as usize] { return Err(bad()); }
+        seen[id as usize] = true;
+        ids.push(id as f32);
+    }
+    arena.constant("output_inv_perm", &ids)
 }
