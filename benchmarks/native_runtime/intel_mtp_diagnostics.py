@@ -14,6 +14,7 @@ VOCAB = 248320
 ARMS = {"triple": dict.fromkeys(("base", "tile", "compact", "both", "extended", "signed", "planes",
                                 "down2", "gu2", "block", "experts2", "fused3", "siblings", "planes2", "fixed", "down4",
                                 "selective", "selective4", "qkv_planes", "qkv_tile", "gu2_block", "qkv_quad"), 3),
+        "norm": {"qkv_planes": 3, "qkv_global": 3},
         "correction": {"both": 3, "corrected": 3},
         "delta4": {"op9": 4, "delta16": 4},
         "matched": {"both": 3, "quad_both": 4}}
@@ -49,12 +50,17 @@ def _signature(record, tokens, teacher, width):
 def summarize(data, section, arm):
     """Return aggregate counts and measured synchronous draft queue times, without token IDs."""
     width = ARMS[section].get(arm)
-    if width is None or not (data["method"] == "causal_mtp3_grouped_fp16" or
+    norm = data["method"] == "causal_mtp3_qkv_norm_fp16"
+    if section == "norm":
+        if not norm or width is None:
+            raise ValueError("Unsupported MTP experiment")
+    elif width is None or not (data["method"] == "causal_mtp3_grouped_fp16" or
                              (data["method"] in ("causal_mtp3_verifier_fp16", "causal_mtp3_tail_fp16",
                                                  "causal_mtp3_siblings_fp16", "causal_mtp3_stacked_fp16",
                                                  "causal_mtp3_fixed_fp16", "causal_mtp3_down4_fp16",
                                                  "causal_mtp3_selective_fp16", "causal_mtp3_qkv_fp16",
-                                                 "causal_mtp3_gu2_block_fp16", "causal_mtp3_qkv_quad_fp16")
+                                                 "causal_mtp3_gu2_block_fp16", "causal_mtp3_qkv_quad_fp16",
+                                                 "causal_mtp3_qkv_norm_fp16")
                               and section == "triple")):
         raise ValueError("Unsupported MTP experiment")
     main = data["mtp"]
@@ -62,6 +68,8 @@ def summarize(data, section, arm):
     teacher = _tokens(main["teacher"], EMISSIONS)
     selected = data[section]
     replay = selected["replays"][arm]
+    if section == "norm" and arm == "qkv_global":
+        teacher = _tokens(replay["teacher"], EMISSIONS)
     if (replay["teacher"] != teacher or replay["first_token"] != main["first_token"] or
             any(replay[k] != main[k] for k in ("state_sha256", "hidden_sha256"))):
         raise ValueError("Changed replay control")

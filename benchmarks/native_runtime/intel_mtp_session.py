@@ -1,5 +1,6 @@
 """Validate causal MTP evidence against full-vocabulary KV16 greedy decoding."""
 from hashlib import sha256
+import re
 from statistics import median
 import struct
 
@@ -89,6 +90,14 @@ def _crossover(data, expected, teacher, previous, oracle, *, order, widths, sign
         raise ValueError("Invalid MTP crossover design")
     rates = {arm: [] for arm in order}
     times = {arm: [] for arm in widths}
+    # The global-norm proposer can change both the one-step predictions and
+    # the subsequent block boundaries. Check it against its own clean replay.
+    teachers = dict.fromkeys(widths, teacher)
+    if "qkv_global" in widths:
+        replay = replays["qkv_global"]
+        if not isinstance(replay, dict) or not intel_kv._tokens(replay.get("teacher")):
+            raise ValueError("Invalid global MTP teacher")
+        teachers["qkv_global"] = replay["teacher"]
     signatures, stats = dict(signatures), {}
     for arm, trial in zip(order, trials, strict=True):
         fields = _TIMED if arm == "fp16" else _TIMED | {"blocks", "draft_dispatches"}
@@ -97,8 +106,8 @@ def _crossover(data, expected, teacher, previous, oracle, *, order, widths, sign
             raise ValueError("Invalid depth trial order or greedy output")
         count, extra = EMISSIONS, 0
         if arm != "fp16":
-            measured, blocks, costs = _check_draft(trial, expected, teacher, True, widths[arm],
-                                                    pair_tail=arm in mtp.TAIL_LISTS)
+            measured, blocks, costs = _check_draft(
+                trial, expected, teachers[arm], True, widths[arm], pair_tail=arm in mtp.TAIL_LISTS)
             if blocks != signatures.setdefault(arm, blocks):
                 raise ValueError("MTP rollout changed between trials")
             stats[arm] = measured
@@ -106,7 +115,8 @@ def _crossover(data, expected, teacher, previous, oracle, *, order, widths, sign
             count = measured["submissions"]
             # Each full step adds 40 routing groups to the serial baseline.
             # The shortened graph also removes redundant input transforms.
-            short = len(blocks)-measured.get("pair_steps", 0) if arm in (*mtp.SHORT_ARMS, *mtp.TAIL_ARMS) else 0
+            compact = arm in (*mtp.SHORT_ARMS, *mtp.TAIL_ARMS, *mtp.NORM_ARMS)
+            short = len(blocks)-measured.get("pair_steps", 0) if compact else 0
             extra = 40*len(blocks) - saved*short
         previous = intel_kv._timing(trial, 1585, previous, submissions=count, extra_dispatches=extra)
         rates[arm].append(trial["tok_s"])
@@ -115,11 +125,11 @@ def _crossover(data, expected, teacher, previous, oracle, *, order, widths, sign
         if (not isinstance(replay, dict) or set(replay) != _REPLAY or
                 not positive(replay["start_ns"]) or replay["start_ns"] < previous or
                 not positive(replay["elapsed_ns"]) or intel_kv._predictions(replay) != expected or
-                not intel_kv._tokens(replay["teacher"]) or replay["teacher"] != teacher or
+                not intel_kv._tokens(replay["teacher"]) or replay["teacher"] != teachers[arm] or
                 any(replay[k] != oracle[k] for k in ("hidden_sha256", "state_sha256"))):
             raise ValueError("MTP depth replay changed state or one-step teacher")
-        measured, blocks, _ = _check_draft(replay, expected, teacher, False, width,
-                                            pair_tail=arm in mtp.TAIL_LISTS)
+        measured, blocks, _ = _check_draft(
+            replay, expected, teachers[arm], False, width, pair_tail=arm in mtp.TAIL_LISTS)
         if blocks != signatures[arm] or measured != stats[arm]:
             raise ValueError("MTP depth replay changed proposals")
         previous = replay["start_ns"] + replay["elapsed_ns"]
@@ -284,7 +294,7 @@ def validate(output, report, replay_stats):
     control, checksum = read_result(output / intel_lookup.FILE)
     fields = {"method", "profiles", "mirror_profiles", "ranking", "matrix_bytes", "signed_bytes", "seed", "backend",
               "draft_rows", "weight_bytes", "full", "prime", "setup_ns", "trials", "grouped", "mtp",
-              "depth", "triple", "shared_transforms"}
+              "depth", "triple", "norm", "norm_sha256", "shared_transforms"}
     if (not isinstance(data, dict) or set(data) != fields or
             type(data["shared_transforms"]) is not int or not 0 <= data["shared_transforms"] <= MAX_SAVED or
             checksum != report["lookup4"]["sha256"] or data["method"] != mtp.METHOD or
@@ -295,6 +305,10 @@ def validate(output, report, replay_stats):
                  ("prime", mtp.PRIME))) or not isinstance(data["trials"], list) or
             len(data["trials"]) != len(mtp.ORDER) or not intel_kv._tokens(data["mtp"]["teacher"])):
         raise ValueError("Invalid MTP method, geometry or control")
+    fingerprints = data["norm_sha256"]
+    if (not isinstance(fingerprints, dict) or set(fingerprints) != {"hc_attn_norm", "hc_ffn_norm", "nextn.hnorm"}
+            or any(not isinstance(v, str) or not re.fullmatch("[0-9a-f]{64}", v) for v in fingerprints.values())):
+        raise ValueError("Invalid MTP norm fingerprints")
     expected = intel_kv._predictions(control["lookup"])
     teacher = data["mtp"]["teacher"]
     previous = control["forced"]["start_ns"] + control["forced"]["elapsed_ns"] + data["setup_ns"]
@@ -344,6 +358,10 @@ def validate(output, report, replay_stats):
         saved=data["shared_transforms"])
     triple["profiles"], previous = _profiles(output, report, data, previous, replay_stats, width=3)
     ranks, previous = _rank_summary(data.get("ranking"), data["depth"]["replays"], previous)
+    norm, previous, _ = _crossover(
+        data["norm"], expected, teacher, previous, report["oracle4"], order=mtp.NORM_ORDER,
+        widths=dict.fromkeys(mtp.NORM_ARMS, 3), signatures={"qkv_planes": signatures["mtp3"]},
+        controls={"qkv_planes": "qkv_planes"}, saved=data["shared_transforms"])
     if previous > report["worker_start_ns"] + report["worker_wall_ns"]:
         raise ValueError("MTP replay exceeds worker lifetime")
     medians = {arm: median(samples) for arm, samples in rates.items()}
@@ -351,4 +369,4 @@ def validate(output, report, replay_stats):
                 speedup={arm: rate/medians["fp16"] for arm, rate in medians.items()},
                 teacher_matches=sum(a == b for a, b in zip(teacher, expected[1:], strict=True)),
                 mtp=stats, times=times, depth=depth, triple=triple,
-                proposal_ranks=ranks)
+                proposal_ranks=ranks, norm=norm, norm_sha256=fingerprints)
