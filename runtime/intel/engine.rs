@@ -219,3 +219,49 @@ fn draft_accepts_pair_and_winner_only_on_the_draft_path() {
     ops[11].code = 0;
     assert!(draft_commands(&ops, &weights).is_err());
 }
+
+extern "C" {
+    fn bs_state(e: *mut c_void, offset: u32, count: u32) -> *const u8;
+}
+
+impl Session<'_> {
+    /// Greedy control, outside the timed B3 trials. The one-position path
+    /// uses a host frame, since direct shared ingress is B3-only.
+    pub fn greedy<G: Gather>(&mut self, gather: &mut G) -> Result<[u32; 65], Error<G::Error>> {
+        let target = self.target.0.as_ptr();
+        let mut inputs = [super::SEED; 66];
+        let mut frame = [0; 3456];
+        unsafe { bs_reset(target, self.initial.as_ptr(), self.initial.len(), KV16); }
+        for i in 0..65 {
+            gather.frame(&inputs[..=i], &mut frame).map_err(Error::Gather)?;
+            let mut next = u32::MAX;
+            unsafe {
+                super::bs_step(target, 1, u32::MAX, frame.as_ptr(), &mut next, std::ptr::null_mut());
+            }
+            if next >= super::VOCAB { return Err(Error::InvalidToken); }
+            inputs[i + 1] = next;
+        }
+        Ok(inputs[1..].try_into().unwrap())
+    }
+
+    /// Compare complete B3 replays only. Rejected future rows can differ
+    /// between greedy and speculative schedules, even with identical tokens.
+    pub fn state_matches(&self, spans: &[(u32, usize)], expected: &mut Vec<u8>) -> io::Result<bool> {
+        if spans.is_empty() { return Err(invalid()); }
+        let capture = expected.is_empty();
+        let mut pos = 0usize;
+        for &(offset, n) in spans {
+            let end = (offset as usize).checked_add(n).ok_or_else(invalid)?;
+            if offset < 2 || n == 0 || end > self.initial.len() { return Err(invalid()); }
+            let bytes = unsafe {
+                let p = bs_state(self.target.0.as_ptr(), offset, n as u32);
+                if p.is_null() { return Err(invalid()); }
+                std::slice::from_raw_parts(p, n * 4)
+            };
+            if capture { expected.extend_from_slice(bytes); }
+            else if expected.get(pos..pos + bytes.len()) != Some(bytes) { return Ok(false); }
+            pos += bytes.len();
+        }
+        Ok(expected.len() == pos)
+    }
+}
