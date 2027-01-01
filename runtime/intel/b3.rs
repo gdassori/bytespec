@@ -3,6 +3,9 @@
 pub mod gather;
 pub mod gguf;
 pub mod model;
+pub mod engine;
+pub mod arena;
+mod vectors;
 use std::{ffi::c_void, ptr, time::Instant};
 
 pub const SEED: u32 = 248044;
@@ -52,6 +55,7 @@ pub struct Trial {
     pub tokens: [u32; COUNT],
     pub steps: Vec<Step>,
     pub elapsed_ns: u128,
+    pub warm_ns: u128,
 }
 
 /// Run one TG64 trial. Reset both engines before retrying any error.
@@ -69,9 +73,11 @@ pub unsafe fn decode<G: Gather>(
     let mut steps = Vec::with_capacity(COUNT);
     let mut tokens = [0; COUNT];
     let mut first = u32::MAX;
+    let warm = Instant::now();
     let mut inputs = [SEED; COUNT + 1];
     gather.frame(&inputs[..1], &mut frames[0]).map_err(Error::Gather)?;
     bs_step(target, 1, u32::MAX, frames.as_ptr().cast(), &mut first, history.as_mut_ptr().cast());
+    let warm_ns = warm.elapsed().as_nanos();
     if first >= VOCAB {
         return Err(Error::InvalidToken);
     }
@@ -129,9 +135,26 @@ pub unsafe fn decode<G: Gather>(
         step.wall_ns = before.elapsed().as_nanos();
         steps.push(step);
     }
-    Ok(Trial { first, tokens, steps, elapsed_ns: start.elapsed().as_nanos() })
+    Ok(Trial { first, tokens, steps, warm_ns, elapsed_ns: start.elapsed().as_nanos() })
 }
 
 #[cfg(test)]
 #[path = "b3_tests.rs"]
 mod tests;
+
+impl Trial {
+    /// Compare the causal trace from an independent replay, excluding timings.
+    /// This does not compare hidden states or the underlying KV cache.
+    pub fn matches_replay(&self, replay: &Self) -> bool {
+        self.first == replay.first && self.tokens == replay.tokens
+            && self.steps.len() == replay.steps.len()
+            && self.steps.iter().zip(&replay.steps).all(|(a, b)| {
+                a.cursor == b.cursor && a.batch == b.batch && a.committed == b.committed
+                    && a.proposals == b.proposals && a.winners == b.winners
+            })
+    }
+
+    pub fn tokens_per_second(&self) -> Option<f64> {
+        (self.elapsed_ns != 0).then(|| COUNT as f64 * 1e9 / self.elapsed_ns as f64)
+    }
+}

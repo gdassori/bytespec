@@ -26,6 +26,8 @@ impl Gather for Source {
 
 #[derive(Default)]
 struct Mock {
+    ingress: Vec<u8>,
+    recorded: Vec<(u32, u32)>,
     cursor: u32,
     calls: Vec<(u32, u32, u32, i32)>,
     bad: bool,
@@ -118,4 +120,91 @@ fn rejects_invalid_commit_before_repair() {
     let mut draft = Mock::default();
     assert!(matches!(run(&mut target, &mut draft), Err(Error::InvalidPrefix)));
     assert_eq!(draft.calls.len(), 2);
+}
+
+use engine::{Command, Graph, Session};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static LIVE: AtomicUsize = AtomicUsize::new(0);
+
+#[no_mangle]
+unsafe extern "C" fn bs_create(_: u32, _: u32, info: *mut u64) -> *mut c_void {
+    LIVE.fetch_add(1, Ordering::Relaxed);
+    *info = 0x8086;
+    Box::into_raw(Box::new(Mock::default())).cast()
+}
+
+#[no_mangle]
+unsafe extern "C" fn bs_destroy(e: *mut c_void) {
+    drop(Box::from_raw(e.cast::<Mock>()));
+    LIVE.fetch_sub(1, Ordering::Relaxed);
+}
+
+#[no_mangle]
+extern "C" fn bs_weight(_: *mut c_void, _: i32, _: u64, _: u64, _: u32,
+                        _: u32, _: u32, _: u32) -> u64 {
+    987_115_520
+}
+
+#[no_mangle]
+unsafe extern "C" fn bs_record(e: *mut c_void, arm: u32, count: u32, _: *const Command) -> u32 {
+    (*e.cast::<Mock>()).recorded.push((arm, count));
+    40
+}
+
+#[no_mangle]
+unsafe extern "C" fn bs_mtp_record(e: *mut c_void, prime: u32, count: u32, _: *const Command) -> u32 {
+    (*e.cast::<Mock>()).recorded.push((prime, count));
+    count
+}
+
+#[no_mangle]
+unsafe extern "C" fn bs_reset(e: *mut c_void, _: *const f32, _: usize, arm: u32) {
+    let m = &mut *e.cast::<Mock>();
+    m.cursor = 0;
+    m.bad = arm != 66 || m.recorded != [(4, 2), (66, 3)];
+}
+
+#[no_mangle]
+unsafe extern "C" fn bs_mtp_reset(e: *mut c_void, _: *const f32, _: usize) {
+    let m = &mut *e.cast::<Mock>();
+    m.bad = m.recorded != [(0, 41), (1, 12)];
+}
+
+#[no_mangle]
+unsafe extern "C" fn bs_frames(e: *mut c_void, bytes: u32) -> *mut u8 {
+    let m = &mut *e.cast::<Mock>();
+    if m.bad { return ptr::null_mut(); }
+    m.ingress.resize(bytes as usize, 0);
+    m.ingress.as_mut_ptr()
+}
+
+#[test]
+fn session_records_both_widths_resets_and_releases() {
+    let file = std::fs::File::open("/dev/null").unwrap();
+    let tensor = gguf::Tensor { kind: 66, offset: 0, bytes: 80, shape: vec![128] };
+    let dir = gguf::Directory {
+        base: 0, tensors: [("weight".into(), tensor)].into(), metadata: Default::default(),
+    };
+    let commands = [Command::default(); 41];
+    let prepare = |fused| unsafe {
+        let main = Graph { hidden: 2, winners: 4, weights: &["weight"],
+                           initial: &[], program: &commands[..2] };
+        let mtp = Graph { weights: &["weight"; 20], program: &commands, ..main };
+        Session::prepare(&file, &dir, main, mtp, &commands[..3], fused)
+    };
+    assert!(prepare(39).is_err());
+    assert_eq!(LIVE.load(Ordering::Relaxed), 0);
+    let mut session = prepare(40).unwrap();
+    assert_eq!(session.device[0], 0x8086);
+    let first = session.trial(&mut Source).unwrap();
+    let mut second = session.trial(&mut Source).unwrap();
+    assert_eq!(first.tokens, second.tokens);
+    assert!(first.matches_replay(&second));
+    second.steps[0].winners[2] += 1;
+    assert!(!first.matches_replay(&second));
+    second.elapsed_ns = 2_000_000_000;
+    assert_eq!(second.tokens_per_second(), Some(32.0));
+    drop(session);
+    assert_eq!(LIVE.load(Ordering::Relaxed), 0);
 }

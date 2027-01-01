@@ -1,0 +1,91 @@
+//! Persistent FP32 state grows upward. Scratch grows downward and can be
+//! recycled between residuals, but its historical low watermark is reserved.
+use std::{collections::BTreeMap, io};
+
+const LIMIT: usize = 66 * 1024 * 1024;
+
+fn invalid() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "invalid Intel arena allocation")
+}
+
+pub struct Arena {
+    initial: Vec<f32>,
+    top: usize,
+    floor: usize,
+    slots: BTreeMap<String, (u32, usize, bool)>,
+    states: Vec<(u32, usize)>,
+}
+
+impl Default for Arena {
+    fn default() -> Self {
+        Self {
+            initial: vec![0.; 2],
+            top: LIMIT,
+            floor: LIMIT,
+            slots: BTreeMap::new(),
+            states: Vec::new(),
+        }
+    }
+}
+
+impl Arena {
+    pub fn initial(&self) -> &[f32] { &self.initial }
+
+    pub fn states(&self) -> &[(u32, usize)] { &self.states }
+
+    pub fn reserve(&mut self, n: usize) -> io::Result<u32> {
+        let start = self.initial.len();
+        if n == 0 || n > self.floor - start { return Err(invalid()); }
+        self.initial.resize(start + n, 0.);
+        Ok(start as u32)
+    }
+
+    pub fn scratch(&mut self, width: usize, batch: usize, count: usize) -> io::Result<u32> {
+        let n = width.checked_mul(batch).and_then(|v| v.checked_mul(count)).ok_or_else(invalid)?;
+        if n == 0 || n > self.top - self.initial.len() { return Err(invalid()); }
+        self.top -= n;
+        self.floor = self.floor.min(self.top);
+        Ok(self.top as u32)
+    }
+
+    pub fn recycle(&mut self) { self.top = LIMIT; }
+
+    pub fn state(&mut self, name: &str, n: usize) -> io::Result<u32> {
+        if let Some(&(offset, size, state)) = self.slots.get(name) {
+            return if state && n == size { Ok(offset) } else { Err(invalid()) };
+        }
+        let offset = self.reserve(n)?;
+        self.slots.insert(name.into(), (offset, n, true));
+        self.states.push((offset, n));
+        Ok(offset)
+    }
+
+    pub fn constant(&mut self, name: &str, values: &[f32]) -> io::Result<u32> {
+        if let Some(&(offset, n, state)) = self.slots.get(name) {
+            let start = offset as usize;
+            return if !state && &self.initial[start..start + n] == values {
+                Ok(offset)
+            } else { Err(invalid()) };
+        }
+        let offset = self.reserve(values.len())?;
+        self.initial[offset as usize..].copy_from_slice(values);
+        self.slots.insert(name.into(), (offset, values.len(), false));
+        Ok(offset)
+    }
+}
+
+#[test]
+fn scratch_reuse_preserves_old_programs() {
+    let mut arena = Arena::default();
+    assert_eq!(arena.state("kv", 4).unwrap(), 2);
+    assert_eq!(arena.state("kv", 4).unwrap(), 2);
+    assert_eq!(arena.states(), &[(2, 4)]);
+    assert!(arena.state("kv", 5).is_err());
+    assert!(arena.constant("kv", &[0.; 4]).is_err());
+    assert_eq!(arena.scratch(LIMIT - 8, 1, 1).unwrap(), 8);
+    arena.recycle();
+    assert!(arena.reserve(3).is_err());
+    assert_eq!(arena.constant("scale", &[1., 2.]).unwrap(), 6);
+    assert!(arena.scratch(usize::MAX, 3, 2).is_err());
+    assert_eq!(arena.scratch(2, 3, 2).unwrap() as usize, LIMIT - 12);
+}
