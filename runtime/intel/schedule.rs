@@ -80,7 +80,11 @@ fn siblings(ops: &[Command], names: &[String], out: &mut Vec<Command>) -> usize 
         if (p[0]<high && p[0]+6144>cursor-6144) ||
             (p[4]!=0 && p[4]<high && p[4]+2048>cursor-6144) {continue;}
         out.push(ops[count-2]);
-        for mut m in ops[1..count].iter().step_by(2).copied() {
+        // Recorder-only metadata in slot 31. The first projection keeps
+        // its producer barrier. Later outputs are disjoint by construction.
+        let tag = if group[0].0 == "ffn_gate_shexp" { 1 } else { 2 };
+        for (index, mut m) in ops[1..count].iter().step_by(2).copied().enumerate() {
+            m.params[31] = if index == 0 { 0 } else { tag };
             m.params[0]=cursor-6144;
             out.push(m);
         }
@@ -185,5 +189,14 @@ fn shared_transform_and_tier_indices() -> io::Result<()> {
     assert_eq!(siblings(&block,&names,&mut result),4);
     assert_eq!(result.len(),3);
     assert_eq!(result[1].params[0],result[2].params[0]);
+    assert_eq!((result[1].params[31], result[2].params[31]), (0, 1));
+    let kv = vec!["blk.0.attn_k.weight".into(), "blk.0.attn_v.weight".into()];
+    result.clear();
+    assert_eq!(siblings(&block,&kv,&mut result),4);
+    assert_eq!((result[1].params[31], result[2].params[31]), (0, 2));
+    result.clear();
+    block[3].params[1] += 1;
+    assert_eq!(siblings(&block,&names,&mut result),0);
+    assert!(result.is_empty());
     Ok(())
 }
