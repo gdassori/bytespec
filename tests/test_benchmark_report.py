@@ -107,6 +107,30 @@ class CollectTest(unittest.TestCase):
             with self.assertRaises(collect.EvidenceError):
                 collect.extract("\n".join(log(files)), RUN)
 
+    def test_extracts_memory_use(self):
+        files = session()
+        files["native-decode.json"].update(
+            mem_available_kib=3000, samples=[{"mem_available_kib": n} for n in (2900, None, 1000, 2000)])
+        files["mtp4.json"].update(matrix_bytes=500, weight_bytes=40, signed_bytes=3)
+        record = collect.extract("\n".join(log(files)), RUN)
+        self.assertEqual(record["memory_bytes"], {"target_weights": 500, "draft_weights": 40,
+                                                  "signed_copies": 3, "peak_use": 2000 * 1024})
+        self.assertEqual(collect.extract("\n".join(log(session())), RUN)["memory_bytes"], {})
+
+    def test_job_log_accepts_color_codes(self):
+        calls = []
+
+        def api(path, *options):
+            calls.append((path, options))
+            return b'{"jobs": [{"id": 7}]}' if path.endswith("/jobs") else b"\x1b[36mlog\x1b[0m"
+
+        original, collect.api = collect.api, api
+        try:
+            self.assertEqual(collect.job_log("o/r", RUN), "\x1b[36mlog\x1b[0m")
+        finally:
+            collect.api = original
+        self.assertEqual(calls[-1], ("repos/o/r/actions/jobs/7/logs", ("--allow-escape-sequences",)))
+
     def test_failed_session_has_no_rates(self):
         report = {**session()["native-decode.json"], "status": "deferred"}
         record = collect.extract("\n".join(log(session(**{"native-decode.json": report}))), RUN)

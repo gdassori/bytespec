@@ -44,6 +44,7 @@ def measured(note, record):
         "phases_ms": arm.get("phases_ms"),
         "speculation": {k: arm[k] for k in ("blocks", "proposals", "accepted") if k in arm} or None,
         "kernels_ms": record["kernels_ms"].get(note["arm"]),
+        "memory_bytes": record.get("memory_bytes") or None,
         "revision": record["source_revision"],
         "evidence_sha256": record["evidence_sha256"],
     }

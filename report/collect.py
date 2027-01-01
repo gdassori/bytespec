@@ -19,7 +19,7 @@ from statistics import median
 
 # Raise this after changing the extracted fields. Older records are then rebuilt
 # for as long as their logs exist.
-EXTRACTOR = 1
+EXTRACTOR = 2
 REPOSITORY = "gdassori/bytespec-bench"
 WORKFLOW = "thinkpad.yml"
 MAX_ARCHIVE_BYTES = 4 * 1024 * 1024
@@ -187,6 +187,20 @@ def kernels(files):
     return result
 
 
+def memory(files):
+    """Packed weight sizes, and the largest drop in available memory during the session."""
+    session, mtp = files["native-decode.json"], files.get("mtp4.json", {})
+    target = mtp.get("matrix_bytes") or files.get("decode.json", {}).get("weight_bytes")
+    sizes = {"target_weights": target, "draft_weights": mtp.get("weight_bytes"),
+             "signed_copies": mtp.get("signed_bytes")}
+    result = {k: int(number(v)) for k, v in sizes.items() if v is not None}
+    available = [number(s["mem_available_kib"]) for s in session.get("samples", [])
+                 if s.get("mem_available_kib") is not None]
+    if available and session.get("mem_available_kib") is not None:
+        result["peak_use"] = int(max(0, number(session["mem_available_kib"]) - min(available)) * 1024)
+    return result
+
+
 def extract(log, run):
     members, digest = unpack(log)
     files = {k: json.loads(v) for k, v in members.items() if k.endswith(".json")}
@@ -202,12 +216,14 @@ def extract(log, run):
         "source_revision": re.fullmatch(r"[0-9a-f]{40}", files["approved.json"]["source_revision"])[0],
         "panels": {},
         "kernels_ms": {},
+        "memory_bytes": {},
     }
     if record["mode"] in DECODE_MODES and session.get("status") == "ok":
         if str(session.get("run_id")) != str(run["id"]):
             raise EvidenceError("Evidence belongs to another run")
         record["panels"] = panels(files)
         record["kernels_ms"] = kernels(files)
+        record["memory_bytes"] = memory(files)
     return record
 
 
@@ -225,7 +241,9 @@ def job_log(repository, run):
     jobs = json.loads(api(f"repos/{repository}/actions/runs/{run['id']}/jobs"))["jobs"]
     if len(jobs) != 1:
         raise EvidenceError("Expected one benchmark job")
-    return api(f"repos/{repository}/actions/jobs/{jobs[0]['id']}/logs").decode("utf-8", "replace")
+    # Job logs contain color codes, which gh 2.97 and later refuses to print without this flag.
+    return api(f"repos/{repository}/actions/jobs/{jobs[0]['id']}/logs",
+               "--allow-escape-sequences").decode("utf-8", "replace")
 
 
 def current(path, run):
