@@ -16,7 +16,8 @@ _Static_assert(TRIPLE_GU2 == 36 && TRIPLE_BLOCK == 37 &&
                TRIPLE_EXPERTS2 == 38 && TRIPLE_FUSED3 == 39 &&
                TRACE_GU2 == 40 && TRACE_BLOCK == 41 &&
                TRACE_EXPERTS2 == 42 && TRACE_FUSED3 == 43, "Extended B3 ABI");
-static unsigned char source_weights[9][64];
+static unsigned char source_weights[11][64], signed_weights[2][64];
+static int selective_panel;
 static float arena[256];
 
 // Expectations are independent of the production variant predicates.
@@ -30,6 +31,10 @@ static const ListCase cases[] = {
     {TRIPLE_BLOCK,    TRACE_BLOCK,       0, 0, 1},
     {TRIPLE_EXPERTS2, TRACE_EXPERTS2,    1, 1, 0},
     {TRIPLE_FUSED3,   TRACE_FUSED3,      1, 1, 1},
+};
+static const ListCase selective_cases[] = {
+    {TRIPLE_QKV_PLANES, TRACE_QKV_PLANES, 1, 1, 1},
+    {TRIPLE_GU2_BLOCK, TRACE_GU2_BLOCK, 1, 1, 1},
 };
 static const ListCase *expected;
 
@@ -107,9 +112,16 @@ ze_result_t zeCommandListAppendLaunchKernel(ze_command_list_handle_t list, ze_ke
     U *p = params+(recording*MAX_OP+dispatch)*PARAMS;
     assert(k->args[0] == engine.arena && k->args[1] == p);
     if (c->op == 16 && !c->p[7]) {
-        assert(k->args[2] == source_weights[c->weight]);
+        void *weight = source_weights[c->weight];
+        if (selective_panel && (c->weight == 0 || c->weight == 9))
+            weight = signed_weights[c->weight == 9];
+        assert(k->args[2] == weight);
         assert(groups->groupCountY == 1 && groups->groupCountZ == 1);
-        if (c->weight == 0) {
+        if (selective_panel && (c->weight == 0 || c->weight == 9 || c->weight == 10)) {
+            assert(!strcmp(k->name, c->weight == 10 ? "tile3_block" : "tile3_planes"));
+            assert(groups->groupCountX == c->x/4 && k->size == 32);
+            ++tiles;
+        } else if (c->weight == 0) {
             assert(!strcmp(k->name, expected->block ? "tile3_block" : "tile3"));
             assert(groups->groupCountX == 2048 && k->size == 32);
             ++tiles;
@@ -133,15 +145,19 @@ ze_result_t zeCommandListAppendLaunchKernel(ze_command_list_handle_t list, ze_ke
         const U paired = gu ? expected->gu2 : expected->down2;
         U *index = gu ? &ups : &downs;
         assert(p[20] == 1 && p[4] == 3 && groups->groupCountZ == 12 && groups->groupCountY == 1);
-        assert(k->size == 16 && groups->groupCountX == (gu ? 512u : 2048u) / (paired ? 2 : 1));
+        const U divisor = selective_panel && !gu ? 4 : paired ? 2 : 1;
+        assert(k->size == 16 && groups->groupCountX == (gu ? 512u : 2048u) / divisor);
         assert(k->args[gu ? 6 : 3] == routes+64*(*index)+32);
         assert(k->args[2] == source_weights[c->weight]);
         if (gu) {
-            assert(!strcmp(k->name, paired ? "reuse_gu2" : "reuse_gu"));
+            const char *name = expected->timed == TRIPLE_GU2_BLOCK ? "reuse_gu2_block" :
+                               paired ? "reuse_gu2" : "reuse_gu";
+            assert(!strcmp(k->name, name));
             assert(p[2] == 2048 && p[3] == 512 && p[6] == 528 && p[14] == 800);
             for (U j=0; j<3; ++j) assert(k->args[j+3] == source_weights[c->p[j+17]]);
         } else {
-            assert(!strcmp(k->name, paired ? "reuse_down2" : "reuse_down"));
+            assert(!strcmp(k->name, selective_panel ? "reuse_down4" :
+                                    paired ? "reuse_down2" : "reuse_down"));
             assert(p[2] == 512 && p[3] == 2048 && p[6] == 200 && p[7] == 8);
             assert(p[10] == 1 && p[11] == 256 && p[12] == 256);
         }
@@ -150,7 +166,7 @@ ze_result_t zeCommandListAppendLaunchKernel(ze_command_list_handle_t list, ze_ke
     // Only paired experts change X. The block kernel keeps the tile grid.
     // Each parameter pointer is list-local, so compare the pointed-to words.
     Snapshot *ref = control + dispatch;
-    if (recording == TRIPLE_BOTH) {
+    if (recording == TRIPLE_BOTH || recording == TRIPLE_QKV_PLANES) {
         ref->size = k->size;
         ref->x = groups->groupCountX;
         ref->y = groups->groupCountY;
@@ -159,7 +175,12 @@ ze_result_t zeCommandListAppendLaunchKernel(ze_command_list_handle_t list, ze_ke
         memcpy(ref->p, p, sizeof(ref->p));
         memcpy(ref->args, k->args+2, sizeof(ref->args));
     } else {
-        if ((expected->gu2 && c->op == ROUTE_GU) ||
+        if (selective_panel) {
+            const int changed = expected->timed == TRIPLE_GU2_BLOCK && c->op == ROUTE_GU;
+            assert(!strcmp(ref->name, changed ? "reuse_gu2" : k->name));
+            assert(groups->groupCountX == ref->x);
+            changes += changed;
+        } else if ((expected->gu2 && c->op == ROUTE_GU) ||
             (expected->down2 && c->op == 16 && c->p[7])) {
             assert(!strcmp(ref->name, c->op == ROUTE_GU ? "reuse_gu" : "reuse_down"));
             assert(groups->groupCountX*2 == ref->x);
@@ -184,7 +205,8 @@ ze_result_t zeCommandListClose(ze_command_list_handle_t list) {
     assert(barriers == (traced() ? DISPATCHES*2+1 : DISPATCHES+1));
     assert(tiles == 123 && dense == 292 && routers == 80 && deltas == 30);
     assert(sel == LAYERS && ups == LAYERS && downs == LAYERS);
-    assert(changes == (expected->gu2 + expected->down2)*LAYERS + expected->block*123);
+    if (selective_panel) assert(changes == (expected->timed == TRIPLE_GU2_BLOCK ? LAYERS : 0));
+    else assert(changes == (expected->gu2 + expected->down2)*LAYERS + expected->block*123);
     return ZE_RESULT_SUCCESS;
 }
 
@@ -244,6 +266,29 @@ static void prepare(void) {
     commands[n] = (Command){WINNER, 1, 3, 1, 0, {40000}};
 }
 
+// Exercise the real record-list binding with the selective projection counts.
+// Signed buffers are distinct mock addresses; no model data is read by this test.
+static void selective_binding(void) {
+    selective_panel = 1;
+    matrix(66, 2048, 12288, 1);
+    matrix(66, 2048, 8192, 1);
+    engine.signed_weights[0] = signed_weights[0];
+    engine.signed_weights[9] = signed_weights[1];
+    for (U i=0; i<123; ++i) {
+        const U id = i < 30 ? 9 : i < 111 ? 0 : 10;
+        const Matrix m = engine.matrices[id];
+        commands[31+i] = (Command){16, m.rows, 1, 1, id, {2,8192,m.width,m.rows,3,66}};
+    }
+    for (U i=0; i<sizeof(selective_cases)/sizeof(*selective_cases); ++i) {
+        expected = selective_cases+i;
+        for (U trace=0; trace<2; ++trace) {
+            recording = trace ? expected->trace : expected->timed;
+            assert(bs_record(&engine, recording, DISPATCHES, commands) == LAYERS);
+            printf("Selective list %u: %u dispatches, %u changed bindings\n", recording, dispatch, changes);
+        }
+    }
+}
+
 int main(void) {
     prepare();
     for (U i=0; i<sizeof(cases)/sizeof(cases[0]); ++i) {
@@ -257,5 +302,6 @@ int main(void) {
                    recording, dispatch, stamps, barriers, changes);
         }
     }
+    selective_binding();
     return 0;
 }
