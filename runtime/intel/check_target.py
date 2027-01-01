@@ -14,7 +14,7 @@ def check(path):
     required = {"embed", "winner", "control67", "route_gu", "dense66", "wide66", "triple", "quad", "stream_read", "dispatch_marker",
                 "delta16", "delta16_b3", "mat8_quad", "dense3", "tile3", "tile4", "dense3_signed", "tile3_signed", "tile3_planes", "tile3_block",
                 "tile3_planes_block", "tile3_qkv", "tile3_mixer",
-                "router3", "expert_groups", "reuse_down", "reuse_down2", "reuse_down4", "reuse_gu", "reuse_gu2", "reuse_gu2_block",
+                "router3", "expert_groups", "reuse_down", "reuse_down2", "reuse_down4", "reuse_gu", "reuse_gu2", "reuse_gu2_block", "reuse_gu2_wg32",
                 "mtp_pair", *(f"op{i}" for i in range(16)),
                 *(f"mat{i}" for i in (0, 1, 8, 64, 66, 67, 68))}
     found = {name[6:] for name in sections if name.startswith(".text.")}

@@ -1,9 +1,10 @@
 //! Isolated native TG64 worker. The supervisor verifies all inputs before launch.
 mod guard;
-mod record;
+pub mod record;
 use b3::{draft::Draft, engine::{Graph, Session}, model::Model, prism::Basis, target::Target};
 use std::{env, io, process::ExitCode};
 
+const ORDER: [&str;4] = ["delta_mixer","gu_wg32","gu_wg32","delta_mixer"];
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "failed B3 validation")
 }
@@ -55,17 +56,21 @@ fn run() -> io::Result<()> {
     if replay.first!=reference[0] || replay.tokens!=reference[1..] { return Err(invalid()); }
     let mut state = Vec::new();
     if !session.state_matches(target.arena.states(), &mut state)? { return Err(invalid()); }
-    eprintln!("timing eight B3 trials");
+    eprintln!("timing four balanced ABBA rounds");
     let mut trials = Vec::new();
     let mut cpu_ns = Vec::new();
-    for _ in 0..8 {
+    for i in 0..16 {
         let before = thread_clock()?;
-        let trial = session.trial(&mut model.gather).map_err(|_| invalid())?;
+        let trial = session.paired_trial(&mut model.gather, ORDER[i%4]=="gu_wg32").map_err(|_| invalid())?;
         cpu_ns.push(thread_clock()?.checked_sub(before).ok_or_else(invalid)?);
         if !trial.matches_replay(&replay) || trial.elapsed_ns==0 { return Err(invalid()); }
         trials.push(trial);
     }
     eprintln!("checking final replay and state spans");
+    let candidate = session.paired_trial(&mut model.gather,true).map_err(|_| invalid())?;
+    if !candidate.matches_replay(&replay) || !session.state_matches(target.arena.states(), &mut state)? {
+        return Err(invalid());
+    }
     let after = session.trial(&mut model.gather).map_err(|_| invalid())?;
     if !after.matches_replay(&replay) || !session.state_matches(target.arena.states(), &mut state)? {
         return Err(invalid());
@@ -79,8 +84,8 @@ fn run() -> io::Result<()> {
         let blocks = trial.steps.iter().filter(|s| s.batch==3).count();
         let accepted: usize = trial.steps.iter().map(|s| s.committed-1).sum();
         let queue: u64 = trial.steps.iter().map(|s| s.verify_ns).sum();
-        println!("trial={} tokens=64 elapsed_ns={} tok_s={:.5} blocks={} accepted={} target_queue_ns={}",
-                 i,trial.elapsed_ns,trial.tokens_per_second().ok_or_else(invalid)?,blocks,accepted,queue);
+        println!("trial={} tokens=64 elapsed_ns={} tok_s={:.5} blocks={} accepted={} target_queue_ns={} arm={}",
+                 i,trial.elapsed_ns,trial.tokens_per_second().ok_or_else(invalid)?,blocks,accepted,queue,ORDER[i%4]);
     }
     Ok(())
 }
@@ -109,8 +114,8 @@ fn write_evidence(trials:&[b3::Trial], ids:&[u32;65], teacher:[u32;64],
     let run=env::var("GITHUB_RUN_ID").ok().and_then(|v| v.parse::<u64>().ok()).ok_or_else(invalid)?;
     let reference=record::Reference {first:ids[0],tokens:ids[1..].try_into().unwrap(),teacher:Some(teacher)};
     let calls=record::Dispatches {serial:serial as u64,verify:verify as u64,draft:40,prime:11};
-    record::write(&out.join("mtp4.json"),"causal_mtp3_delta_mixer_fp16",
-                  "delta_mixer",trials,&calls,&reference,0)?;
+    record::write_labeled(&out.join("mtp4.json"),"causal_mtp3_delta_mixer_fp16",
+                  &ORDER.repeat(4),trials,&calls,&reference,0)?;
     let mut receipt=File::create_new(out.join("native-decode.json"))?;
     writeln!(receipt,r#"{{"status":"ok","run_id":"{run}","frequency_hz":{frequency},"method":"rust_b3"}}"#)
 }
