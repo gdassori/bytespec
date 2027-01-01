@@ -4,6 +4,7 @@
 #include "device.h"
 #include "pack.h"
 #include <math.h>
+#include <stdio.h>
 #include <unistd.h>
 #include <time.h>
 
@@ -41,7 +42,7 @@ enum { BASELINE, PAIRED, TUNED, HALF_INPUT, KV16, RESTORE_SHARED, RESTORE_MIXER,
        TRIPLE_DELTA_MIXER, TRACE_DELTA_MIXER, TRIPLE_GU_WG32,
        TRIPLE_DM_QKV_FIXED, TRIPLE_DM_QKV_BLOCK, TRIPLE_QKV4_ADJACENT, TRIPLE_QKV4_STRIPED,
        TRIPLE_QKV2_S3072, TRIPLE_QKV2_S6144, TRIPLE_MIX_S2048, TRIPLE_MIX_S4096,
-       TRIPLE_QGU_BLOCK, TRIPLE_QGU_S256, LISTS,
+       TRIPLE_QGU_BLOCK, TRIPLE_QGU_S256, TRIPLE_JOIN_SHARED, TRIPLE_JOIN_ALL, LISTS,
        MTP_FULL = LISTS, MTP_PRIME, MTP_QUAD_FULL, MTP_QUAD_PRIME, ALL_LISTS };
 enum { MTP_PREFIX = 12, MTP_COMMANDS = 41, MTP_ROW = 1280, MTP_ROWS = 40960,
        MTP_HC_BYTES = HIDDEN*sizeof(float), MTP_FRAME_BYTES = MTP_ROW+3*MTP_HC_BYTES };
@@ -74,12 +75,12 @@ static int is_triple_trace(U variant) {
 
 static int is_triple(U variant) {
     return (variant >= TRIPLE_BASE && variant <= TRACE_TRIPLE_BOTH) ||
-           (variant >= TRIPLE_GU2 && variant <= TRIPLE_QGU_S256);
+           (variant >= TRIPLE_GU2 && variant <= TRIPLE_JOIN_ALL);
 }
 
 static int is_down4(U variant) {
     return variant == TRIPLE_DOWN4 || variant == TRACE_DOWN4 ||
-           (variant >= TRIPLE_SELECTIVE4 && variant <= TRIPLE_QGU_S256);
+           (variant >= TRIPLE_SELECTIVE4 && variant <= TRIPLE_JOIN_ALL);
 }
 
 static int is_fixed(U variant) {
@@ -87,13 +88,13 @@ static int is_fixed(U variant) {
 }
 
 static int is_selective(U variant) {
-    return variant >= TRIPLE_SELECTIVE && variant <= TRIPLE_QGU_S256;
+    return variant >= TRIPLE_SELECTIVE && variant <= TRIPLE_JOIN_ALL;
 }
 
 static int uses_fixed_delta(U variant) {
     return variant == TRIPLE_QKV_DELTA || variant == TRACE_QKV_DELTA ||
            variant == TRIPLE_DELTA_MIXER || variant == TRACE_DELTA_MIXER ||
-           variant == TRIPLE_GU_WG32 || (variant >= TRIPLE_DM_QKV_FIXED && variant <= TRIPLE_QGU_S256);
+           variant == TRIPLE_GU_WG32 || (variant >= TRIPLE_DM_QKV_FIXED && variant <= TRIPLE_JOIN_ALL);
 }
 
 static int is_block_gate_up(U variant) {
@@ -463,7 +464,7 @@ static int ssm_qkv(U width, U rows) {
 static U selective_tile(U variant, U width, U rows) {
     const int mixer_reads = variant == TRIPLE_MIXER_READS || variant == TRACE_MIXER_READS ||
                             variant == TRIPLE_DELTA_MIXER || variant == TRACE_DELTA_MIXER ||
-           variant == TRIPLE_GU_WG32 || (variant >= TRIPLE_DM_QKV_FIXED && variant <= TRIPLE_QGU_S256);
+           variant == TRIPLE_GU_WG32 || (variant >= TRIPLE_DM_QKV_FIXED && variant <= TRIPLE_JOIN_ALL);
     if (mixer_up(width, rows)) {
         if (variant == TRIPLE_MIX_S2048) return MIX_S2048;
         if (variant == TRIPLE_MIX_S4096) return MIX_S4096;
@@ -471,7 +472,8 @@ static U selective_tile(U variant, U width, U rows) {
     }
     if (ssm_qkv(width, rows)) {
         if (variant == TRIPLE_QKV2_S3072 || variant == TRIPLE_MIX_S2048 || variant == TRIPLE_MIX_S4096 ||
-            variant == TRIPLE_QGU_BLOCK || variant == TRIPLE_QGU_S256) return QKV2_S3072;
+            variant == TRIPLE_QGU_BLOCK || variant == TRIPLE_QGU_S256 ||
+            variant == TRIPLE_JOIN_SHARED || variant == TRIPLE_JOIN_ALL) return QKV2_S3072;
         if (variant == TRIPLE_QKV2_S6144) return QKV2_S6144;
         if (variant == TRIPLE_QKV4_ADJACENT) return QKV4_ADJACENT;
         if (variant == TRIPLE_QKV4_STRIPED) return QKV4_STRIPED;
@@ -604,6 +606,25 @@ static void check_mtp_quad(const Engine *e, const Command *commands) {
         if (a->p[j] || b->p[j]) fail("Unexpected quad ingress parameter");
 }
 
+// Only suppress an internal barrier of a Rust-validated B3 group.
+// Descending, contiguous output spans also exclude overlap with earlier
+// siblings in a three-way projection. Inputs stay read-only throughout.
+static int join_projection(U variant, const Command *commands, U i) {
+    if (!i || (variant != TRIPLE_JOIN_SHARED && variant != TRIPLE_JOIN_ALL)) return 0;
+    const Command *a = commands+i-1, *b = commands+i;
+    const U tag = b->p[31];
+    if (tag != 1 && !(tag == 2 && variant == TRIPLE_JOIN_ALL)) return 0;
+    if (a->op != 16 || b->op != 16 || a->p[0] != b->p[0]) return 0;
+    if (tag == 1 && (a->p[3] != 512 || b->p[3] != 512)) return 0;
+    for (const Command *c = a; c <= b; ++c) {
+        const U *p = c->p;
+        if (p[2] != 2048 || !p[3] || p[3] > 12288 || p[4] != 3 || p[5] != 66 ||
+            p[7] || p[10] || p[13] || !span(p[0], 6144) || !span(p[1], 3*p[3]) ||
+            p[0]+6144 > p[1]) return 0;
+    }
+    return b->p[1]+3*b->p[3] == a->p[1];
+}
+
 static U record_list(Engine *e, U variant, U count, const Command *commands) {
     const int mtp = variant >= LISTS;
     const int quad_ingress = variant == MTP_QUAD_FULL || variant == MTP_QUAD_PRIME;
@@ -626,6 +647,7 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
     const int folded = (specialized && mode != TRIPLE_BASE) || quad_tiled;
     const U expected_tiles = folded ? 123u : 0u;
     U delta_count = 0, dense_count = 0, tile_count = 0, routers[2] = {0};
+    U joined = 0;
     U qkv_count = 0, mixer_count = 0, block_count = 0;
     U fused = 0, grouped = 0, projected = 0, selection = 0;
     U *members = NULL;
@@ -639,6 +661,7 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
         U *p = e->params + (variant*MAX_OP+i)*PARAMS;
         memcpy(p, cmd->p, PARAMS*sizeof(U));
         U op = cmd->op;
+        if (op == 16 && width == 3) p[31] = 0; // Never expose recorder hints to kernels.
         void *data = NULL;
         ze_group_count_t groups = {cmd->x, cmd->y, cmd->z};
         ze_kernel_handle_t kernel = NULL;
@@ -765,12 +788,17 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
         if (!kernel) kernel = bind_kernel(e, op, p, data);
         if (op == GROUP_DOWN || op == GROUP_DOWN2 || op == GROUP_DOWN4)
             ZE(zeKernelSetArgumentValue(kernel, 3, sizeof(members), &members));
-        ZE(zeCommandListAppendBarrier(list, NULL, 0, NULL));
+        if (!tracing && join_projection(variant, commands, i)) ++joined;
+        else ZE(zeCommandListAppendBarrier(list, NULL, 0, NULL));
         if (tracing) {
             ZE(zeCommandListAppendWriteGlobalTimestamp(list, e->timestamps+i, NULL, 0, NULL));
             ZE(zeCommandListAppendBarrier(list, NULL, 0, NULL));
         }
         ZE(zeCommandListAppendLaunchKernel(list, kernel, &groups, NULL, 0, NULL));
+    }
+    if (variant == TRIPLE_JOIN_SHARED || variant == TRIPLE_JOIN_ALL) {
+        if (!joined) fail("Empty sibling experiment");
+        fprintf(stderr, "variant=%u joined_barriers=%u\n", variant, joined);
     }
     if (reuse && projected != LAYERS) fail("Incomplete grouped expert schedule");
     if (delta_width && delta_count != 30) fail("Incomplete SIMD16 recurrence schedule");
