@@ -258,10 +258,9 @@ static inline float bs_delta_dot(const float *state, const float *x) {
 #pragma OPENCL FP_CONTRACT ON
 #endif
 
-__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(16, 1, 1)))
-kernel void delta16(global float *a, global const uint *p) {
+static inline __attribute__((always_inline)) void bs_delta16(global float *a, global const uint *p, uint steps) {
     const uint d = p[8], groups = p[9], inner = p[10] * d, channel = BS_GROUP;
-    const uint steps = p[11], stride = p[3];
+    const uint stride = p[3];
     if (d != 128 || groups != 16 || p[10] != 32 || (steps != 3 && steps != 4) ||
         (stride != 32 && stride != 64) || channel >= inner || BS_TOKEN || get_group_id(2)) return;
     const uint head = channel / d, group = head % groups;
@@ -294,6 +293,18 @@ kernel void delta16(global float *a, global const uint *p) {
         for (uint i = 0; i < 8; ++i)
             a[row + next * inner * d + 16*i] = state[i];
     }
+}
+
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(16, 1, 1)))
+kernel void delta16(global float *a, global const uint *p) {
+    bs_delta16(a, p, p[11]);
+}
+
+// Keep the variable-width control available for a matched crossover.
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(16, 1, 1)))
+kernel void delta16_b3(global float *a, global const uint *p) {
+    if (p[11] != 3) return;
+    bs_delta16(a, p, 3);
 }
 
 BS_OP op10(global float *a, global const uint *p) {
