@@ -396,7 +396,8 @@ class Target:
                 if len(shorter) != len(reduced):
                     raise ValueError("Changed sibling dispatch count")
             for variant in variants:
-                reuse = variant in (intel_mtp.TRIPLE_SIBLINGS, intel_mtp.TRACE_SIBLINGS)
+                reuse = variant in (intel_mtp.TRIPLE_SIBLINGS, intel_mtp.TRACE_SIBLINGS,
+                                    intel_mtp.TRIPLE_FIXED, intel_mtp.TRACE_FIXED)
                 self.record(variant, shorter if reuse else program)
                 if variant in intel_mtp.TRACES.values():
                     self.labels[variant] = reduced if reuse else labels

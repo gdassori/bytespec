@@ -231,7 +231,7 @@ these costs remain in the 64-token wall clock.
 
 ### Verifier campaign scope
 
-The `causal_mtp3_stacked_fp16` receipt retains the serial and grouped
+The `causal_mtp3_fixed_fp16` receipt retains the serial and grouped
 controls, real MTP depth study, four-arm B3 crossover, prefix checks,
 GPU replays, route checks and post-timing draft ranks. The new study adds
 16 timed trials and two replays. The controller limits are unchanged. The
@@ -240,9 +240,9 @@ in the new receipt.
 
 ### Taking a final pair after B3
 
-Four ABBA cycles compare the `siblings` rollout against `tail2`.
-Both use the same B3 list, direct input, delta16 and FP16 KV. When two
-positions remain, the candidate makes one real MTP proposal and submits
+Four ABBA cycles compare `tail2` (siblings) against `fixed2` (fixed
+projections). Both use direct input, delta16 and FP16 KV. With exactly
+two positions left, each makes one real MTP proposal and submits
 the existing grouped two-position list with its original recurrence.
 The two lists share the same persistent arena and four recurrent slots.
 A rejection commits one position and leaves one serial KV16 step. An
@@ -252,7 +252,8 @@ or one position left the policies are identical.
 The supervisor checks every full B3 block against the depth control,
 including discarded winners. It checks the optional pair against the
 clean one-step teacher, independent replay, committed hidden states
-and serial final state. The queue total includes any final pair. Keep
+and serial final state. Even a discarded second winner must match across
+the two lists. The queue total includes any final pair. Keep
 that mixed total separate from the full-width B3 profile.
 
 ### Relating B3 trial costs to GT clocks
@@ -319,6 +320,24 @@ out-of-shortlist counts by depth. These describe candidate coverage on the
 recorded prefix. They cannot measure acceptance or speed of a branching
 verifier. Neither the score reads nor the reference tokens enter timed runs.
 
+### Decision on matched B4 verification
+
+Keep B3 for optimization on this checkpoint and device. In the matched
+T-Qwen4 TG64 experiment on the ThinkPad 255H at revision
+`d16b0f2f178d49a3b772f19c9e616cdcd5a0f35f`, both widths used real MTP,
+direct input, tiled projections, compact experts, delta16 and FP16 KV.
+Across four ABBA cycles B4 lost seven of eight paired trials.
+
+| Width | Median tok/s | Median queue ms per block | Accepted proposals | Full passes | Serial steps |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| B3 | 23.94 | 75.00 | 33 of 58 | 29 | 2 |
+| B4 | 20.82 | 83.94 | 33 of 87 | 29 | 2 |
+
+Only one of nine reachable third proposals matched. The extra position
+increased verification time without reducing submissions. These results
+cover a single continuation. Retain the existing width checks and revisit
+the matched comparison if the proposer or verifier cost changes materially.
+
 ### Archived four-position recurrence comparison
 
 Four ABBA cycles in `mtp4.json` under `delta4` compare the grouped
@@ -350,12 +369,20 @@ a four-arm Williams square and its reverse for eight trials per arm.
 | Arm | Dense projections | Dispatches |
 | --- | --- | --- |
 | base | dense3 with sparse expert groups | 1,625 |
-| planes2 | signed U27 and tiled planes with paired experts | 1,625 |
-| siblings | planes2 with shared input transforms | 1,625 minus shared transforms |
+| fixed | siblings with fixed QKV and mixer kernels | 1,625 minus shared transforms |
+| siblings | signed U27, paired experts and shared transforms | 1,625 minus shared transforms |
 | fused3 | tile3 block reads with paired experts | 1,625 |
 
-Compare `siblings` to `planes2`. Lists 44 and 45 use the same kernel
-bindings as lists 26 and 30. Adjacent projections of a common
+Compare `fixed` to `siblings`. Lists 46 and 47 use the same weights,
+transforms and dispatch grids as lists 44 and 45. They specialize the
+30 recurrent QKV projections (2,048 inputs and 12,288 outputs) and
+81 mixer up projections (256 inputs and 8,192 outputs). Both shapes
+have an even row count and an even number of 128-column blocks. Compile
+the plane offsets and input strides as constants and unroll two blocks
+at a time. Keep the scale FMA sequence and all six FP32 accumulators
+in the original order. The other 12 tiled products use tile3_planes.
+
+Adjacent projections of a common
 input can consume one signed Hadamard transform when their block size,
 sign pointer, input range, shape and output allocation all agree.
 Keep the last transform buffer and redirect only the matrix inputs.
@@ -377,9 +404,9 @@ have 256 or 2,048 input columns and at least 8,192 output rows. This mapping
 halves logical activation requests on complete pairs. The change in
 physical memory traffic depends on cache behavior.
 
-Compare `planes2` directly with the previous `fused3` winner. They
-use the same paired gate/up and down projections. Their dense input
-loads and weight encodings differ. The candidate precomputes centered U27
+The `siblings` and `fused3` arms use the same paired expert projections.
+Their transforms, dense input loads and weight encodings differ. The
+signed layout precomputes centered U27
 digits in the range −13 through 13 and stores eight consecutive signed
 five-bit fields per lane. The first six fit in the low word, the seventh
 spans the word and the high byte, and the eighth occupies the remaining

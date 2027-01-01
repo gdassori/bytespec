@@ -170,6 +170,14 @@ uint simulate_tile3_signed(float *arena, uint *p, const uchar *weights) {
     return simulate_tiles(arena, p, weights, tile3_signed, 3);
 }
 
+uint simulate_tile3_qkv(float *arena, uint *p, const uchar *weights) {
+    return simulate_tiles(arena, p, weights, tile3_qkv, 3);
+}
+
+uint simulate_tile3_mixer(float *arena, uint *p, const uchar *weights) {
+    return simulate_tiles(arena, p, weights, tile3_mixer, 3);
+}
+
 uint simulate_tile3_planes(float *arena, uint *p, const uchar *weights) {
     return simulate_tiles(arena, p, weights, tile3_planes, 3);
 }

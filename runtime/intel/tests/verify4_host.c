@@ -5,6 +5,7 @@
 #include "../target.c"
 
 _Static_assert(ARENA == 66u*1024*1024, "Four recurrent state slots must fit");
+_Static_assert(TILE3_QKV == 108 && TILE3_MIXER == 109, "Fixed kernel ABI changed");
 _Static_assert(REUSE_TRIPLE == 22 && REUSE_PAIR == 23, "Verification ABI changed");
 _Static_assert(TRIPLE_BASE == 24 && TRIPLE_DOWN2 == 25 && TRIPLE_SIGNED == 26 &&
                TRIPLE_BOTH == 27, "Triple ABI changed");
@@ -15,7 +16,7 @@ _Static_assert(QUAD_DELTA == 32 && QUAD_BOTH == 33 && TRACE_QUAD_BOTH == 34 &&
                TRIPLE_EXPERTS2 == 38 && TRIPLE_FUSED3 == 39 && TRACE_GU2 == 40 &&
                TRACE_BLOCK == 41 && TRACE_EXPERTS2 == 42 && TRACE_FUSED3 == 43 &&
                TRIPLE_SIBLINGS == 44 && TRACE_SIBLINGS == 45 &&
-               LISTS == 46 && MTP_FULL == LISTS &&
+               TRIPLE_FIXED == 46 && TRACE_FIXED == 47 && LISTS == 48 && MTP_FULL == LISTS &&
                MTP_PRIME == LISTS+1 && ALL_LISTS == LISTS+2, "Quad and draft lists overlap");
 
 static Engine engine;
@@ -74,7 +75,7 @@ static const unsigned char *upload(void) {
     if (engine.chosen == QUAD_BOTH || engine.chosen == TRACE_QUAD_BOTH ||
         engine.chosen == TRACE_QUAD_DELTA) bytes = 4*FRAME;
     else if ((engine.chosen >= TRIPLE_BASE && engine.chosen <= TRACE_TRIPLE_BOTH) ||
-             (engine.chosen >= TRIPLE_GU2 && engine.chosen <= TRACE_SIBLINGS)) bytes = 3*FRAME;
+             (engine.chosen >= TRIPLE_GU2 && engine.chosen <= TRACE_FIXED)) bytes = 3*FRAME;
     else return raw;
     unsigned char *direct = bs_frames(&engine, bytes);
     assert(direct == frames);
@@ -328,6 +329,74 @@ static void projection_geometry(void) {
     assert(triple_projection(TRIPLE_SIGNED, m, p) == TRIPLE_MAT);
 }
 
+// Check the actual entry point, SIMD16 pair and arena binding for each
+// planar kernel. These calls require neither a module nor a GPU.
+static U binding_op, binding_calls;
+static const char *binding_name;
+
+ze_result_t zeKernelCreate(ze_module_handle_t module, const ze_kernel_desc_t *desc,
+                           ze_kernel_handle_t *handle) {
+    assert(!module && !strcmp(desc->pKernelName, binding_name));
+    *handle = (ze_kernel_handle_t)(uintptr_t)binding_op;
+    ++binding_calls;
+    return ZE_RESULT_SUCCESS;
+}
+
+ze_result_t zeKernelSetGroupSize(ze_kernel_handle_t handle, U x, U y, U z) {
+    assert((uintptr_t)handle == binding_op && x == 32 && y == 1 && z == 1);
+    ++binding_calls;
+    return ZE_RESULT_SUCCESS;
+}
+
+ze_result_t zeKernelSetArgumentValue(ze_kernel_handle_t handle, U index, size_t size,
+                                     const void *value) {
+    assert((uintptr_t)handle == binding_op && !index && size == sizeof(engine.arena));
+    assert(!memcmp(value, &engine.arena, size));
+    ++binding_calls;
+    return ZE_RESULT_SUCCESS;
+}
+
+static void fixed_geometry(void) {
+    const struct { U width, rows, op; const char *name; } tiles[] = {
+        {2048, 12288, TILE3_QKV, "tile3_qkv"},
+        {256, 8192, TILE3_MIXER, "tile3_mixer"},
+        {2048, 8192, TILE3_PLANES, "tile3_planes"},
+    };
+    U p[PARAMS] = {2, 8192};
+    for (U i=0; i<sizeof(tiles)/sizeof(*tiles); ++i) {
+        Matrix m = {.kind=66, .depth=1, .width=tiles[i].width, .rows=tiles[i].rows};
+        m.stride = packed_row_bytes(m.kind, m.width);
+        binding_op = tiles[i].op;
+        binding_name = tiles[i].name;
+        binding_calls = 0;
+        assert(planar_tile3(binding_op) && tiled_triple(binding_op));
+        ze_kernel_handle_t k = get_kernel(&engine, binding_op);
+        assert((uintptr_t)k == binding_op && get_kernel(&engine, binding_op) == k);
+        assert(binding_calls == 3);
+        ze_group_count_t grid = tile_grid(m.rows);
+        assert(grid.groupCountX == m.rows/4 && grid.groupCountY == 1 && grid.groupCountZ == 1);
+        for (U v=TRIPLE_SIGNED; v<LISTS; ++v) {
+            if (triple_mode(v) != TRIPLE_SIGNED) continue;
+            U expected = (v == TRIPLE_FIXED || v == TRACE_FIXED) ? tiles[i].op : TILE3_PLANES;
+            assert(triple_projection(v, m, p) == expected);
+        }
+        MUST_FAIL(m.stride--; triple_projection(TRIPLE_FIXED, m, p));
+        MUST_FAIL(p[1] = p[0]+3*m.width-1; triple_projection(TRACE_FIXED, m, p));
+        m.rows++;
+        assert(triple_projection(TRIPLE_FIXED, m, p) == TILE3_PLANES);
+        m.rows -= 2;
+        assert(triple_projection(TRACE_FIXED, m, p) ==
+               (m.rows < 8192 ? DENSE3_SIGNED : TILE3_PLANES));
+        m.rows++;
+        m.kind = 68;
+        assert(triple_projection(TRIPLE_FIXED, m, p) == TRIPLE_MAT);
+        m.kind = 66;
+        m.width = 512;
+        m.stride = packed_row_bytes(m.kind, m.width);
+        assert(triple_projection(TRACE_FIXED, m, p) == DENSE3_SIGNED);
+    }
+}
+
 static void tile4_geometry(void) {
     const U widths[] = {256, 2048};
     const U rows[] = {8192, 8193, 8194, 8195, 131071, 131072, 131073, 207360, VOCAB};
@@ -453,7 +522,7 @@ static void trace_reads(void) {
     for (U i=0; i<ROUTE_WORDS; ++i) routes[i] = i;
     const U traces[] = {TRACE_BASE3, TRACE_DOWN2, TRACE_SIGNED, TRACE_TRIPLE_BOTH,
                         TRACE_QUAD_BOTH, TRACE_QUAD_DELTA, TRACE_GU2, TRACE_BLOCK,
-                        TRACE_EXPERTS2, TRACE_FUSED3, TRACE_SIBLINGS};
+                        TRACE_EXPERTS2, TRACE_FUSED3, TRACE_SIBLINGS, TRACE_FIXED};
     for (U i=0; i<sizeof(traces)/sizeof(*traces); ++i) {
         U v = traces[i];
         U width = (v == TRACE_QUAD_BOTH || v == TRACE_QUAD_DELTA) ? 4 : 3;
@@ -485,7 +554,7 @@ static void trace_reads(void) {
         MUST_FAIL(bs_timestamps(&engine, out, 3));
         MUST_FAIL(bs_routes(&engine, records, ROUTE_WORDS));
     }
-    const U timed[] = {TRIPLE_BASE, TRIPLE_SIGNED, TRIPLE_SIBLINGS};
+    const U timed[] = {TRIPLE_BASE, TRIPLE_SIGNED, TRIPLE_SIBLINGS, TRIPLE_FIXED};
     for (U i=0; i<sizeof(timed)/sizeof(*timed); ++i) {
         seed(timed[i]);
         verify(3, 3);
@@ -562,7 +631,7 @@ static void verify_final_pair(U variant, U committed) {
         MUST_FAIL(bs_step(&engine, 2, draft, raw, ids, hidden));
         MUST_FAIL(bs_frames(&engine, 2*FRAME));
         for (U v=0; v<LISTS; ++v) {
-            if (v == TRIPLE_BOTH || v == TRIPLE_SIBLINGS || v == REUSE_PAIR) continue;
+            if (v == TRIPLE_BOTH || v == TRIPLE_SIBLINGS || v == TRIPLE_FIXED || v == REUSE_PAIR) continue;
             MUST_FAIL(engine.chosen = v; PAIR_CALL);
         }
     }
@@ -623,7 +692,7 @@ int main(void) {
         U expected = (v == QUAD_DELTA || v == QUAD_BOTH ||
                       v == TRACE_QUAD_BOTH || v == TRACE_QUAD_DELTA) ? 4 :
                      (v >= TRIPLE_BASE && v <= TRACE_TRIPLE_BOTH) ||
-                     (v >= TRIPLE_GU2 && v <= TRACE_SIBLINGS) ? 3 : 0;
+                     (v >= TRIPLE_GU2 && v <= TRACE_FIXED) ? 3 : 0;
         assert(delta16_width(v) == expected);
     }
     assert(is_quad(QUAD_DELTA) && !is_trace(QUAD_DELTA));
@@ -636,6 +705,7 @@ int main(void) {
     delta_geometry(4);
     signed_cache();
     projection_geometry();
+    fixed_geometry();
     tile4_geometry();
     grid_geometry();
     invalid_frames();
@@ -644,6 +714,7 @@ int main(void) {
     for (U committed=1; committed<=2; ++committed) {
         verify_final_pair(TRIPLE_BOTH, committed);
         verify_final_pair(TRIPLE_SIBLINGS, committed);
+        verify_final_pair(TRIPLE_FIXED, committed);
     }
     const U variants[] = {ORACLE4, REUSE_DOWN, REUSE_GU, REUSE_BOTH, QUAD_DELTA, QUAD_BOTH};
     for (U v=0; v<sizeof(variants)/sizeof(*variants); ++v) mixed_rejections(variants[v], 4);
@@ -658,9 +729,9 @@ int main(void) {
     }
     assert(triple_mode(TRIPLE_SIGNED) == TRIPLE_SIGNED);
     assert(triple_mode(TRACE_SIGNED) == TRIPLE_SIGNED);
-    for (U v=TRIPLE_SIBLINGS; v<=TRACE_SIBLINGS; ++v) {
+    for (U v=TRIPLE_SIBLINGS; v<=TRACE_FIXED; ++v) {
         assert(triple_mode(v) == TRIPLE_SIGNED);
-        assert(is_trace(v) == (v == TRACE_SIBLINGS));
+        assert(is_trace(v) == (v == TRACE_SIBLINGS || v == TRACE_FIXED));
         mixed_rejections(v, 3);
     }
     mixed_rejections(REUSE_PAIR, 2);

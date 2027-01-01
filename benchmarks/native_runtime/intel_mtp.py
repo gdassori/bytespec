@@ -10,8 +10,8 @@ from benchmarks.native_runtime.decode_session import valid_token
 from benchmarks.native_runtime.decode_worker import COUNT, NO_DRAFT, SEED
 from benchmarks.native_runtime.intel_schedule import (
     KV16, QUAD_BOTH, QUAD_DELTA, REUSE_BOTH, REUSE_PAIR,
-    TRIPLE_BASE, TRIPLE_BOTH, TRIPLE_SIGNED, TRIPLE_SIBLINGS, TRIPLE_FUSED3,
-    TRACE_BASE3, TRACE_FUSED3, TRACE_SIGNED, TRACE_SIBLINGS, TRACE_QUAD_DELTA, TRACE_QUAD_BOTH,
+    TRIPLE_BASE, TRIPLE_BOTH, TRIPLE_FIXED, TRIPLE_SIBLINGS, TRIPLE_FUSED3,
+    TRACE_BASE3, TRACE_FUSED3, TRACE_FIXED, TRACE_SIBLINGS, TRACE_QUAD_DELTA, TRACE_QUAD_BOTH,
 )
 
 U, Q = ct.c_uint32, ct.c_uint64
@@ -41,16 +41,17 @@ def commands(graph, indices, command_type):
 
 
 FILE = "mtp4.json"
-METHOD = "causal_mtp3_stacked_fp16"
-TAIL_ARMS = ("siblings", "tail2")
-TAIL_ORDER = ("siblings", "tail2", "tail2", "siblings") * 4
+METHOD = "causal_mtp3_fixed_fp16"
+TAIL_LISTS = {"tail2": TRIPLE_SIBLINGS, "fixed2": TRIPLE_FIXED}
+TAIL_ARMS = tuple(TAIL_LISTS)
+TAIL_ORDER = ("tail2", "fixed2", "fixed2", "tail2") * 4
 ARMS = ("fp16", "lookup", "grouped", "mtp")
 ORDER = tuple(ARMS[(i+j) % 4] for i in range(4) for j in (0, 1, 3, 2))
 WIDTHS = {"mtp2": 2, "mtp3": 3, "mtp4": 4}
 VARIANTS = {2: REUSE_PAIR, 3: TRIPLE_BASE, 4: REUSE_BOTH}
 DEPTH_ARMS = ("fp16", *WIDTHS)
-TRIPLES = {"base": TRIPLE_BASE, "planes2": TRIPLE_SIGNED, "siblings": TRIPLE_SIBLINGS, "fused3": TRIPLE_FUSED3}
-TRACES = {"base": TRACE_BASE3, "planes2": TRACE_SIGNED, "siblings": TRACE_SIBLINGS, "fused3": TRACE_FUSED3}
+TRIPLES = {"base": TRIPLE_BASE, "fixed": TRIPLE_FIXED, "siblings": TRIPLE_SIBLINGS, "fused3": TRIPLE_FUSED3}
+TRACES = {"base": TRACE_BASE3, "fixed": TRACE_FIXED, "siblings": TRACE_SIBLINGS, "fused3": TRACE_FUSED3}
 QUADS = {"op9": REUSE_BOTH, "delta16": QUAD_DELTA}
 MATCHED_WIDTHS = {"both": 3, "quad_both": 4}
 MATCHED_ORDER = ("both", "quad_both", "quad_both", "both") * 4
@@ -181,8 +182,8 @@ def _rank_replay(draft, replay, states):
 
 def decode(target, draft, *, arm="mtp", replay=False, capture_states=None):
     """Generate from the seed. Only target winners may extend the committed prefix."""
-    if arm == "tail2":
-        width, variant = 3, TRIPLE_SIBLINGS
+    if arm in TAIL_LISTS:
+        width, variant = 3, TAIL_LISTS[arm]
     elif arm in ("both", "corrected"):
         width, variant = 3, TRIPLE_BOTH
     elif arm in TRIPLES:
@@ -217,7 +218,7 @@ def decode(target, draft, *, arm="mtp", replay=False, capture_states=None):
         proposals, predict_ns, prime_ns = [], [], []
         # Only the remaining capacity can select the shorter verifier.
         # Leave speculative state and the current target cursor intact.
-        span = min(width, COUNT-pos) if arm == "tail2" else width
+        span = min(width, COUNT-pos) if arm in TAIL_LISTS else width
         if span >= 2 and pos + span <= COUNT:
             candidate, residual = token, hc
             # The first input of the previous block always committed. Save
@@ -272,7 +273,7 @@ def decode(target, draft, *, arm="mtp", replay=False, capture_states=None):
                     teacher=_rebuild(draft, [first, *emitted[:-1]], states))
     passes = len(blocks)
     target_calls = target.counts[variant]*passes + target.counts[KV16]*(len(steps)-passes)
-    if arm == "tail2" and len(blocks[-1]["winners"]) == 2:
+    if arm in TAIL_LISTS and len(blocks[-1]["winners"]) == 2:
         target_calls += target.counts[REUSE_PAIR] - target.counts[variant]
     draft_calls = sum(FULL*len(b["predict_ns"]) + PRIME*len(b["prime_ns"]) for b in blocks)
     return dict(result, arm=arm, warm_ns=warm, step_ns=steps, queue_ns=queue,
@@ -415,7 +416,7 @@ def run(target, core_path, core, command_type):
         ranks = {arm: _rank_replay(draft, replays[arm], states) for arm in ("mtp3", "mtp4")}
         ranking = dict(start_ns=begin, elapsed_ns=perf_counter_ns()-begin, rows=ranks)
         return dict(method=METHOD, profiles=profiles, ranking=ranking,
-                    shared_transforms=target.counts[TRIPLE_SIGNED]-target.counts[TRIPLE_SIBLINGS],
+                    shared_transforms=target.counts[TRIPLE_FUSED3]-target.counts[TRIPLE_SIBLINGS],
                     matrix_bytes=target.bytes, signed_bytes=signed_bytes,
                     seed=SEED, backend="level_zero", draft_rows=DRAFT_ROWS,
                     weight_bytes=resident, full=FULL, prime=PRIME, setup_ns=setup,

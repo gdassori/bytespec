@@ -189,9 +189,10 @@ class SiblingTests(unittest.TestCase):
         with patch.object(worker, "optimize", optimize), patch.object(worker, "compact_kv", lambda p, batch: p):
             worker.Target.record_widths(target)
         for key, program in recordings.items():
-            self.assertEqual(len(program), 1585 if key in (44, 45) else 1625)
-        self.assertEqual(bytes(recordings[44]), bytes(recordings[45]))
-        self.assertEqual(labels[mtp.TRACE_SIGNED].count("hadamard") -
+            self.assertEqual(len(program), 1585 if key in (44, 45, 46, 47) else 1625)
+        for variant in (45, 46, 47):
+            self.assertEqual(bytes(recordings[44]), bytes(recordings[variant]))
+        self.assertEqual(labels[mtp.TRACE_FUSED3].count("hadamard") -
                          labels[mtp.TRACE_SIBLINGS].count("hadamard"), 40)
 
     def test_reject_invalid_savings_or_changed_stages(self):
