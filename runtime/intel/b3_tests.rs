@@ -162,7 +162,7 @@ unsafe extern "C" fn bs_mtp_record_both(e: *mut c_void, prime: u32, count: u32, 
 unsafe extern "C" fn bs_reset(e: *mut c_void, _: *const f32, _: usize, arm: u32) {
     let m = &mut *e.cast::<Mock>();
     m.cursor = 0;
-    m.bad = arm != 66 || m.recorded != [(4, 2), (66, 3)];
+    m.bad = arm != 66 || m.recorded != [(2, 2), (4, 2), (66, 3)];
 }
 
 #[no_mangle]
@@ -197,6 +197,10 @@ fn session_records_both_widths_resets_and_releases() {
     assert_eq!(LIVE.load(Ordering::Relaxed), 0);
     let mut session = prepare(40).unwrap();
     assert_eq!(session.device[0], 0x8086);
+    let (teacher_replay, teacher) = session.teacher(&mut Source).unwrap();
+    assert_eq!(teacher[0], 11);
+    assert_eq!(teacher[1], 16);
+    assert_eq!(teacher[63], teacher_replay.tokens[62]+1);
     let first = session.trial(&mut Source).unwrap();
     let mut snapshot = Vec::new();
     assert!(session.state_matches(&[(2, 4)], &mut snapshot).unwrap());
