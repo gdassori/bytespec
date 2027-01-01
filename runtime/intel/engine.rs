@@ -1,0 +1,203 @@
+//! Own a synchronous pair of target.c engines for the fixed delta/mixer arm.
+use super::{decode, gguf::Directory, Error, Frame, Gather, Row, Trial};
+use std::{ffi::c_void, fs::File, io, mem::size_of, os::fd::AsRawFd, ptr::NonNull};
+
+const KV16: u32 = 4;
+const TRIPLE_DELTA_MIXER: u32 = 66;
+
+#[derive(Default, Clone, Copy)]
+#[repr(C)]
+pub struct Command {
+    pub op: u32,
+    pub x: u32,
+    pub y: u32,
+    pub z: u32,
+    pub weight: u32,
+    pub params: [u32; 32],
+}
+
+extern "C" {
+    fn bs_create(hidden: u32, winners: u32, info: *mut u64) -> *mut c_void;
+    fn bs_destroy(engine: *mut c_void);
+    fn bs_weight(engine: *mut c_void, fd: i32, offset: u64, bytes: u64,
+                 kind: u32, width: u32, rows: u32, depth: u32) -> u64;
+    fn bs_record(engine: *mut c_void, variant: u32, count: u32, program: *const Command) -> u32;
+    fn bs_mtp_record(engine: *mut c_void, prime: u32, count: u32, program: *const Command) -> u32;
+    fn bs_reset(engine: *mut c_void, initial: *const f32, count: usize, variant: u32);
+    fn bs_mtp_reset(engine: *mut c_void, initial: *const f32, count: usize);
+    fn bs_frames(engine: *mut c_void, bytes: u32) -> *mut u8;
+}
+
+pub struct Graph<'a> {
+    pub hidden: u32,
+    pub winners: u32,
+    pub weights: &'a [&'a str],
+    pub program: &'a [Command],
+    pub initial: &'a [f32],
+}
+
+struct Engine(NonNull<c_void>);
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        unsafe { bs_destroy(self.0.as_ptr()) }
+    }
+}
+
+fn invalid() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "invalid native Intel graph or engine")
+}
+
+impl Engine {
+    unsafe fn load(file: &File, dir: &Directory, graph: &Graph, mtp: bool) -> io::Result<(Self, [u64; 5])> {
+        let mut info = [0; 5];
+        let raw = bs_create(graph.hidden, graph.winners, info.as_mut_ptr());
+        let engine = Self(NonNull::new(raw).ok_or_else(invalid)?);
+        let mut packed = 0;
+        for &name in graph.weights {
+            let t = dir.tensors.get(name).ok_or_else(invalid)?;
+            if !(1..=3).contains(&t.shape.len()) { return Err(invalid()); }
+            let mut dims = [1; 3];
+            for (dst, &src) in dims.iter_mut().zip(&t.shape) {
+                *dst = u32::try_from(src).map_err(|_| invalid())?;
+            }
+            packed = bs_weight(raw, file.as_raw_fd(), dir.base + t.offset, t.bytes,
+                      t.kind, dims[0], dims[1], dims[2]);
+        }
+        if mtp && packed != 987_115_520 { return Err(invalid()); }
+        Ok((engine, info))
+    }
+}
+
+pub struct Session<'a> {
+    target: Engine,
+    draft: Engine,
+    initial: &'a [f32],
+    mtp_initial: &'a [f32],
+    pub device: [u64; 5],
+}
+
+impl<'a> Session<'a> {
+    /// # Safety
+    /// Graphs must be validated for target.c, with matching arena spans,
+    /// matrix order and offsets for this immutable core. Both target lists
+    /// must share the target matrix index and the draft must use ordinary MTP.
+    pub unsafe fn prepare(file: &File, dir: &Directory, main: Graph<'a>, mtp: Graph<'a>,
+                          verifier: &[Command], fused_layers: u32)
+        -> io::Result<Self>
+    {
+        if !(2..=4096).contains(&verifier.len()) || !(2..=4096).contains(&main.program.len()) || mtp.program.len() != 41
+            || mtp.weights.len() != 20 || main.weights.len() > 1024
+        {
+            return Err(invalid());
+        }
+        let (target, device) = Engine::load(file, dir, &main, false)?;
+        let (draft, other) = Engine::load(file, dir, &mtp, true)?;
+        if device != other { return Err(invalid()); }
+        for (variant, program) in [(KV16, main.program), (TRIPLE_DELTA_MIXER, verifier)] {
+            if bs_record(target.0.as_ptr(), variant, program.len() as u32,
+                         program.as_ptr()) != fused_layers {
+                return Err(invalid());
+            }
+        }
+        for (prime, count) in [(0, 41), (1, 12)] {
+            if bs_mtp_record(draft.0.as_ptr(), prime, count, mtp.program.as_ptr()) != count {
+                return Err(invalid());
+            }
+        }
+        Ok(Self { target, draft, initial: main.initial, mtp_initial: mtp.initial, device })
+    }
+
+    pub fn trial<G: Gather>(&mut self, gather: &mut G) -> Result<Trial, Error<G::Error>> {
+        let target = self.target.0.as_ptr();
+        let draft = self.draft.0.as_ptr();
+        // The two distinct synchronous engines own their ingress buffers.
+        // The exclusive session borrow keeps both alive until decode returns.
+        unsafe {
+            bs_reset(target, self.initial.as_ptr(), self.initial.len(), TRIPLE_DELTA_MIXER);
+            bs_mtp_reset(draft, self.mtp_initial.as_ptr(), self.mtp_initial.len());
+            let frames = bs_frames(target, size_of::<[Frame; 3]>() as u32).cast::<[Frame; 3]>();
+            let row = bs_frames(draft, size_of::<Row>() as u32).cast::<Row>();
+            assert!(!frames.is_null() && !row.is_null());
+            decode(target, draft, &mut *frames, &mut *row, gather)
+        }
+    }
+}
+
+/// An arena operation before resolving ordered GGUF matrix indices.
+pub struct Op<'a> {
+    pub code: u32,
+    pub grid: [u32; 3],
+    pub params: &'a [u32],
+    pub matrices: &'a [&'a str],
+}
+
+fn encode(op: &Op, weights: &[&str], draft: bool) -> io::Result<Command> {
+    let expected = match op.code {
+        16 => 1,
+        89 if !draft && op.params.len() == 17 => 4,
+        90 | 91 if !draft => 1,
+        0..=15 => 0,
+        _ => return Err(invalid()),
+    };
+    if op.matrices.len() != expected || op.params.len() > 32 { return Err(invalid()); }
+    let [x, y, z] = op.grid;
+    let mut cmd = Command { op: op.code, x, y, z, ..Command::default() };
+    cmd.params[..op.params.len()].copy_from_slice(op.params);
+    for (i, name) in op.matrices.iter().enumerate() {
+        let index = weights.iter().position(|w| w == name).ok_or_else(invalid)?;
+        if i == 0 {
+            cmd.weight = index as u32;
+        } else {
+            cmd.params[16 + i] = index as u32;
+        }
+    }
+    Ok(cmd)
+}
+
+pub fn target_commands(ops: &[Op], weights: &[&str], batch: u32, hidden: u32,
+                       lookup: u32, winners: u32, scale: f32) -> io::Result<Vec<Command>> {
+    if !matches!(batch, 1 | 3) || ops.len() > 4094 || weights.len() > 1024
+        || !scale.is_finite() || scale <= 0.0
+        || ops.iter().filter(|op| op.code == 5).count() != 40
+        || ops.last().map(|op| op.code) != Some(15)
+    {
+        return Err(invalid());
+    }
+    let mut result = Vec::with_capacity(ops.len() + 2);
+    let mut first = Command { op: 17, x: 16, y: batch, z: 1, ..Command::default() };
+    first.params[..3].copy_from_slice(&[hidden, lookup, scale.to_bits()]);
+    result.push(first);
+    for op in ops { result.push(encode(op, weights, false)?); }
+    let mut last = Command { op: 18, x: 1, y: batch, z: 1, ..Command::default() };
+    last.params[0] = winners;
+    result.push(last);
+    Ok(result)
+}
+
+pub fn draft_commands(ops: &[Op], weights: &[&str]) -> io::Result<Vec<Command>> {
+    if ops.len() != 41 || ops[11].code != 11 || weights.len() != 20 { return Err(invalid()); }
+    ops.iter().map(|op| encode(op, weights, true)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encodes_fused_weights_and_batch_boundaries() {
+        let mut ops: Vec<_> = (0..40).map(|_| Op {
+            code: 5, grid: [1; 3], params: &[], matrices: &[],
+        }).collect();
+        ops.push(Op { code: 89, grid: [1; 3], params: &[8; 17], matrices: &["d", "a", "c", "b"] });
+        ops.push(Op { code: 15, grid: [1; 3], params: &[], matrices: &[] });
+        let weights = ["a", "b", "c", "d"];
+        let cmds = target_commands(&ops, &weights, 3, 24, 12, 80, 1.5).unwrap();
+        assert_eq!(size_of::<Command>(), 37 * 4);
+        assert_eq!(&cmds[0].params[..3], &[24, 12, 1.5f32.to_bits()]);
+        assert_eq!(cmds[41].weight, 3);
+        assert_eq!(&cmds[41].params[16..21], &[8, 0, 2, 1, 0]);
+        assert_eq!((cmds[43].op, cmds[43].y, cmds[43].params[0]), (18, 3, 80));
+        assert!(target_commands(&ops, &weights[..3], 1, 24, 12, 80, 1.5).is_err());
+    }
+}
