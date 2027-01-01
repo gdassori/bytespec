@@ -11,8 +11,12 @@ from unittest.mock import patch
 from benchmarks.native_runtime import intel_mtp_clocks as clocks
 
 
-def fixture(archived=False, siblings=False, selective=False, qkv=False, gu2_block=False, qkv_quad=False):
-    if qkv_quad:
+def fixture(archived=False, siblings=False, selective=False, qkv=False, gu2_block=False, qkv_quad=False, delta=False):
+    if delta:
+        method = "causal_mtp3_qkv_delta_fp16"
+        arms = ("base", "qkv_planes", "qkv_quad", "qkv_delta")
+        offsets = (0, 1, 3, 2)
+    elif qkv_quad:
         method = "causal_mtp3_qkv_quad_fp16"
         arms = ("base", "qkv_planes", "qkv_quad", "selective4")
         offsets = (0, 1, 3, 2)
@@ -131,6 +135,12 @@ class ClockTests(unittest.TestCase):
         result = clocks.analyze(self.native, self.mtp, digest)
         self.assertEqual(result["arms"]["siblings"]["trials"], 8)
         self.assertEqual(len(result["trials"]), 32)
+
+    def test_fixed_delta_schedule(self):
+        digest = self.write(*fixture(delta=True))
+        result = clocks.analyze(self.native, self.mtp, digest)
+        self.assertEqual({name: row["trials"] for name, row in result["arms"].items()},
+                         dict(base=8, qkv_planes=8, qkv_quad=8, qkv_delta=8))
 
     def test_qkv_quad_schedule_has_three_compact_arms(self):
         native, data = fixture(qkv_quad=True)
