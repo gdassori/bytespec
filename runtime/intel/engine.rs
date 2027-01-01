@@ -11,8 +11,8 @@ const TRIPLE_GU_WG32: u32 = 68;
 #[repr(u32)]
 pub enum Qkv {
     Control = TRIPLE_DELTA_MIXER,
-    Fixed = 69,
-    Block = 70,
+    Adjacent = 71,
+    Striped = 72,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -113,7 +113,7 @@ impl<'a> Session<'a> {
             }
         }
         for (variant, program) in [(TUNED,fp32.as_slice()),(KV16,main.program),(TRIPLE_DELTA_MIXER,verifier),(TRIPLE_GU_WG32,verifier),
-                                   (Qkv::Fixed as u32, verifier), (Qkv::Block as u32, verifier)] {
+                                   (Qkv::Adjacent as u32, verifier), (Qkv::Striped as u32, verifier)] {
             if bs_record(target.0.as_ptr(), variant, program.len() as u32,
                          program.as_ptr()) != fused_layers {
                 return Err(invalid());
