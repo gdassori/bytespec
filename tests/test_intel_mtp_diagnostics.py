@@ -39,7 +39,7 @@ def fixture():
 
 class DiagnosticsTests(unittest.TestCase):
     def test_signed_and_archived_layouts_have_the_same_contract(self):
-        for arm in ("planes", "signed", "extended", "compact"):
+        for arm in ("down2", "planes", "signed", "extended", "compact"):
             with self.subTest(arm=arm):
                 data = fixture()
                 triple = data["triple"]

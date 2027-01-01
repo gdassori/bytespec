@@ -9,8 +9,8 @@ from benchmarks.native_runtime import intel_graph, intel_lookup, intel_reuse
 from benchmarks.native_runtime.decode_session import valid_token
 from benchmarks.native_runtime.decode_worker import COUNT, NO_DRAFT, SEED
 from benchmarks.native_runtime.intel_schedule import (
-    KV16, QUAD_BOTH, QUAD_DELTA, REUSE_BOTH, REUSE_PAIR, TRIPLE_BASE, TRIPLE_TILE, TRIPLE_SIGNED, TRIPLE_BOTH,
-    TRACE_BASE3, TRACE_TILE, TRACE_SIGNED, TRACE_TRIPLE_BOTH, TRACE_QUAD_DELTA, TRACE_QUAD_BOTH,
+    KV16, QUAD_BOTH, QUAD_DELTA, REUSE_BOTH, REUSE_PAIR, TRIPLE_BASE, TRIPLE_DOWN2, TRIPLE_SIGNED, TRIPLE_BOTH,
+    TRACE_BASE3, TRACE_DOWN2, TRACE_SIGNED, TRACE_TRIPLE_BOTH, TRACE_QUAD_DELTA, TRACE_QUAD_BOTH,
 )
 
 U, Q = ct.c_uint32, ct.c_uint64
@@ -46,8 +46,8 @@ ORDER = tuple(ARMS[(i+j) % 4] for i in range(4) for j in (0, 1, 3, 2))
 WIDTHS = {"mtp2": 2, "mtp3": 3, "mtp4": 4}
 VARIANTS = {2: REUSE_PAIR, 3: TRIPLE_BASE, 4: REUSE_BOTH}
 DEPTH_ARMS = ("fp16", *WIDTHS)
-TRIPLES = {"base": TRIPLE_BASE, "tile": TRIPLE_TILE, "planes": TRIPLE_SIGNED, "both": TRIPLE_BOTH}
-TRACES = {"base": TRACE_BASE3, "tile": TRACE_TILE, "planes": TRACE_SIGNED, "both": TRACE_TRIPLE_BOTH}
+TRIPLES = {"base": TRIPLE_BASE, "down2": TRIPLE_DOWN2, "planes": TRIPLE_SIGNED, "both": TRIPLE_BOTH}
+TRACES = {"base": TRACE_BASE3, "down2": TRACE_DOWN2, "planes": TRACE_SIGNED, "both": TRACE_TRIPLE_BOTH}
 QUADS = {"op9": REUSE_BOTH, "delta16": QUAD_DELTA}
 QUAD_ORDER = ("op9", "delta16", "delta16", "op9") * 4
 MATCHED_WIDTHS = {"both": 3, "quad_both": 4}

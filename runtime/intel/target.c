@@ -12,7 +12,8 @@ enum { ARENA = 66u*1024*1024, FRAME = 3456, HIDDEN = 8192, VOCAB = 248320,
        DENSE66 = 90, WIDE66 = 91, QUAD_MAT = 92, GROUP = 93,
        GROUP_DOWN = 94, GROUP_GU = 95, MTP_PAIR = 96,
        TRIPLE_MAT = 97, DELTA16 = 98, DENSE3 = 99, ROUTER3 = 100, TILE3 = 101,
-       DENSE3_SIGNED = 102, TILE3_PLANES = 103, TILE4 = 104, KERNELS = TILE4,
+       DENSE3_SIGNED = 102, TILE3_PLANES = 103, TILE4 = 104, GROUP_DOWN2 = 105,
+       KERNELS = GROUP_DOWN2,
        SIGNED_LIMIT = 1536u*1024*1024,
        LAYERS = 40, ROUTE_WORDS = 64*LAYERS,
        EMBED = 17, WINNER = 18, CONTROL = 19, MAT_BASE = 20 };
@@ -22,8 +23,8 @@ enum { BASELINE, PAIRED, TUNED, HALF_INPUT, KV16, RESTORE_SHARED, RESTORE_MIXER,
        TRACE_BASELINE, TRACE_TUNED, TRACE_KV16, TRACE_SHARED, TRACE_MIXER, TRACE_BOTH,
        ORACLE4, TRACE_ORACLE4, REUSE_DOWN, REUSE_GU, REUSE_BOTH,
        TRACE_DOWN, TRACE_GU, TRACE_REUSE, REUSE_TRIPLE, REUSE_PAIR,
-       TRIPLE_BASE, TRIPLE_TILE, TRIPLE_SIGNED, TRIPLE_BOTH,
-       TRACE_BASE3, TRACE_TILE, TRACE_SIGNED, TRACE_TRIPLE_BOTH, QUAD_DELTA, QUAD_BOTH,
+       TRIPLE_BASE, TRIPLE_DOWN2, TRIPLE_SIGNED, TRIPLE_BOTH,
+       TRACE_BASE3, TRACE_DOWN2, TRACE_SIGNED, TRACE_TRIPLE_BOTH, QUAD_DELTA, QUAD_BOTH,
        TRACE_QUAD_BOTH, TRACE_QUAD_DELTA, LISTS,
        MTP_FULL = LISTS, MTP_PRIME, ALL_LISTS };
 enum { MTP_PREFIX = 12, MTP_COMMANDS = 41, MTP_ROW = 1280, MTP_ROWS = 40960,
@@ -198,6 +199,7 @@ static ze_kernel_handle_t get_kernel(Engine *e, U op) {
         else if (op == TILE4) strcpy(name, "tile4");
         else if (op == GROUP) strcpy(name, "expert_groups");
         else if (op == GROUP_DOWN) strcpy(name, "reuse_down");
+        else if (op == GROUP_DOWN2) strcpy(name, "reuse_down2");
         else if (op == GROUP_GU) strcpy(name, "reuse_gu");
         else if (op == MTP_PAIR) strcpy(name, "mtp_pair");
         else if (op >= MAT_BASE) snprintf(name, sizeof(name), "mat%u", op-MAT_BASE);
@@ -366,7 +368,7 @@ static U triple_projection(U mode, Matrix m, const U *p) {
             m.width != 4096 && m.width != 8192) fail("Invalid dense3 input width");
         const int large = (m.width == 256 || m.width == 2048) && m.rows >= 8192;
         if (mode == TRIPLE_SIGNED) op = large ? TILE3_PLANES : DENSE3_SIGNED;
-        else op = large && (mode == TRIPLE_TILE || mode == TRIPLE_BOTH) ? TILE3 : DENSE3;
+        else op = large && (mode == TRIPLE_DOWN2 || mode == TRIPLE_BOTH) ? TILE3 : DENSE3;
     } else if (m.kind == 0 || m.kind == 1) {
         if (m.width != 2048 || m.rows != (m.kind ? 256u : 1u)) fail("Invalid router3 shape");
         op = ROUTER3;
@@ -444,6 +446,15 @@ static void fold_experts(ze_group_count_t *groups, U rows, U batch) {
     groups->groupCountZ = 4*batch;
 }
 
+// Each subgroup writes two adjacent rows of the same P5 expert.
+static void pair_down_grid(ze_group_count_t *groups, U batch, Matrix m) {
+    if (batch != 3 || m.kind != 64 || m.width != 512 || m.rows != 2048 ||
+        m.depth != 256 || m.stride != 200 || groups->groupCountX != 2048 ||
+        groups->groupCountY != 1 || groups->groupCountZ != 12)
+        fail("Invalid paired down grid");
+    groups->groupCountX /= 2;
+}
+
 static U record_list(Engine *e, U variant, U count, const Command *commands) {
     const int mtp = variant >= LISTS;
     const U width = verification_width(variant);
@@ -458,8 +469,9 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
     const int specialized = mode >= TRIPLE_BASE && mode <= TRIPLE_BOTH;
     const U delta_width = delta16_width(variant);
     const int quad_tiled = is_quad_both(variant);
-    const int folded = mode == TRIPLE_SIGNED || mode == TRIPLE_BOTH || quad_tiled;
-    const U expected_tiles = (mode == TRIPLE_TILE || folded) ? 123u : 0u;
+    const int down2 = mode == TRIPLE_DOWN2;
+    const int folded = down2 || mode == TRIPLE_SIGNED || mode == TRIPLE_BOTH || quad_tiled;
+    const U expected_tiles = folded ? 123u : 0u;
     U delta_count = 0, dense_count = 0, tile_count = 0, routers[2] = {0};
     U fused = 0, grouped = 0, projected = 0, selection = 0;
     U *members = NULL;
@@ -533,7 +545,7 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
                     if (p[20]) fail("Unexpected down mode");
                     p[20] = folded;
                     if (folded) fold_experts(&groups, 2048, batch);
-                    if (down) op = GROUP_DOWN;
+                    if (down) op = down2 ? GROUP_DOWN2 : GROUP_DOWN;
                     projected++;
                 }
             } else if (op == 16) {
@@ -555,6 +567,7 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
             groups.groupCountX = m.rows < 32768 ? m.rows : 32768;
             groups.groupCountY = (m.rows + groups.groupCountX-1) / groups.groupCountX;
             if (op == TILE3 || op == TILE3_PLANES || op == TILE4) groups = tile_grid(m.rows);
+            if (op == GROUP_DOWN2) pair_down_grid(&groups, batch, m);
         } else if (op == 4 && p[7]) {
             if (variant != HALF_INPUT || p[7] != 1 || i+1 >= count ||
                 (cmd[1].op != DENSE66 && cmd[1].op != WIDE66) || !cmd[1].p[13])
@@ -577,7 +590,7 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
             !groups.groupCountY || groups.groupCountY > 65535 ||
             !groups.groupCountZ || groups.groupCountZ > 8*batch) fail("Invalid dispatch");
         if (!kernel) kernel = bind_kernel(e, op, p, data);
-        if (op == GROUP_DOWN)
+        if (op == GROUP_DOWN || op == GROUP_DOWN2)
             ZE(zeKernelSetArgumentValue(kernel, 3, sizeof(members), &members));
         ZE(zeCommandListAppendBarrier(list, NULL, 0, NULL));
         if (tracing) {

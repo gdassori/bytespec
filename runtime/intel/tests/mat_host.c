@@ -180,6 +180,34 @@ void simulate_reuse_down(float *arena, uint *p, const uchar *weights, const uint
     simulate_groups(arena, p, weights, 0, NULL, NULL, NULL, NULL, members);
 }
 
+uint simulate_reuse_down2(float *arena, const uint *p, const uchar *weights, const uint *members) {
+    // Keep launch geometry independent of the descriptor under test.
+    grid[0] = 1024;
+    grid[1] = 1;
+    grid[2] = 12;
+    uint reductions = 0;
+    group[1] = 0;
+    for (group[2] = 0; group[2] < grid[2]; ++group[2])
+        for (group[0] = 0; group[0] < grid[0]; ++group[0]) {
+            memset(accumulators, 0, sizeof(accumulators));
+            for (active_lane = 16; active_lane--;) {
+                result_index = 0;
+                reuse_down2(arena, p, weights, members);
+            }
+            // Lane zero consumes one reduction per output row and slot.
+            reductions += result_index;
+        }
+    return reductions;
+}
+
+void probe_down2_grid(const uint *p, uint x, uint y, uint z) {
+    grid[0] = x;
+    grid[1] = y;
+    grid[2] = z;
+    group[0] = group[1] = group[2] = active_lane = 0;
+    reuse_down2(NULL, p, NULL, NULL);
+}
+
 uint reuse_stride(uint batch, uint compact, uint groups_z) {
     grid[2] = groups_z;
     return bs_reuse_stride(batch, compact);
