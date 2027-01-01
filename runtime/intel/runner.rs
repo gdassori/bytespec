@@ -4,11 +4,11 @@ pub mod record;
 use b3::{draft::Draft, engine::{Graph, Session, Qkv}, model::Model, prism::Basis, target::Target};
 use std::{env, io, process::ExitCode};
 
-use Qkv::{Control as C, Adjacent as F, Striped as B};
+use Qkv::{Control as C, Stride3072 as F, Stride6144 as B};
 // Every ordering exactly once to balance position and drift.
 const ORDER: [Qkv; 18] = [C,F,B, B,F,C, F,B,C, C,B,F, B,C,F, F,C,B];
 fn label(mode: Qkv) -> &'static str {
-    match mode { C => "delta_mixer", F => "qkv4_adjacent", B => "qkv4_striped" }
+    match mode { C => "delta_mixer", F => "qkv2_s3072", B => "qkv2_s6144" }
 }
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "failed B3 validation")

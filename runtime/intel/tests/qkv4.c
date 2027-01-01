@@ -16,11 +16,12 @@ int main(void) {
     }
     for (uint i = 0; i < inputs; ++i) reference[i] = (int)(i%113)-56;
     assert(simulate_tile3_planes(reference, p, w) == 6144);
-    Projection kernels[] = {qkv4_adjacent, qkv4_striped};
-    for (uint k = 0; k < 2; ++k) {
+    Projection kernels[] = {qkv4_adjacent, qkv4_striped, qkv2_s3072, qkv2_s6144};
+    for (uint k = 0; k < 4; ++k) {
         memcpy(actual, reference, inputs*sizeof(float));
         memset(actual+inputs, 0xff, outputs*sizeof(float));
-        grid[0] = 1536;
+        const uint reductions = k < 2 ? 12 : 6;
+        grid[0] = outputs / (2*reductions);
         grid[1] = grid[2] = 1;
         for (group[2] = 0; group[2] <= 1; ++group[2])
             for (group[1] = 0; group[1] <= 1; ++group[1])
@@ -29,7 +30,7 @@ int main(void) {
                         if (get_sub_group_local_id() == 15) memset(accumulators, 0, sizeof(accumulators));
                         result_index = 0;
                         kernels[k](actual, p, w);
-                        assert(result_index == (group[1] || group[2] ? 0 : 12));
+                        assert(result_index == (group[1] || group[2] ? 0 : reductions));
                     }
         assert(!memcmp(actual, reference, sizeof(actual)));
     }
