@@ -166,6 +166,10 @@ jobs:
           ldd ./bytespec-b3
           if ./bytespec-b3; then exit 1; fi
           sha256sum ./bytespec-b3
+          cc -std=c11 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror -Wl,-z,noexecstack \
+            "$root/cold.c" target.o -lze_loader -lm -o bytespec-memory-probe
+          ldd ./bytespec-memory-probe
+          sha256sum ./bytespec-memory-probe
       - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:
           name: bytespec-b3-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -176,5 +180,11 @@ jobs:
         with:
           name: bytespec-intel-target-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/intel-target/bytespec-intel-target.so
+          if-no-files-found: error
+          retention-days: 3
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: bytespec-memory-probe-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/intel-target/bytespec-memory-probe
           if-no-files-found: error
           retention-days: 3

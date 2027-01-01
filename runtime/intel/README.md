@@ -624,3 +624,16 @@ applies only to this projection and must not be reported as a token rate.
 Offline packing, measurement and parity checks:
 
     python3 -m unittest discover -s tests -p 'test_intel*.py'
+
+## Memory probe
+
+`cold.c` is a standalone program that times the mixer and expert kernels with
+synthetic weights. It needs no model files. It compares separate allocations
+with one 2 MiB aligned pool, in shared and in device memory. Each case runs on
+distinct matrices and on a set that fits in the 8 MiB cache. The results show
+whether the allocation causes the slow first read of small matrices, and how
+much of the expert time is arithmetic.
+
+It allocates about 1.9 GB, writes JSON to standard output and exits with an
+error if an output is missing or differs between allocations. The synthetic
+sets are smaller than the real model, so the times are not decode throughput.
