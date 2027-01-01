@@ -11,6 +11,10 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Check Rust B3 decode against CPU ABI controls
+        run: |
+          rustc --edition=2021 -Dwarnings --test runtime/intel/b3.rs -o "$RUNNER_TEMP/b3-tests"
+          "$RUNNER_TEMP/b3-tests"
       - run: python3 --version
       - run: python3 .github/workflows/offline_suite.py
   cpu-numeric:
