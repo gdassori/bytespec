@@ -11,7 +11,7 @@ from statistics import median
 
 EMISSIONS = 64
 VOCAB = 248320
-ARMS = {"triple": dict.fromkeys(("base", "tile", "compact", "both", "extended", "signed"), 3),
+ARMS = {"triple": dict.fromkeys(("base", "tile", "compact", "both", "extended", "signed", "planes"), 3),
         "correction": {"both": 3, "corrected": 3},
         "delta4": {"op9": 4, "delta16": 4},
         "matched": {"both": 3, "quad_both": 4}}

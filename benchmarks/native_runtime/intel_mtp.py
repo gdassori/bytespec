@@ -46,8 +46,8 @@ ORDER = tuple(ARMS[(i+j) % 4] for i in range(4) for j in (0, 1, 3, 2))
 WIDTHS = {"mtp2": 2, "mtp3": 3, "mtp4": 4}
 VARIANTS = {2: REUSE_PAIR, 3: TRIPLE_BASE, 4: REUSE_BOTH}
 DEPTH_ARMS = ("fp16", *WIDTHS)
-TRIPLES = {"base": TRIPLE_BASE, "tile": TRIPLE_TILE, "signed": TRIPLE_SIGNED, "both": TRIPLE_BOTH}
-TRACES = {"base": TRACE_BASE3, "tile": TRACE_TILE, "signed": TRACE_SIGNED, "both": TRACE_TRIPLE_BOTH}
+TRIPLES = {"base": TRIPLE_BASE, "tile": TRIPLE_TILE, "planes": TRIPLE_SIGNED, "both": TRIPLE_BOTH}
+TRACES = {"base": TRACE_BASE3, "tile": TRACE_TILE, "planes": TRACE_SIGNED, "both": TRACE_TRIPLE_BOTH}
 QUADS = {"op9": REUSE_BOTH, "delta16": QUAD_DELTA}
 QUAD_ORDER = ("op9", "delta16", "delta16", "op9") * 4
 MATCHED_WIDTHS = {"both": 3, "quad_both": 4}
@@ -69,7 +69,7 @@ TRIPLE_ORDER = _balanced(tuple(TRIPLES))
 MEMORY_ORDER = ("mtp3", "base", "base", "mtp3") * 4
 PACKED_BYTES = 987_115_520
 FULL, PRIME = 41, 12
-# The signed arm duplicates only U27_1 weights. The two routers per layer
+# The planes arm duplicates only U27_1 weights. The two routers per layer
 # (FP32, FP16) and the high U81 vocabulary tier use the original buffers.
 SIGNED_BYTES = 1_524_453_376 - 40*2048*(4 + 2*256) - 40_960*16*114
 

@@ -12,7 +12,7 @@ enum { ARENA = 66u*1024*1024, FRAME = 3456, HIDDEN = 8192, VOCAB = 248320,
        DENSE66 = 90, WIDE66 = 91, QUAD_MAT = 92, GROUP = 93,
        GROUP_DOWN = 94, GROUP_GU = 95, MTP_PAIR = 96,
        TRIPLE_MAT = 97, DELTA16 = 98, DENSE3 = 99, ROUTER3 = 100, TILE3 = 101,
-       DENSE3_SIGNED = 102, TILE3_SIGNED = 103, TILE4 = 104, KERNELS = TILE4,
+       DENSE3_SIGNED = 102, TILE3_PLANES = 103, TILE4 = 104, KERNELS = TILE4,
        SIGNED_LIMIT = 1536u*1024*1024,
        LAYERS = 40, ROUTE_WORDS = 64*LAYERS,
        EMBED = 17, WINNER = 18, CONTROL = 19, MAT_BASE = 20 };
@@ -194,7 +194,7 @@ static ze_kernel_handle_t get_kernel(Engine *e, U op) {
         else if (op == ROUTER3) strcpy(name, "router3");
         else if (op == TILE3) strcpy(name, "tile3");
         else if (op == DENSE3_SIGNED) strcpy(name, "dense3_signed");
-        else if (op == TILE3_SIGNED) strcpy(name, "tile3_signed");
+        else if (op == TILE3_PLANES) strcpy(name, "tile3_planes");
         else if (op == TILE4) strcpy(name, "tile4");
         else if (op == GROUP) strcpy(name, "expert_groups");
         else if (op == GROUP_DOWN) strcpy(name, "reuse_down");
@@ -204,7 +204,7 @@ static ze_kernel_handle_t get_kernel(Engine *e, U op) {
         else snprintf(name, sizeof(name), "op%u", op);
         ze_kernel_desc_t desc = {.stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName=name};
         ZE(zeKernelCreate(e->module, &desc, &e->kernels[op]));
-        U size = op == WINNER ? 1 : (op == GROUP || op == TILE3 || op == TILE3_SIGNED || op == TILE4) ? 32 :
+        U size = op == WINNER ? 1 : (op == GROUP || op == TILE3 || op == TILE3_PLANES || op == TILE4) ? 32 :
                  op == WIDE66 || op == MTP_PAIR || op < CONTROL ? 128 : 16;
         ZE(zeKernelSetGroupSize(e->kernels[op], size, 1, 1));
         ZE(zeKernelSetArgumentValue(e->kernels[op], 0, sizeof(e->arena), &e->arena));
@@ -365,7 +365,7 @@ static U triple_projection(U mode, Matrix m, const U *p) {
         if (m.width != 256 && m.width != 512 && m.width != 2048 &&
             m.width != 4096 && m.width != 8192) fail("Invalid dense3 input width");
         const int large = (m.width == 256 || m.width == 2048) && m.rows >= 8192;
-        if (mode == TRIPLE_SIGNED) op = large ? TILE3_SIGNED : DENSE3_SIGNED;
+        if (mode == TRIPLE_SIGNED) op = large ? TILE3_PLANES : DENSE3_SIGNED;
         else op = large && (mode == TRIPLE_TILE || mode == TRIPLE_BOTH) ? TILE3 : DENSE3;
     } else if (m.kind == 0 || m.kind == 1) {
         if (m.width != 2048 || m.rows != (m.kind ? 256u : 1u)) fail("Invalid router3 shape");
@@ -402,7 +402,7 @@ static void cache_signed(Engine *e, const Command *cmd) {
         cmd->x != m.rows || cmd->y != 1 || cmd->z != 1 ||
         p[2] != m.width || p[3] != m.rows || p[4] != 3 || p[5] != 66 || p[7] || p[13])
         fail("Invalid signed U27 geometry");
-    (void)triple_projection(TRIPLE_SIGNED, m, p);
+    const int planar = triple_projection(TRIPLE_SIGNED, m, p) == TILE3_PLANES;
     if (e->signed_weights[id]) return;
     if (!m.stride || m.rows > SIGNED_LIMIT/m.stride) fail("Oversized signed U27 tensor");
     const size_t bytes = (size_t)m.rows*m.stride;
@@ -413,7 +413,8 @@ static void cache_signed(Engine *e, const Command *cmd) {
     #pragma omp parallel for num_threads(4) schedule(static) if (bytes >= 262144) reduction(&:valid)
     for (size_t i = 0; i < m.rows; i += 64) {
         const size_t n = m.rows-i < 64 ? m.rows-i : 64;
-        valid &= bs_signed_u27_rows(src+i*m.stride, dst+i*m.stride, m.width, n);
+        if (planar) valid &= bs_signed_u27_planes(src, dst, m.width, m.rows, i, n);
+        else valid &= bs_signed_u27_rows(src+i*m.stride, dst+i*m.stride, m.width, n);
     }
     if (!valid) fail("Invalid packed U27 digit");
     e->signed_weights[id] = dst;
@@ -518,7 +519,7 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
                 if (op == TRIPLE_MAT && specialized) {
                     op = triple_projection(mode, m, p);
                     if (m.kind == 66) dense_count++;
-                    if (op == TILE3 || op == TILE3_SIGNED) tile_count++;
+                    if (op == TILE3 || op == TILE3_PLANES) tile_count++;
                     if (op == ROUTER3) routers[m.kind]++;
                 }
                 if (op == QUAD_MAT && quad_tiled && tile4_projection(m, p)) {
@@ -546,14 +547,14 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
                               !cmd[-1].p[7] || cmd[-1].p[1] != p[0] || cmd[-1].p[2] != m.width))
                     fail("Missing half input producer");
             }
-            data = op == DENSE3_SIGNED || op == TILE3_SIGNED ? e->signed_weights[cmd->weight] : m.data;
+            data = op == DENSE3_SIGNED || op == TILE3_PLANES ? e->signed_weights[cmd->weight] : m.data;
             if (!data) fail("Missing projection data");
             p[6] = m.stride;
             p[11] = m.depth;
             p[12] = 256;
             groups.groupCountX = m.rows < 32768 ? m.rows : 32768;
             groups.groupCountY = (m.rows + groups.groupCountX-1) / groups.groupCountX;
-            if (op == TILE3 || op == TILE3_SIGNED || op == TILE4) groups = tile_grid(m.rows);
+            if (op == TILE3 || op == TILE3_PLANES || op == TILE4) groups = tile_grid(m.rows);
         } else if (op == 4 && p[7]) {
             if (variant != HALF_INPUT || p[7] != 1 || i+1 >= count ||
                 (cmd[1].op != DENSE66 && cmd[1].op != WIDE66) || !cmd[1].p[13])
