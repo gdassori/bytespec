@@ -158,6 +158,8 @@ class MtpTests(unittest.TestCase):
             self.assertIsNone(output)
         else:
             correct = self.mode == "all" or (self.mode == "mixed" and pos % 5 not in (0, 3))
+            if self.mode == "pairs":
+                correct = pos % 2 == 0
             self.last = self.base.tokens[pos+1] if correct else 999
             ct.cast(result, ct.POINTER(mtp.U))[0] = self.last
             ct.memset(ct.addressof(output), 101+pos, ct.sizeof(mtp.HC))
@@ -260,15 +262,15 @@ class MtpTests(unittest.TestCase):
                 self.assertEqual(depth["stats"]["mtp4"], result["mtp"])
                 self.assertEqual(mtp.VARIANTS[3], 24)
                 self.assertEqual(result["triple"]["profiles"]["signed_bytes"], 1_407_471_616)
-                self.assertEqual(data["method"], "causal_mtp3_verifier_fp16")
+                self.assertEqual(data["method"], "causal_mtp3_tail_fp16")
                 self.assertEqual(result["method"], data["method"])
                 self.assertEqual(set(data), {"method", "profiles", "ranking", "matrix_bytes",
                                             "signed_bytes", "seed", "backend", "draft_rows",
                                             "weight_bytes", "full", "prime", "setup_ns", "trials",
-                                            "grouped", "mtp", "depth", "triple"})
+                                            "grouped", "mtp", "depth", "triple", "tail"})
                 self.assertEqual(set(result), {"method", "sha256", "tok_s", "median_tok_s", "speedup",
                                                "teacher_matches", "mtp", "times", "depth", "triple",
-                                               "proposal_ranks"})
+                                               "proposal_ranks", "tail"})
                 self.assertEqual(tuple(t["arm"] for t in data["trials"]), mtp.ORDER)
                 self.assertEqual(tuple(t["arm"] for t in data["depth"]["trials"]), mtp.DEPTH_ORDER)
                 self.assertEqual(tuple(data["depth"]["replays"]), ("mtp2", "mtp3", "mtp4"))
@@ -282,9 +284,26 @@ class MtpTests(unittest.TestCase):
                 order = [initial[arm] for arm in (*mtp.ORDER, "grouped", "mtp")]
                 order.extend(widths[arm] for arm in (*mtp.DEPTH_ORDER, *mtp.WIDTHS))
                 order.extend(mtp.TRIPLES[arm] for arm in (*mtp.TRIPLE_ORDER, *mtp.TRIPLES))
+                self.assertEqual(mtp.TAIL_ORDER, ("both", "tail2", "tail2", "both")*4)
+                self.assertEqual(tuple(t["arm"] for t in data["tail"]["trials"]), mtp.TAIL_ORDER)
+                order.extend([mtp.TRIPLE_BOTH] * 18)
                 order.extend(mtp.TRACES.values())
                 self.assertEqual(self.recordings, order)
                 self.assertEqual(self.anchor_calls, [])
+                tail = result["tail"]
+                self.assertEqual(tail["stats"]["both"], depth["stats"]["mtp3"])
+                candidate = tail["stats"]["tail2"]
+                self.assertEqual(candidate["pair_steps"], int(mode == "none"))
+                self.assertEqual(candidate["serial_steps"], int(mode in ("none", "all")))
+                self.assertEqual(candidate["submissions"] + candidate["accepted"], 64)
+                self.assertEqual(len(tail["tok_s"]["tail2"]), 8)
+                if mode == "none":
+                    self.assertEqual(candidate["proposals"], 125)
+                    for trial in data["tail"]["trials"]:
+                        if trial["arm"] == "tail2":
+                            self.assertEqual(trial["dispatches"], 63*1625 + 1585)
+                            self.assertEqual(trial["blocks"][-1]["committed"], 1)
+                            self.assertEqual(trial["blocks"][-1]["prime_ns"], [])
                 triple = result["triple"]
                 self.assertEqual(triple["speedup_vs_base"]["base"], 1)
                 self.assertEqual(triple["speedup_vs_both"]["planes"],
@@ -339,6 +358,54 @@ class MtpTests(unittest.TestCase):
                 self.assertEqual(data["mtp"]["tokens"], self.base.tokens[1:])
                 committed = 64-depth["stats"]["mtp3"]["serial_steps"]
                 self.assertEqual(self.target.history, [worker.SEED, *self.base.tokens[:committed]])
+
+    def test_pair_tail_acceptance_and_invalid_evidence(self):
+        self.mode = "pairs"
+        data, report = self.record()
+        result = self.validate(data, report)["tail"]
+        self.assertEqual(result["stats"]["both"]["serial_steps"], 2)
+        self.assertEqual(result["stats"]["tail2"], dict(
+            pair_steps=1, serial_steps=0, proposals=63, accepted=32,
+            submissions=32, committed_1_to_3=[0, 32, 0]))
+        trials = [t for t in data["tail"]["trials"] if t["arm"] == "tail2"]
+        for trial, receipt in zip(trials, result["times"]["tail2"], strict=True):
+            self.assertEqual(receipt["pair_queue_ns"], trial["queue_ns"][-1])
+            self.assertEqual(receipt["tail_step_ns"], trial["step_ns"][-1])
+            self.assertEqual(trial["dispatches"], 32*1625)
+            self.assertEqual(trial["draft_dispatches"], 63*mtp.FULL + 32*mtp.PRIME)
+            last = trial["blocks"][-1]
+            self.assertEqual(last["winners"], trial["tokens"][-2:])
+            self.assertEqual(last["proposals"], last["winners"][:1])
+            self.assertEqual(len(last["prime_ns"]), 1)
+
+        panel = data["tail"]
+        for path, value in (
+                (("trials", 1, "arm"), "both"),
+                (("trials", 1, "blocks"), panel["trials"][1]["blocks"][:-1]),
+                (("trials", 1, "blocks", -1, "winners"), [1, 2, 3]),
+                (("trials", 1, "blocks", -1, "proposals"), [1, 2]),
+                (("trials", 1, "blocks", -1, "committed"), 1),
+                (("trials", 1, "blocks", -1, "prime_ns"), []),
+                (("trials", 1, "blocks", -1, "predict_ns"), [1, 1]),
+                (("trials", 1, "draft_dispatches"), 64*mtp.FULL + 32*mtp.PRIME),
+                (("trials", 1, "dispatches"), 31*1625 + 1585),
+                (("replays", "tail2", "teacher", -2), 999),
+                (("replays", "tail2", "state_sha256"), "c"*64)):
+            with self.subTest(path=path):
+                changed = obj = deepcopy(panel)
+                for k in path[:-1]:
+                    obj = obj[k]
+                obj[path[-1]] = value
+                with self.assertRaises(ValueError):
+                    self.validate(dict(data, tail=changed), report)
+
+        # Even a consistent change to a discarded B3 winner in every
+        # candidate trial and replay must disagree with the control.
+        for trial in [*panel["trials"], panel["replays"]["tail2"]]:
+            if trial.get("arm") != "both":
+                trial["blocks"][0]["winners"][-1] = 333
+        with self.assertRaisesRegex(ValueError, "Changed B3 prefix"):
+            self.validate(data, report)
 
     def test_archived_diagnostics_and_correction_anchors(self):
         draft = mtp.Draft(self.target.lib, 123, fixture(), self.target.gather)

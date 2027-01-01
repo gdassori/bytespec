@@ -722,9 +722,16 @@ static U winner_id(const float *winner) {
     return (U)winner[1];
 }
 
+// A verified B3 prefix can leave two slots at the end of the context.
+// Reuse the grouped FP16-KV pair without changing the chosen B3 list.
+static int final_pair(const Engine *e, U batch) {
+    return e->chosen == TRIPLE_BOTH && e->verifying && batch == 2 && e->cursor == 65-2;
+}
+
 static uint64_t predict(Engine *e, U batch, const unsigned char *raw, U *ids) {
     U selected = verification_width(e->chosen) && batch == 1 ? KV16 :
-                 e->chosen == PAIRED && batch == 1 ? BASELINE : e->chosen;
+                 e->chosen == PAIRED && batch == 1 ? BASELINE :
+                 final_pair(e, batch) ? REUSE_PAIR : e->chosen;
     if (!raw || !ids || selected >= LISTS || !e->lists[selected]) fail("Invalid decode request");
     if (raw == e->frames) (void)bs_frames(e, direct_frame_bytes(e->chosen));
     else memcpy(e->frames, raw, batch*FRAME);
@@ -862,7 +869,8 @@ uint64_t bs_verify4(Engine *e, U batch, const U *drafts, const unsigned char *ra
                     U *ids, float *hidden, U *accepted) {
     const U width = e ? verification_width(e->chosen) : 0;
     if (!width || (is_trace(e->chosen) && !is_verification_trace(e->chosen)) || !e->cursor ||
-        (!e->verifying && e->cursor != 1) || (batch != 1 && batch != width) ||
+        (!e->verifying && e->cursor != 1) ||
+        (batch != 1 && batch != width && !final_pair(e, batch)) ||
         e->cursor > 65-batch || (batch == 1 ? drafts != NULL : drafts == NULL) ||
         !accepted) fail("Invalid verification request");
     U proposals[3];

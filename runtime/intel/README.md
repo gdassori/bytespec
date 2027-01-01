@@ -231,13 +231,29 @@ these costs remain in the 64-token wall clock.
 
 ### Verifier campaign scope
 
-The `causal_mtp3_verifier_fp16` receipt retains the serial and grouped
+The `causal_mtp3_tail_fp16` receipt retains the serial and grouped
 controls, real MTP depth study, eight-arm B3 crossover, prefix checks,
-GPU replays, route checks and post-timing draft ranks. It drops 64 timed
-trials of older side studies and their extra replays to keep the worker
-within its existing budget. The controller limits are unchanged. The
+GPU replays, route checks and post-timing draft ranks. The new study adds
+16 timed trials and two replays. The controller limits are unchanged. The
 supervisor rejects mixed schemas, including any archived side section
 in the new receipt.
+
+### Taking a final pair after B3
+
+Four ABBA cycles compare the unchanged `both` rollout against `tail2`.
+Both use the same B3 list, direct input, delta16 and FP16 KV. When two
+positions remain, the candidate makes one real MTP proposal and submits
+the existing grouped two-position list with its original recurrence.
+The two lists share the same persistent arena and four recurrent slots.
+A rejection commits one position and leaves one serial KV16 step. An
+acceptance commits both and includes the usual cache repair. With zero
+or one position left the policies are identical.
+
+The supervisor checks every full B3 block against the depth control,
+including discarded winners. It checks the optional pair against the
+clean one-step teacher, independent replay, committed hidden states
+and serial final state. The queue total includes any final pair. Keep
+that mixed total separate from the full-width B3 profile.
 
 ### Relating B3 trial costs to GT clocks
 

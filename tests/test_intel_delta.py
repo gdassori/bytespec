@@ -122,6 +122,65 @@ class Delta16(unittest.TestCase):
                         run(1, actual, p)
                         self.assertTrue(expected.tobytes() == actual.tobytes(), "Rollback mismatch")
 
+    def test_final_pair_after_triple(self):
+        # A B3 step beginning at 60, 61 or 62 can leave the cursor at 63
+        # with zero, one or two invalid recurrent snapshots. Compare the
+        # grouped pair and any serial retry to a clean accepted prefix.
+        rng = Random(263)
+        d, groups, heads = 128, 16, 32
+        inner, channels = heads*d, (2*groups+heads)*d
+        conv = 8
+        beta = conv + 3*channels
+        bias = beta + 6*heads
+        rate = bias + heads
+        memory = rate + heads
+        output = memory + 4*inner*d
+        rows = (0, groups*d-1, groups*d, inner-1)
+
+        def run(arena, position, count, offset=0, optimized=False):
+            arena[0], arena[1] = position, position%4
+            p = (ct.c_uint32*32)(conv+offset*channels, beta+offset*stride,
+                                  alpha+offset*stride, stride, bias, rate, memory,
+                                  output+offset*inner, d, groups, heads, count)
+            for row in rows:
+                self.row(optimized, row, arena.buffer_info()[0], p)
+
+        def inputs():
+            return array("f", (rng.uniform(-0.5, 0.5) for _ in range(bias-conv)))
+
+        initial = array("f", [-91.0])*(output + 3*inner + 8)
+        initial[rate:memory] = array("f", (rng.uniform(-1, 0) for _ in range(heads)))
+        initial[bias:rate] = array("f", (rng.uniform(-2, 2) for _ in range(heads)))
+        for slot in range(4):
+            for row in rows:
+                start = memory + (slot*inner + row)*d
+                initial[start:start+d] = array("f", (rng.uniform(-2, 2) for _ in range(d)))
+        for stride in (32, 64):
+            alpha = beta + (heads if stride == 64 else 3*heads)
+            for pos in (60, 61, 62):
+                initial[conv:bias] = inputs()
+                serial, mixed = initial[:], initial[:]
+                run(serial, pos, 63-pos)
+                run(mixed, pos, 3, optimized=True)
+                # Each graph has its own output scratch. Keep only persistent
+                # ring slots from the preceding triple for this comparison.
+                serial[output:] = mixed[output:] = initial[output:]
+                serial[conv:bias] = mixed[conv:bias] = inputs()
+                run(mixed, 63, 2)
+                run(serial, 63, 1)
+                prefix = serial[:]
+                run(serial, 64, 1, 1)
+                with self.subTest(stride=stride, cursor=pos, accepted=True):
+                    # The host cursor fields differ between one launch and two.
+                    self.assertTrue(mixed.tobytes()[8:] == serial.tobytes()[8:])
+                # Replace the rejected prediction at position 64. The correct
+                # state must be read from ring slot 0, never rejected slot 1.
+                mixed[conv:bias] = prefix[conv:bias] = inputs()
+                run(mixed, 64, 1, 1)
+                run(prefix, 64, 1, 1)
+                with self.subTest(stride=stride, cursor=pos, accepted=False):
+                    self.assertTrue(mixed.tobytes() == prefix.tobytes())
+
     def test_wrong_shape_is_inactive(self):
         for steps in (3, 4):
             p = (ct.c_uint32*32)()
