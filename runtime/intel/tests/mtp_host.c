@@ -107,6 +107,13 @@ ze_result_t zeCommandListClose(ze_command_list_handle_t list) {
     return ZE_RESULT_SUCCESS;
 }
 
+ze_result_t zeCommandQueueSynchronize(ze_command_queue_handle_t queue, uint64_t timeout) {
+    (void)queue;
+    (void)timeout;
+    assert(0 && "Draft commands must stay on the synchronous queue");
+    return ZE_RESULT_ERROR_UNKNOWN;
+}
+
 ze_result_t zeCommandQueueExecuteCommandLists(ze_command_queue_handle_t queue, U count,
                                               ze_command_list_handle_t *lists, ze_fence_handle_t fence) {
     assert(!queue && count == 1 && !fence &&
