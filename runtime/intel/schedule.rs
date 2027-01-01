@@ -139,6 +139,18 @@ impl Target {
             out.push(c);
             i+=1;
         }
+        // Classify only named B3 projections. Attention K/V have the
+        // same dimensions as shared gate/up and must remain separate.
+        if batch == 3 {
+            for m in out.iter_mut().filter(|m| m.op == 16 && m.params[5] == 66) {
+                let name = self.weights.get(m.weight as usize).ok_or_else(bad)?;
+                m.params[30] = match name.rsplit('.').nth(1) {
+                    Some("ffn_gate_shexp" | "ffn_up_shexp" | "ffn_down_shexp") => 1,
+                    Some("ssm_out") => 2,
+                    _ => 0,
+                };
+            }
+        }
         let mut last=Command {op:18,x:1,y:batch,z:1,..Command::default()};
         last.params[0]=self.winners;
         out.push(last);
