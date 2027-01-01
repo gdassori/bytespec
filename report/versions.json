@@ -529,6 +529,45 @@
       "protocol": "B3",
       "panel": "mtp",
       "arm": "delta_mixer"
+    },
+    {
+      "pr": 195,
+      "runs": [
+        53207998636,
+        53208482083
+      ],
+      "title": "QKV rows spaced 3,072 apart",
+      "note": "Each SIMD16 subgroup computes two QKV rows that are 3,072 rows apart. It won 11 of 12 paired comparisons over adjacent rows and is the reference for later experiments.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp",
+      "arm": "qkv2_s3072"
+    },
+    {
+      "pr": 198,
+      "runs": [
+        53210288869,
+        53210717006
+      ],
+      "title": "Mixer row spacing, rejected",
+      "note": "Spacing the mixer rows by 2,048 or 4,096 was slower than keeping them adjacent. The plotted value is the kept configuration. The first session was slower for every configuration.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp",
+      "arm": "qkv2_s3072"
+    },
+    {
+      "pr": 199,
+      "runs": [
+        53212370144,
+        53212794702
+      ],
+      "title": "Expert gate/up variants, not adopted",
+      "note": "Block reads were slower overall. Rows spaced 256 apart won 7 of 12 paired comparisons, too few to change the default. The plotted value is the kept configuration.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp",
+      "arm": "qkv2_s3072"
     }
   ]
 }
