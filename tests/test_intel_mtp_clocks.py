@@ -11,8 +11,12 @@ from unittest.mock import patch
 from benchmarks.native_runtime import intel_mtp_clocks as clocks
 
 
-def fixture(archived=False, siblings=False, selective=False):
-    if selective:
+def fixture(archived=False, siblings=False, selective=False, qkv=False):
+    if qkv:
+        method = "causal_mtp3_qkv_fp16"
+        arms = ("base", "qkv_planes", "qkv_tile", "selective4")
+        offsets = (0, 1, 3, 2)
+    elif selective:
         method = "causal_mtp3_selective_fp16"
         arms = ("base", "selective", "siblings", "selective4")
         offsets = (0, 1, 3, 2)
@@ -119,6 +123,17 @@ class ClockTests(unittest.TestCase):
         result = clocks.analyze(self.native, self.mtp, digest)
         self.assertEqual(result["arms"]["siblings"]["trials"], 8)
         self.assertEqual(len(result["trials"]), 32)
+
+    def test_qkv_schedule_has_three_compact_arms(self):
+        native, data = fixture(qkv=True)
+        digest = self.write(native, data)
+        result = clocks.analyze(self.native, self.mtp, digest)
+        self.assertEqual({name: row["trials"] for name, row in result["arms"].items()},
+                         dict(base=8, qkv_planes=8, qkv_tile=8, selective4=8))
+        native["mtp4"]["method"] = data["method"] = "causal_mtp3_selective_fp16"
+        digest = self.write(native, data)
+        with self.assertRaisesRegex(ValueError, "arm set"):
+            clocks.analyze(self.native, self.mtp, digest)
 
     def test_selective_schedule_requires_current_arm_order(self):
         native, data = fixture(selective=True)
