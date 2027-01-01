@@ -155,12 +155,11 @@ function memory() {
   if (!v) { $("#memory").hidden = true; return; }
   const m = v.memory_bytes, parts = [["Model weights, packed for the GPU", m.target_weights], ["MTP weights", m.draft_weights],
     ["Extra weight copies for faster kernels", m.signed_copies]].filter(p => p[1]);
-  const rest = m.peak_use - parts.reduce((a, p) => a + p[1], 0);
-  if (rest > 0) parts.push(["Everything else", rest]);
   const newest = v === data.at(-1) ? "" : " Newer runs did not record memory.";
-  $("#memory-note").textContent = `Measured in the session for ${pr(v)}.${newest} The total is the largest drop in available system memory during the session, so it covers CPU and GPU, all configurations compared and anything else that ran at the time. “Everything else” is the remainder: model state, buffers, GPU command lists and the host process.`;
-  const row = (n, b, c = "") => `<tr class="${c}"><td>${n}</td><td>${fix(b / 1e9)}</td><td>${fix(b / m.peak_use * 100, 1)}%</td>${bar(b / m.peak_use)}</tr>`;
-  $("#memory-table").innerHTML = table(["Part", "GB", "Share", ""], [...parts.map(p => row(...p)), row("Peak memory use", m.peak_use, "chosen")]);
+  $("#memory-note").textContent = `From the session for ${pr(v)}.${newest} The first rows are the sizes of the packed weights. Peak system use is measured separately: it is the largest drop in available system memory during the session, so it also covers model state, buffers, the host process and anything else that ran at the time.`;
+  const top = Math.max(m.peak_use, ...parts.map(p => p[1]));
+  const row = (n, b, c = "") => `<tr class="${c}"><td>${n}</td><td>${fix(b / 1e9)}</td>${bar(b / top)}</tr>`;
+  $("#memory-table").innerHTML = table(["Item", "GB", ""], [...parts.map(p => row(...p)), row("Peak system use", m.peak_use, "chosen")]);
 }
 
 function log() {
