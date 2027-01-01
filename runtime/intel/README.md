@@ -231,7 +231,7 @@ these costs remain in the 64-token wall clock.
 
 ### Verifier campaign scope
 
-The `causal_mtp3_plane_reads_fp16` receipt retains the serial and grouped
+The `causal_mtp3_delta_mixer_fp16` receipt retains the serial and grouped
 controls, real MTP depth study, four-arm B3 crossover, prefix checks,
 GPU replays, route checks and post-timing draft ranks. All four arms use
 serial KV16 for the final one or two positions. The controller limits are
@@ -395,19 +395,23 @@ a four-arm Williams square and its reverse for eight trials per arm.
 | Arm | Dense projections | Dispatches |
 | --- | --- | --- |
 | base | dense3 with sparse expert groups | 1,625 |
-| qkv_reads | block activation loads for QKV only, lists 62 and 63 | 1,625 minus shared transforms |
+| delta_mixer | fixed B3 recurrence and mixer block loads, lists 66 and 67 | 1,625 minus shared transforms |
 | qkv_quad | signed planar QKV control, lists 54 and 55 | 1,625 minus shared transforms |
 | mixer_reads | block activation loads for mixer up only, lists 64 and 65 | 1,625 minus shared transforms |
 
-Compare each candidate directly with qkv_quad. All compact arms use
-quad draft ingress, generic delta16, identical signed planar weights
-and the same FP32 accumulation order. Each SIMD16 subgroup reads three
-128-float activation blocks with intel_sub_group_block_read8. For each
-position, component j of lane i reads column 128*b + 16*j + i.
-The QKV candidate changes 30 dispatch bindings per full block. The mixer
-candidate changes 81. The target-only traces exclude draft savings.
-The sparse base supplies reference routes and predictions. Lists 60 and
-61 remain available for the earlier fixed B3 recurrence experiment.
+Compare mixer_reads against qkv_quad, then delta_mixer against
+mixer_reads. All compact arms use quad draft ingress, identical signed
+planar weights and the same FP32 accumulation order. Only delta_mixer
+uses the fixed three-position delta16 recurrence. Each SIMD16 subgroup
+in the mixer candidates reads three 128-float activation blocks with
+intel_sub_group_block_read8. For each position, component j of lane i
+reads column 128*b + 16*j + i. Relative to qkv_quad, mixer_reads changes
+81 dispatch bindings per full block and delta_mixer changes 111 (81
+mixer plus 30 recurrence). The target-only traces exclude draft savings.
+The sparse base supplies reference routes and predictions. Lists 60-63
+remain available for the earlier isolated recurrence and QKV read trials.
+This panel does not measure a full factorial interaction: the isolated
+recurrence was measured in the preceding campaign.
 
 In the preceding study, selective4 beat siblings across all eight paired
 TG64 trials. Its QKV stage took 9.51 vs 9.31 ms in a single replay per
@@ -521,7 +525,7 @@ by a separate correctness replay. Compare every proposed token, winner
 and accepted prefix with the depth study, including the discarded suffix.
 After all timing and state checks, replay the same real proposal blocks
 on four separately recorded lists with device timestamps. Record the base
-once, then qkv_reads, qkv_quad and mixer_reads in `profiles`. Repeat the
+once, then delta_mixer, qkv_quad and mixer_reads in `profiles`. Repeat the
 three compact lists in reverse order in `mirror_profiles`, resetting each
 list and its state first. The supervisor checks timestamps, dispatches,
 cursors, routing digests and every winner in both passes. It reports the

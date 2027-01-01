@@ -11,8 +11,8 @@ from benchmarks.native_runtime.decode_worker import COUNT, NO_DRAFT, SEED
 from benchmarks.native_runtime.intel_schedule import (
     KV16, QUAD_BOTH, QUAD_DELTA, REUSE_BOTH, REUSE_PAIR,
     TRIPLE_BASE, TRIPLE_BOTH, TRIPLE_FIXED, TRIPLE_DOWN4,
-    TRIPLE_QKV_PLANES, TRIPLE_QKV_READS, TRIPLE_MIXER_READS,
-    TRACE_BASE3, TRACE_QKV_PLANES, TRACE_QKV_READS, TRACE_MIXER_READS, TRACE_QUAD_DELTA, TRACE_QUAD_BOTH,
+    TRIPLE_QKV_PLANES, TRIPLE_DELTA_MIXER, TRIPLE_MIXER_READS,
+    TRACE_BASE3, TRACE_QKV_PLANES, TRACE_DELTA_MIXER, TRACE_MIXER_READS, TRACE_QUAD_DELTA, TRACE_QUAD_BOTH,
 )
 
 U, Q = ct.c_uint32, ct.c_uint64
@@ -42,7 +42,7 @@ def commands(graph, indices, command_type):
 
 
 FILE = "mtp4.json"
-METHOD = "causal_mtp3_plane_reads_fp16"
+METHOD = "causal_mtp3_delta_mixer_fp16"
 # Archived final-pair comparison. The active trial uses a serial tail.
 TAIL_LISTS = {"fixed2": TRIPLE_FIXED, "down4_pair": TRIPLE_DOWN4}
 TAIL_ARMS = tuple(TAIL_LISTS)
@@ -52,11 +52,11 @@ ORDER = tuple(ARMS[(i+j) % 4] for i in range(4) for j in (0, 1, 3, 2))
 WIDTHS = {"mtp2": 2, "mtp3": 3, "mtp4": 4}
 VARIANTS = {2: REUSE_PAIR, 3: TRIPLE_BASE, 4: REUSE_BOTH}
 DEPTH_ARMS = ("fp16", *WIDTHS)
-TRIPLES = {"base": TRIPLE_BASE, "qkv_reads": TRIPLE_QKV_READS,
+TRIPLES = {"base": TRIPLE_BASE, "delta_mixer": TRIPLE_DELTA_MIXER,
            "qkv_quad": TRIPLE_QKV_PLANES, "mixer_reads": TRIPLE_MIXER_READS}
-TRACES = {"base": TRACE_BASE3, "qkv_reads": TRACE_QKV_READS,
+TRACES = {"base": TRACE_BASE3, "delta_mixer": TRACE_DELTA_MIXER,
           "qkv_quad": TRACE_QKV_PLANES, "mixer_reads": TRACE_MIXER_READS}
-SHORT_ARMS = ("qkv_reads", "qkv_quad", "mixer_reads")
+SHORT_ARMS = ("delta_mixer", "qkv_quad", "mixer_reads")
 QUAD_INGRESS = SHORT_ARMS
 MIRROR_ORDER = SHORT_ARMS[::-1]
 SHORT_LISTS = frozenset(table[arm] for table in (TRIPLES, TRACES) for arm in SHORT_ARMS)
