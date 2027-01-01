@@ -92,6 +92,21 @@ class CollectTest(unittest.TestCase):
             with self.assertRaises(collect.EvidenceError):
                 collect.extract("\n".join(log(files)), RUN)
 
+    def test_rejects_mixed_speculation_counts(self):
+        other = trial("base", 4)
+        other["blocks"] = [{**other["blocks"][0], "committed": 1}, other["blocks"][1]]
+        with self.assertRaises(collect.EvidenceError):
+            collect.panel([trial("base", 4), other])
+
+    def test_rejects_empty_profiles_clocks_and_durations(self):
+        stopped = {**trial("base", 4), "elapsed_ns": 0}
+        silent = {**session()["native-decode.json"], "frequency_hz": 0}
+        empty = {"profiles": {"fast": {"samples": []}}}
+        for files in (session(**{"native-decode.json": silent}), session(**{"mtp4.json": empty}),
+                      session(**{"mtp4.json": {"trials": [stopped]}})):
+            with self.assertRaises(collect.EvidenceError):
+                collect.extract("\n".join(log(files)), RUN)
+
     def test_failed_session_has_no_rates(self):
         report = {**session()["native-decode.json"], "status": "deferred"}
         record = collect.extract("\n".join(log(session(**{"native-decode.json": report}))), RUN)

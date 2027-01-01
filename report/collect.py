@@ -88,7 +88,9 @@ def unpack(log):
 
 def rate(trial):
     """Check the recorded rate against its own token count and duration."""
-    value = len(trial["tokens"]) * 1e9 / number(trial["elapsed_ns"])
+    if not number(trial["elapsed_ns"]):
+        raise EvidenceError("Empty trial duration")
+    value = len(trial["tokens"]) * 1e9 / trial["elapsed_ns"]
     if not math.isclose(value, trial["tok_s"], rel_tol=1e-6):
         raise EvidenceError("Inconsistent token rate")
     return round(value, 5)
@@ -96,7 +98,12 @@ def rate(trial):
 
 def speculation(trials):
     """Summarize proposals and host phases for the timed trials of one arm."""
-    first = trials[0]["blocks"]
+    counts = {(len(t["blocks"]), sum(len(b["proposals"]) for b in t["blocks"]),
+               sum(b["committed"] - 1 for b in t["blocks"])) for t in trials}
+    if len(counts) != 1:
+        # Trials of different prompts need separate arms before they can share a median.
+        raise EvidenceError("Speculation counts differ between trials")
+    blocks_count, proposals, accepted = counts.pop()
     phases = []
     for trial in trials:
         blocks, count = trial["blocks"], len(trial["blocks"])
@@ -115,9 +122,9 @@ def speculation(trials):
     phases.sort(key=lambda item: item[0])
     middle = phases[(len(phases) - 1) // 2:len(phases) // 2 + 1]
     return {
-        "blocks": len(first),
-        "proposals": sum(len(b["proposals"]) for b in first),
-        "accepted": sum(b["committed"] - 1 for b in first),
+        "blocks": blocks_count,
+        "proposals": proposals,
+        "accepted": accepted,
         "verify_ms_per_block": round(median(
             row["verify"] / len(t["blocks"]) for (_, row), t in
             zip(phases, sorted(trials, key=lambda t: t["elapsed_ns"]))) / 1e6, 4),
@@ -172,8 +179,10 @@ def kernels(files):
     for source, label in (("profiles", "forward"), ("mirror_profiles", "reverse")):
         for arm, profile in mtp.get(source, {}).items():
             samples = [s["ticks"] for s in profile["samples"]]
+            if not samples or not number(frequency):
+                raise EvidenceError("Empty kernel profile or missing clock frequency")
             result.setdefault(name(arm), {})[label] = {
-                name(k): round(median(number(s[k]) for s in samples) * 1e3 / number(frequency), 4)
+                name(k): round(median(number(s[k]) for s in samples) * 1e3 / frequency, 4)
                 for k in samples[0]}
     return result
 
