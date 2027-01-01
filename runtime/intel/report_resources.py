@@ -107,8 +107,10 @@ def report(path, names):
             if len(code) != 1 or code[0][3] <= 0:
                 raise ValueError(f'Missing native code section for {name}')
             _, _, offset, size = code[0]
-            bounded_slice(module, offset, size)
+            code_bytes = bounded_slice(module, offset, size)
             row['code_section_bytes'] = size
+            # Raw section identity, not equivalence after relocations or execution.
+            row['code_section_sha256'] = hashlib.sha256(code_bytes).hexdigest()
     return {'native_sha256': hashlib.sha256(module).hexdigest(), 'kernels': result}
 
 

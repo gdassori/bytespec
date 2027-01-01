@@ -1,3 +1,4 @@
+import hashlib
 import sys
 import tempfile
 import unittest
@@ -80,6 +81,27 @@ class ResourceMetadataTests(unittest.TestCase):
                 table[2] = ('.text.tile4', 0, len(META), 5)
                 with self.assertRaises(ValueError):
                     report(path, ['tile4'])
+
+    def test_code_section_digest(self):
+        code = b'1234'
+        module = META + code + code + b'padding'
+        table = {1: ('.ze_info', 0, 0, len(META)),
+                 2: ('.text.quad', 0, len(META), len(code)),
+                 3: ('.text.tile4', 0, len(META) + len(code), len(code))}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'target.bin'
+            path.write_bytes(module)
+            with patch('report_resources.sections', return_value=table):
+                original = report(path, ['quad', 'tile4'])
+                digest = hashlib.sha256(code).hexdigest()
+                for name in ('quad', 'tile4'):
+                    self.assertEqual(original['kernels'][name]['code_section_sha256'], digest)
+                path.write_bytes(META + code + b'1235' + b'padding')
+                changed = report(path, ['quad', 'tile4'])
+                self.assertEqual(changed['kernels']['quad'], original['kernels']['quad'])
+                self.assertNotEqual(changed['kernels']['tile4']['code_section_sha256'], digest)
+                self.assertNotEqual(changed['native_sha256'], original['native_sha256'])
+                self.assertEqual(changed['kernels']['tile4']['code_section_bytes'], len(code))
 
     def test_truncated_section(self):
         self.assertEqual(bounded_slice(b'0123', 1, 2), b'12')
