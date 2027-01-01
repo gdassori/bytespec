@@ -103,6 +103,21 @@ class ResourceMetadataTests(unittest.TestCase):
                 self.assertNotEqual(changed['native_sha256'], original['native_sha256'])
                 self.assertEqual(changed['kernels']['tile4']['code_section_bytes'], len(code))
 
+    def test_nobits_code_is_not_file_backed(self):
+        # SHT_NOBITS can share its offset with a later file-backed section.
+        table = (f'  [ 1] .ze_info PROGBITS 000000 000000 {len(META):06x} 00 0 0 1\n'
+                 f'  [ 2] .text.tile4 {{kind}} 000000 {len(META):06x} 000004 00 AX 0 0 1\n'
+                 f'  [ 3] .padding PROGBITS 000000 {len(META):06x} 000004 00 0 0 1\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'target.bin'
+            path.write_bytes(META + b'1234')
+            with patch('report_resources.readelf', return_value=table.format(kind='PROGBITS')):
+                self.assertEqual(report(path, ['tile4'])['kernels']['tile4']['code_section_sha256'],
+                                 hashlib.sha256(b'1234').hexdigest())
+            with patch('report_resources.readelf', return_value=table.format(kind='NOBITS')):
+                with self.assertRaisesRegex(ValueError, 'Missing native code section'):
+                    report(path, ['tile4'])
+
     def test_truncated_section(self):
         self.assertEqual(bounded_slice(b'0123', 1, 2), b'12')
         for offset, size in ((-1, 1), (0, 0), (3, 2), (4, 1)):

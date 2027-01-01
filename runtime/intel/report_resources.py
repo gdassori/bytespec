@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 
 
-SECTION = re.compile(r'^\s*\[\s*(\d+)\]\s+(\S+)\s+\S+\s+([0-9a-fA-F]+)\s+([0-9a-fA-F]+)\s+([0-9a-fA-F]+)\s')
+SECTION = re.compile(r'^\s*\[\s*(\d+)\]\s+(\S+)\s+(\S+)\s+([0-9a-fA-F]+)\s+([0-9a-fA-F]+)\s+([0-9a-fA-F]+)\s')
 KERNEL = re.compile(r'^  - name:\s+([A-Za-z0-9_]+)\s*$', re.M)
 
 
@@ -17,8 +17,10 @@ def readelf(path, option):
 
 
 def sections(path):
-    return {int(m[1]): (m[2], *(int(v, 16) for v in m.groups()[2:]))
-            for line in readelf(path, '-S').splitlines() if (m := SECTION.match(line))}
+    # SHT_NOBITS has no file payload; its offset can alias real section bytes.
+    return {int(m[1]): (m[2], *(int(v, 16) for v in m.groups()[3:]))
+            for line in readelf(path, '-S').splitlines()
+            if (m := SECTION.match(line)) and m[3] != 'NOBITS'}
 
 
 def bounded_slice(data, offset, size):
