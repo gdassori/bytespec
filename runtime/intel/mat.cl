@@ -477,10 +477,13 @@ kernel void dense3_signed(global float *a, global const uint *p, global const uc
 // activation load feeds both adjacent rows and six independent MAD chains.
 // The reductions remain private to each row and preserve FP32 block order.
 BS_MAT_INLINE void bs_tile3(global float *a, global const uint *p, global const uchar *w,
-                            int signed5, int planar) {
+                            int signed5, int planar, uint fixed_width, uint fixed_rows) {
     const uint tile = get_group_id(0) + get_num_groups(0) * get_group_id(1);
     const uint row = 4*tile + 2*get_sub_group_id(), lane = get_sub_group_local_id();
-    const uint width = p[2], rows = p[3], blocks = width / 128;
+    const uint width = fixed_width ? fixed_width : p[2];
+    const uint rows = fixed_rows ? fixed_rows : p[3];
+    const uint blocks = width / 128;
+    if (p[2] != width || p[3] != rows) return;
     const int large = (width == 256 || width == 2048) && rows >= 8192;
     const int medium = rows == 2048 && (width == 512 || width == 2048 || width == 4096);
     if ((planar ? !large : (!large && !medium)) || rows > 248320 ||
@@ -493,47 +496,55 @@ BS_MAT_INLINE void bs_tile3(global float *a, global const uint *p, global const 
     global const float *x = a + p[0] + lane;
     // Planar matrices keep every SIMD16 low-word read on one 64-byte
     // boundary. Neither per-block high bytes nor scales advance that stream.
-    const int paired = !planar || row+1 < rows;
+    // Both fixed grids consist entirely of complete pairs.
+    const int paired = fixed_width || !planar || row+1 < rows;
     const uint total = rows*blocks;
     const uint pitch = planar ? 64*blocks : p[6];
     global const uchar *left = w + row*pitch;
     global const uchar *right = paired ? left + pitch : left;
     float l0 = 0.0f, l1 = 0.0f, l2 = 0.0f;
     float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f;
+    // Fixed shapes always have an even block count. Interleave the two
+    // independent dot products while preserving the scale FMA sequence.
+    const uint step = fixed_width ? 2 : 1;
     #pragma unroll 1
-    for (uint b = 0; b < blocks; ++b) {
-        const uint offset = (planar ? 64 : 80)*b;
-        global const uchar *l = left + offset, *r = right + offset;
-        const uint ll = ((global const uint *)l)[lane], rl = ((global const uint *)r)[lane];
-        const uint li = row*blocks+b, ri = paired ? li+blocks : li;
-        const uint lh = planar ? w[64*total + 16*li + lane] : l[64+lane];
-        const uint rh = planar ? w[64*total + 16*ri + lane] : r[64+lane];
-        const float ls = bs_half_load(planar ? w + 80*total + 2*li : left + 80*blocks + 2*b);
-        const float rs = bs_half_load(planar ? w + 80*total + 2*ri : right + 80*blocks + 2*b);
-        global const float *v = x + 128*b;
-        const float wl = bs_u27_weight3(ll, lh, 0, signed5);
-        const float wr = bs_u27_weight3(rl, rh, 0, signed5);
-        const float a0 = v[0], a1 = v[width], a2 = v[2*width];
-        float dl0 = wl*a0, dl1 = wl*a1, dl2 = wl*a2;
-        float dr0 = wr*a0, dr1 = wr*a1, dr2 = wr*a2;
-        #pragma unroll 7
-        for (uint j = 1; j < 8; ++j) {
-            const float u0 = v[16*j], u1 = v[width+16*j], u2 = v[2*width+16*j];
-            const float gl = bs_u27_weight3(ll, lh, j, signed5);
-            const float gr = bs_u27_weight3(rl, rh, j, signed5);
-            dl0 = bs_mad16(gl, u0, dl0);
-            dr0 = bs_mad16(gr, u0, dr0);
-            dl1 = bs_mad16(gl, u1, dl1);
-            dr1 = bs_mad16(gr, u1, dr1);
-            dl2 = bs_mad16(gl, u2, dl2);
-            dr2 = bs_mad16(gr, u2, dr2);
+    for (uint first = 0; first < blocks; first += step) {
+        #pragma unroll
+        for (uint i = 0; i < step; ++i) {
+            const uint b = first+i;
+            const uint offset = (planar ? 64 : 80)*b;
+            global const uchar *l = left + offset, *r = right + offset;
+            const uint ll = ((global const uint *)l)[lane], rl = ((global const uint *)r)[lane];
+            const uint li = row*blocks+b, ri = paired ? li+blocks : li;
+            const uint lh = planar ? w[64*total + 16*li + lane] : l[64+lane];
+            const uint rh = planar ? w[64*total + 16*ri + lane] : r[64+lane];
+            const float ls = bs_half_load(planar ? w + 80*total + 2*li : left + 80*blocks + 2*b);
+            const float rs = bs_half_load(planar ? w + 80*total + 2*ri : right + 80*blocks + 2*b);
+            global const float *v = x + 128*b;
+            const float wl = bs_u27_weight3(ll, lh, 0, signed5);
+            const float wr = bs_u27_weight3(rl, rh, 0, signed5);
+            const float a0 = v[0], a1 = v[width], a2 = v[2*width];
+            float dl0 = wl*a0, dl1 = wl*a1, dl2 = wl*a2;
+            float dr0 = wr*a0, dr1 = wr*a1, dr2 = wr*a2;
+            #pragma unroll 7
+            for (uint j = 1; j < 8; ++j) {
+                const float u0 = v[16*j], u1 = v[width+16*j], u2 = v[2*width+16*j];
+                const float gl = bs_u27_weight3(ll, lh, j, signed5);
+                const float gr = bs_u27_weight3(rl, rh, j, signed5);
+                dl0 = bs_mad16(gl, u0, dl0);
+                dr0 = bs_mad16(gr, u0, dr0);
+                dl1 = bs_mad16(gl, u1, dl1);
+                dr1 = bs_mad16(gr, u1, dr1);
+                dl2 = bs_mad16(gl, u2, dl2);
+                dr2 = bs_mad16(gr, u2, dr2);
+            }
+            l0 = fma(dl0, ls, l0);
+            l1 = fma(dl1, ls, l1);
+            l2 = fma(dl2, ls, l2);
+            r0 = fma(dr0, rs, r0);
+            r1 = fma(dr1, rs, r1);
+            r2 = fma(dr2, rs, r2);
         }
-        l0 = fma(dl0, ls, l0);
-        l1 = fma(dl1, ls, l1);
-        l2 = fma(dl2, ls, l2);
-        r0 = fma(dr0, rs, r0);
-        r1 = fma(dr1, rs, r1);
-        r2 = fma(dr2, rs, r2);
     }
     l0 = sub_group_reduce_add(l0);
     l1 = sub_group_reduce_add(l1);
@@ -558,17 +569,29 @@ BS_MAT_INLINE void bs_tile3(global float *a, global const uint *p, global const 
 
 __attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(32, 1, 1)))
 kernel void tile3(global float *a, global const uint *p, global const uchar *w) {
-    bs_tile3(a, p, w, 0, 0);
+    bs_tile3(a, p, w, 0, 0, 0, 0);
 }
 
 __attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(32, 1, 1)))
 kernel void tile3_signed(global float *a, global const uint *p, global const uchar *w) {
-    bs_tile3(a, p, w, 1, 0);
+    bs_tile3(a, p, w, 1, 0, 0, 0);
 }
 
 __attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(32, 1, 1)))
 kernel void tile3_planes(global float *a, global const uint *p, global const uchar *w) {
-    bs_tile3(a, p, w, 1, 1);
+    bs_tile3(a, p, w, 1, 1, 0, 0);
+}
+
+// Keep both plane offsets and the two row pitches constant in the hot
+// loops. These are the only shapes admitted by the fixed B3 recorder.
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(32, 1, 1)))
+kernel void tile3_qkv(global float *a, global const uint *p, global const uchar *w) {
+    bs_tile3(a, p, w, 1, 1, 2048, 12288);
+}
+
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(32, 1, 1)))
+kernel void tile3_mixer(global float *a, global const uint *p, global const uchar *w) {
+    bs_tile3(a, p, w, 1, 1, 256, 8192);
 }
 
 // Read exactly 128 FP32 values per position and subgroup. The base must
