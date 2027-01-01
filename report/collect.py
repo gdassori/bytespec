@@ -225,7 +225,9 @@ def job_log(repository, run):
     jobs = json.loads(api(f"repos/{repository}/actions/runs/{run['id']}/jobs"))["jobs"]
     if len(jobs) != 1:
         raise EvidenceError("Expected one benchmark job")
-    return api(f"repos/{repository}/actions/jobs/{jobs[0]['id']}/logs").decode("utf-8", "replace")
+    # Job logs contain color codes, which gh 2.97 and later refuses to print without this flag.
+    return api(f"repos/{repository}/actions/jobs/{jobs[0]['id']}/logs",
+               "--allow-escape-sequences").decode("utf-8", "replace")
 
 
 def current(path, run):
