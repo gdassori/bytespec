@@ -4,11 +4,11 @@ pub mod record;
 use b3::{draft::Draft, engine::{Graph, Session, Qkv}, model::Model, prism::Basis, target::Target};
 use std::{env, io, process::ExitCode};
 
-use Qkv::{Stride3072 as C, JoinShared as F, JoinAll as B};
+use Qkv::{JoinAll as C, PoolUp as F, PoolBoth as B};
 // Every ordering exactly once to balance position and drift.
 const ORDER: [Qkv; 18] = [C,F,B, B,F,C, F,B,C, C,B,F, B,C,F, F,C,B];
 fn label(mode: Qkv) -> &'static str {
-    match mode { Qkv::Control => "delta_mixer", C => "qkv2_s3072", F => "join_shared", B => "join_all" }
+    match mode { Qkv::Control => "delta_mixer", C => "join_all", F => "pool_up", B => "pool_both" }
 }
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "failed B3 validation")
@@ -61,7 +61,7 @@ fn run() -> io::Result<()> {
     if replay.first!=reference[0] || replay.tokens!=reference[1..] { return Err(invalid()); }
     let mut state = Vec::new();
     if !session.state_matches(target.arena.states(), &mut state)? { return Err(invalid()); }
-    eprintln!("timing balanced sibling barriers with QKV stride 3072");
+    eprintln!("timing balanced mixer pools with QKV stride 3072");
     let mut trials = Vec::new();
     let mut cpu_ns = Vec::new();
     for mode in ORDER {
