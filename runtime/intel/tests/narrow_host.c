@@ -1,5 +1,6 @@
-// Compare the narrow block-read kernels with dense3 and router3, and run
-// them between inaccessible pages to catch any read outside the weights.
+// Compare the narrow block-read kernels and the position split with dense3
+// and router3, and run them between inaccessible pages to catch any read
+// outside the weights.
 #define _DEFAULT_SOURCE
 #include <setjmp.h>
 #include <signal.h>
@@ -16,7 +17,33 @@ void simulate_router3_block(float *arena, uint *p, const uchar *weights) {
 }
 
 static Projection narrow_kernel(uint id) {
-    return id == 0 ? dense3 : id == 1 ? dense3_block : id == 2 ? router3 : router3_block;
+    return id == 0 ? dense3 : id == 1 ? dense3_block : id == 2 ? router3 :
+           id == 3 ? router3_block : dense3_split;
+}
+
+// dense3_split has one Z layer per position. Each layer reduces on its
+// own, and one spare group follows the grid on the Y and Z axes.
+static void launch(uint id, float *arena, uint *p, const uchar *weights) {
+    if (id != 4) {
+        simulate_groups(arena, p, weights, 0, NULL, NULL, NULL, narrow_kernel(id), NULL);
+        return;
+    }
+    grid[0] = 2;
+    grid[1] = (p[3] + 1) / 2;
+    grid[2] = 3;
+    for (group[2] = 0; group[2] <= grid[2]; ++group[2])
+        for (group[1] = 0; group[1] <= grid[1]; ++group[1])
+            for (group[0] = 0; group[0] < grid[0]; ++group[0]) {
+                memset(accumulators, 0, sizeof(accumulators));
+                for (active_lane = 16; active_lane--;) {
+                    result_index = 0;
+                    dense3_split(arena, p, weights);
+                }
+            }
+}
+
+void simulate_dense3_split(float *arena, uint *p, const uchar *weights) {
+    launch(4, arena, p, weights);
 }
 
 // One launch with the counters cleared. Returns the narrow reads, and the
@@ -24,7 +51,7 @@ static Projection narrow_kernel(uint id) {
 // off a four-byte boundary returns UINT32_MAX.
 uint count_reads(uint id, float *arena, uint *p, const uchar *weights, uint *wide) {
     narrow_reads = unaligned_reads = block_reads = 0;
-    simulate_groups(arena, p, weights, 0, NULL, NULL, NULL, narrow_kernel(id), NULL);
+    launch(id, arena, p, weights);
     *wide = block_reads;
     return unaligned_reads ? UINT32_MAX : narrow_reads;
 }
@@ -58,7 +85,7 @@ static void on_fault(int signal) {
 // Returns 0 if the launch touches an inaccessible page.
 static int survives(uint id, float *arena, uint *p, const uchar *weights) {
     if (sigsetjmp(escape, 1)) return 0;
-    simulate_groups(arena, p, weights, 0, NULL, NULL, NULL, narrow_kernel(id), NULL);
+    launch(id, arena, p, weights);
     return 1;
 }
 
