@@ -6,12 +6,23 @@ pub mod record;
 use b3::{draft::Draft, engine::{Graph, Session, Qkv}, model::Model, overlap::overlap, prism::Basis, target::Target};
 use std::{env, io, process::ExitCode};
 
-use b3::engine::PooledVerifier as Arm;
-use Arm::{Narrow as C, Prefetch as F, NarrowRouter as B};
+use b3::engine::PooledVerifier;
+#[derive(Clone, Copy)]
+enum Arm { Control, Prefetch, KvPrime }
+use Arm::{Control as C, Prefetch as F, KvPrime as B};
 // Every ordering exactly once to balance position and drift.
 const ORDER: [Arm; 18] = [C,F,B, B,F,C, F,B,C, C,B,F, B,C,F, F,C,B];
 fn label(mode: Arm) -> &'static str {
-    match mode { C => "narrow_mtp", F => "prefetch_mtp", B => "narrow_router_mtp", Arm::NarrowSplit => "narrow_split_mtp", Arm::Router => "router_mtp", Arm::Overlap => "pool_mtp" }
+    match mode { C => "narrow_mtp", F => "prefetch_mtp", B => "narrow_kv_prime_mtp" }
+}
+fn run_arm<G: b3::Gather>(session: &mut Session<'_>, gather: &mut G, arm: Arm)
+    -> Result<b3::Trial, b3::Error<G::Error>>
+{
+    match arm {
+        C => session.pooled_trial(gather, PooledVerifier::Narrow),
+        F => session.pooled_trial(gather, PooledVerifier::Prefetch),
+        B => session.pooled_kv_prime_trial(gather, PooledVerifier::Narrow),
+    }
 }
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "failed B3 validation")
@@ -146,21 +157,24 @@ fn run() -> io::Result<()> {
     let mut state = Vec::new();
     if !session.state_matches(target.arena.states(), &mut state)? { return Err(invalid()); }
     eprintln!("draft_pool_bytes={}", session.prepare_mtp_pool());
+    session.prepare_mtp_kv_prime()?;
     let mut trials = Vec::new();
     let mut cpu_ns = Vec::new();
     for mode in ORDER {
         let wall_start = std::time::Instant::now();
         let before = thread_clock()?;
-        let trial = session.pooled_trial(&mut model.gather, mode).map_err(|_| invalid())?;
+        let trial = run_arm(&mut session, &mut model.gather, mode).map_err(|_| invalid())?;
         let used=thread_clock()?.checked_sub(before).ok_or_else(invalid)?;
         cpu_ns.push((used, wall_start.elapsed().as_nanos()));
         if !trial.matches_replay(&replay) || trial.elapsed_ns==0 { return Err(invalid()); }
         trials.push(trial);
     }
     eprintln!("checking final replay and state spans");
+    let mut draft_cache = Vec::new();
     for mode in [C,F,B] {
-        let candidate = session.pooled_trial(&mut model.gather, mode).map_err(|_| invalid())?;
-        if !candidate.matches_replay(&replay) || !session.state_matches(target.arena.states(), &mut state)? {
+        let candidate = run_arm(&mut session, &mut model.gather, mode).map_err(|_| invalid())?;
+        if !candidate.matches_replay(&replay) || !session.state_matches(target.arena.states(), &mut state)?
+            || !session.draft_cache_matches(&candidate, &mut draft_cache)? {
             return Err(invalid());
         }
     }
@@ -207,7 +221,10 @@ fn write_evidence(trials:&[b3::Trial], ids:&[u32;65], teacher:[u32;64],
     let out=PathBuf::from(env::var_os("HOME").ok_or_else(invalid)?);
     let run=env::var("GITHUB_RUN_ID").ok().and_then(|v| v.parse::<u64>().ok()).ok_or_else(invalid)?;
     let reference=record::Reference {first:ids[0],tokens:ids[1..].try_into().unwrap(),teacher:Some(teacher)};
-    let calls=verify.map(|n| record::Dispatches {serial:serial as u64,verify:n as u64,draft:40,prime:11});
+    let calls=std::array::from_fn::<_, {ORDER.len()}, _>(|i| record::Dispatches {
+        serial: serial as u64, verify: verify[i] as u64, draft: 40,
+        prime: match ORDER[i] { B => 10, _ => 11 },
+    });
     record::write_per_trial(&out.join("mtp4.json"),"causal_mtp3_delta_mixer_fp16",
                   &ORDER.map(label),trials,&calls,&reference,0)?;
     let mut receipt=File::create_new(out.join("native-decode.json"))?;

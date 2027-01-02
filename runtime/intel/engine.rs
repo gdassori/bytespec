@@ -59,6 +59,7 @@ extern "C" {
     fn bs_reset(engine: *mut c_void, initial: *const f32, count: usize, variant: u32);
     fn bs_mtp_prepare_pool(engine: *mut c_void) -> usize;
     fn bs_mtp_prepare_kv_prime(engine: *mut c_void) -> u32;
+    fn bs_mtp_cache(engine: *mut c_void, plane: u32, rows: u32) -> *const u8;
     fn bs_mtp_reset_mode(engine: *mut c_void, initial: *const f32, count: usize, quad: u32);
     fn bs_frames(engine: *mut c_void, bytes: u32) -> *mut u8;
     fn bs_context(engine: *mut c_void, rows: u32, extra: u32);
@@ -234,11 +235,43 @@ impl<'a> Session<'a> {
     }
 
     /// Keep the pooled full prediction and target schedule; omit unused Q
-    /// work only during draft KV repair. Opt-in, not selected by the runner.
+    /// work only during draft KV repair.
     pub fn pooled_kv_prime_trial<G: Gather>(&mut self, gather: &mut G, verifier: PooledVerifier)
         -> Result<Trial, Error<G::Error>>
     {
         self.pooled_trial_mode(gather, verifier, true)
+    }
+
+    /// Prepare the experimental list before entering any timed trial.
+    pub fn prepare_mtp_kv_prime(&mut self) -> io::Result<()> {
+        self.prepare_mtp_pool();
+        if unsafe { bs_mtp_prepare_kv_prime(self.draft.0.as_ptr()) } != 10 {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    /// Compare the committed draft K/V prefix outside the timed interval.
+    /// The serial tail does not advance the draft. Rejected rows are excluded.
+    pub fn draft_cache_matches(&self, trial: &Trial, expected: &mut Vec<u8>) -> io::Result<bool> {
+        if self.capacity != SLOTS { return Err(invalid()); }
+        let last = trial.steps.iter().rev().find(|step| step.batch == 3).ok_or_else(invalid)?;
+        if !(1..=3).contains(&last.committed) { return Err(invalid()); }
+        let rows = last.cursor.checked_add(last.committed).ok_or_else(invalid)?;
+        if rows == 0 || rows >= SLOTS as usize { return Err(invalid()); }
+        let bytes = rows * 512 * 4;
+        let capture = expected.is_empty();
+        if !capture && expected.len() != bytes * 2 { return Ok(false); }
+        for plane in 0..2 {
+            let ptr = unsafe { bs_mtp_cache(self.draft.0.as_ptr(), plane, rows as u32) };
+            if ptr.is_null() { return Err(invalid()); }
+            let data = unsafe { std::slice::from_raw_parts(ptr, bytes) };
+            if capture { expected.extend_from_slice(data); }
+            else if expected[plane as usize * bytes..(plane as usize + 1) * bytes] != *data {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn pooled_trial_mode<G: Gather>(&mut self, gather: &mut G, verifier: PooledVerifier, kv_prime: bool)

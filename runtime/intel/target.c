@@ -1594,6 +1594,19 @@ uint64_t bs_prefill(Engine *e, U batch, const unsigned char *raw, U *ids, float 
 
 // Read only completed, synchronous validation replays. The worker hashes
 // the logical state spans while the engine is alive and before any reset.
+// Untimed comparison of only the committed draft prefix. Discarded
+// speculative rows must not participate in this comparison.
+const float *bs_mtp_cache(Engine *e, U plane, U rows) {
+    if (!e || !e->arena || e->chosen != MTP_FULL || !e->lists[MTP_FULL] ||
+        plane > 1 || !rows || rows > e->cursor || rows >= context_rows(e))
+        return NULL;
+    const Command *rope = &e->mtp_program[MTP_PREFIX-1];
+    const U count = rows*512;
+    if (rope->op != 11 || rope->p[14] || !span(rope->p[6+plane], count))
+        return NULL;
+    return e->arena + rope->p[6+plane];
+}
+
 const float *bs_state(Engine *e, U offset, U count) {
     if (!e || (e->chosen != TRACE_KV16 &&
                !(verification_width(e->chosen) && (is_trace(e->chosen) || e->verifying))) ||
