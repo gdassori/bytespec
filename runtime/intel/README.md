@@ -1359,6 +1359,123 @@ no runtime list uses it. No device has run it.
 The rates are those of plain reading without arithmetic. They are an upper
 limit for a split, not its speed.
 
+## Processor split study
+
+GUI-165 asked whether the processor can take rows of a verification
+product, or whole experts, with the floats the GPU would store.
+`cpu_split.h` holds two AVX2 and FMA twins: `bs_cpu_dense3` for any row
+range of `dense3` or `dense3_signed`, and `bs_cpu_gu_row` for one ternary
+gate/up row of one token. No runtime list uses them.
+
+Two registers stand for the sixteen lanes. Each lane keeps its columns, a
+first plain product, seven fused multiply-adds, then one fused scaling per
+block in block order, with the scale widened as in `bs_half_load`. MXCSR
+stays at its default. `tests/test_intel_cpu_split.py` compares both
+layouts bit for bit with the CPU build of the kernels at any cut of the
+rows, with signed zeros, subnormal and overflowing sums, and checks that
+an unfused multiply-add and a swapped scale order are caught. Ternary
+products are exact, so an expert block sum does not depend on fusion.
+
+That build uses `fmaf` for the vISA multiply-add and adds the lane sums
+from lane 15 down to 0. It does not show that the device fuses, in which
+order its compiler reduces the sixteen lanes, or how it treats subnormals.
+No run has compared a GPU float with a host float, only tokens. The twins
+take the reduction order as an argument: the simulator's order or a
+halving tree. A device probe must pick one before any split.
+
+`tests/cpu_split_bench.c` times the twins on 256 MiB of weights with 1, 2,
+4 and 6 pinned threads, seven samples each. On a shared i7-11850H held at
+2.5 GHz, GCC 13.3 with `-O2`, the medians were, in giga-multiply-adds and
+weight GB per second:
+
+| Kernel | 1 | 2 | 4 | 6 threads |
+| --- | --- | --- | --- | --- |
+| `dense3_signed`, 2,048 x 12,288 | 10.1, 2.2 | 20.9, 4.5 | 42.2, 9.0 | 58.8, 12.6 |
+| `dense3`, 2,048 x 12,288 | 9.1, 1.9 | 18.5, 3.9 | 36.4, 7.8 | 50.0, 10.7 |
+| ternary gate/up, one token | 6.7, 1.7 | 13.7, 3.5 | 29.8, 7.7 | 34.9, 9.0 |
+
+These are not target-device rates. The rate scales with threads, so the
+arithmetic limits it, not the memory. Derived from the per-class times of
+run 53178768673, the GPU does about 280 giga-multiply-adds per second in
+the SSM QKV product (30 products in 8.0 ms) and about 300 in an expert
+gate/up launch (24 slots in 168 us). By estimate, not measurement, four
+fast cores of the target would add a fifth to a third of that before the
+GPU slows under the shared memory and power, and every split product cuts
+the command list at least once. The study therefore stops here.
+
+## Split probe
+
+`bytespec-split-probe` (`split_probe.c`) measures what the study above
+could only estimate, on synthetic data and outside every runtime list. It
+uses `dense3_signed` on 2048 columns and 12,288 rows, eight distinct
+matrices of 16 MB, and `route_gu` on its ternary path, eight experts of
+512 rows out of 128, with the twins of `cpu_split.h` on the processor.
+
+1. Handover. Two `dispatch_marker` launches run in one list and in two
+   lists on the synchronous queue. On an asynchronous queue the same list
+   runs plain and with a round trip between the markers:
+   `zeCommandListAppendSignalEvent`, a host that polls
+   `zeEventHostSynchronize` and answers with `zeEventHostSignal`, and
+   `zeCommandListAppendWaitOnEvents`, between two global timestamps. The
+   Level Zero core programming guide describes both directions under
+   "Synchronization Primitives", "Events". If the list never signals
+   within 2 s the probe reports `handover_events ok=0` and keeps the
+   two-list numbers. This part runs last, so a driver that hangs in it
+   loses nothing else.
+2. Rates, in windows of 200 ms over five rounds: the GPU alone, 2, 4 and 6
+   worker threads alone, and both. The GPU computes every matrix or expert
+   set per submission and each worker computes them in turn.
+3. Bits. One whole product on the GPU against the twin in both reduction
+   orders, as 32-bit words, for random, subnormal, overflowing and special
+   inputs. A difference is reported, not an error.
+4. One whole product from the submission until the last worker is done,
+   48 times per case on weights the previous products did not read: the
+   GPU alone, the GPU alone beside four spinning workers, and 2, 4 or 6
+   workers taking the last 1/32, 1/16, 1/8 or 1/4 of the rows. The workers
+   spin between products and are started with one atomic store. The last
+   product of each case is compared with the twin.
+
+Lines, in this order:
+
+- `split_probe version= window_ms= dense_rows= dense_matrices= gu_rows=
+  experts= timer_resolution= timestamp_bits= submit_cpu= worker_cpus=`
+- `handover name=one_list|two_lists unit=ns repeats= min_ns= p10_ns=
+  median_ns= p90_ns= max_ns=`
+- `rate shape= gpu= threads= round= gpu_gb_s= cpu_gb_s=`: 70 lines. A
+  rate is zero for the side that does not run, as are `gpu`, `threads`
+  and `round`.
+- `bits shape= input= order=serial|tree words= differ= first= gpu_word=
+  cpu_word= nan_differ=`: 16 lines. `differ`, `first` and both words are
+  zero when every word matches. Where both sides store a NaN with other
+  bits, the word counts in `nan_differ` only and does not decide: no model
+  value is a NaN.
+- `split shape= threads= cpu_rows= rows= unit=ns repeats= min_ns= ...
+  max_ns= wrong_words=`: 28 lines. `threads` and `cpu_rows` are zero for
+  the GPU alone, `cpu_rows` also beside idle workers, and `wrong_words`
+  whenever the split stores the words of the twin.
+- `handover name=async_list|event_list|gpu_to_cpu|cpu_to_gpu unit=ns ...`
+  and `handover name=gpu_gap unit=ticks ...`, only if the events work,
+  then `handover_events ok=`, which may be zero.
+- `limit two_list_extra_ns= event_trip_extra_ns= events= bits_match=
+  order= dense_alone_ns= dense_best_split_ns= gate_up_alone_ns=
+  gate_up_best_split_ns=`. The two extra costs are differences of medians
+  and may be zero or negative. `event_trip_extra_ns` and `events` are zero
+  without events, and `bits_match` is zero on any difference in both
+  orders. The split uses the order that matched, or the serial one.
+
+The limits were fixed before any run: a split is pursued only if a
+handover costs less than 20 us, every word matches, and the best split plus
+that handover is faster than the GPU alone in the same run. The handover is
+added because both are one submission here, while inside a larger list only
+the split needs the extra cut.
+
+The run takes about 20 s, mostly the rate windows, and an alarm ends it
+after 120 s. It holds about 200 MB of shared memory. The workers take the
+fastest processors and the submitting thread the seventh, as in the shared
+rate probe. `tests/split_probe_host.c` runs the whole program
+on a driver stub that executes the lists with the twins, with a flipped
+bit and with a driver whose list never signals. No device has run it.
+
 ## Milestone benchmark
 
 `bytespec-b3 <config> --milestone <prompt.u32> --decode 256` runs a manual
