@@ -142,6 +142,13 @@ jobs:
             "$root/tests/shared_rate_host.c" -lm -o shared_rate_host
           ./shared_rate_host | python3 -c 'import json, sys; r = json.load(sys.stdin); assert len(r["processors"]) == 7 and len(r["results"]) == 9'
           if WRONG_GPU=1 ./shared_rate_host; then exit 1; fi
+          cc -std=c11 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror \
+            "$root/tests/expert_probe_host.c" -lm -o expert_probe_host
+          ./expert_probe_host > expert.txt
+          test "$(grep -c '^gu .* wrong=0$' expert.txt)" = 66 && test "$(wc -l < expert.txt)" = 67
+          grep -q '^gu levels=5 weights=cached positions=128 members=5 placement=packed slots=1024 items=128 live=640 computed=1024 padded=384 idle_slots=384 ' expert.txt
+          WRONG_GPU=1 ./expert_probe_host > expert.txt
+          test "$(grep -c '^gu .* wrong=0$' expert.txt)" = 0
           cc -std=c11 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror -pthread \
             "$root/tests/split_probe_host.c" -lm -o split_probe_host
           ./split_probe_host > split.txt
@@ -278,6 +285,10 @@ jobs:
             "$root/shared_rate.c" target.o -lze_loader -lm -o bytespec-shared-rate
           ldd ./bytespec-shared-rate
           sha256sum ./bytespec-shared-rate
+          cc -std=c11 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror -Wl,-z,noexecstack \
+            "$root/expert_probe.c" target.o -lze_loader -lm -o bytespec-expert-probe
+          ldd ./bytespec-expert-probe
+          sha256sum ./bytespec-expert-probe
           cc -std=c11 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror -pthread -Wl,-z,noexecstack \
             "$root/split_probe.c" target.o -lze_loader -lm -o bytespec-split-probe
           ldd ./bytespec-split-probe
@@ -328,6 +339,12 @@ jobs:
         with:
           name: bytespec-shared-rate-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/intel-target/bytespec-shared-rate
+          if-no-files-found: error
+          retention-days: 3
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: bytespec-expert-probe-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/intel-target/bytespec-expert-probe
           if-no-files-found: error
           retention-days: 3
       - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
