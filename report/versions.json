@@ -594,6 +594,19 @@
       "protocol": "B3",
       "panel": "mtp",
       "arm": "pool_both"
+    },
+    {
+      "pr": 204,
+      "runs": [
+        53219935313,
+        53220368891
+      ],
+      "title": "Shared expert and SSM output weights in the pool",
+      "note": "The shared expert and the SSM output projection now use the same allocation as the mixers. Together they won all 12 paired comparisons and saved about 2.7 ms per verification block. Most of the gain comes from the shared expert.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp",
+      "arm": "pool_ssm"
     }
   ]
 }
