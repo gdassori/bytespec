@@ -107,6 +107,19 @@ ze_result_t zeCommandListClose(ze_command_list_handle_t list) {
     return ZE_RESULT_SUCCESS;
 }
 
+// The draft context never needs extra arena floats in these tests.
+ze_result_t zeMemFree(ze_context_handle_t ctx, void *ptr) {
+    (void)ctx; (void)ptr;
+    abort();
+}
+
+ze_result_t zeMemAllocShared(ze_context_handle_t ctx, const ze_device_mem_alloc_desc_t *device,
+                             const ze_host_mem_alloc_desc_t *host, size_t bytes, size_t alignment,
+                             ze_device_handle_t dev, void **ptr) {
+    (void)ctx; (void)device; (void)host; (void)bytes; (void)alignment; (void)dev; (void)ptr;
+    abort();
+}
+
 ze_result_t zeCommandQueueSynchronize(ze_command_queue_handle_t queue, uint64_t timeout) {
     (void)queue;
     (void)timeout;
@@ -321,6 +334,7 @@ int main(void) {
     MUST_FAIL(commands[22].p[9] = ARENA; RECORD);
     MUST_FAIL(commands[24].y = 1; RECORD);
     MUST_FAIL(commands[39].p[6] = 0; RECORD);
+    MUST_FAIL(engine.context = 131; RECORD); // The fixture holds 65 K/V rows.
     MUST_FAIL(bs_mtp_record(&engine, 1, MTP_PREFIX-1, commands));
     #define BOTH bs_mtp_record_both(&engine, 0, MTP_COMMANDS, commands)
     MUST_FAIL(commands[1].p[13] = 1; BOTH);
@@ -399,6 +413,18 @@ int main(void) {
     bs_mtp_reset(&engine, initial, sizeof(initial)/sizeof(*initial));
     assert(!engine.mtp_quad && !engine.cursor);
     step(0, 0);
+    // A 131-slot context moves the last draft position from 63 to 129.
+    MUST_FAIL(bs_context(&engine, 131, 0));
+    engine.context = 131;
+    bs_mtp_reset(&engine, initial, sizeof(initial)/sizeof(*initial));
+    for (U i=0; i<129; ++i) step(i, i%2);
+    MUST_FAIL(engine.context = 0; step(64, 0));
+    correct(129, 1);
+    MUST_FAIL(step(130, 0));
+    MUST_FAIL(bs_mtp_rank(&engine, 130, id, id));
+    MUST_FAIL(engine.context = 0; bs_mtp_rank(&engine, 129, id, id));
+    MUST_FAIL(correct(130, 2));
+    engine.context = 0;
     puts("Verified both native MTP ingress lists, high-tier ranks, correction, priming and rollback.");
     return 0;
 }

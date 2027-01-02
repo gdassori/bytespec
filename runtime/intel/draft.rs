@@ -1,5 +1,5 @@
 //! Fixed unrotated block 40 graph for the pinned Qwen4 draft.
-use super::{arena::Arena, engine::Command, gguf::Directory, VOCAB};
+use super::{arena::Arena, engine::Command, gguf::Directory, MAX_CONTEXT, SLOTS, VOCAB};
 use std::{fs::File, io, os::unix::fs::FileExt};
 
 fn bad() -> io::Error {
@@ -20,6 +20,7 @@ struct Builder<'a> {
     graph: Draft,
     eps: u32,
     scale: u32,
+    capacity: usize,
 }
 
 impl Builder<'_> {
@@ -108,8 +109,8 @@ impl Builder<'_> {
         let q = self.dense("attn_q", x, 2048, 8192)?;
         let k = self.dense("attn_k", x, 2048, 512)?;
         let v = self.dense("attn_v", x, 2048, 512)?;
-        let keys = self.graph.arena.state("blk.40.keys", 65 * 512)?;
-        let values = self.graph.arena.state("blk.40.values", 65 * 512)?;
+        let keys = self.graph.arena.state("blk.40.keys", self.capacity * 512)?;
+        let values = self.graph.arena.state("blk.40.values", self.capacity * 512)?;
         let rot = self.temp(4096)?;
         let out = self.temp(4096)?;
         let qn = self.norm("attn_q_norm", 256)?;
@@ -170,15 +171,16 @@ impl Builder<'_> {
 
 impl Draft {
     /// Requires the pinned unrotated MTP geometry and RoPE configuration.
-    fn build(file: &File, dir: &Directory, epsilon: f32, scale: f32) -> io::Result<Self> {
-        if !epsilon.is_finite() || epsilon <= 0. || !scale.is_finite() { return Err(bad()); }
+    fn build(file: &File, dir: &Directory, epsilon: f32, scale: f32, capacity: u32) -> io::Result<Self> {
+        if !epsilon.is_finite() || epsilon <= 0. || !scale.is_finite()
+            || !(SLOTS..=MAX_CONTEXT).contains(&capacity) { return Err(bad()); }
         let mut arena = Arena::default();
         let hidden = arena.reserve(8192 * 4)?;
         arena.reserve(2048 * 4)?;
         let winners = arena.reserve(512 * 4)?;
         let perm = permutation(file, dir, &mut arena)?;
         let graph = Self { arena, hidden, winners, weights: Vec::new(), program: Vec::new() };
-        Builder { file, dir, graph, eps: epsilon.to_bits(),
+        Builder { file, dir, graph, eps: epsilon.to_bits(), capacity: capacity as usize,
                   scale: (if scale == 0. { 1. } else { scale }).to_bits() }.record(perm)
     }
 }
@@ -248,8 +250,18 @@ fn block_40_program() -> io::Result<()> {
     assert_eq!(g.program[1].weight, g.program[2].weight);
     assert_eq!(g.program[11].op, 11);
     assert_eq!(g.program[39].params[5], 40960);
+    // The draft keeps a long context inside its base arena.
+    let wide = Draft::load_context(&file, &dir, 1280)?;
+    assert_eq!(wide.arena.extra(), 0);
+    assert_eq!(wide.arena.states(), &[(g.program[11].params[6], 1280 * 512),
+                                      (g.program[11].params[6] + 1280 * 512, 1280 * 512)]);
+    assert_eq!(g.arena.states()[1], (g.program[11].params[7], 65 * 512));
+    assert_eq!(wide.program[12].params[3], wide.program[11].params[6] + 1280 * 512);
+    assert_eq!(wide.program.len(), g.program.len());
+    assert!(Draft::load_context(&file, &dir, 64).is_err());
+    assert!(Draft::load_context(&file, &dir, 2049).is_err());
     file.write_all_at(&0u32.to_le_bytes(), 4)?;
-    assert!(Draft::build(&file, &dir, 1e-6, 1.).is_err());
+    assert!(Draft::build(&file, &dir, 1e-6, 1., 65).is_err());
     Ok(())
 }
 
@@ -264,6 +276,11 @@ pub(crate) fn scalar(dir: &Directory, name: &str, default: Option<f32>) -> io::R
 
 impl Draft {
     pub fn load(file: &File, dir: &Directory) -> io::Result<Self> {
+        Self::load_context(file, dir, SLOTS)
+    }
+
+    /// The block 40 cache holds one K/V row per context position.
+    pub fn load_context(file: &File, dir: &Directory, capacity: u32) -> io::Result<Self> {
         for (key, expected) in [
             ("block_count", 41), ("nextn_predict_layers", 1), ("embedding_length", 2048),
             ("hyper_connection.count", 4), ("hyper_connection.low_rank", 256),
@@ -289,7 +306,7 @@ impl Draft {
             if dir.tensors.contains_key(&format!("blk.40.ffn_{stem}.weight")) { return Err(bad()); }
         }
         Self::build(file, dir, scalar(dir, "attention.layer_norm_rms_epsilon", None)?,
-                    scalar(dir, "expert_weights_scale", Some(1.))?)
+                    scalar(dir, "expert_weights_scale", Some(1.))?, capacity)
     }
 }
 pub(crate) fn permutation(file: &File, dir: &Directory, arena: &mut Arena) -> io::Result<u32> {

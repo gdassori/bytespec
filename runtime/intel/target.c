@@ -21,6 +21,7 @@ enum { ARENA = 66u*1024*1024, FRAME = 3456, HIDDEN = 8192, VOCAB = 248320,
        QKV2_S3072 = 118, QKV2_S6144 = 119, MIX_S2048 = 120, MIX_S4096 = 121, GROUP_GU_S256 = 122, KERNELS = GROUP_GU_S256,
        SIGNED_LIMIT = 1536u*1024*1024,
        LAYERS = 40, ROUTE_WORDS = 64*LAYERS,
+       SLOTS = 65, MAX_CONTEXT = 2048, ROW_FLOATS = HIDDEN + 2*512*LAYERS,
        EMBED = 17, WINNER = 18, CONTROL = 19, MAT_BASE = 20 };
 // Timestamped replays have their own lists. The throughput lists contain
 // no instrumentation. Paired verification stays separate from greedy trials.
@@ -155,6 +156,7 @@ typedef struct {
     void *pooled[MAX_MAT];
     U count, ordinal, hidden, winners, cursor, chosen, last_target, verifying, dispatches[ALL_LISTS];
     U mtp_perm, mtp_scores, mtp_updates, mtp_last_update, mtp_quad;
+    U context, extra;
     Command mtp_prefix[MTP_PREFIX];
     uint64_t *timestamps;
     U *params, *routes;
@@ -174,6 +176,16 @@ static void *shared_aligned(Engine *e, size_t bytes, size_t alignment) {
 
 static void *shared(Engine *e, size_t bytes) {
     return shared_aligned(e, bytes, 64);
+}
+
+// Zero selects the 65 slots of TG64. A long context keeps its position
+// rows in extra floats above ARENA, so every other bound stays unchanged.
+static U context_rows(const Engine *e) {
+    return e->context ? e->context : SLOTS;
+}
+
+static size_t arena_floats(const Engine *e) {
+    return (size_t)ARENA + e->extra;
 }
 
 Engine *bs_create(U hidden, U winners, uint64_t *info) {
@@ -205,6 +217,20 @@ Engine *bs_create(U hidden, U winners, uint64_t *info) {
     e->hidden = hidden;
     e->winners = winners;
     return e;
+}
+
+// Call once, before recording any list. Attention op12 scores at most
+// MAX_CONTEXT positions, which must match BS_CONTEXT in ops.cl.
+void bs_context(Engine *e, U rows, U extra) {
+    if (!e || !e->arena || e->context || e->extra || rows < SLOTS || rows > MAX_CONTEXT ||
+        extra > rows*ROW_FLOATS) fail("Invalid context capacity");
+    for (U i=0; i<ALL_LISTS; ++i) if (e->lists[i]) fail("Context set after recording");
+    if (extra) {
+        ZE(zeMemFree(e->ctx, e->arena));
+        e->arena = shared(e, sizeof(float)*((size_t)ARENA + extra));
+    }
+    e->context = rows;
+    e->extra = extra;
 }
 
 // Read at most 8 MiB at a time. In particular, never materialize a second
@@ -420,7 +446,7 @@ static void check_mtp(const Engine *e, const Command *c, U count) {
         case 11:
             ok = span(p[0], 8192) && span(p[1], 512) && span(p[2], 512) &&
                  span(p[3], 256) && span(p[4], 256) && span(p[5], 4096) &&
-                 span(p[6], 2*65*512) && p[11] == 64 && p[13] == c[0].p[4];
+                 span(p[6], 2*context_rows(e)*512) && p[11] == 64 && p[13] == c[0].p[4];
             break;
         case 12:
             ok = p[0] == c[11].p[5] && p[1] == c[11].p[0] &&
@@ -764,6 +790,20 @@ static int join_level(U variant, const Command *commands, U i, U *first) {
     return 1;
 }
 
+// Keys and values hold one row per context position. FP16 packs both
+// into the span of the FP32 keys.
+static void check_kv(const Engine *e, const Command *cmd, U batch, U compact) {
+    const U *p = cmd->p, op = cmd->op;
+    const U key = op == 11 ? 6 : 2;
+    const U dim = op == 11 ? 8 : 5;
+    const U stride = (context_rows(e) * 512u) >> compact;
+    if (p[op == 11 ? 14 : 8] != compact || p[dim] != 256 ||
+        p[dim+1] != 16 || p[dim+2] != 2 || cmd->y != batch ||
+        cmd->x != (op == 11 ? 18u : 16u) || cmd->z != 1 ||
+        p[key] > arena_floats(e) - 2u*stride || p[key+1] != p[key]+stride)
+        fail("Invalid KV storage layout");
+}
+
 static U record_list(Engine *e, U variant, U count, const Command *commands) {
     const int mtp = variant >= LISTS;
     const int quad_ingress = variant == MTP_QUAD_FULL || variant == MTP_QUAD_PRIME;
@@ -917,14 +957,7 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
                 (cmd[1].op != DENSE66 && cmd[1].op != WIDE66) || !cmd[1].p[13])
                 fail("Invalid half scratch consumer");
         } else if (op == 11 || op == 12) {
-            const U key = op == 11 ? 6 : 2;
-            const U dim = op == 11 ? 8 : 5;
-            const U stride = (65u * 512u) >> compact;
-            if (p[op == 11 ? 14 : 8] != compact || p[dim] != 256 ||
-                p[dim+1] != 16 || p[dim+2] != 2 || cmd->y != batch ||
-                cmd->x != (op == 11 ? 18u : 16u) || cmd->z != 1 ||
-                p[key] > ARENA - 2u*stride || p[key+1] != p[key]+stride)
-                fail("Invalid KV storage layout");
+            check_kv(e, cmd, batch, compact);
         } else if (op == EMBED || op == WINNER) {
             if (cmd->y != batch || cmd->z != 1 || cmd->x != (op == EMBED ? 16u : 1u) ||
                 p[0] != (op == EMBED ? e->hidden : e->winners)) fail("Invalid frame geometry");
@@ -1031,7 +1064,7 @@ static void reset_state(Engine *e, const float *initial, size_t n, U variant) {
     e->chosen = variant;
     e->last_target = ALL_LISTS;
     if (n) memcpy(e->arena, initial, n*sizeof(float));
-    memset(e->arena+n, 0, (ARENA-n)*sizeof(float));
+    memset(e->arena+n, 0, (arena_floats(e)-n)*sizeof(float));
     e->cursor = 0;
     e->verifying = 0;
     e->mtp_updates = e->mtp_last_update = 0;
@@ -1117,7 +1150,7 @@ static U winner_id(const float *winner) {
 static int final_pair(const Engine *e, U batch) {
     return (e->chosen == TRIPLE_BOTH || e->chosen == TRIPLE_SIBLINGS ||
             e->chosen == TRIPLE_FIXED || e->chosen == TRIPLE_DOWN4) &&
-           e->verifying && batch == 2 && e->cursor == 65-2;
+           e->verifying && batch == 2 && e->cursor == context_rows(e)-2;
 }
 
 static uint64_t predict(Engine *e, U batch, const unsigned char *raw, U *ids) {
@@ -1148,7 +1181,7 @@ static void commit(Engine *e, U committed, float *hidden) {
 static uint64_t mtp_step(Engine *e, U position, U prime, const unsigned char *token_row,
                          const float *hc, U *id, float *out, float update) {
     if (!e || !e->arena || !e->frames || e->chosen != MTP_FULL || prime > 1 ||
-        position > e->cursor || position >= 64 || !token_row || !hc ||
+        position > e->cursor || position >= context_rows(e)-1 || !token_row || !hc ||
         (prime ? id != NULL || out != NULL : !id || !out))
         fail("Invalid MTP step");
     const U selected = (e->mtp_quad ? MTP_QUAD_FULL : MTP_FULL)+prime;
@@ -1186,7 +1219,7 @@ uint64_t bs_mtp_corrected(Engine *e, U position, const unsigned char *token_row,
                           const float *verified, const float *predicted) {
     if (!e || !e->arena || !e->frames || !token_row || !hc || !id || !out ||
         !verified || !predicted || e->chosen != MTP_FULL || e->last_target != MTP_FULL ||
-        position < 2 || position >= 64 || position != e->cursor || position <= e->mtp_last_update ||
+        position < 2 || position >= context_rows(e)-1 || position != e->cursor || position <= e->mtp_last_update ||
         e->arena[0] != (float)(position-1) || e->arena[1] != 0.0f ||
         memcmp(hc, e->arena+e->hidden, MTP_HC_BYTES))
         fail("Invalid MTP correction step");
@@ -1212,7 +1245,7 @@ static U mtp_physical_row(float value) {
 // submission reuses its scratch. Zero means the target was never scored.
 U bs_mtp_rank(Engine *e, U position, U proposal, U target) {
     if (!e || !e->arena || e->chosen != MTP_FULL || e->last_target != MTP_FULL ||
-        !e->lists[MTP_FULL] || position >= 64 || e->cursor != position+1 ||
+        !e->lists[MTP_FULL] || position >= context_rows(e)-1 || e->cursor != position+1 ||
         e->arena[0] != (float)position || proposal >= VOCAB || target >= VOCAB ||
         !span(e->mtp_perm, VOCAB) || !span(e->mtp_scores, MTP_ROWS) || !span(e->winners, 2))
         fail("Invalid MTP rank request");
@@ -1247,7 +1280,7 @@ U bs_mtp_rank(Engine *e, U position, U proposal, U target) {
 uint64_t bs_step(Engine *e, U batch, U draft, const unsigned char *raw, U *ids, float *hidden) {
     // Legacy oracle replays accept complete quartets. Causal traces must
     // advance through bs_verify4 after seeding, including rejected prefixes.
-    if (!e || e->verifying || (batch != 1 && batch != 2 && batch != 4) || e->cursor > 65-batch ||
+    if (!e || e->verifying || (batch != 1 && batch != 2 && batch != 4) || e->cursor > context_rows(e)-batch ||
         (e->cursor && verification_width(e->chosen) &&
          (!is_quad(e->chosen) || is_quad_trace(e->chosen))) ||
         (is_quad(e->chosen) ? batch != (e->cursor ? 4u : 1u) : batch == 4) ||
@@ -1266,7 +1299,7 @@ uint64_t bs_verify4(Engine *e, U batch, const U *drafts, const unsigned char *ra
     if (!width || (is_trace(e->chosen) && !is_verification_trace(e->chosen)) || !e->cursor ||
         (!e->verifying && e->cursor != 1) ||
         (batch != 1 && batch != width && !final_pair(e, batch)) ||
-        e->cursor > 65-batch || (batch == 1 ? drafts != NULL : drafts == NULL) ||
+        e->cursor > context_rows(e)-batch || (batch == 1 ? drafts != NULL : drafts == NULL) ||
         !accepted) fail("Invalid verification request");
     U proposals[3];
     for (U i=0; i+1<batch; ++i) {
@@ -1282,12 +1315,26 @@ uint64_t bs_verify4(Engine *e, U batch, const U *drafts, const unsigned char *ra
     return elapsed;
 }
 
+// Prompt inputs are all known, so commit the whole window without comparing
+// predictions. Seed with bs_step(1) as for verification. Only the last
+// prediction of a prompt is a generated token.
+uint64_t bs_prefill(Engine *e, U batch, const unsigned char *raw, U *ids, float *hidden) {
+    const U width = e ? verification_width(e->chosen) : 0;
+    if (width != 3 || is_trace(e->chosen) || !e->cursor || (!e->verifying && e->cursor != 1) ||
+        (batch != 1 && batch != width) || e->cursor > context_rows(e)-batch)
+        fail("Invalid prefill request");
+    uint64_t elapsed = predict(e, batch, raw, ids);
+    commit(e, batch, hidden);
+    e->verifying = 1;
+    return elapsed;
+}
+
 // Read only completed, synchronous validation replays. The worker hashes
 // the logical state spans while the engine is alive and before any reset.
 const float *bs_state(Engine *e, U offset, U count) {
     if (!e || (e->chosen != TRACE_KV16 &&
                !(verification_width(e->chosen) && (is_trace(e->chosen) || e->verifying))) ||
-        e->cursor != 65 ||
+        e->cursor != context_rows(e) ||
         !count || count > ARENA || offset < 2 || offset > ARENA-count)
         fail("Invalid oracle state range");
     return e->arena + offset;

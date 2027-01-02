@@ -358,35 +358,42 @@ BS_OP op11(global float *a, global const uint *p) {
     }
 }
 
-// One lane scores one visible position. The host limits context to 65 slots,
-// so all eligible positions fit within the selection and workgroup budgets.
+// Lanes stripe the visible positions. Up to 128 positions each lane owns
+// at most one, which keeps the 65-slot summation order bit for bit. The host
+// limits context to BS_CONTEXT slots, and dense attention needs no selection.
+#define BS_CONTEXT 2048
 BS_OP op12(global float *a, global const uint *p) {
-    local float s[257];
+    local float s[129 + BS_CONTEXT];
     uint d = p[5], heads = p[6], kv = p[7];
     uint group = BS_GROUP / (heads / kv), count = (uint)a[0] + BS_TOKEN + 1u;
     uint start = (BS_TOKEN * heads + BS_GROUP) * d;
-    if (BS_LANE < count) {
-        uint k = (BS_LANE * kv + group) * d;
+    if (count > BS_CONTEXT) return;
+    for (uint i = BS_LANE; i < count; i += 128) {
+        uint k = (i * kv + group) * d;
         float score = 0.0f;
         for (uint j = 0; j < d; ++j)
             score += a[p[0] + start + j] * bs_kv_load(a + p[2], k + j, p[8]);
-        s[128 + BS_LANE] = score * rsqrt((float)d);
+        s[129 + i] = score * rsqrt((float)d);
     }
     barrier(CLK_LOCAL_MEM_FENCE);
     if (BS_LANE == 0) {
-        float peak = s[128];
-        for (uint j = 1; j < count; ++j) peak = fmax(peak, s[128 + j]);
-        s[256] = peak;
+        float peak = s[129];
+        for (uint j = 1; j < count; ++j) peak = fmax(peak, s[129 + j]);
+        s[128] = peak;
     }
     barrier(CLK_LOCAL_MEM_FENCE);
-    float weight = BS_LANE < count ? exp(s[128 + BS_LANE] - s[256]) : 0.0f;
+    float weight = 0.0f;
+    for (uint i = BS_LANE; i < count; i += 128) {
+        s[129 + i] = exp(s[129 + i] - s[128]);
+        weight += s[129 + i];
+    }
     float mass = bs_sum(s, weight);
-    if (BS_LANE < count) s[128 + BS_LANE] = weight / mass;
+    for (uint i = BS_LANE; i < count; i += 128) s[129 + i] /= mass;
     barrier(CLK_LOCAL_MEM_FENCE);
     for (uint j = BS_LANE; j < d; j += 128) {
         float value = 0.0f;
         for (uint i = 0; i < count; ++i)
-            value += s[128 + i] * bs_kv_load(a + p[3], (i * kv + group) * d + j, p[8]);
+            value += s[129 + i] * bs_kv_load(a + p[3], (i * kv + group) * d + j, p[8]);
         a[p[4] + start + j] = value * bs_sigmoid(a[p[1] + 2 * start + d + j]);
     }
 }
@@ -450,6 +457,7 @@ BS_OP op15(global float *a, global const uint *p) {
     }
 }
 
+#undef BS_CONTEXT
 #undef BS_INDEX
 #undef BS_TOKEN
 #undef BS_GROUP

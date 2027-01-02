@@ -653,3 +653,29 @@ The default schedule reuses one scratch address for all transforms, so
 reordering it directly would corrupt data. The recorder therefore checks the
 arena spans of every command that skips a barrier. It stops if the command
 depends on anything launched since the last one.
+
+## Long contexts
+
+TG64 holds 65 context positions. `Target::load_context`, `Draft::load_context`
+and `Session::prepare_context` take a capacity from 65 to 2048 instead. The
+default of 65 records the same arena offsets and lists as before. No long
+context has run on a device yet, so there is no timing.
+
+Only the PLE rows and the attention keys and values grow with the capacity.
+In a long context the target keeps them in extra floats above the 264 MiB
+base arena, which keeps its size, scratch offsets and bounds checks. Ten attention layers need
+`capacity * 18432` floats: 90 MiB at 1280 positions. The draft keeps its own
+`capacity * 1024` floats inside its base arena. `bs_context` sets the
+capacity and the extra floats once, before any list is recorded.
+
+Attention `op12` stripes the visible positions over its 128 lanes. Up to 128
+positions each lane still owns one, so the TG64 summation order is unchanged.
+Attention stays dense. That is exact only while the whole context fits the
+attention indexer, so the loader rejects a capacity above
+`attention.indexer.top_k`.
+
+`Session::generate` takes a prompt. `bs_prefill` commits every input of a
+three-position window without comparing predictions, since prompt tokens are
+known. Each verified prompt state then primes the draft cache together with
+the next prompt token. Decoding continues as in TG64 from the last prompt
+position. Prefill runs one verifier list per three prompt tokens.

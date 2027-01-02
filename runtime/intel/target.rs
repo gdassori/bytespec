@@ -1,6 +1,6 @@
 //! Qwen4 target graph. Offsets use FP32 arena elements, not bytes.
 use super::{arena::Arena, draft::scalar, engine::Command, gguf::Directory, prism::Basis,
-            projection::{Projection, Recorder}, tiers, VOCAB};
+            projection::{Projection, Recorder}, tiers, MAX_CONTEXT, SLOTS, VOCAB};
 use std::{fs::File, io};
 
 fn bad() -> io::Error {
@@ -17,6 +17,7 @@ pub struct Target {
     pub triple: Vec<Command>,
     /// Scratch for the transforms of the overlapped schedule.
     pub private: u32,
+    pub capacity: u32,
 }
 
 struct Builder<'a> {
@@ -34,6 +35,7 @@ struct Builder<'a> {
     order: u32,
     ple: usize,
     recurrent: Vec<u8>,
+    capacity: u32,
 }
 
 impl Builder<'_> {
@@ -49,6 +51,12 @@ impl Builder<'_> {
         let mut cmd = Command { op, x, y, z: 1, ..Command::default() };
         cmd.params[..args.len()].copy_from_slice(args);
         self.r.program.push(cmd);
+    }
+
+    // One row per context position. TG64 keeps its 65 rows in place.
+    fn rows(&mut self, name: &str, width: u32) -> io::Result<u32> {
+        let n = (self.capacity * width) as usize;
+        if self.capacity == SLOTS { self.r.arena.state(name, n) } else { self.r.arena.high(name, n) }
     }
 
     fn dense(&mut self, stem: &str, input: u32, width: u32, rows: u32) -> io::Result<u32> {
@@ -83,7 +91,7 @@ impl Builder<'_> {
         let key = self.dense(&format!("{p}key"), self.lookup, 2048, 8192)?;
         let value = self.dense(&format!("{p}value"), self.lookup, 2048, 2048)?;
         let gated = self.temp(8192)?;
-        let rows = self.r.arena.state("ple", 65 * 8192)?;
+        let rows = self.rows("ple", 8192)?;
         let kn = self.vector(&format!("{p}norm_key.weight"), 8192)?;
         let qn = self.vector(&format!("{p}norm_query.weight"), 8192)?;
         let cn = self.vector(&format!("{p}norm_conv.weight"), 8192)?;
@@ -98,8 +106,8 @@ impl Builder<'_> {
         let q = self.dense(&format!("{p}attn_q"), x, 2048, 8192)?;
         let k = self.dense(&format!("{p}attn_k"), x, 2048, 512)?;
         let v = self.dense(&format!("{p}attn_v"), x, 2048, 512)?;
-        let keys = self.r.arena.state(&format!("{p}keys"), 65 * 512)?;
-        let values = self.r.arena.state(&format!("{p}values"), 65 * 512)?;
+        let keys = self.rows(&format!("{p}keys"), 512)?;
+        let values = self.rows(&format!("{p}values"), 512)?;
         let rot = self.temp(4096)?;
         let result = self.temp(4096)?;
         let qn = self.vector(&format!("{p}attn_q_norm.weight"), 256)?;
@@ -207,6 +215,16 @@ impl Builder<'_> {
 
 impl Target {
     pub fn load(file: &File, dir: &Directory, basis: &Basis) -> io::Result<Self> {
+        Self::load_context(file, dir, basis, SLOTS)
+    }
+
+    /// Record the graph for `capacity` context positions. Attention stays
+    /// dense, which is exact only while every position fits the indexer.
+    pub fn load_context(file: &File, dir: &Directory, basis: &Basis, capacity: u32) -> io::Result<Self> {
+        if !(SLOTS..=MAX_CONTEXT).contains(&capacity) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput,
+                format!("context capacity {capacity} is outside {SLOTS}..={MAX_CONTEXT}")));
+        }
         let dim = |key: &str, max: u64| -> io::Result<u32> {
             let v = dir.number(&format!("qwen4exp.{key}"))?;
             if v == 0 || v > max { return Err(bad()); }
@@ -228,9 +246,14 @@ impl Target {
             || heads%groups!=0 || heads*width!=dim("ssm.inner_size",16384)? || order<2
             || dim("attention.value_length",256)?!=256 || dim("rope.dimension_count",64)?!=64
             || dir.array("qwen4exp.rope.dimension_sections",4)?!=[11,11,10,0]
-            || top<65 || ratios[40]==0 || ratios.iter().enumerate().any(|(i,&r)| r!=0 &&
+            || top<SLOTS || ratios[40]==0 || ratios.iter().enumerate().any(|(i,&r)| r!=0 &&
                 (raw[12+i]!=0 || !(2..=64).contains(&r) || r!=ratios[40] || top as u64%r!=0))
         { return Err(bad()); }
+        if capacity > top {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!(
+                "context capacity {capacity} exceeds attention.indexer.top_k {top}: \
+                 sparse attention selection is not implemented")));
+        }
         let mut arena = Arena::default();
         let hidden = arena.reserve(8192*4)?;
         let lookup = arena.reserve(2048*4)?;
@@ -245,13 +268,14 @@ impl Target {
         if !scale.is_finite() || !eps.is_finite() || eps<=0. { return Err(bad()); }
         let mut b = Builder { r,file,hidden,lookup,winners,perm,eps:eps.to_bits(),
             scale:(if scale==0. {1.} else {scale}).to_bits(), taps:dim("ssm.conv_kernel",64)?,
-            width,kernel:dim("ple.conv_kernel",1024)?,order,ple:ple as usize,recurrent:raw[12..].to_vec() };
+            width,kernel:dim("ple.conv_kernel",1024)?,order,ple:ple as usize,recurrent:raw[12..].to_vec(),
+            capacity };
         let triple = b.record(3)?;
         let n = b.r.weights.len();
         let serial = b.record(1)?;
         if n!=b.r.weights.len() || n>1024 || serial.len()!=triple.len() { return Err(bad()); }
         let private = b.r.arena.private(super::overlap::PRIVATE as usize)?;
-        Ok(Self { arena:b.r.arena, hidden,lookup,winners,weights:b.r.weights,serial,triple,private })
+        Ok(Self { arena:b.r.arena, hidden,lookup,winners,weights:b.r.weights,serial,triple,private,capacity })
     }
 }
 
@@ -332,5 +356,35 @@ fn records_all_layers_in_both_widths() -> io::Result<()> {
     }
     assert_eq!(g.serial.iter().filter(|c| c.op==5).count(),40);
     assert_eq!(g.triple.last().unwrap().op,15);
+    assert_eq!((g.capacity,g.arena.extra()),(65,0));
+    // A long context moves only the PLE and K/V rows, above the base arena.
+    let base=g.arena.initial().len();
+    let same=Target::load_context(&file,&dir,&Basis::default(),65)?;
+    assert_eq!(same.arena.initial(),g.arena.initial());
+    let wide=Target::load_context(&file,&dir,&Basis::default(),128)?;
+    assert_eq!((wide.capacity,wide.arena.extra()),(128,128*(8192+39*2*512)));
+    assert_eq!(wide.arena.states().len(),2);
+    assert_eq!(wide.arena.initial().len(),base-65*(8192+39*2*512));
+    assert_eq!(wide.serial.len(),g.serial.len());
+    let top=66*1024*1024;
+    for (list,old) in [(&wide.serial,&g.serial),(&wide.triple,&g.triple)] {
+        for (a,b) in list.iter().zip(old) {
+            assert_eq!((a.op,a.x,a.y,a.z,a.weight),(b.op,b.x,b.y,b.z,b.weight));
+            match a.op {
+                11 => assert!(a.params[6]>=top && a.params[7]==a.params[6]+128*512
+                              && b.params[7]==b.params[6]+65*512),
+                12 => assert!(a.params[2]>=top && a.params[3]==a.params[2]+128*512),
+                13|14 => assert_eq!(a.params[if a.op==13 {6} else {2}],top),
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(wide.serial.iter().filter(|c| c.op==12).count(),39);
+    let error=Target::load_context(&file,&dir,&Basis::default(),129).err().unwrap();
+    assert!(error.to_string().contains("exceeds attention.indexer.top_k 128"));
+    for capacity in [0,64,2049] {
+        let error=Target::load_context(&file,&dir,&Basis::default(),capacity).err().unwrap();
+        assert!(error.to_string().contains("outside 65..=2048"));
+    }
     Ok(())
 }
