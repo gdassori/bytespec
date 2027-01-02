@@ -6,12 +6,26 @@ pub mod record;
 use b3::{draft::Draft, engine::{Graph, Session, Qkv}, model::Model, overlap::overlap, prism::Basis, target::Target};
 use std::{env, io, process::ExitCode};
 
-use b3::engine::PooledVerifier as Arm;
-use Arm::{Narrow as C, Prefetch as F, NarrowRouter as B};
-// Every ordering exactly once to balance position and drift.
-const ORDER: [Arm; 18] = [C,F,B, B,F,C, F,B,C, C,B,F, B,C,F, F,C,B];
+use b3::engine::PooledVerifier;
+#[derive(Clone, Copy)]
+enum Arm { Control, Prefetch, KvPrime }
+use Arm::{Control as C, Prefetch as F, KvPrime as B};
+// Every ordering twice, with the second cycle reversed, for 12 trials per arm.
+const ORDER: [Arm; 36] = [
+    C,F,B, B,F,C, F,B,C, C,B,F, B,C,F, F,C,B,
+    B,C,F, F,C,B, F,B,C, C,B,F, C,F,B, B,F,C,
+];
 fn label(mode: Arm) -> &'static str {
-    match mode { C => "narrow_mtp", F => "prefetch_mtp", B => "narrow_router_mtp", Arm::NarrowSplit => "narrow_split_mtp", Arm::Router => "router_mtp", Arm::Overlap => "pool_mtp" }
+    match mode { C => "narrow_mtp", F => "prefetch_mtp", B => "narrow_kv_prime_mtp" }
+}
+fn run_arm<G: b3::Gather>(session: &mut Session<'_>, gather: &mut G, arm: Arm)
+    -> Result<b3::Trial, b3::Error<G::Error>>
+{
+    match arm {
+        C => session.pooled_trial(gather, PooledVerifier::Narrow),
+        F => session.pooled_trial(gather, PooledVerifier::Prefetch),
+        B => session.pooled_kv_prime_trial(gather, PooledVerifier::Narrow),
+    }
 }
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "failed B3 validation")
@@ -91,12 +105,16 @@ fn milestone(root: &std::path::Path, prompt: &[u32], prompt_sha256: &str) -> io:
     let mut text = milestone::header(prompt_sha256, capacity, target.top_k);
     let mut first = None;
     for trial in 0..3 {
-        // Each trial runs with the draft alone and with copied proposals. The
-        // order alternates, so that a slow drift does not favour one of them.
-        for copying in if trial == 1 { [true, false] } else { [false, true] } {
-            eprintln!("milestone trial {trial}, copying {copying}");
+        // Each trial runs with the draft alone, with copied proposals and with
+        // the attention kernels for long contexts. The order alternates, so
+        // that a slow drift does not favour one of them.
+        let mut order = [(false, Qkv::NarrowBlock), (true, Qkv::NarrowBlock), (false, Qkv::LongAttention)];
+        if trial == 1 { order.reverse(); }
+        for (position, (copying, list)) in order.into_iter().enumerate() {
+            let long = matches!(list, Qkv::LongAttention);
+            eprintln!("milestone trial {trial}, copying {copying}, long attention {long}");
             session.copy = if copying { milestone::COPY } else { 0 };
-            let run = session.generate(&mut model.gather, Qkv::NarrowBlock, prompt, DECODE).map_err(|_| invalid())?;
+            let run = session.generate(&mut model.gather, list, prompt, DECODE).map_err(|_| invalid())?;
             session.copy = 0;
             memory.push(guard::available_kib()?);
             let checked = match &first {
@@ -107,7 +125,9 @@ fn milestone(root: &std::path::Path, prompt: &[u32], prompt_sha256: &str) -> io:
                 eprintln!("milestone trial {trial}: {reason}");
                 return Err(invalid());
             }
-            if copying {
+            if long {
+                text += &milestone::attention_record(trial, position, &run);
+            } else if copying {
                 text += &milestone::copy_record(trial, milestone::COPY, &run);
             } else {
                 text += &milestone::records(trial, &run, &sha256(&milestone::output(&run))?, peak_rss()?);
@@ -180,21 +200,24 @@ fn run() -> io::Result<()> {
     let mut state = Vec::new();
     if !session.state_matches(target.arena.states(), &mut state)? { return Err(invalid()); }
     eprintln!("draft_pool_bytes={}", session.prepare_mtp_pool());
+    session.prepare_mtp_kv_prime()?;
     let mut trials = Vec::new();
     let mut cpu_ns = Vec::new();
     for mode in ORDER {
         let wall_start = std::time::Instant::now();
         let before = thread_clock()?;
-        let trial = session.pooled_trial(&mut model.gather, mode).map_err(|_| invalid())?;
+        let trial = run_arm(&mut session, &mut model.gather, mode).map_err(|_| invalid())?;
         let used=thread_clock()?.checked_sub(before).ok_or_else(invalid)?;
         cpu_ns.push((used, wall_start.elapsed().as_nanos()));
         if !trial.matches_replay(&replay) || trial.elapsed_ns==0 { return Err(invalid()); }
         trials.push(trial);
     }
     eprintln!("checking final replay and state spans");
+    let mut draft_cache = Vec::new();
     for mode in [C,F,B] {
-        let candidate = session.pooled_trial(&mut model.gather, mode).map_err(|_| invalid())?;
-        if !candidate.matches_replay(&replay) || !session.state_matches(target.arena.states(), &mut state)? {
+        let candidate = run_arm(&mut session, &mut model.gather, mode).map_err(|_| invalid())?;
+        if !candidate.matches_replay(&replay) || !session.state_matches(target.arena.states(), &mut state)?
+            || !session.draft_cache_matches(&candidate, &mut draft_cache)? {
             return Err(invalid());
         }
     }
@@ -241,7 +264,11 @@ fn write_evidence(trials:&[b3::Trial], ids:&[u32;65], teacher:[u32;64],
     let out=PathBuf::from(env::var_os("HOME").ok_or_else(invalid)?);
     let run=env::var("GITHUB_RUN_ID").ok().and_then(|v| v.parse::<u64>().ok()).ok_or_else(invalid)?;
     let reference=record::Reference {first:ids[0],tokens:ids[1..].try_into().unwrap(),teacher:Some(teacher)};
-    let calls=verify.map(|n| record::Dispatches {serial:serial as u64,verify:n as u64,draft:40,prime:11});
+    let calls=std::array::from_fn::<_, {ORDER.len()}, _>(|i| record::Dispatches {
+        // The prefetch recorder requires 2 * 40 + 1 extra launches.
+        serial: serial as u64, verify: verify[i] as u64 + if matches!(ORDER[i], F) { 81 } else { 0 }, draft: 40,
+        prime: match ORDER[i] { B => 10, _ => 11 },
+    });
     record::write_per_trial(&out.join("mtp4.json"),"causal_mtp3_delta_mixer_fp16",
                   &ORDER.map(label),trials,&calls,&reference,0)?;
     let mut receipt=File::create_new(out.join("native-decode.json"))?;

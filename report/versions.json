@@ -1,5 +1,6 @@
 {
   "excluded": {
+    "53242426651": "Search for the best llama.cpp settings, shown on the llama.cpp page",
     "52949097747": "Repeat of the KV comparison, already covered by PR 129",
     "52955960900": "Ideal-input verification, repeated by run 52956911310",
     "52959845146": "Known-token replay of expert reuse",
@@ -83,20 +84,28 @@
   ],
   "other_engines": [
     {
-      "name": "llama.cpp, Vulkan",
-      "run": 52802251841,
-      "generation_tok_s": 14.43096,
-      "prompt_tok_s": 120.59323,
-      "short_prompt_tok_s": 102.14953,
-      "prompt_tokens": 512
+      "name": "llama.cpp, processor",
+      "run": 53242426651,
+      "settings": "6 threads, 2 draft tokens",
+      "serial_tok_s": 30.12548,
+      "decode_tok_s": 38.78351,
+      "long_decode_tok_s": 39.03057,
+      "long_prompt_tok_s": 160.82864,
+      "first_token_s": 6.21781,
+      "prompt_tokens": 1000,
+      "decode_tokens": 256
     },
     {
-      "name": "llama.cpp, 6 CPU threads",
-      "run": 52802251841,
-      "generation_tok_s": 7.41335,
-      "prompt_tok_s": 16.10281,
-      "short_prompt_tok_s": 18.77664,
-      "prompt_tokens": 512
+      "name": "llama.cpp, Vulkan",
+      "run": 53242426651,
+      "settings": "2 draft tokens, short draft head, sampling on the GPU, graphics queue, graph order as built",
+      "serial_tok_s": 13.95204,
+      "decode_tok_s": 23.67348,
+      "long_decode_tok_s": 22.70183,
+      "long_prompt_tok_s": 214.26433,
+      "first_token_s": 4.66713,
+      "prompt_tokens": 1000,
+      "decode_tokens": 256
     }
   ],
   "versions": [

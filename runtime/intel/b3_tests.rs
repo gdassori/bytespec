@@ -32,7 +32,9 @@ struct Mock {
     calls: Vec<(u32, u32, u32, i32)>,
     bad: bool,
     pooled: bool,
+    kv_prime: bool,
     headless: u32,
+    attention_twin: bool,
     /// Accept the serial tail at any cursor, not only at the end of TG64.
     any_tail: bool,
     /// Predict with `cycle` and accept any proposals that match it.
@@ -464,9 +466,14 @@ unsafe extern "C" fn bs_record(e: *mut c_void, arm: u32, count: u32, program: *c
 #[no_mangle]
 unsafe extern "C" fn bs_record_prefill(e: *mut c_void, arm: u32, keep: u32, count: u32, program: *const Command) -> u32 {
     let m = &mut *e.cast::<Mock>();
-    // Long contexts only, once, on the narrow list.
-    if CONTEXT.lock().unwrap().is_empty() || m.headless != 0 || arm != 88 { return 0; }
-    m.headless = keep;
+    // Long contexts only, once on the narrow list and then once on the
+    // attention list, with the same head.
+    if CONTEXT.lock().unwrap().is_empty() { return 0; }
+    match arm {
+        88 if m.headless == 0 => m.headless = keep,
+        92 if m.headless == keep && !m.attention_twin => m.attention_twin = true,
+        _ => return 0,
+    }
     bs_record(e, arm, count, program)
 }
 
@@ -483,9 +490,9 @@ unsafe extern "C" fn bs_reset(e: *mut c_void, _: *const f32, _: usize, arm: u32)
     m.cursor = 0;
     LAST_TARGET_MODE.store(arm as usize, Ordering::Relaxed);
     let n = if m.headless == 0 { 3 } else { m.headless + 11 };
-    let base = [(2, 2), (4, 2), (66, 3), (68, 3), (84, 3), (85, n), (88, n), (90, n), (91, n), (86, 3)];
+    let base = [(2, 2), (4, 2), (66, 3), (68, 3), (84, 3), (85, n), (88, n), (90, n), (91, n), (92, n), (86, 3)];
     let extra = m.recorded.strip_prefix(&base[..]);
-    m.bad = !matches!(arm,66|68|84|85|86|87|88|89|90|91) ||
+    m.bad = !matches!(arm,66|68|84|85|86|87|88|89|90|91|92) ||
         !(extra == Some(&[(87, 3), (89, 3)][..]) || (arm != 87 && arm != 89 && extra == Some(&[][..])));
 }
 
@@ -500,10 +507,18 @@ unsafe extern "C" fn bs_mtp_prepare_pool(e: *mut c_void) -> usize {
 }
 
 #[no_mangle]
+unsafe extern "C" fn bs_mtp_prepare_kv_prime(e: *mut c_void) -> u32 {
+    let m = &mut *e.cast::<Mock>();
+    m.kv_prime = m.pooled;
+    if m.kv_prime { 10 } else { 0 }
+}
+
+#[no_mangle]
 unsafe extern "C" fn bs_mtp_reset_mode(e: *mut c_void, _: *const f32, _: usize, quad: u32) {
     let m = &mut *e.cast::<Mock>();
     LAST_DRAFT_MODE.store(quad as usize, Ordering::Relaxed);
-    m.bad = !(quad == 1 || (quad == 2 && m.pooled)) || m.recorded != [(0, 41), (1, 12)];
+    m.bad = !(quad == 1 || (quad == 2 && m.pooled) || (quad == 3 && m.kv_prime)) ||
+        m.recorded != [(0, 41), (1, 12)];
 }
 
 #[no_mangle]
@@ -556,6 +571,9 @@ fn session_records_both_widths_resets_and_releases() {
     let prefetch = session.qkv_trial(&mut Source, engine::Qkv::Prefetch).unwrap();
     assert_eq!(modes(), (91, 1));
     assert!(prefetch.matches_replay(&control));
+    let attention = session.qkv_trial(&mut Source, engine::Qkv::LongAttention).unwrap();
+    assert_eq!(modes(), (92, 1));
+    assert!(attention.matches_replay(&control));
     assert!(router.matches_replay(&control));
     use engine::PooledVerifier::{Narrow, NarrowRouter, NarrowSplit, Overlap, Prefetch, Router};
     for (mode, target) in [(Router, 87), (NarrowRouter, 89), (Narrow, 88), (Overlap, 85), (NarrowSplit, 90), (Prefetch, 91), (NarrowRouter, 89)] {
@@ -563,6 +581,20 @@ fn session_records_both_widths_resets_and_releases() {
         assert_eq!(modes(), (target, 2));
         assert!(run.matches_replay(&control));
     }
+    session.prepare_mtp_kv_prime().unwrap();
+    let pooled_again = session.pooled_trial(&mut Source, Narrow).unwrap();
+    assert_eq!(modes(), (88, 2));
+    assert!(pooled_again.matches_replay(&control));
+    let mut draft_cache = Vec::new();
+    assert!(session.draft_cache_matches(&pooled_again, &mut draft_cache).unwrap());
+    let last = pooled_again.steps.iter().rev().find(|step| step.batch == 3).unwrap();
+    assert_eq!(draft_cache.len(), (last.cursor + last.committed) * 512 * 4 * 2);
+    let fast_prime = session.pooled_kv_prime_trial(&mut Source, Narrow).unwrap();
+    assert_eq!(modes(), (88, 3));
+    assert!(fast_prime.matches_replay(&control));
+    assert!(session.draft_cache_matches(&fast_prime, &mut draft_cache).unwrap());
+    draft_cache[0] ^= 1;
+    assert!(!session.draft_cache_matches(&fast_prime, &mut draft_cache).unwrap());
     let restored = session.qkv_trial(&mut Source, engine::Qkv::Overlap).unwrap();
     assert_eq!(modes(), (85, 1));
     assert!(restored.matches_replay(&control));
@@ -628,6 +660,11 @@ fn session_records_both_widths_resets_and_releases() {
     assert_eq!((ARM.load(Ordering::Relaxed), LAST_DRAFT_MODE.load(Ordering::Relaxed)), (88, 2));
     assert_eq!((skipped.first, &skipped.tokens, skipped.prefill_queue_ns), (run.first, &run.tokens, run.prefill_queue_ns));
     assert_eq!(SKIPPED.swap(0, Ordering::Relaxed), 1);
+    // So does the attention arm, on its own headless list.
+    let attention = session.generate(&mut Source, engine::Qkv::LongAttention, &PROMPT, 9).unwrap();
+    assert_eq!((ARM.load(Ordering::Relaxed), LAST_DRAFT_MODE.load(Ordering::Relaxed)), (92, 2));
+    assert_eq!((attention.first, &attention.tokens, attention.prefill_queue_ns), (run.first, &run.tokens, run.prefill_queue_ns));
+    assert_eq!(SKIPPED.swap(0, Ordering::Relaxed), 1);
     // The serial reference feeds each winner back through the one-position list.
     assert_eq!(session.reference(&mut Source, &PROMPT, 9).unwrap(), (501..=510).collect::<Vec<_>>());
     assert_eq!(ARM.load(Ordering::Relaxed), 4);
@@ -668,6 +705,14 @@ fn session_records_both_widths_resets_and_releases() {
     assert_eq!(CONTEXT.lock().unwrap().len(), 2);
     drop((session, tg64));
     assert_eq!(LIVE.load(Ordering::Relaxed), 0);
+}
+
+#[no_mangle]
+extern "C" fn bs_mtp_cache(_: *mut c_void, plane: u32, rows: u32) -> *const u8 {
+    static KEY: [u8; 65 * 512 * 4] = [17; 65 * 512 * 4];
+    static VALUE: [u8; 65 * 512 * 4] = [29; 65 * 512 * 4];
+    if rows == 0 || rows >= 65 { return ptr::null(); }
+    match plane { 0 => KEY.as_ptr(), 1 => VALUE.as_ptr(), _ => ptr::null() }
 }
 
 #[no_mangle]

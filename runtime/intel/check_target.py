@@ -16,7 +16,7 @@ def check(path):
                 "tile3_planes_block", "tile3_qkv", "mixer_s2048", "mixer_s4096", "qkv2_s3072", "qkv2_s6144", "qkv4_adjacent", "qkv4_striped", "tile3_mixer",
                 "router3", "expert_groups", "reuse_down", "reuse_down2", "reuse_down4", "reuse_gu", "reuse_gu2", "reuse_gu2_block", "reuse_gu2_wg32", "reuse_gu2_s256",
                 "expert_items", "wide_gu", "wide_down",
-                "mtp_pair", *(f"op{i}" for i in range(16)),
+                "mtp_pair", "mtp_kv_prime", "attention_scores", "attention_values", *(f"op{i}" for i in range(16)),
                 *(f"mat{i}" for i in (0, 1, 8, 64, 66, 67, 68))}
     found = {name[6:] for name in sections if name.startswith(".text.")}
     # IGC emits this empty symbol-table entry for the constant T3 scale table.

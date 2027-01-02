@@ -107,6 +107,11 @@ void execute(uint op, uint count, uint batch, float *a, const uint *p) {
     run_groups(stateful[op-8], count, batch, a, p);
 }
 
+/* Run the query-free draft repair with the production workgroup geometry. */
+void execute_kv_prime(uint count, float *a, const uint *p) {
+    run_groups(mtp_kv_prime, count, 1, a, p);
+}
+
 // The 65-slot attention kernel before long contexts, kept as the bitwise
 // reference. One lane scores one visible position.
 static void op12_slots65(float *a, const uint *p) {
