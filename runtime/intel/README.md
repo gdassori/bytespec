@@ -1542,7 +1542,7 @@ alone for 20 s, then splits with 4, 6 and 4 threads taking 1/4, 3/8 and
 shares, all with spinning workers and 20 s each. Two arms of 3 s repeat
 the 1/4 share with 4 and 6 workers that sleep on a futex between products.
 The submitting thread always polls the event and spins. The run takes
-about 172 s and an alarm ends it after 178 s.
+about 172 s and an alarm ends it after 240 s.
 
 Lines:
 

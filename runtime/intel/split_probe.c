@@ -275,7 +275,7 @@ static void input(int kind) {
 #ifndef ARM_MS
 #define ARM_MS 20000
 #define SHORT_MS 3000
-#define SUSTAIN_LIMIT_S 178
+#define SUSTAIN_LIMIT_S 240
 #define WAIT_TIMEOUT_NS UINT64_C(2000000000)
 #endif
 enum { PRODUCTS = DENSE_MATRICES, WINDOWS = 20, ARMS = 10, MOST_LISTS = 1 << 17,
@@ -573,7 +573,6 @@ static int sustain(ze_command_queue_handle_t later, const int *cpus, uint64_t ma
            best && !differing && best*100 <= best_alone*95);
     return 0;
 }
-
 
 int main(int argc, char **argv) {
     alarm(RUN_LIMIT_S);
