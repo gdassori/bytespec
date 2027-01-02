@@ -51,6 +51,7 @@ struct Mock {
     rows_profile: bool,
     rows_profiled: u32,
     steps_list: bool,
+    steps_kv: bool,
     steps_from: Option<u32>,
     steps_profiled: [u32; 2],
     /// The mode of the block profile, and the blocks of three seen in 1 and 2.
@@ -750,13 +751,14 @@ unsafe extern "C" fn bs_wide_profile_read(e: *mut c_void, ticks: *mut u64, launc
     m.profiled
 }
 
-// Once, after the pooled draft lists: 40 and 11 timestamps.
+// After the pooled draft lists: 40 and 11 timestamps, and once more for
+// the 10 of the query-free prime after its list.
 #[no_mangle]
 unsafe extern "C" fn bs_mtp_record_steps(e: *mut c_void) -> u32 {
     let m = &mut *e.cast::<Mock>();
-    if m.steps_list || !m.pooled { return 0; }
-    m.steps_list = true;
-    51
+    if !m.pooled || (m.steps_list && (m.steps_kv || !m.kv_prime)) { return 0; }
+    (m.steps_list, m.steps_kv) = (true, m.kv_prime);
+    if m.kv_prime { 61 } else { 51 }
 }
 
 #[no_mangle]
@@ -1039,6 +1041,18 @@ fn session_records_both_widths_resets_and_releases() {
     assert!(full > 0 && primes > 0);
     assert_eq!((steps.steps, steps.queue_ns), ([full, primes], [7 * u64::from(full), 3 * u64::from(primes)]));
     assert_eq!((steps.ticks[0][40], steps.ticks[1][11]), (41 * u64::from(full), 24 * u64::from(primes)));
+    // Query-free single primes are opt-in (GUI-165): the draft runs in
+    // mode 3, the profile gains their twin, and nothing else changes.
+    assert!(!session.query_free());
+    session.kv_primes = true;
+    let (free, free_steps) = session.profile_steps(&mut Source, engine::Qkv::LongAttention, &long_prompt, 9).unwrap();
+    assert!(session.query_free());
+    assert_eq!((free.first, &free.tokens, free_steps.steps), (wide.first, &wide.tokens, steps.steps));
+    assert_eq!(free.steps.iter().map(|s| (s.batch, s.committed, s.copied)).collect::<Vec<_>>(),
+               traced.steps.iter().map(|s| (s.batch, s.committed, s.copied)).collect::<Vec<_>>());
+    session.kv_primes = false;
+    let (again, _) = session.profile_steps(&mut Source, engine::Qkv::LongAttention, &long_prompt, 9).unwrap();
+    assert!(!session.query_free() && again.tokens == wide.tokens);
     session.wide = true;
     let after = session.generate(&mut Source, engine::Qkv::NarrowBlock, &long_prompt, 9).unwrap();
     assert_eq!((after.first, &after.tokens, after.prefill_queue_ns), (wide.first, &wide.tokens, wide.prefill_queue_ns));

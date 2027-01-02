@@ -21,7 +21,9 @@ static U rows_created, twin_barriers, twin_stamps, twin_launches, twin_closed, t
 static uint64_t stamps[WINDOW*(MTP_PREFIX+1)+1];
 // The twins of the draft steps: their timestamps and the steps they ran.
 static U trace_stamps, trace_runs;
-static int step_trace(void) { return recording == MTP_FULL_TRACE || recording == MTP_PRIME_TRACE; }
+static int step_trace(void) { return recording >= MTP_FULL_TRACE && recording <= MTP_KV_PRIME_TRACE; }
+// The twin of the query-free prime: no command 8, and the KV kernel last.
+static int query_free(void) { return recording == MTP_KV_PRIME_TRACE; }
 static struct { ze_kernel_handle_t kernel; void *args[3]; ze_group_count_t groups; } last_launch;
 static unsigned char bias_marker = 0xff;
 static U id;
@@ -130,15 +132,16 @@ ze_result_t zeCommandListAppendLaunchKernel(ze_command_list_handle_t list, ze_ke
     }
     const int quad = recording == MTP_QUAD_FULL || recording == MTP_QUAD_PRIME || rows || trace;
     U index = step-1 + (quad && step > 2);
-    index += rows && index >= 8;
+    index += (rows || query_free()) && index >= 8;
     const Command *c = commands+index;
     // A twin of a draft step shares the parameters of its quad list.
-    const U slot = rows ? MTP_QUAD_PRIME : trace ? MTP_QUAD_FULL + (recording == MTP_PRIME_TRACE) : recording;
+    const U slot = rows ? MTP_QUAD_PRIME : query_free() ? MTP_POOL_KV_PRIME :
+        trace ? MTP_QUAD_FULL + (recording == MTP_PRIME_TRACE) : recording;
     U *p = params + (slot*MAX_OP+index)*PARAMS;
     assert(k->args[0] == arena && k->args[1] == p);
     assert(groups->groupCountY == (c->x == MTP_ROWS ? 2 : c->y) && groups->groupCountZ == c->z);
     // The keys and values of a row take the two KV groups of op11.
-    const int kv = rows && index == MTP_PREFIX-1;
+    const int kv = (rows || query_free()) && index == MTP_PREFIX-1;
     assert(groups->groupCountX == (c->x == MTP_ROWS ? 32768 : kv ? 2 : c->x));
     char name[32];
     if (c->op == 16) {
@@ -173,7 +176,7 @@ ze_result_t zeCommandListClose(ze_command_list_handle_t list) {
     const int quad = recording == MTP_QUAD_FULL || recording == MTP_QUAD_PRIME || trace;
     const int full = recording == MTP_FULL || recording == MTP_QUAD_FULL || recording == MTP_FULL_TRACE;
     assert(dispatch == (recording == MTP_PRIME_ROWS ? WINDOW*ROW_LAUNCHES :
-                        (full ? MTP_COMMANDS : MTP_PREFIX) - (U)quad));
+                        (full ? MTP_COMMANDS : MTP_PREFIX) - (U)quad - (U)query_free()));
     if (record_both && !quad) recording += MTP_QUAD_FULL-MTP_FULL;
     if (recording == MTP_FULL_TRACE) {
         recording = MTP_PRIME_TRACE;
@@ -403,6 +406,14 @@ static void check_steps(void) {
     assert(bs_mtp_record_steps(&engine) == MTP_COMMANDS+MTP_PREFIX-2 && !engine.step_pooled);
     assert(engine.dispatches[MTP_FULL_TRACE] == MTP_COMMANDS-1 && engine.dispatches[MTP_PRIME_TRACE] == MTP_PREFIX-1);
     MUST_FAIL(bs_mtp_record_steps(&engine));
+    // The twin of the query-free prime follows its list, here a stand-in.
+    engine.lists[MTP_POOL_KV_PRIME] = engine.lists[MTP_QUAD_PRIME];
+    recording = MTP_KV_PRIME_TRACE;
+    trace_stamps = 0;
+    assert(bs_mtp_record_steps(&engine) == MTP_COMMANDS+2*MTP_PREFIX-4);
+    assert(engine.dispatches[MTP_KV_PRIME_TRACE] == MTP_PREFIX-2 && engine.step_slot[2][7] == 9);
+    MUST_FAIL(bs_mtp_record_steps(&engine));
+    engine.lists[MTP_POOL_KV_PRIME] = NULL;
     MUST_FAIL(bs_mtp_step_profile(&engine, 2, 0));
     MUST_FAIL(engine.props.timestampValidBits = 0; bs_mtp_step_profile(&engine, 1, 0));
     MUST_FAIL(bs_mtp_step_profile_read(&engine, NULL, ticks[0]));

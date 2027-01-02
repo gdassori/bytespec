@@ -1285,6 +1285,27 @@ command 2 into command 1. The pass is timed by nothing and its tokens are
 checked like those of a trial. `tests/mtp_host.c` checks the twins with
 driver stubs. No device has run them.
 
+#### Exact changes of the draft steps
+
+Run 53299519507 put 0.36 ms of each single prime of 1.02 ms into command
+8, the query projection, which no prime reads. `Session::kv_primes`, off
+by default, runs those primes on `MTP_POOL_KV_PRIME`, the list without
+command 8 that the batched rows already use under the same layout
+condition: the accepted rows of a block and the row of a copied block.
+Where the layout does not allow it the run keeps the pooled prime.
+
+After each `best` and `split` line the same path runs again with the
+change, and a line `draft_exact trial=... change=kv_prime applied=...
+same_blocks=... decode_wall_ns=... decode_tok_s=... draft_wall_ns=...
+full_steps=... full_queue_ns=... row_primes=... row_queue_ns=...
+prime_wall_ns=... primes=... prime_queue_ns=...` follows. Its tokens are
+checked like those of a trial. `applied` is 0 where the change did not
+run, and `same_blocks` is 0 where a block differs from the `best` run in
+size, acceptance or origin. After `draft_prime`, a second untimed pass
+with the change gives `draft_full_exact` and `draft_prime_exact` with the
+same fields; the twin of the query-free prime has no command 8, so its
+`c8_ticks` is zero. No device has run this.
+
 No prompt has been timed on this list, so the numbers below are a budget,
 not a result. Per position of a 1,000-token prompt, from run 53263507484,
 the run of PR 219 and the memory probe of run 53272001099:

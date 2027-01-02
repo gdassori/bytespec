@@ -231,7 +231,12 @@ pub struct Session<'a> {
     /// only after `record_layers`. The rows do not change.
     pub layers: bool,
     recorded_layers: bool,
-    recorded_steps: bool,
+    /// On the pooled draft, run the single primes of a decode without the
+    /// query that no prime uses (GUI-165), where the layout allows it as
+    /// for the batched rows. Off by default. The rows do not change.
+    pub kv_primes: bool,
+    query_free: bool,
+    recorded_steps: u32,
 }
 
 impl<'a> Session<'a> {
@@ -317,7 +322,7 @@ impl<'a> Session<'a> {
         }
         Ok(Self { target, draft, initial: main.initial, mtp_initial: mtp.initial, device, capacity, copy: 0,
                   wide: false, recorded_wide: false, rows: false, recorded_rows: false,
-                  layers: false, recorded_layers: false, recorded_steps: false })
+                  layers: false, recorded_layers: false, kv_primes: false, query_free: false, recorded_steps: 0 })
     }
 
     /// Record the opt-in headless list for prompt windows of 16 positions:
@@ -351,6 +356,16 @@ impl<'a> Session<'a> {
         self.recorded_layers = true;
         Ok(())
     }
+
+    /// The mode of the pooled draft for the next run. Records the list of
+    /// the query-free prime on the first use, outside the timed interval.
+    fn pooled_mode(&mut self) -> u32 {
+        self.query_free = self.kv_primes && unsafe { bs_mtp_prepare_kv_prime(self.draft.0.as_ptr()) } == 10;
+        if self.query_free { 3 } else { 2 }
+    }
+
+    /// Whether the last run on the pooled draft had query-free single primes.
+    pub fn query_free(&self) -> bool { self.query_free }
 
     /// Whether this run batches the draft rows. Records their list on the
     /// first use, after the pooled draft lists and outside the timed interval.
@@ -481,10 +496,11 @@ impl<'a> Session<'a> {
         let rows = self.batch_rows();
         if self.wide && self.rows && !rows { return Err(Error::InvalidPrompt); }
         if self.layers && !(self.wide && self.recorded_layers) { return Err(Error::InvalidPrompt); }
+        let quad = if best { self.pooled_mode() } else { 1 };
         let begin = std::time::Instant::now();
         unsafe {
             bs_reset(target, self.initial.as_ptr(), self.initial.len(), mode as u32);
-            bs_mtp_reset_mode(draft, self.mtp_initial.as_ptr(), self.mtp_initial.len(), if best { 2 } else { 1 });
+            bs_mtp_reset_mode(draft, self.mtp_initial.as_ptr(), self.mtp_initial.len(), quad);
             let frames = bs_frames(target, size_of::<[Frame; 3]>() as u32).cast::<[Frame; 3]>();
             let row = bs_frames(draft, size_of::<Row>() as u32).cast::<Row>();
             assert!(!frames.is_null() && !row.is_null());
@@ -583,10 +599,12 @@ impl<'a> Session<'a> {
         if prompt.is_empty() || self.capacity == SLOTS || self.prepare_mtp_pool() == 0 {
             return Err(Error::InvalidPrompt);
         }
-        if !self.recorded_steps {
-            // One timestamp per launch: 40 of a full step and 11 of a prime.
-            self.recorded_steps = unsafe { bs_mtp_record_steps(draft) } == 51;
-            if !self.recorded_steps { return Err(Error::InvalidPrompt); }
+        // One timestamp per launch: 40 of a full step, 11 of a prime and 10
+        // of a query-free prime, whose twin follows its list.
+        let stamps = if self.pooled_mode() == 3 { 61 } else { 51 };
+        if self.recorded_steps < stamps {
+            self.recorded_steps = unsafe { bs_mtp_record_steps(draft) };
+            if self.recorded_steps != stamps { return Err(Error::InvalidPrompt); }
         }
         unsafe { bs_mtp_step_profile(draft, 1, prompt.len() as u32 - 1) };
         let run = self.generate(gather, mode, prompt, count);
@@ -659,6 +677,7 @@ impl<'a> Session<'a> {
         if self.wide && self.rows && !rows { return Err(Error::InvalidPrompt); }
         let target = self.target.0.as_ptr();
         let draft = self.draft.0.as_ptr();
+        let quad = self.pooled_mode();
         let (mut history, mut runs, mut past) = (Vec::new(), Vec::new(), Past::default());
         for (i, round) in rounds.iter().enumerate() {
             let begin = std::time::Instant::now();
@@ -666,7 +685,7 @@ impl<'a> Session<'a> {
             unsafe {
                 if i == 0 {
                     bs_reset(target, self.initial.as_ptr(), self.initial.len(), mode as u32);
-                    bs_mtp_reset_mode(draft, self.mtp_initial.as_ptr(), self.mtp_initial.len(), 2);
+                    bs_mtp_reset_mode(draft, self.mtp_initial.as_ptr(), self.mtp_initial.len(), quad);
                 }
                 let frames = bs_frames(target, size_of::<[Frame; 3]>() as u32).cast::<[Frame; 3]>();
                 let row = bs_frames(draft, size_of::<Row>() as u32).cast::<Row>();
