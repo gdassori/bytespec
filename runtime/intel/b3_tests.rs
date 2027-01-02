@@ -32,6 +32,7 @@ struct Mock {
     calls: Vec<(u32, u32, u32, i32)>,
     bad: bool,
     pooled: bool,
+    kv_prime: bool,
     headless: u32,
     /// Accept the serial tail at any cursor, not only at the end of TG64.
     any_tail: bool,
@@ -500,10 +501,18 @@ unsafe extern "C" fn bs_mtp_prepare_pool(e: *mut c_void) -> usize {
 }
 
 #[no_mangle]
+unsafe extern "C" fn bs_mtp_prepare_kv_prime(e: *mut c_void) -> u32 {
+    let m = &mut *e.cast::<Mock>();
+    m.kv_prime = m.pooled;
+    if m.kv_prime { 10 } else { 0 }
+}
+
+#[no_mangle]
 unsafe extern "C" fn bs_mtp_reset_mode(e: *mut c_void, _: *const f32, _: usize, quad: u32) {
     let m = &mut *e.cast::<Mock>();
     LAST_DRAFT_MODE.store(quad as usize, Ordering::Relaxed);
-    m.bad = !(quad == 1 || (quad == 2 && m.pooled)) || m.recorded != [(0, 41), (1, 12)];
+    m.bad = !(quad == 1 || (quad == 2 && m.pooled) || (quad == 3 && m.kv_prime)) ||
+        m.recorded != [(0, 41), (1, 12)];
 }
 
 #[no_mangle]
@@ -563,6 +572,20 @@ fn session_records_both_widths_resets_and_releases() {
         assert_eq!(modes(), (target, 2));
         assert!(run.matches_replay(&control));
     }
+    session.prepare_mtp_kv_prime().unwrap();
+    let pooled_again = session.pooled_trial(&mut Source, Narrow).unwrap();
+    assert_eq!(modes(), (88, 2));
+    assert!(pooled_again.matches_replay(&control));
+    let mut draft_cache = Vec::new();
+    assert!(session.draft_cache_matches(&pooled_again, &mut draft_cache).unwrap());
+    let last = pooled_again.steps.iter().rev().find(|step| step.batch == 3).unwrap();
+    assert_eq!(draft_cache.len(), (last.cursor + last.committed) * 512 * 4 * 2);
+    let fast_prime = session.pooled_kv_prime_trial(&mut Source, Narrow).unwrap();
+    assert_eq!(modes(), (88, 3));
+    assert!(fast_prime.matches_replay(&control));
+    assert!(session.draft_cache_matches(&fast_prime, &mut draft_cache).unwrap());
+    draft_cache[0] ^= 1;
+    assert!(!session.draft_cache_matches(&fast_prime, &mut draft_cache).unwrap());
     let restored = session.qkv_trial(&mut Source, engine::Qkv::Overlap).unwrap();
     assert_eq!(modes(), (85, 1));
     assert!(restored.matches_replay(&control));
@@ -668,6 +691,14 @@ fn session_records_both_widths_resets_and_releases() {
     assert_eq!(CONTEXT.lock().unwrap().len(), 2);
     drop((session, tg64));
     assert_eq!(LIVE.load(Ordering::Relaxed), 0);
+}
+
+#[no_mangle]
+extern "C" fn bs_mtp_cache(_: *mut c_void, plane: u32, rows: u32) -> *const u8 {
+    static KEY: [u8; 65 * 512 * 4] = [17; 65 * 512 * 4];
+    static VALUE: [u8; 65 * 512 * 4] = [29; 65 * 512 * 4];
+    if rows == 0 || rows >= 65 { return ptr::null(); }
+    match plane { 0 => KEY.as_ptr(), 1 => VALUE.as_ptr(), _ => ptr::null() }
 }
 
 #[no_mangle]
