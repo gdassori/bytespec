@@ -99,7 +99,17 @@ fn milestone(root: &std::path::Path, prompt: &[u32], prompt_sha256: &str) -> io:
             return Err(invalid());
         }
         text += &milestone::records(trial, &run, &sha256(&milestone::output(&run))?, peak_rss()?);
-        first.get_or_insert(run);
+        let first = &*first.get_or_insert(run);
+        // The same work again with copied proposals, right after its control.
+        session.copy = milestone::COPY;
+        let run = session.generate(&mut model.gather, Qkv::NarrowBlock, prompt, DECODE).map_err(|_| invalid())?;
+        session.copy = 0;
+        memory.push(guard::available_kib()?);
+        if let Err(reason) = milestone::check_copy(&run, reference, first, target.top_k as usize) {
+            eprintln!("milestone copy trial {trial}: {reason}");
+            return Err(invalid());
+        }
+        text += &milestone::copy_record(trial, milestone::COPY, &run);
     }
     if let Some(run) = &first { text += &milestone::output_record(run); }
     for tokens in LENGTHS {
