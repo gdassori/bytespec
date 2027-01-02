@@ -149,6 +149,17 @@ jobs:
           grep -q '^gu levels=5 weights=cached positions=128 members=5 placement=packed slots=1024 items=128 live=640 computed=1024 padded=384 idle_slots=384 ' expert.txt
           WRONG_GPU=1 ./expert_probe_host > expert.txt
           test "$(grep -c '^gu .* wrong=0$' expert.txt)" = 0
+          cc -std=c11 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror -Wno-attributes -Wno-unknown-pragmas \
+            -fno-strict-aliasing "$root/tests/int8_probe_host.c" -lm -o int8_probe_host
+          ./int8_probe_host > int8.txt
+          test "$(grep -c '^gu .* wrong=0$' int8.txt)" = 60 && test "$(grep -c '^round .* wrong=0 q_differ=0$' int8.txt)" = 12
+          test "$(grep -c '^q8_error ' int8.txt)" = 12 && test "$(grep -c '^limit .* clean=1 ' int8.txt)" = 2
+          WRONG_GPU=1 ./int8_probe_host > int8.txt
+          test "$(grep -c '^gu .* wrong=0$' int8.txt)" = 0 && test "$(grep -c '^limit .* clean=0 pass=0$' int8.txt)" = 2
+          WRONG_ROUND=1 ./int8_probe_host > int8.txt
+          test "$(grep -c '^round .* wrong=0 ' int8.txt)" = 0 && test "$(grep -c '^limit .* clean=0 pass=0$' int8.txt)" = 2
+          NO_MATRIX=1 ./int8_probe_host > int8.txt
+          test "$(grep -c '^gu .* wrong=0$' int8.txt)" = 36 && grep -q '^int8_probe .* variants=3 matrix=0 ' int8.txt
           cc -std=c11 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror -pthread \
             "$root/tests/split_probe_host.c" -lm -o split_probe_host
           ./split_probe_host > split.txt
@@ -293,6 +304,29 @@ jobs:
             "$root/split_probe.c" target.o -lze_loader -lm -o bytespec-split-probe
           ldd ./bytespec-split-probe
           sha256sum ./bytespec-split-probe
+          # The 8-bit probe has a module of its own: mat.cl and its kernels.
+          # The matrix kernel joins it only if the compiler accepts its
+          # extension for this device, and the log says what compiled.
+          ocloc query CL_DEVICE_EXTENSIONS -device 12.74.4 || true
+          tr ' ' '\n' < CL_DEVICE_EXTENSIONS 2>/dev/null | grep -E 'dot_product|matrix' || true
+          cat "$root/mat.cl" "$root/q8_probe.cl" > q8.cl
+          cat q8.cl "$root/q8_matrix.cl" > q8m.cl
+          q8=
+          for source in q8m q8; do
+            for std in CL2.0 CL3.0; do
+              if [ -z "$q8" ] && ocloc compile -file "$source.cl" -device 12.74.4 -64 --format zebin -exclude_ir \
+                   -options "-cl-std=$std" -o q8.bin; then q8="$source $std"; fi
+            done
+          done
+          test -n "$q8"
+          echo "int8 probe module: $q8"
+          ocloc validate -file q8.bin
+          ld -r -b binary q8.bin -o q8.o
+          objcopy --rename-section .data=.rodata,alloc,load,readonly,data,contents q8.o
+          cc -std=c11 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror -Wl,-z,noexecstack \
+            "$root/int8_probe.c" q8.o -lze_loader -lm -o bytespec-int8-probe
+          ldd ./bytespec-int8-probe
+          sha256sum ./bytespec-int8-probe
           # Keep the larger rollback arena and eight-position list out of the normal worker.
           mkdir verify8
           (
@@ -351,6 +385,12 @@ jobs:
         with:
           name: bytespec-split-probe-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/intel-target/bytespec-split-probe
+          if-no-files-found: error
+          retention-days: 3
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: bytespec-int8-probe-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/intel-target/bytespec-int8-probe
           if-no-files-found: error
           retention-days: 3
       - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
