@@ -1359,6 +1359,74 @@ no runtime list uses it. No device has run it.
 The rates are those of plain reading without arithmetic. They are an upper
 limit for a split, not its speed.
 
+## Expert probe
+
+Run 53295735878 measured the gate/up launches of the wide lists: 2.05 ms
+per position in windows of 16 and 2.61 ms in groups of 128, although an
+expert then serves more positions. What one launch of `wide_gu` does,
+from the code:
+
+- The grid is 512 rows by 32 Z groups of one SIMD16 subgroup each: 16,384
+  subgroups at either size. A subgroup visits every thirty-second slot, so
+  4 slots at 16 positions and 32 at 128: 4,096 visits per position.
+- An item is one expert with up to eight positions. Its codes are read and
+  decoded once per row: 1,056 bytes for a ternary expert and 1,600 for a
+  five-level one, 0.54 or 0.82 MB over the 512 rows.
+- Each position of an item is a chain. Per row it reads its 2,048
+  activations, 8 KB, in 128 block reads and does 4,096 multiply-adds, for
+  gate and up. Per position that is 8 chains by 512 rows: 33.5 MB of
+  activation reads and 16.8 million multiply-adds, whatever the size.
+- Items of 3 run the code for 4 and items of 5 to 7 the code for 8. The
+  extra chains read the input of the leader again and store nothing.
+
+With uniform routing over 256 experts, which the real router does not
+promise, 16 positions make about 102 items, 6.4 per position, and 2 %
+extra chains. 128 positions make about 257 items, 2.0 per position, and
+23 % extra chains. So the weight bytes per position fall to a third while
+the measured time rises by 27 %, which rules out the weight reads as the
+main cost unless routing is far more concentrated than uniform. The fixed
+cost of a launch is ruled out too, since a launch of 128 positions lasts
+ten times longer. The chains computed per position rise by 20 %, close to
+the time, so the cost follows the chains. That leaves the activation
+reads, the arithmetic of a chain, the extra chains, the slot visits and
+the balance between Z groups. The code probe of GUI-247 (`codes.c`) times
+`reuse_gu2` and `reuse_down4` of the decode list with distinct and cached
+weights and with both code layouts. It answers what the weights and the
+layout cost there, and nothing about items, extra chains or this grid.
+
+`bytespec-expert-probe` (`expert_probe.c`) times single launches of
+`wide_gu` on synthetic data with the grid of the wide lists:
+
+- `placement=packed`, for ternary and five-level experts, distinct and
+  cached weights, 16 and 128 positions, and 1 to 8 members per item. At
+  16 positions the chains stay near 128 while the items fall from 128 to
+  16, so only the weights and their decoding change. At 128 positions the
+  items stay 128 and the chains grow from 128 to 1,024. One member at 128
+  positions is the 16-position case with eight times the slot visits.
+  Members 3, 5, 6 and 7 have extra chains, and 5 against 8 differ only in
+  how many distinct inputs the same code reads.
+- `one_z` and `spread_z`: 32 items of four members whose leaders all
+  belong to one Z group or to 32 different ones.
+
+Every timed launch follows an untimed one: for distinct weights a launch
+over the 128 experts of the other format, which evicts the weights, and
+for cached weights the case itself. Ten rounds rotate the cases. A last
+untimed launch per case checks that exactly the live rows were written
+and compares three rows with a scalar reference within 0.01.
+
+Lines: `expert_probe version= rows= grid_z= subgroups= rounds= cases= low=
+high=`, then 66 lines `gu levels= weights= positions= members= placement=
+slots= items= live= computed= padded= idle_slots= weight_bytes=
+activation_bytes= mads= repeats= min_ns= p10_ns= median_ns= p90_ns=
+max_ns= wrong=`. The counts are per launch. `padded`, `idle_slots` and
+`wrong` can be zero.
+
+The probe cannot separate the activation reads from the arithmetic of a
+chain beyond the comparison of 5 and 8 members: that needs a kernel
+variant. It holds about 180 MB, should take a few seconds, and an alarm
+ends it after 120 s. `tests/expert_probe_host.c` runs it on a driver stub
+with the item rules of the kernel. No device has run it.
+
 ## Milestone benchmark
 
 `bytespec-b3 <config> --milestone <prompt.u32> --decode 256` runs a manual
