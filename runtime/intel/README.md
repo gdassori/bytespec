@@ -1503,6 +1503,76 @@ variant. It holds about 180 MB, should take a few seconds, and an alarm
 ends it after 120 s. `tests/expert_probe_host.c` runs it on a driver stub
 with the item rules of the kernel. No device has run it.
 
+## 8-bit input probe
+
+llama.cpp on Vulkan rounds the inputs of a matrix product to 8 bits with
+one scale per 32 values and multiplies four of them per lane and
+instruction. `bytespec-int8-probe` (`int8_probe.c`, GUI-252) asks what
+that is worth for the gate/up product of the wide lists on this GPU. It is
+a probe only: rounded inputs change the output, the engine and its kernels
+stay exact, and no runtime list uses the kernels of `q8_probe.cl` and
+`q8_matrix.cl`. The weights keep their bytes and their layout.
+
+The data, the grid and the packed cases are those of the expert probe,
+with distinct weights: ternary and five-level experts, 1, 4 and 8 members,
+16 and 128 positions. Variants of each case, in the same run:
+
+- `control`: `wide_gu` as it is.
+- `dot`: `wide_gu_q8`. `q8_round` stores the four inputs of a lane as one
+  word, and a lane multiplies it with four decoded weights by
+  `dot_4x8packed_ss_int` of `cl_khr_integer_dot_product`. A lane's four
+  columns lie in one half of a weight block, so a scale can cover 64 or
+  128 inputs. One scale per 32 would need two products per word and has
+  no kernel.
+- `matrix`: `wide_gu_mm`, through
+  `cl_intel_subgroup_matrix_multiply_accumulate`. By the extension text a
+  SIMD8 subgroup multiplies M rows of 32 bytes, four per lane, with one
+  column of 32 bytes per lane. Here a row is a position and a column a
+  weight row, so a subgroup owns eight rows of an expert. The workflow adds
+  the kernel to the module only if `ocloc` accepts the extension for device
+  12.74.4, and the first line says `matrix=0` without it. Whether this GPU
+  has it is not known before that build.
+
+The rounding is a launch of its own and is timed alone, because one
+rounding of a position serves its eight experts, gate and up.
+
+The times are taken under continuous load, since a launch from an idle
+queue misleads here (run 53304832950). Each variant of each case has a
+list of two launches with a device timestamp around each. Cases with
+fewer than 128 experts take other experts at each launch. All lists run
+back to back, unrecorded for one second and then in rounds, as long as a
+round fits 35 s. Compare the times only within one run.
+
+Lines: `int8_probe ... matrix=... timer_resolution=...`, then
+`round layout=packed|bytes group=64|128 positions=... samples=...
+min_ticks=... p10_ticks=... median_ticks=... p90_ticks=... max_ticks=...
+wrong=... q_differ=...`, then `gu variant=control|dot|matrix group=...
+levels=... positions=... members=... items=... live=... computed=...
+expert_sets=... rounded_positions=... samples=... min_ticks=... ...
+round_ticks=... total_ticks=... wrong=...`, where `total_ticks` is the
+median of the product plus the median rounding of the positions it uses.
+`wrong` counts outputs that differ from the product computed on the
+processor, for the rounded variants from the inputs that the GPU rounded.
+`q_differ` counts rounded bytes that differ by one from the rounding on
+the processor, which a division rounded another way can cause.
+
+`q8_error inputs=uniform|cubed levels=... group=32|64|128 outputs=...
+max_relative=... rms_relative=... rms_error_over_rms_output=...` gives the
+error of the rounded product against the float product, computed on the
+processor. The relative error per output is large wherever an output is
+near zero, so the last field is the one to read. The inputs are synthetic:
+these numbers do not predict the effect on the tokens of the model.
+
+The limit, fixed before the run: `limit levels=... control_ticks=...
+best=... best_total_ticks=... ratio=... needed=2.000 clean=... pass=...`
+for 4 members and 128 positions. Below a ratio of 2, rounding included,
+the changed output is not worth it.
+
+`tests/int8_probe_host.c` runs the probe on a driver stub that executes
+the three kernel files on the processor, lane by lane. It emulates the two
+built-ins from their definitions, so it checks the layouts, the decoding
+and the item rules, and not the instructions. No device has run the probe.
+
 ## Processor split study
 
 GUI-165 asked whether the processor can take rows of a verification
