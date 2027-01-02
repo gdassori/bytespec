@@ -169,14 +169,14 @@ jobs:
           # queries, the scores and the values, no spill and no private
           # memory. They repeat the bits of op12 only if their products are
           # contracted as in op12, so print the MAD and multiply counts.
-          for kernel in op12 attention_scores attention_values; do
+          for kernel in op12 attention_scores attention_values attention_scores_wide attention_values_wide; do
             awk -v kernel="$kernel" '
               /(^|[[:space:]])mad[[:space:]]+\(/ { mad++ }
               /(^|[[:space:]])mul[[:space:]]+\(/ && /:f[[:space:]]/ { mul++ }
               END { printf "%s: %d MAD and %d float multiply instructions\n", kernel, mad, mul }
             ' "disassembly/.text.$kernel.asm"
           done
-          for kernel in dense3 dense3_block dense3_split router3 router3_block prefetch_lines dense_w8 dense_w16 wide_gu wide_down router_wide delta16_wide op12 attention_scores attention_values; do
+          for kernel in dense3 dense3_block dense3_split router3 router3_block prefetch_lines dense_w8 dense_w16 wide_gu wide_down router_wide delta16_wide op12 attention_scores attention_values attention_scores_wide attention_values_wide; do
             awk -v kernel="$kernel" '
               /load\.[a-z]+\.d[0-9]+/ { if (match($0, /load\.[a-z]+\.d[0-9]+(x[0-9]+t?)?/)) loads[substr($0, RSTART, RLENGTH)]++ }
               END { for (name in loads) printf "%s: %d %s\n", kernel, loads[name], name }

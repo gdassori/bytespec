@@ -22,11 +22,12 @@ enum { ARENA = 66u*1024*1024, FRAME = 3456, HIDDEN = 8192, VOCAB = 248320,
        DENSE3_BLOCK = 123, ROUTER3_BLOCK = 124, DENSE3_SPLIT = 125, PREFETCH_LINES = 126, MTP_KV_PRIME_KERNEL = 127,
        ATTENTION_SCORES = 128, ATTENTION_VALUES = 129, DENSE_W8 = 130, DENSE_W16 = 131,
        EXPERT_ITEMS = 132, WIDE_GU = 133, WIDE_DOWN = 134, DELTA16_WIDE = 135, ROUTER_WIDE = 136,
-       KERNELS = ROUTER_WIDE,
+       ATTENTION_SCORES_WIDE = 137, ATTENTION_VALUES_WIDE = 138, KERNELS = ATTENTION_VALUES_WIDE,
        SIGNED_LIMIT = 1536u*1024*1024,
        LAYERS = 40, ROUTE_WORDS = 64*LAYERS,
        SLOTS = 65, MAX_CONTEXT = 2048, ROW_FLOATS = HIDDEN + 2*512*LAYERS,
        ATTENTION_LAYERS = 10, ATTENTION_SCRATCH = 144*MAX_CONTEXT,
+       WIDE_ATTENTION_SCRATCH = 768*MAX_CONTEXT,
        EMBED = 17, WINNER = 18, CONTROL = 19, MAT_BASE = 20,
        // A wide prompt window: positions, Z groups of its experts and the
        // four item words of each of its slots.
@@ -164,7 +165,7 @@ typedef struct {
     void *signed_weights[MAX_MAT];
     unsigned char *mix_pool, *extra_pool, *router_pool;
     U *prefetch_sink;
-    float *attention;
+    float *attention, *wide_attention;
     void *pooled[MAX_MAT];
     U count, ordinal, hidden, winners, cursor, chosen, last_target, verifying, dispatches[ALL_LISTS];
     U mtp_perm, mtp_scores, mtp_updates, mtp_last_update, mtp_quad;
@@ -354,6 +355,8 @@ static ze_kernel_handle_t get_kernel(Engine *e, U op) {
         else if (op == WIDE_DOWN) strcpy(name, "wide_down");
         else if (op == DELTA16_WIDE) strcpy(name, "delta16_wide");
         else if (op == ROUTER_WIDE) strcpy(name, "router_wide");
+        else if (op == ATTENTION_SCORES_WIDE) strcpy(name, "attention_scores_wide");
+        else if (op == ATTENTION_VALUES_WIDE) strcpy(name, "attention_values_wide");
         else if (op >= MAT_BASE) snprintf(name, sizeof(name), "mat%u", op-MAT_BASE);
         else snprintf(name, sizeof(name), "op%u", op);
         ze_kernel_desc_t desc = {.stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName=name};
@@ -1301,7 +1304,9 @@ static void check_wide_dense(const Command *cmd, Matrix m) {
 // lowered for WINDOW positions, up to the last injection, with `hidden` for
 // its WINDOW hidden rows. The list shares every state with the B3 lists and
 // reads the original weights, or a pooled copy in the same layout. Every
-// launch has its own barrier. Long contexts only.
+// launch has its own barrier. As in the attention list, two launches stand
+// in the place of every op12, here on a scratch for WINDOW positions.
+// Long contexts only.
 U bs_record_wide(Engine *e, U hidden, U count, const Command *commands) {
     if (!e || !commands || context_rows(e) == SLOTS || e->lists[WIDE16] || e->lists[MTP_FULL] ||
         e->lists[MTP_PRIME] || count < 2 || count > MAX_OP || commands[0].op != EMBED ||
@@ -1310,7 +1315,8 @@ U bs_record_wide(Engine *e, U hidden, U count, const Command *commands) {
     e->wide_params = shared(e, count*PARAMS*sizeof(U));
     e->items = shared(e, LAYERS*ITEM_WORDS*sizeof(U));
     memset(e->items, 0, LAYERS*ITEM_WORDS*sizeof(U));
-    U deltas = 0, fused = 0, grouped = 0, projected = 0, selection = 0;
+    e->wide_attention = shared(e, WIDE_ATTENTION_SCRATCH*sizeof(float));
+    U attention = 0, deltas = 0, fused = 0, grouped = 0, projected = 0, selection = 0;
     U *items = NULL;
     ze_command_list_desc_t desc = {.stype=ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC,
                                    .commandQueueGroupOrdinal=e->ordinal};
@@ -1384,6 +1390,11 @@ U bs_record_wide(Engine *e, U hidden, U count, const Command *commands) {
             p[12] = 256;
         } else if (op == 11 || op == 12) {
             check_kv(e, cmd, WINDOW, 1);
+            if (op == 12) {
+                op = ATTENTION_VALUES_WIDE;
+                data = e->wide_attention;
+                ++attention;
+            }
         } else if (op == 8) {
             if (cmd->y != 1 || cmd->z != 1 || p[9] != WINDOW) fail("Invalid wide history");
         } else if (op > 14 || cmd->z != 1 ||
@@ -1396,9 +1407,17 @@ U bs_record_wide(Engine *e, U hidden, U count, const Command *commands) {
         if (!kernel) kernel = bind_kernel(e, op, p, data);
         if (op == WIDE_DOWN) ZE(zeKernelSetArgumentValue(kernel, 3, sizeof(items), &items));
         ZE(zeCommandListAppendBarrier(list, NULL, 0, NULL));
+        if (op == ATTENTION_VALUES_WIDE) {
+            // The scores are complete before any value subgroup reads them.
+            const ze_group_count_t grid = attention_grid(e, WINDOW);
+            ze_kernel_handle_t scores = bind_kernel(e, ATTENTION_SCORES_WIDE, p, e->wide_attention);
+            ZE(zeCommandListAppendLaunchKernel(list, scores, &grid, NULL, 0, NULL));
+            ZE(zeCommandListAppendBarrier(list, NULL, 0, NULL));
+        }
         ZE(zeCommandListAppendLaunchKernel(list, kernel, &groups, NULL, 0, NULL));
     }
-    if (grouped != LAYERS || fused != LAYERS || projected != LAYERS || deltas != 30)
+    if (grouped != LAYERS || fused != LAYERS || projected != LAYERS || deltas != 30 ||
+        attention != ATTENTION_LAYERS)
         fail("Incomplete wide schedule");
     ZE(zeCommandListAppendBarrier(list, NULL, 0, NULL));
     ZE(zeCommandListClose(list));
@@ -1849,6 +1868,7 @@ void bs_destroy(Engine *e) {
     if (e->mix_pool) ZE(zeMemFree(e->ctx, e->mix_pool));
     if (e->prefetch_sink) ZE(zeMemFree(e->ctx, e->prefetch_sink));
     if (e->attention) ZE(zeMemFree(e->ctx, e->attention));
+    if (e->wide_attention) ZE(zeMemFree(e->ctx, e->wide_attention));
     if (e->wide_params) ZE(zeMemFree(e->ctx, e->wide_params));
     if (e->items) ZE(zeMemFree(e->ctx, e->items));
     ZE(zeMemFree(e->ctx, e->arena));

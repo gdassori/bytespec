@@ -16,6 +16,7 @@ static unsigned char pool[3][64];
 static float arena[WIDE+WINDOW*HIDDEN], hidden[WINDOW*HIDDEN+1];
 static Command commands[MAX_OP];
 static U count, created, recorded, barriers, launches, closed, submitted, fault;
+static size_t allocated;
 
 typedef struct {
     char name[32];
@@ -89,6 +90,7 @@ ze_result_t zeMemAllocShared(ze_context_handle_t ctx, const ze_device_mem_alloc_
                              ze_device_handle_t dev, void **ptr) {
     assert(!ctx && !dev && device && host && bytes && alignment >= 64);
     assert(!posix_memalign(ptr, alignment, bytes));
+    allocated = bytes;
     return ZE_RESULT_SUCCESS;
 }
 
@@ -276,6 +278,7 @@ int main(void) {
     assert(REJECTED(commands[find(GROUP, 0)].op = 1) && REJECTED(commands[find(ROUTE_GU, 39)].op = 1));
     assert(REJECTED(commands[down].z = 24) && REJECTED(commands[down].p[8] = Y));
     assert(REJECTED(commands[find(11, 0)].y = 3) && REJECTED(commands[find(12, 0)].p[8] = 0));
+    assert(REJECTED(commands[find(12, 9)].op = 10));
     assert(REJECTED(commands[find(5, 0)].y = 3) && REJECTED(commands[find(6, 0)].y = 24));
     assert(REJECTED(commands[find(7, 0)].op = 15) && REJECTED(commands[find(7, 0)].op = WINNER));
     assert(REJECTED(commands[count-1].p[0] = 2) && REJECTED(commands[count-1].op = WINNER));
@@ -283,15 +286,18 @@ int main(void) {
 
     assert(bs_record_wide(&engine, WIDE, count, commands) == LAYERS);
     assert(recorded == 1 && closed && engine.lists[WIDE16] && engine.dispatches[WIDE16] == count);
-    assert(engine.wide_hidden == WIDE && launches == count && barriers == count+1);
-    U layer = 0, names[7] = {0};
-    for (U i=0; i<count; ++i) {
+    // Two launches stand in the place of every op12.
+    assert(engine.wide_hidden == WIDE && launches == count+ATTENTION_LAYERS && barriers == launches+1);
+    // The scratch was allocated last, for the scores of WINDOW positions.
+    assert(allocated == 48*WINDOW*2048*sizeof(float) && WIDE_ATTENTION_SCRATCH == 48*WINDOW*MAX_CONTEXT);
+    U layer = 0, names[8] = {0};
+    for (U i=0, n=0; i<count; ++i, ++n) {
         const Command *c = commands+i;
-        const Launch *l = logs+i;
+        const Launch *l = logs+n;
         const Matrix m = engine.matrices[c->weight];
         const U *items = engine.items + ITEM_WORDS*layer;
         // One barrier before every launch, and the parameters of the command.
-        assert(l->barriers == i+1 && l->args[0] == arena && l->p == engine.wide_params + i*PARAMS);
+        assert(l->barriers == n+1 && l->args[0] == arena && l->p == engine.wide_params + i*PARAMS);
         for (U j=0; j<PARAMS; ++j)
             if (j != 6 && j != 11 && j != 12 && j != 14 && j != 20) assert(l->p[j] == c->p[j]);
         if (c->op == 16 && !c->p[7] && m.kind == 66) {
@@ -326,6 +332,16 @@ int main(void) {
             assert(!strcmp(l->name, "delta16_wide") && l->size == 16);
             assert(l->x == 4096 && l->y == 1 && l->z == 1 && l->p[11] == WINDOW);
             ++names[5];
+        } else if (c->op == 12) {
+            // The scores of every visible position, a barrier, the values.
+            const Launch *values = logs + ++n;
+            assert(!strcmp(l->name, "attention_scores_wide") && l->size == 16);
+            assert(l->x == (ROWS+15)/16 && l->y == WINDOW && l->z == 2);
+            assert(!strcmp(values->name, "attention_values_wide") && values->size == 16);
+            assert(values->x == 16 && values->y == WINDOW && values->z == 1 && values->barriers == n+1);
+            assert(values->p == l->p && values->args[0] == arena);
+            assert(l->args[2] == engine.wide_attention && values->args[2] == engine.wide_attention);
+            ++names[7];
         } else {
             // Every other operation keeps its kernel, with WINDOW positions.
             char name[8];
@@ -337,7 +353,7 @@ int main(void) {
         }
     }
     assert(layer == LAYERS && names[2] == 2*LAYERS && names[3] == LAYERS && names[4] == LAYERS);
-    assert(names[5] == 30 && names[0]+names[1] == 2*2*LAYERS + 3*LAYERS + 30*2 + 10*4);
+    assert(names[7] == ATTENTION_LAYERS && names[5] == 30 && names[0]+names[1] == 2*2*LAYERS + 3*LAYERS + 30*2 + 10*4);
     // Mixer down, shared gate and up, attention keys and values.
     assert(names[1] == 2*LAYERS + 2*LAYERS + 10*2);
     assert(REJECTED((void)0)); // One wide list.

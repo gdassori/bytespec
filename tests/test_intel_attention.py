@@ -13,6 +13,7 @@ import unittest
 D, HEADS, KV, CONTEXT = 256, 16, 2, 2048
 STRIDE = KV*D
 SCRATCH = 144*CONTEXT
+WINDOW, WIDE_SCRATCH = 16, 768*CONTEXT
 NAN = struct.pack("<f", math.nan)
 
 
@@ -47,6 +48,9 @@ class IntelAttention(unittest.TestCase):
         cls.long = host.attention_long
         cls.long.argtypes = [ct.c_uint32]*2 + [ct.c_void_p]*3
         cls.long.restype = None
+        cls.wide = host.attention_wide
+        cls.wide.argtypes = cls.long.argtypes
+        cls.wide.restype = None
         cls.guarded = host.guarded
         cls.guarded.argtypes = [ct.c_size_t]
         cls.guarded.restype = ct.c_void_p
@@ -65,10 +69,11 @@ class IntelAttention(unittest.TestCase):
                 data[at:at+16] = special
             cls.history.append(bytes(data))
 
-    def run_pair(self, pos, compact, keys_last=False, spare=0, patch=()):
+    def run_pair(self, pos, compact, keys_last=False, spare=0, patch=(), batch=3):
         """Run op12 and the two launches on equal arenas that end at a guard
-        page behind the last cache row. Returns both outputs."""
-        batch = 3
+        page behind the last cache row. Returns both outputs. A batch of 16
+        runs the kernels of a wide prompt window on their larger scratch."""
+        size = WIDE_SCRATCH if batch == WINDOW else SCRATCH
         rows = min(pos + batch, CONTEXT) + spare
         rng = random.Random(1000*pos)
         head = array("f", [pos, 0])
@@ -99,27 +104,27 @@ class IntelAttention(unittest.TestCase):
         results = []
         for long in (0, 1):
             arena = self.guarded(floats)
-            scratch = self.guarded(SCRATCH)
+            scratch = self.guarded(size)
             try:
                 ct.memmove(arena, bytes(image), len(image))
-                ct.memmove(scratch, NAN*SCRATCH, 4*SCRATCH)
+                ct.memmove(scratch, NAN*size, 4*size)
                 if long:
-                    self.long(CONTEXT, batch, arena, p, scratch)
+                    (self.wide if batch == WINDOW else self.long)(CONTEXT, batch, arena, p, scratch)
                 else:
                     self.execute(12, HEADS, batch, arena, p)
                 results.append(ct.string_at(arena, len(image)))
             finally:
                 self.unguard(arena, floats)
-                self.unguard(scratch, SCRATCH)
+                self.unguard(scratch, size)
         old, new = results
         self.assertEqual(old[:4*y], bytes(image[:4*y]))
         self.assertEqual(old[4*(y+width):], bytes(image[4*(y+width):]))
         self.assertTrue(new == old, "The long attention differs from op12")
         return array("f", old[4*y:4*(y+width)]), pos
 
-    def check_written(self, out, pos):
+    def check_written(self, out, pos, batch=3):
         """Each position of the block writes its rows, unless it is past the context."""
-        for t in range(3):
+        for t in range(batch):
             row = out[t*HEADS*D:(t+1)*HEADS*D]
             if pos + t + 1 > CONTEXT:
                 self.assertTrue(all(x == 12345. for x in row))
@@ -141,6 +146,56 @@ class IntelAttention(unittest.TestCase):
                         outputs.append(out.tobytes())
                 # Both caches hold the same numbers.
                 self.assertEqual(outputs[0], outputs[1])
+
+    def test_windows_of_sixteen_positions_match_op12(self):
+        # The first window, contexts that end inside and at the end of a
+        # subgroup or a stripe, the benchmark and the last window.
+        for pos in (0, 1, 113, 1240, CONTEXT - WINDOW):
+            outputs = []
+            for compact in (1, 0):
+                with self.subTest(pos=pos, compact=compact):
+                    out, _ = self.run_pair(pos, compact, keys_last=pos % 2 == 1, batch=WINDOW)
+                    self.check_written(out, pos, WINDOW)
+                    self.assertTrue(all(math.isfinite(x) for x in out))
+                    outputs.append(out.tobytes())
+            self.assertEqual(outputs[0], outputs[1])
+
+    def test_a_wide_window_keeps_the_limits_of_op12(self):
+        # Positions past the context write nothing, stale rows behind the
+        # window are never read, and infinities pass as in op12.
+        out, pos = self.run_pair(CONTEXT - 5, 1, batch=WINDOW)
+        self.check_written(out, pos, WINDOW)
+        out, _ = self.run_pair(77, 1, spare=3, batch=WINDOW)
+        self.assertTrue(all(math.isfinite(x) for x in out))
+        row = 140
+        patch = ((0, row*STRIDE + 17, 0xfc00), (0, (row+9)*STRIDE + D + 200, 0x7c00),
+                 (1, 3*STRIDE + 77, 0x7c00), (1, (row+12)*STRIDE + D + 31, 0xfc00))
+        out, _ = self.run_pair(row, 1, patch=patch, batch=WINDOW)
+        self.assertTrue(any(math.isnan(x) for x in out))
+        self.assertTrue(any(math.isinf(x) for x in out))
+        self.assertTrue(any(math.isfinite(x) for x in out))
+
+    def test_the_kernels_for_three_positions_reject_a_wider_block(self):
+        # Their scratch holds three positions: a fourth must not be written.
+        batch = 4
+        width = batch*HEADS*D
+        arena = array("f", [20, 0] + [.5]*(3*width) + [12345.]*width)
+        y = 2 + 3*width
+        cache = halves(random.Random(7), 2*24*STRIDE)
+        image = arena.tobytes() + bytes(cache)
+        floats = len(image) // 4
+        p = (ct.c_uint32 * 32)(2, 2 + width, y + width, y + width + 24*STRIDE//2, y, D, HEADS, KV, 1)
+        memory, scratch = self.guarded(floats), self.guarded(SCRATCH)
+        try:
+            ct.memmove(memory, image, len(image))
+            ct.memmove(scratch, NAN*SCRATCH, 4*SCRATCH)
+            self.long(CONTEXT, batch, memory, p, scratch)
+            out = array("f", ct.string_at(memory, len(image))[4*y:4*(y+width)])
+        finally:
+            self.unguard(memory, floats)
+            self.unguard(scratch, SCRATCH)
+        self.assertFalse(any(x == 12345. for x in out[:3*HEADS*D]))
+        self.assertTrue(all(x == 12345. for x in out[3*HEADS*D:]))
 
     def test_rows_of_rejected_positions_are_never_read(self):
         for pos in (0, 13, 126, 1021):
@@ -169,6 +224,10 @@ class IntelAttention(unittest.TestCase):
         self.assertTrue("#define BS_ATTENTION_SCRATCH (144u * BS_ATTENTION_CONTEXT)\n" in self.source)
         target = (self.root / "target.c").read_text()
         self.assertTrue("ATTENTION_SCRATCH = 144*MAX_CONTEXT" in target)
+        # A wide window keeps 48 rows of scores per position, as three do.
+        self.assertTrue("#define BS_ATTENTION_WIDE_SCRATCH (768u * BS_ATTENTION_CONTEXT)\n" in self.source)
+        self.assertTrue("WIDE_ATTENTION_SCRATCH = 768*MAX_CONTEXT" in target)
+        self.assertEqual(768, 48*WINDOW)
         self.assertTrue("MAX_CONTEXT = 2048," in target)
 
     def test_sums_stay_contracted_as_in_op12(self):

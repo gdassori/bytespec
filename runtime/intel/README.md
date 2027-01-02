@@ -807,7 +807,8 @@ list if the arena has no room. `Target::schedule` lowers it for 16 positions, an
 | routed experts | `expert_items`, `wide_gu`, `wide_down`, 32 Z groups |
 | `op8` history | same kernel, 16 steps: a step only reads rows that no later step has replaced |
 | `op9` memory | new `delta16_wide`: `delta16` with up to 16 steps through the four slots |
-| `op11`, `op12`, `op13`, `op14` | same kernel: a position reads the rows that earlier positions of its window wrote |
+| `op11`, `op13`, `op14` | same kernel: a position reads the rows that earlier positions of its window wrote |
+| `op12` attention | `attention_scores_wide`, a barrier, `attention_values_wide`: the kernels of the attention list for 16 positions |
 | frames | 16 frames of 3,456 bytes fit the shared input buffer of 99,584 bytes |
 | commit | `bs_prefill_wide` commits 16 rows and returns 16 hidden states for the draft rows |
 
@@ -815,6 +816,15 @@ list if the arena has no room. `Target::schedule` lowers it for 16 positions, an
 last four states, as after narrower windows. The draft still gets one row
 per prompt position from the returned states. Mixer up reads the original
 weights, because its pooled copy is in the signed layout of the B3 lists.
+
+The two attention kernels share their code with `attention_scores` and
+`attention_values`, whose limit of three positions and scratch layout are
+constants of each kernel, so list 92 keeps its kernels. A wide window keeps
+48 rows of scores per position as well: 768 rows of 2,048 floats, 6 MiB
+outside the arena. `tests/test_intel_attention.py` compares both kernels
+with `op12` for every position of a window, bit for bit, in both cache
+layouts, from the first window to the last one of the context, with the
+scratch and the arena ending at inaccessible pages.
 
 `tests/test_intel_window.py` runs the operations that keep state on the CPU:
 the recurrent history and memory, the attention caches and the PLE rows. One
@@ -842,16 +852,16 @@ the run of PR 219 and the memory probe of run 53272001099:
 
 | Part | ms per position | Source |
 | --- | --- | --- |
-| attention `op12` | 2.3 | measured slope of 14 us per window and context position, mean context 500 |
+| attention | 0.3 to 1.3 | guess: `op12` costs 2.3 at a mean context of 500, and the estimate for the attention list below saves 3 to 6 of its 7 ms per window of three |
 | draft rows and host | 1.0 | 20.2 s for the prompt minus 333 windows of 57.6 ms |
 | routed experts | 3.4 | guess: 4.9 today, 45 instead of 85 distinct experts per 16 positions |
 | dense projections | 3.5 | derived: the probe ran `dense_w16` at 2.8 to 2.9 ms per list of 8 matrices and 48 positions, `dense3` at 4.5 to 4.8 |
 | launches, barriers, small operations | 0.5 | guess |
 
-That is 10.7 ms per position, 93 tok/s, and about 3 % less with the seed
-and the tail on today's lists. The first two rows do not shrink with the
-window. Without the attention part, as with a short prompt, it is 8.4 ms.
-The list
+That is 8.7 to 9.7 ms per position, 103 to 115 tok/s, and about 3 % less with the seed
+and the tail on today's lists. The draft rows and the host do not shrink
+with the window. With `op12` in the place of the attention kernels it
+would be 10.7 ms. The list
 has a barrier before each of its about 1,600 launches, without the joined
 levels of the `overlap` schedule, and the
 Z grouping of the experts and of the narrow matrices is untuned.
