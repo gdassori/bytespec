@@ -783,8 +783,8 @@ and the loader and each trial reject a model whose
 `attention.indexer.top_k` is smaller.
 
 The order is: model load, the two 65-token TG64 controls, a serial
-reference, three trials on the `narrow_mtp` arm, then the shorter prompts
-described below. The reference feeds the
+reference, three trials on the `narrow_mtp` arm, then the shorter prompts and the
+chat described below. The reference feeds the
 prompt and then its own output through the one-position FP16 list, 1256
 steps in all. At the roughly 71 ms per serial step seen on the device this
 takes about 90 s, plus about 9 s for the two controls. Every trial must
@@ -803,8 +803,19 @@ Each record is one line of `key=value` pairs after its name:
     total     trial decode_wall_ns decode_tok_s output_sha256 peak_rss_bytes
     output    tokens ids
     prompt_length trial tokens wall_ns queue_ns draft_ns tok_s
+    chat      trial message new_tokens context first_token_ns tokens decode_wall_ns decode_tok_s accepted proposed
     memory    samples before_kib lowest_kib peak_use_bytes
 
+- `chat` is one line per message of a fixed conversation, run three times:
+  a document of 400 tokens with a question, then three short messages. Every
+  answer has 128 tokens after its first prediction, and an end-of-text token
+  does not stop it. The engines are reset once, so a message reads only
+  `new_tokens`: its own tokens and the last one of the previous answer.
+  `context` is the length of the conversation before the answer. After the
+  first chat, one serial pass reads the whole transcript, about 1,100 steps.
+  Every answer must match it, and the chats must use the same blocks. The
+  token IDs are in `prompts/chat-ids.txt`. The llama.cpp benchmark uses the
+  same user messages, but each program continues from its own answers.
 - The prefill clock starts after both engines are reset and stops when the
   host knows the first token after the prompt. `wall_ns` is that interval
   and `tok_s` divides the 1,000 prompt tokens by it. `queue_ns` is the part
