@@ -32,6 +32,7 @@ struct Mock {
     calls: Vec<(u32, u32, u32, i32)>,
     bad: bool,
     pooled: bool,
+    kv_prime: bool,
     headless: u32,
 }
 
@@ -339,10 +340,18 @@ unsafe extern "C" fn bs_mtp_prepare_pool(e: *mut c_void) -> usize {
 }
 
 #[no_mangle]
+unsafe extern "C" fn bs_mtp_prepare_kv_prime(e: *mut c_void) -> u32 {
+    let m = &mut *e.cast::<Mock>();
+    m.kv_prime = m.pooled;
+    if m.kv_prime { 10 } else { 0 }
+}
+
+#[no_mangle]
 unsafe extern "C" fn bs_mtp_reset_mode(e: *mut c_void, _: *const f32, _: usize, quad: u32) {
     let m = &mut *e.cast::<Mock>();
     LAST_DRAFT_MODE.store(quad as usize, Ordering::Relaxed);
-    m.bad = !(quad == 1 || (quad == 2 && m.pooled)) || m.recorded != [(0, 41), (1, 12)];
+    m.bad = !(quad == 1 || (quad == 2 && m.pooled) || (quad == 3 && m.kv_prime)) ||
+        m.recorded != [(0, 41), (1, 12)];
 }
 
 #[no_mangle]
@@ -396,6 +405,12 @@ fn session_records_both_widths_resets_and_releases() {
         assert_eq!(modes(), (target, 2));
         assert!(run.matches_replay(&control));
     }
+    let fast_prime = session.pooled_kv_prime_trial(&mut Source, Narrow).unwrap();
+    assert_eq!(modes(), (88, 3));
+    assert!(fast_prime.matches_replay(&control));
+    let pooled_again = session.pooled_trial(&mut Source, Narrow).unwrap();
+    assert_eq!(modes(), (88, 2));
+    assert!(pooled_again.matches_replay(&control));
     let restored = session.qkv_trial(&mut Source, engine::Qkv::Overlap).unwrap();
     assert_eq!(modes(), (85, 1));
     assert!(restored.matches_replay(&control));
