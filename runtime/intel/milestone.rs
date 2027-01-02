@@ -1,7 +1,7 @@
 //! Milestone benchmark records: a 1,000-token prompt, then 256 decoded tokens.
 //! Every interval comes from the run. This module does not measure anything.
 //! Build it against the b3 library: rustc --edition=2021 --test --extern b3=libb3.rlib milestone.rs
-use b3::{engine::{BlockProfile, LaunchCost, RowsProfile, WideProfile}, Run, Step, VOCAB, WINDOW};
+use b3::{engine::{BlockProfile, LaunchCost, LayersProfile, RowsProfile, WideProfile}, Run, Step, GROUP, VOCAB, WINDOW};
 use std::fmt::Write as _;
 
 pub const PROMPT: usize = 1000;
@@ -244,10 +244,15 @@ pub fn profile_record(p: &WideProfile) -> String {
 /// of each dense shape, the router and the three expert launches, then of
 /// every other operation that the list launches, by its number.
 pub fn shapes_record(arm: u32, p: &WideProfile) -> String {
+    format!("wide_shapes arm={arm} windows={} queue_ns={}", p.windows, p.queue_ns)
+        + &shapes(&p.shape_ticks, &p.shape_launches)
+}
+
+fn shapes(ticks: &[u64], launches: &[u32]) -> String {
     const NAMES: [&str; 11] = ["qkv", "mixer_down", "mixer_up", "ssm", "shared", "attention", "rest",
                                "router", "items", "expert_gu", "expert_down"];
-    let mut text = format!("wide_shapes arm={arm} windows={} queue_ns={}", p.windows, p.queue_ns);
-    for (i, (ticks, launches)) in p.shape_ticks.iter().zip(p.shape_launches).enumerate() {
+    let mut text = String::new();
+    for (i, (ticks, &launches)) in ticks.iter().zip(launches).enumerate() {
         match NAMES.get(i) {
             Some(class) => text += &format!(" {class}_ticks={ticks} {class}_launches={launches}"),
             None if launches != 0 => {
@@ -257,6 +262,22 @@ pub fn shapes_record(arm: u32, p: &WideProfile) -> String {
         }
     }
     text + "\n"
+}
+
+/// One checked trial in layer-major order (GUI-248): groups of 128
+/// positions on the group list, the rest of the prompt on the wide list,
+/// with batched draft rows. The fields are those of `rows_record`.
+pub fn layers_record(trial: usize, run: &Run) -> String {
+    format!("layers trial={trial} prefill_wall_ns={} prefill_queue_ns={} draft_ns={} prefill_tok_s={:.5}\n",
+            run.first_token_ns, run.prefill_queue_ns, run.draft_ns, rate(PROMPT, run.first_token_ns))
+}
+
+/// One untimed pass over the prompt with its groups on the twin of the
+/// group list: the groups, their positions and queue time, then ticks and
+/// launches per group by the shape classes of `shapes_record`.
+pub fn layers_profile_record(p: &LayersProfile) -> String {
+    format!("layers_shapes groups={} positions={} queue_ns={}", p.groups, p.groups as usize * GROUP, p.queue_ns)
+        + &shapes(&p.ticks, &p.launches)
 }
 
 /// One timed reading of the prompt on an arm of the wide list (GUI-248).
@@ -453,6 +474,13 @@ mod tests {
                     router_ticks=8 router_launches=27 items_ticks=9 items_launches=28 \
                     expert_gu_ticks=10 expert_gu_launches=29 expert_down_ticks=11 expert_down_launches=30 \
                     op4_ticks=77 op4_launches=3 op19_ticks=88 op19_launches=1\n");
+        // The groups of the layer-major path have the same classes.
+        let layers = LayersProfile { groups: 7, queue_ns: 9, ticks: p.shape_ticks, launches: p.shape_launches };
+        assert_eq!(layers_profile_record(&layers),
+                   shapes_record(2, &p).replace("wide_shapes arm=2 windows=62", "layers_shapes groups=7 positions=896"));
+        assert_eq!(layers_record(2, &run(&[3])),
+                   "layers trial=2 prefill_wall_ns=5000000000 prefill_queue_ns=4000000000 draft_ns=600 \
+                    prefill_tok_s=200.00000\n");
         let rows = RowsProfile { windows: 62, queue_ns: 9, ticks: [1, 2, 0, 4, 5, 6, 7, 8, 9, 10, 11, 12], stage_ticks: 13 };
         assert_eq!(rows_profile_record(&rows),
                    "rows_profile windows=62 rows=992 queue_ns=9 stage_ticks=13 c0_ticks=1 c1_ticks=2 c2_ticks=0 \

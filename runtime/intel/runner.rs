@@ -78,10 +78,21 @@ fn milestone(root: &std::path::Path, prompt: &[u32], prompt_sha256: &str) -> io:
     let basis = Basis::load(&model.core)?;
     // The program for windows of 16 positions shares the arena. The load
     // fails here, before any timing, if its rows and scratch do not fit.
-    let target = Target::load_wide(&core, &model.core, &basis, capacity)?;
+    // The program for groups of 128 positions (GUI-248) adds rows and
+    // scratch above the position rows. Without it, and in the build for
+    // eight positions, the benchmark runs as before and skips its trials.
+    let target = match Target::load_layers(&core, &model.core, &basis, capacity) {
+        Ok(target) => target,
+        Err(e) => {
+            eprintln!("no program for {} positions: {e}", b3::GROUP);
+            Target::load_wide(&core, &model.core, &basis, capacity)?
+        }
+    };
+    let layered = !target.group.is_empty();
     let serial = target.schedule(&model.core, 1, model.scale)?;
     let triple = target.schedule(&model.core, 3, model.scale)?;
     let window = target.schedule(&model.core, b3::WINDOW as u32, model.scale)?;
+    let group = if layered { target.schedule(&model.core, b3::GROUP as u32, model.scale)? } else { Vec::new() };
     let [apart, once] = [false, true].map(|once| overlap(&triple, target.private, once));
     let (apart, once) = (apart?, once?);
     let weights: Vec<_> = target.weights.iter().map(String::as_str).collect();
@@ -99,6 +110,12 @@ fn milestone(root: &std::path::Path, prompt: &[u32], prompt_sha256: &str) -> io:
         eprintln!("the prompt list for {} positions was not recorded", b3::WINDOW);
         e
     })?;
+    if layered {
+        unsafe { session.record_layers(target.group_hidden, &group) }.map_err(|e| {
+            eprintln!("the prompt list for {} positions was not recorded", b3::GROUP);
+            e
+        })?;
+    }
     // Memory is sampled between the runs, never inside a timed interval.
     let mut memory = vec![guard::available_kib()?];
     // The 65-token controls use the first slots of the long context.
@@ -310,6 +327,31 @@ fn milestone(root: &std::path::Path, prompt: &[u32], prompt_sha256: &str) -> io:
     }
     text += &milestone::block_record(&profile);
     text += &milestone::launch_record(&session.launch_cost());
+    // After everything else: the long prompt in layer-major order, in
+    // groups of 128 positions with batched draft rows (GUI-248), and then
+    // one untimed pass with its groups on their twin.
+    (session.wide, session.rows, session.layers) = (true, true, layered);
+    for trial in 0..if layered { 3 } else { 0 } {
+        eprintln!("milestone trial {trial}, layer-major groups");
+        let run = session.generate(&mut model.gather, Qkv::NarrowBlock, prompt, DECODE).map_err(|_| invalid())?;
+        let available = guard::available_kib()?;
+        if let Some(last) = memory.last_mut() { *last = available.min(*last); }
+        if let Err(reason) = milestone::check(&run, reference, first.as_ref(), target.top_k as usize) {
+            eprintln!("milestone trial {trial}, layer-major groups: {reason}");
+            return Err(invalid());
+        }
+        text += &milestone::layers_record(trial, &run);
+    }
+    (session.wide, session.rows, session.layers) = (false, false, false);
+    if layered {
+        eprintln!("layers profile");
+        let (run, layers) = session.profile_layers(&mut model.gather, Qkv::NarrowBlock, prompt).map_err(|_| invalid())?;
+        if run.first != reference[0] || layers.groups == 0 {
+            eprintln!("layers profile: another first token or no group");
+            return Err(invalid());
+        }
+        text += &milestone::layers_profile_record(&layers);
+    }
     text += &milestone::memory_record(memory_before, &memory).ok_or_else(invalid)?;
     guard::finish(&core_guard,&table_guard)?;
     print!("{text}");

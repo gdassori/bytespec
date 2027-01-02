@@ -87,6 +87,16 @@ void attention_wide(uint context, uint batch, float *a, const uint *p, float *sc
     run_subgroups(wide_values_entry, p[6], batch, 1, a, p, scratch);
 }
 
+static void group_values_entry(float *a, const uint *p, float *scratch) {
+    attention_values_group(a, p, scratch);
+}
+
+// The same two launches of a group of 128 positions, as bs_record_group records them.
+void attention_group(uint context, uint batch, float *a, const uint *p, float *scratch) {
+    run_subgroups(attention_scores_group, (context + 15) / 16, batch, p[7], a, p, scratch);
+    run_subgroups(group_values_entry, p[6], batch, 1, a, p, scratch);
+}
+
 // `floats` floats that end at an inaccessible page.
 float *guarded(size_t floats) {
     const size_t page = (size_t)sysconf(_SC_PAGESIZE), bytes = floats*sizeof(float);

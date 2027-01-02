@@ -1,5 +1,5 @@
 //! Lower the fixed serial and triple schedules before entering the timed path.
-use super::{engine::Command, gguf::Directory, target::Target, WINDOW};
+use super::{engine::Command, gguf::Directory, target::Target, GROUP, WINDOW};
 use std::io;
 
 fn bad() -> io::Error {
@@ -114,9 +114,14 @@ fn siblings(ops: &[Command], names: &[String], out: &mut Vec<Command>) -> usize 
 impl Target {
     pub fn schedule(&self, dir: &Directory, batch:u32, scale:f32) -> io::Result<Vec<Command>> {
         // A wide window has its own rows and no output head.
-        let window=batch as usize==WINDOW && !self.wide.is_empty();
-        let ops=match batch {1=>&self.serial,3=>&self.triple,_ if window=>&self.wide,_=>return Err(bad())};
-        let (hidden,lookup)=if window {(self.wide_hidden,self.wide_lookup)} else {(self.hidden,self.lookup)};
+        // So has a group, which is lowered like a window.
+        let group=batch as usize==GROUP && !self.group.is_empty();
+        let window=group || (batch as usize==WINDOW && !self.wide.is_empty());
+        let ops=match batch {
+            1=>&self.serial,3=>&self.triple,_ if group=>&self.group,_ if window=>&self.wide,_=>return Err(bad())
+        };
+        let (hidden,lookup)=if group {(self.group_hidden,self.group_lookup)}
+            else if window {(self.wide_hidden,self.wide_lookup)} else {(self.hidden,self.lookup)};
         let mut first=Command {op:17,x:16,y:batch,z:1,..Command::default()};
         first.params[..3].copy_from_slice(&[hidden,lookup,scale.to_bits()]);
         let mut out=vec![first];
@@ -296,25 +301,29 @@ fn lowers_a_window_of_sixteen_without_a_head() -> io::Result<()> {
         c
     };
     let mut dir=Directory { tensors:Default::default(),metadata:Default::default(),base:0 };
-    let (mut weights,mut wide)=(Vec::new(),Vec::new());
-    for layer in 0..40 {
-        if layer<10 {
-            wide.extend([op(11,16,&[0,0,0,0,0,0,900,900+131*512]),op(12,16,&[0,0,900,900+131*512])]);
+    let (mut weights,mut wide,mut group)=(Vec::new(),Vec::new(),Vec::new());
+    // The same program for a window and, with other rows, for a group.
+    for (list,n,rows) in [(&mut wide,16,70),(&mut group,128,90)] {
+        for layer in 0..40 {
+            if layer<10 {
+                list.extend([op(11,n,&[0,0,0,0,0,0,900,900+131*512]),op(12,n,&[0,0,900,900+131*512])]);
+            }
+            list.extend([op(3,n,&[rows]),op(5,n,&[0,32,48,256,8])]);
+            for (i,s) in ["gate_exps","gate_exps_hi","up_exps","up_exps_hi"].iter().enumerate() {
+                let name=format!("blk.{layer}.ffn_{s}.weight");
+                let kind=if i%2==0 {67} else {64};
+                dir.tensors.insert(name.clone(),Tensor {shape:vec![2048,512,128],kind,bytes:0,offset:0});
+                let mut m=op(16,1,&[20,if i<2 {300} else {500},2048,512,n,kind,432,8,32,42,0]);
+                m.weight=(4*layer+i) as u32;
+                if n==16 { weights.push(name); }
+                list.push(m);
+            }
+            list.extend([op(6,8*n,&[300,500,900,512,512]),op(3,n,&[rows])]);
         }
-        wide.extend([op(3,16,&[70]),op(5,16,&[0,32,48,256,8])]);
-        for (i,s) in ["gate_exps","gate_exps_hi","up_exps","up_exps_hi"].iter().enumerate() {
-            let name=format!("blk.{layer}.ffn_{s}.weight");
-            let kind=if i%2==0 {67} else {64};
-            dir.tensors.insert(name.clone(),Tensor {shape:vec![2048,512,128],kind,bytes:0,offset:0});
-            let mut m=op(16,1,&[20,if i<2 {300} else {500},2048,512,16,kind,432,8,32,42,0]);
-            m.weight=weights.len() as u32;
-            weights.push(name);
-            wide.push(m);
-        }
-        wide.extend([op(6,128,&[300,500,900,512,512]),op(3,16,&[70])]);
     }
     let mut target=Target { arena:Arena::default(),hidden:2,lookup:40,winners:50,weights,serial:vec![],
-        triple:vec![],wide,wide_hidden:70,wide_lookup:80,private:0,capacity:131,top_k:131 };
+        triple:vec![],wide,wide_hidden:70,wide_lookup:80,group,group_hidden:90,group_lookup:95,
+        private:0,capacity:131,top_k:131 };
     let out=target.schedule(&dir,16,1.5)?;
     // The rows of the window, every layer grouped for 128 slots, FP16
     // caches and no winner selection.
@@ -326,6 +335,16 @@ fn lowers_a_window_of_sixteen_without_a_head() -> io::Result<()> {
     assert!(out.iter().all(|c| !matches!(c.op,16|18|90|91) && c.params[30]==0));
     assert!(out.iter().filter(|c| c.op==11).all(|c| c.params[7]==900+131*256 && c.params[14]==1));
     assert!(out.iter().filter(|c| c.op==12).all(|c| c.params[3]==900+131*256 && c.params[8]==1));
+    // A group is lowered in the same way, for 1,024 slots and its own rows.
+    let layers=target.schedule(&dir,128,1.5)?;
+    assert_eq!((layers[0].op,layers[0].y,&layers[0].params[..3]),(17,128,&[90,95,1.5f32.to_bits()][..]));
+    assert_eq!(layers.len(),out.len());
+    assert!(layers.iter().zip(&out).all(|(a,b)| a.op==b.op && a.weight==b.weight));
+    assert!(layers.iter().filter(|c| c.op==93).map(|c| (c.params[1],c.params[2])).eq((0..40).map(|layer| (layer,1024))));
+    assert_eq!(layers.iter().filter(|c| c.op==89 && c.params[4]==128).count(),40);
+    assert!(layers.iter().filter(|c| c.op==12).all(|c| c.params[3]==900+131*256 && c.params[8]==1));
+    target.group.clear();
+    assert!(target.schedule(&dir,128,1.5).is_err());
     // Only 16 positions, a recorded program and one that ends at an injection.
     assert!(target.schedule(&dir,8,1.5).is_err() && target.schedule(&dir,4,1.5).is_err());
     target.wide.pop();

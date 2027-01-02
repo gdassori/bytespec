@@ -1095,6 +1095,67 @@ once for eight rows, and 1,024 subgroups of 32,768 multiply-adds replace
 accumulators per row do not fit in 128 registers at once by estimate, so the rows
 would run in two halves of four, each with the order of `mat66`.
 
+### Prompt groups in layer-major order
+
+At 16 positions a layer reads about 102 distinct routed experts, 263 MB
+per position over the 40 layers, and that read alone takes 3.5 ms of the
+3.76 ms that the experts cost (run 53285117473). Only more positions per
+expert read can lower it. The opt-in group list (GUI-248) therefore sends
+128 positions, eight windows, through layer 0, then layer 1, and so on.
+
+**Data flow.** The group list is the program of the wide list lowered for
+128 positions (`Target::load_layers`, `bs_record_group`). Every command of
+a layer is launched once for the whole group, with the kernels of arm 0:
+the grid of a dense projection has 16 groups of eight positions in the
+place of two, the router one Z group per position, the small operations
+128 Y groups. `expert_items` groups the 1,024 slots of the layer, and
+`wide_gu` and `wide_down` read an expert once for every eight positions
+that select it: about 257 items per layer under uniform routing, where
+eight windows have 816. The item format holds up to 2,048 slots, so no
+expert kernel is new. Only two things differ from a window:
+
+- `attention_scores_group` and `attention_values_group` are the code of the
+  wide attention kernels with 128 score slots, on a scratch of their own.
+- `delta16_wide` takes at most 16 steps, and after 16 steps its state is
+  back in the rollback slot it started from. A recurrence therefore runs
+  as eight launches of 16 steps on consecutive rows.
+
+**What persists.** Nothing is kept per window: between the router and the
+reduction of a layer the rows of all 128 positions stay in the scratch of
+the group program, as those of 16 do today. The program has 128 hidden and
+n-gram rows (1.31 M floats) and eight times the scratch of a window plus
+a margin (about 6.9 M floats), all above the position rows of the arena,
+so no offset of another program moves. With the attention scratch (12.6 M
+floats), the items, parameters, frames and the host rows this is about
+90 MB, against a peak of 16.2 GB in the long test.
+
+**Order.** The state of a position depends on earlier positions in three
+places, and each keeps its order. The history (`op8`) takes 128 steps in
+one launch, in position order. The memory takes the eight launches above,
+each behind a barrier. The K/V rows of all 128 positions are appended
+before the scores launch, and position `t` reads only the rows up to its
+own, as in a window. Everything else is computed per position from rows
+of that position, by the same kernel and chain as in a window, and the
+eight experts of a position are summed by the same reduction over its own
+eight slots. So every float has the same operands in the same order, and
+the rows are the same bits. `tests/test_intel_window.py` runs the history
+and the memory of a group against eight windows, `tests/test_intel_attention.py`
+the group attention against `op12`, and `tests/group_record.c` checks that
+the list repeats arm 0 of the wide list command by command.
+
+**Tail and chats.** A group is read while 128 positions and one more
+follow. The rest of the prompt goes through windows of 16 and the B3
+lists as before, so a prompt below 130 tokens never uses the list. Chats
+keep windows of 16: `resume` ignores the option. The draft rows of a
+group are primed in its eight windows, in the same order.
+
+`Session::layers` is off by default. The milestone benchmark runs three
+trials after everything else and prints `layers trial=... prefill_wall_ns=...
+prefill_queue_ns=... draft_ns=... prefill_tok_s=...`, then one untimed pass
+on the twin of the list: `layers_shapes groups=... positions=...
+queue_ns=...` with the classes of `wide_shapes`, per group. No device has
+run the list. The eight-position build does not record it.
+
 ### Profile of a decode block
 
 Full verification takes about 60 ms of queue time for a block of three

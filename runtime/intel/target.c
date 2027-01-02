@@ -27,12 +27,16 @@ enum { FRAME = 3456, HIDDEN = 8192, VOCAB = 248320,
        DENSE3_BLOCK = 123, ROUTER3_BLOCK = 124, DENSE3_SPLIT = 125, PREFETCH_LINES = 126, MTP_KV_PRIME_KERNEL = 127,
        ATTENTION_SCORES = 128, ATTENTION_VALUES = 129, DENSE_W8 = 130, DENSE_W16 = 131,
        EXPERT_ITEMS = 132, WIDE_GU = 133, WIDE_DOWN = 134, DELTA16_WIDE = 135, ROUTER_WIDE = 136,
-       ATTENTION_SCORES_WIDE = 137, ATTENTION_VALUES_WIDE = 138, MTP_STAGE = 139, DENSE_R2W8 = 140, KERNELS = DENSE_R2W8,
+       ATTENTION_SCORES_WIDE = 137, ATTENTION_VALUES_WIDE = 138, MTP_STAGE = 139, DENSE_R2W8 = 140,
+       ATTENTION_SCORES_GROUP = 141, ATTENTION_VALUES_GROUP = 142, KERNELS = ATTENTION_VALUES_GROUP,
        SIGNED_LIMIT = 1536u*1024*1024,
        LAYERS = 40, ROUTE_WORDS = 64*LAYERS,
        SLOTS = 65, MAX_CONTEXT = 2048, ROW_FLOATS = HIDDEN + 2*512*LAYERS,
        ATTENTION_LAYERS = 10, ATTENTION_SCRATCH = 144*MAX_CONTEXT,
        WIDE_ATTENTION_SCRATCH = 768*MAX_CONTEXT,
+       // A prompt group in layer-major order (GUI-248): its positions, its
+       // attention scratch, and the most arena floats it may add.
+       GROUP_WIDTH = 128, GROUP_ATTENTION_SCRATCH = 6144*MAX_CONTEXT, GROUP_EXTRA = 16*1024*1024,
        EMBED = 17, WINNER = 18, CONTROL = 19, MAT_BASE = 20,
        // A wide prompt window: positions, Z groups of its experts and the
        // four item words of each of its slots.
@@ -63,7 +67,7 @@ enum { BASELINE, PAIRED, TUNED, HALF_INPUT, KV16, RESTORE_SHARED, RESTORE_MIXER,
        TRIPLE_NARROW_SPLIT, TRIPLE_PREFETCH, TRIPLE_ATTENTION, LISTS,
        MTP_FULL = LISTS, MTP_PRIME, MTP_QUAD_FULL, MTP_QUAD_PRIME, MTP_POOL_FULL, MTP_POOL_PRIME,
        MTP_POOL_KV_PRIME, HEADLESS, HEADLESS_ATTENTION, WIDE16, MTP_PRIME_ROWS, WIDE16_TRACE, BLOCK_TRACE, MTP_ROWS_TRACE,
-       WIDE_ARM1, WIDE_ARM2, WIDE_ARM1_TRACE, WIDE_ARM2_TRACE, ALL_LISTS };
+       WIDE_ARM1, WIDE_ARM2, WIDE_ARM1_TRACE, WIDE_ARM2_TRACE, GROUP128, GROUP128_TRACE, ALL_LISTS };
 // Operation classes of the wide profile (GUI-248), and the queue time after them.
 enum { WIDE_DENSE, WIDE_ROUTER, WIDE_EXPERTS, WIDE_ATTENTION, WIDE_STATE, WIDE_SMALL, WIDE_CLASSES };
 // Finer classes of the same profile: the dense projections by shape, the
@@ -183,12 +187,18 @@ typedef struct {
     void *signed_weights[MAX_MAT];
     unsigned char *mix_pool, *extra_pool, *router_pool;
     U *prefetch_sink;
-    float *attention, *wide_attention;
+    float *attention, *wide_attention, *group_attention;
     void *pooled[MAX_MAT];
     U count, ordinal, hidden, winners, cursor, chosen, last_target, verifying, dispatches[ALL_LISTS];
     U mtp_perm, mtp_scores, mtp_updates, mtp_last_update, mtp_quad;
     U context, extra, headless_base, wide_hidden;
     U *wide_params, *items;
+    // The list of a prompt group (GUI-248), with its own parameters, items
+    // and frames, and its profile: on or off, then the ticks of each shape
+    // class and the queue time summed over `group_count` groups.
+    U *group_params, *group_items, group_hidden, group_profile, group_count, group_launches[SHAPES];
+    unsigned char *group_frames;
+    uint64_t group_ticks[SHAPES+1];
     // The profile of the wide list: on or off, the class of each command,
     // and the ticks, launches and queue time summed over `wide_windows`.
     U wide_profile, wide_windows, wide_launches[WIDE_CLASSES], wide_arm;
@@ -280,7 +290,7 @@ Engine *bs_create(U hidden, U winners, uint64_t *info) {
 // MAX_CONTEXT positions, which must match BS_CONTEXT in ops.cl.
 void bs_context(Engine *e, U rows, U extra) {
     if (!e || !e->arena || e->context || e->extra || rows < SLOTS || rows > MAX_CONTEXT ||
-        extra > rows*ROW_FLOATS) fail("Invalid context capacity");
+        extra > rows*ROW_FLOATS+GROUP_EXTRA) fail("Invalid context capacity");
     for (U i=0; i<ALL_LISTS; ++i) if (e->lists[i]) fail("Context set after recording");
     if (extra) {
         ZE(zeMemFree(e->ctx, e->arena));
@@ -399,6 +409,8 @@ static ze_kernel_handle_t get_kernel(Engine *e, U op) {
         else if (op == ROUTER_WIDE) strcpy(name, "router_wide");
         else if (op == ATTENTION_SCORES_WIDE) strcpy(name, "attention_scores_wide");
         else if (op == ATTENTION_VALUES_WIDE) strcpy(name, "attention_values_wide");
+        else if (op == ATTENTION_SCORES_GROUP) strcpy(name, "attention_scores_group");
+        else if (op == ATTENTION_VALUES_GROUP) strcpy(name, "attention_values_group");
         else if (op >= MAT_BASE) snprintf(name, sizeof(name), "mat%u", op-MAT_BASE);
         else snprintf(name, sizeof(name), "op%u", op);
         ze_kernel_desc_t desc = {.stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName=name};
@@ -447,8 +459,12 @@ static ze_kernel_handle_t bind_gate_up(Engine *e, const Command *cmd, U *p, U ba
 
 // MTP is a separate engine. Only its ingress projects two pairs of HC
 // lanes. All later operations consume exactly one position in its own KV.
+static int span_in(size_t limit, U start, U length) {
+    return start >= 2 && length <= limit && start <= limit-length;
+}
+
 static int span(U start, U length) {
-    return start >= 2 && length <= ARENA && start <= ARENA-length;
+    return span_in(ARENA, start, length);
 }
 
 static void check_mtp(const Engine *e, const Command *c, U count) {
@@ -551,15 +567,16 @@ static U delta16_width(U variant) {
 
 // Each workgroup owns a 128-element state row and four rollback slots.
 // Alpha and beta are either separate or interleaved at a 64-float stride.
-static void check_delta16(const Command *cmd, U width) {
+// The rows of a prompt group may lie above the base arena, below `limit`.
+static void check_delta16(const Command *cmd, U width, size_t limit) {
     const U *p = cmd->p;
-    if ((width != 3 && width != 4 && width != WINDOW) || cmd->op != 9 ||
+    if ((width != 3 && width != 4 && width != WINDOW && width != GROUP_WIDTH) || cmd->op != 9 ||
         cmd->x != 4096 || cmd->y != 1 || cmd->z != 1 ||
         p[8] != 128 || p[9] != 16 || p[10] != 32 || p[11] != width ||
-        (p[3] != 32 && p[3] != 64) || !span(p[0], width*8192) ||
-        !span(p[1], (width-1)*p[3]+32) || !span(p[2], (width-1)*p[3]+32) ||
+        (p[3] != 32 && p[3] != 64) || !span_in(limit, p[0], width*8192) ||
+        !span_in(limit, p[1], (width-1)*p[3]+32) || !span_in(limit, p[2], (width-1)*p[3]+32) ||
         !span(p[4], 32) || !span(p[5], 32) || !span(p[6], ROLLBACK*4096*128) ||
-        !span(p[7], width*4096)) fail("Invalid SIMD16 delta geometry");
+        !span_in(limit, p[7], width*4096)) fail("Invalid SIMD16 delta geometry");
 }
 
 static int mixer_up(U width, U rows) {
@@ -1101,7 +1118,7 @@ static U record_list(Engine *e, U variant, U keep, U count, const Command *comma
         if (mtp && op == MTP_PAIR) {
             data = rounds > 1 ? e->prime_rows + round*MTP_ROW : e->frames;
         } else if (delta_width && op == 9) {
-            check_delta16(cmd, delta_width);
+            check_delta16(cmd, delta_width, ARENA);
             op = uses_fixed_delta(variant) ? DELTA16_B3 : DELTA16;
             delta_count++;
         } else if (op == GROUP) {
@@ -1407,13 +1424,13 @@ U bs_record_prefill(Engine *e, U variant, U keep, U count, const Command *comman
 }
 
 // A dense U27_1 projection of a wide window: FP32 inputs and outputs of
-// WINDOW positions each, apart from each other, in the original layout.
-static void check_wide_dense(const Command *cmd, Matrix m) {
+// `width` positions each, apart from each other, in the original layout.
+static void check_wide_dense(const Command *cmd, Matrix m, U width, size_t limit) {
     const U *p = cmd->p;
     if (m.depth != 1 || cmd->z != 1 || (m.rows > 32768 && !(WINDOW == 8 && m.rows == VOCAB-MTP_ROWS && m.width == 2048)) || m.stride != packed_row_bytes(66, m.width) ||
         (m.width != 256 && m.width != 512 && m.width != 2048 && m.width != 4096 && m.width != 8192) ||
-        !span(p[0], WINDOW*m.width) || !span(p[1], WINDOW*m.rows) ||
-        (p[0] < p[1]+WINDOW*m.rows && p[1] < p[0]+WINDOW*m.width)) fail("Invalid wide projection");
+        !span_in(limit, p[0], width*m.width) || !span_in(limit, p[1], width*m.rows) ||
+        (p[0] < p[1]+width*m.rows && p[1] < p[0]+width*m.width)) fail("Invalid wide projection");
 }
 
 // Arms of the wide list (GUI-248). They differ only in the kernel of the
@@ -1430,10 +1447,10 @@ static U wide_list(U arm, int trace) {
     return arm ? (trace ? WIDE_ARM1_TRACE : WIDE_ARM1) + arm-1 : trace ? WIDE16_TRACE : WIDE16;
 }
 
-static U wide_dense(U arm, U rows, ze_group_count_t *groups) {
+static U wide_dense(U arm, U rows, U width, ze_group_count_t *groups) {
     const U op = arm == 2 ? DENSE_W16 : arm == 1 && rows <= 512 ? DENSE_W8 : DENSE_R2W8;
     groups->groupCountX = op == DENSE_R2W8 ? (rows+1)/2 : rows;
-    groups->groupCountZ = op == DENSE_W16 ? WINDOW/16 : WINDOW/8;
+    groups->groupCountZ = op == DENSE_W16 ? width/16 : width/8;
     return op;
 }
 
@@ -1446,28 +1463,51 @@ static U wide_dense(U arm, U rows, ze_group_count_t *groups) {
 // in the place of every op12, here on a scratch for WINDOW positions.
 // Long contexts only. A twin list for the profile holds the same launches
 // with a global timestamp before every command, between two barriers.
-U bs_record_wide(Engine *e, U hidden, U count, const Command *commands) {
-    if (!e || !commands || context_rows(e) == SLOTS || e->lists[WIDE16] || e->lists[MTP_FULL] ||
+//
+// With `width` GROUP_WIDTH the same program, lowered for a group of 128
+// positions, becomes the list of the layer-major prompt path (GUI-248):
+// one arm with the kernels of arm 0 on larger grids, the attention kernels
+// for 128 positions, and each recurrence in eight launches of 16 steps.
+// Its rows and scratch may lie above the base arena. It follows the wide
+// list, whose classes it shares command by command.
+static U record_wide(Engine *e, U width, U hidden, U count, const Command *commands) {
+    const int group = width != WINDOW;
+    const size_t limit = group ? arena_floats(e) : ARENA;
+    const U words = 4*8*width, arms = group ? 1 : WIDE_ARMS, delta_parts = width/16;
+    if (!e || !commands || context_rows(e) == SLOTS || e->lists[group ? GROUP128 : WIDE16] ||
+        (group && (WINDOW != 16 || !e->lists[WIDE16] || count != e->dispatches[WIDE16])) || e->lists[MTP_FULL] ||
         e->lists[MTP_PRIME] || count < 2 || count > MAX_OP || commands[0].op != EMBED ||
         commands[count-1].op != (WINDOW == 8 ? WINNER : 3) ||
         commands[count-1].p[0] != (WINDOW == 8 ? e->winners : hidden) ||
-        !span(hidden, WINDOW*HIDDEN)) fail("Invalid wide graph");
-    e->wide_params = shared(e, (count+1)*PARAMS*sizeof(U));
-    e->items = shared(e, LAYERS*ITEM_WORDS*sizeof(U));
-    memset(e->items, 0, LAYERS*ITEM_WORDS*sizeof(U));
-    e->wide_attention = shared(e, WIDE_ATTENTION_SCRATCH*sizeof(float));
+        !span_in(limit, hidden, width*HIDDEN)) fail("Invalid wide graph");
+    // After the commands: the second quad launch, or the later parts of
+    // the 30 recurrences of a group.
+    U *const params = shared(e, (count+1+(group ? 30*delta_parts : 0))*PARAMS*sizeof(U));
+    U *const all_items = shared(e, LAYERS*words*sizeof(U));
+    memset(all_items, 0, LAYERS*words*sizeof(U));
+    float *const scratch = shared(e, (group ? GROUP_ATTENTION_SCRATCH : WIDE_ATTENTION_SCRATCH)*sizeof(float));
+    if (group) {
+        e->group_frames = shared(e, width*FRAME);
+        e->group_params = params;
+        e->group_items = all_items;
+        e->group_attention = scratch;
+    } else {
+        e->wide_params = params;
+        e->items = all_items;
+        e->wide_attention = scratch;
+    }
     U attention = 0, deltas = 0, fused = 0, grouped = 0, projected = 0, selection = 0, tail = 0;
     U *items = NULL;
     ze_command_list_desc_t desc = {.stype=ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC,
                                    .commandQueueGroupOrdinal=e->ordinal};
     ze_command_list_handle_t lists[WIDE_ARMS], traces[WIDE_ARMS];
-    for (U a=0; a<WIDE_ARMS; ++a) {
+    for (U a=0; a<arms; ++a) {
         ZE(zeCommandListCreate(e->ctx, e->dev, &desc, &lists[a]));
         ZE(zeCommandListCreate(e->ctx, e->dev, &desc, &traces[a]));
     }
     for (U i=0; i<count; i++) {
         const Command *cmd = commands+i;
-        U *p = e->wide_params + i*PARAMS;
+        U *p = params + i*PARAMS;
         memcpy(p, cmd->p, PARAMS*sizeof(U));
         p[29] = p[30] = p[31] = 0; // Never expose recorder hints to kernels.
         U op = cmd->op;
@@ -1475,40 +1515,41 @@ U bs_record_wide(Engine *e, U hidden, U count, const Command *commands) {
         ze_group_count_t groups = {cmd->x, cmd->y, cmd->z};
         ze_kernel_handle_t kernel = NULL;
         if (op == EMBED) {
-            if (i || cmd->x != 16 || cmd->y != WINDOW || cmd->z != 1 || p[0] != hidden ||
-                !span(p[1], WINDOW*2048)) fail("Invalid wide frame geometry");
-            data = e->frames;
+            if (i || cmd->x != 16 || cmd->y != width || cmd->z != 1 || p[0] != hidden ||
+                !span_in(limit, p[1], width*2048)) fail("Invalid wide frame geometry");
+            data = group ? e->group_frames : e->frames;
         } else if (op == 9) {
-            check_delta16(cmd, WINDOW);
+            check_delta16(cmd, width, limit);
             op = DELTA16_WIDE;
+            p[11] = 16; // The first of `delta_parts` launches.
             deltas++;
         } else if (op == GROUP) {
-            if (cmd[-1].op != 5 || cmd[-1].y != WINDOW || cmd[-1].p[3] != 256 || cmd[-1].p[4] != 8 ||
-                cmd[-1].p[1] != p[0] || p[2] != 8*WINDOW || !span(p[0], p[2]) || cmd->x != 1 ||
+            if (cmd[-1].op != 5 || cmd[-1].y != width || cmd[-1].p[3] != 256 || cmd[-1].p[4] != 8 ||
+                cmd[-1].p[1] != p[0] || p[2] != 8*width || !span_in(limit, p[0], p[2]) || cmd->x != 1 ||
                 cmd->y != 1 || cmd->z != 1 || p[1] != grouped || grouped >= LAYERS ||
                 grouped != projected || grouped != fused || p[20]) fail("Invalid wide route grouping");
             p[20] = 2;
-            items = e->items + ITEM_WORDS*grouped++;
+            items = all_items + words*grouped++;
             data = items;
             selection = p[0];
             op = EXPERT_ITEMS;
-            groups.groupCountX = 8*WINDOW/16;
+            groups.groupCountX = 8*width/16;
         } else if (op == ROUTE_GU) {
             if (grouped != fused+1 || p[8] != selection || p[2] != 2048 || p[3] != 512 || p[20])
                 fail("Missing wide gate/up items");
             p[20] = 2;
-            kernel = bind_gate_up(e, cmd, p, WINDOW, items, 0, 0, 0, 0);
+            kernel = bind_gate_up(e, cmd, p, width, items, 0, 0, 0, 0);
             if (p[6] != 528 || p[14] != 800) fail("Invalid wide gate/up planes");
             groups.groupCountZ = WINDOW_Z;
             fused++;
         } else if (op == 16) {
             if (cmd->weight >= e->count) fail("Missing matrix");
             const Matrix m = e->matrices[cmd->weight];
-            if (m.width != p[2] || m.rows != p[3] || p[4] != WINDOW || m.kind != p[5] || p[13] ||
+            if (m.width != p[2] || m.rows != p[3] || p[4] != width || m.kind != p[5] || p[13] ||
                 cmd->x != m.rows || cmd->y != 1) fail("Invalid wide projection binding");
             data = m.data;
             if (p[7]) {
-                if (p[7] != 8 || cmd->z != 8*WINDOW || m.kind != 64 || p[10] != 1 || m.depth != 256 ||
+                if (p[7] != 8 || cmd->z != 8*width || m.kind != 64 || p[10] != 1 || m.depth != 256 ||
                     m.width != 512 || m.rows != 2048 || m.stride != 200 || grouped != projected+1 ||
                     grouped != fused || p[8] != selection || p[20]) fail("Missing wide down items");
                 p[20] = 2;
@@ -1516,7 +1557,7 @@ U bs_record_wide(Engine *e, U hidden, U count, const Command *commands) {
                 groups.groupCountZ = WINDOW_Z;
                 projected++;
             } else if (m.kind == 66) {
-                check_wide_dense(cmd, m);
+                check_wide_dense(cmd, m, width, limit);
                 if (WINDOW == 8) {
                     // The build that times eight-position verification.
                     op = DENSE_W8;
@@ -1529,15 +1570,15 @@ U bs_record_wide(Engine *e, U hidden, U count, const Command *commands) {
                     // One subgroup owns two rows for 8 positions, so every
                     // activation read feeds both: half the row groups, rounded
                     // up, and two groups of positions. The other arms follow.
-                    op = wide_dense(0, m.rows, &groups);
+                    op = wide_dense(0, m.rows, width, &groups);
                 }
                 // The pooled mixer up is in the signed layout of the B3 lists.
                 if (e->pooled[cmd->weight] && !mixer_up(m.width, m.rows)) data = e->pooled[cmd->weight];
             } else if ((m.kind == 0 || m.kind == 1) && m.width == 2048 && m.depth == 1 &&
                        cmd->z == 1 && m.rows == (m.kind ? 256u : 1u) && !p[10] &&
-                       span(p[0], WINDOW*2048) && span(p[1], WINDOW*m.rows)) {
+                       span_in(limit, p[0], width*2048) && span_in(limit, p[1], width*m.rows)) {
                 op = ROUTER_WIDE;
-                groups.groupCountZ = WINDOW;
+                groups.groupCountZ = width;
             } else if (WINDOW == 8 && m.kind == 68 && m.width == 2048 && m.rows == MTP_ROWS &&
                        m.depth == 1 && cmd->z == 1 && !p[10] && i+4 == count &&
                        span(p[0], 8*2048) && span(p[1], 8*MTP_ROWS)) {
@@ -1550,14 +1591,14 @@ U bs_record_wide(Engine *e, U hidden, U count, const Command *commands) {
             p[11] = m.depth;
             p[12] = 256;
         } else if (op == 11 || op == 12) {
-            check_kv(e, cmd, WINDOW, 1);
+            check_kv(e, cmd, width, 1);
             if (op == 12) {
-                op = ATTENTION_VALUES_WIDE;
-                data = e->wide_attention;
+                op = group ? ATTENTION_VALUES_GROUP : ATTENTION_VALUES_WIDE;
+                data = scratch;
                 ++attention;
             }
         } else if (op == 8) {
-            if (cmd->y != 1 || cmd->z != 1 || p[9] != WINDOW) fail("Invalid wide history");
+            if (cmd->y != 1 || cmd->z != 1 || p[9] != width) fail("Invalid wide history");
         } else if (WINDOW == 8 && op == 15) {
             if (i+2 != count || cmd->x != 256 || cmd->y != 8 || cmd->z != 1 ||
                 !span(p[0], 8*MTP_ROWS) || !span(p[1], 8*(VOCAB-MTP_ROWS)) ||
@@ -1567,19 +1608,19 @@ U bs_record_wide(Engine *e, U hidden, U count, const Command *commands) {
             if (i+1 != count || cmd->x != 1 || cmd->y != 8 || cmd->z != 1 ||
                 cmd[-1].op != 15 || p[0] != e->winners) fail("Invalid wide winners");
         } else if (op > 14 || cmd->z != 1 ||
-                   (cmd->y != WINDOW && !((op == 4 || op == 6) && cmd->y == 8*WINDOW))) {
+                   (cmd->y != width && !((op == 4 || op == 6) && cmd->y == 8*width))) {
             fail("Invalid wide operation");
         }
         if (!groups.groupCountX || groups.groupCountX > 65535 || !groups.groupCountY ||
-            groups.groupCountY > 65535 || !groups.groupCountZ || groups.groupCountZ > 8*WINDOW)
+            groups.groupCountY > 65535 || !groups.groupCountZ || groups.groupCountZ > 8*width)
             fail("Invalid wide dispatch");
         if (!kernel) kernel = bind_kernel(e, op, p, data);
         if (op == WIDE_DOWN) ZE(zeKernelSetArgumentValue(kernel, 3, sizeof(items), &items));
+        const U values = op == ATTENTION_VALUES_WIDE || op == ATTENTION_VALUES_GROUP;
         const U class = op == DENSE_R2W8 || op == DENSE_W8 || op == QUAD_MAT ? WIDE_DENSE : op == ROUTER_WIDE ? WIDE_ROUTER :
             op == EXPERT_ITEMS || op == ROUTE_GU || op == WIDE_DOWN ? WIDE_EXPERTS :
-            op == 11 || op == ATTENTION_VALUES_WIDE ? WIDE_ATTENTION :
+            op == 11 || values ? WIDE_ATTENTION :
             op == 8 || op == DELTA16_WIDE || op == 13 || op == 14 ? WIDE_STATE : WIDE_SMALL;
-        e->wide_class[i] = (unsigned char)class;
         // The shared expert follows the routed down projection of its layer
         // and ends with the reduction (op7).
         if (op == WIDE_DOWN) tail = 1;
@@ -1596,24 +1637,31 @@ U bs_record_wide(Engine *e, U hidden, U count, const Command *commands) {
                 m.width == 4096 && m.rows == 2048 ? SHAPE_SSM : tail && extra_shape(1, m) ? SHAPE_SHARED :
                 m.width == 2048 && (m.rows == 8192 || m.rows == 512) ? SHAPE_ATTENTION : SHAPE_REST;
         }
-        e->wide_shape[i] = (unsigned char)shape;
-        e->shape_launches[shape] += 1 + (op == ATTENTION_VALUES_WIDE) + (op == QUAD_MAT);
-        e->wide_launches[class] += 1 + (op == ATTENTION_VALUES_WIDE);
-        for (U a=0; a<WIDE_ARMS; ++a) {
+        if (group) {
+            // The same commands as in the wide list, so the same classes.
+            if (e->wide_class[i] != class || e->wide_shape[i] != shape) fail("Group and window programs differ");
+            e->group_launches[shape] += op == DELTA16_WIDE ? delta_parts : 1u + values;
+        } else {
+            e->wide_class[i] = (unsigned char)class;
+            e->wide_shape[i] = (unsigned char)shape;
+            e->shape_launches[shape] += 1 + values + (op == QUAD_MAT);
+            e->wide_launches[class] += 1 + values;
+        }
+        for (U a=0; a<arms; ++a) {
             ze_command_list_handle_t list = lists[a], trace = traces[a];
             // Bind again: the launches of an arm may leave other arguments.
             if (class == WIDE_DENSE) {
-                const U arm_op = op == DENSE_R2W8 ? wide_dense(a, cmd->x, &groups) : op;
+                const U arm_op = op == DENSE_R2W8 ? wide_dense(a, cmd->x, width, &groups) : op;
                 kernel = bind_kernel(e, arm_op, p, data);
             }
             ZE(zeCommandListAppendBarrier(list, NULL, 0, NULL));
             ZE(zeCommandListAppendBarrier(trace, NULL, 0, NULL));
             ZE(zeCommandListAppendWriteGlobalTimestamp(trace, e->timestamps+i, NULL, 0, NULL));
             ZE(zeCommandListAppendBarrier(trace, NULL, 0, NULL));
-            if (op == ATTENTION_VALUES_WIDE) {
+            if (values) {
                 // The scores are complete before any value subgroup reads them.
-                const ze_group_count_t grid = attention_grid(e, WINDOW);
-                ze_kernel_handle_t scores = bind_kernel(e, ATTENTION_SCORES_WIDE, p, e->wide_attention);
+                const ze_group_count_t grid = attention_grid(e, width);
+                ze_kernel_handle_t scores = bind_kernel(e, op-1, p, scratch);
                 ZE(zeCommandListAppendLaunchKernel(list, scores, &grid, NULL, 0, NULL));
                 ZE(zeCommandListAppendBarrier(list, NULL, 0, NULL));
                 ZE(zeCommandListAppendLaunchKernel(trace, scores, &grid, NULL, 0, NULL));
@@ -1621,8 +1669,23 @@ U bs_record_wide(Engine *e, U hidden, U count, const Command *commands) {
             }
             ZE(zeCommandListAppendLaunchKernel(list, kernel, &groups, NULL, 0, NULL));
             ZE(zeCommandListAppendLaunchKernel(trace, kernel, &groups, NULL, 0, NULL));
+            // A recurrence keeps its state in the slot it started from
+            // after every 16 steps, so the next 16 positions continue it.
+            for (U part=1; op == DELTA16_WIDE && part<delta_parts; ++part) {
+                U *next = params + (count+1+(deltas-1)*delta_parts+part)*PARAMS;
+                memcpy(next, p, PARAMS*sizeof(U));
+                next[0] += part*16*8192;
+                next[1] += part*16*p[3];
+                next[2] += part*16*p[3];
+                next[7] += part*16*4096;
+                kernel = bind_kernel(e, op, next, NULL);
+                ZE(zeCommandListAppendBarrier(list, NULL, 0, NULL));
+                ZE(zeCommandListAppendLaunchKernel(list, kernel, &groups, NULL, 0, NULL));
+                ZE(zeCommandListAppendBarrier(trace, NULL, 0, NULL));
+                ZE(zeCommandListAppendLaunchKernel(trace, kernel, &groups, NULL, 0, NULL));
+            }
             if (op == QUAD_MAT) {
-                U *other = e->wide_params + count*PARAMS;
+                U *other = params + count*PARAMS;
                 memcpy(other, p, PARAMS*sizeof(U));
                 other[0] += 4*2048;
                 other[1] += 4*MTP_ROWS;
@@ -1636,18 +1699,29 @@ U bs_record_wide(Engine *e, U hidden, U count, const Command *commands) {
     if (grouped != LAYERS || fused != LAYERS || projected != LAYERS || deltas != 30 ||
         attention != ATTENTION_LAYERS)
         fail("Incomplete wide schedule");
-    for (U a=0; a<WIDE_ARMS; ++a) {
+    for (U a=0; a<arms; ++a) {
         ZE(zeCommandListAppendBarrier(lists[a], NULL, 0, NULL));
         ZE(zeCommandListClose(lists[a]));
         ZE(zeCommandListAppendBarrier(traces[a], NULL, 0, NULL));
         ZE(zeCommandListAppendWriteGlobalTimestamp(traces[a], e->timestamps+count, NULL, 0, NULL));
         ZE(zeCommandListClose(traces[a]));
-        e->lists[wide_list(a, 1)] = traces[a];
-        e->lists[wide_list(a, 0)] = lists[a];
+        e->lists[group ? GROUP128_TRACE : wide_list(a, 1)] = traces[a];
+        e->lists[group ? GROUP128 : wide_list(a, 0)] = lists[a];
     }
-    e->dispatches[WIDE16] = count;
-    e->wide_hidden = hidden;
+    e->dispatches[group ? GROUP128 : WIDE16] = count;
+    if (group) e->group_hidden = hidden;
+    else e->wide_hidden = hidden;
     return fused;
+}
+
+U bs_record_wide(Engine *e, U hidden, U count, const Command *commands) {
+    return record_wide(e, WINDOW, hidden, count, commands);
+}
+
+// The list of the layer-major prompt path (GUI-248), after bs_record_wide:
+// the program of the wide list lowered for GROUP_WIDTH positions.
+U bs_record_group(Engine *e, U hidden, U count, const Command *commands) {
+    return record_wide(e, GROUP_WIDTH, hidden, count, commands);
 }
 
 static U mtp_record(Engine *e, U prime, U count, const Command *commands, int both) {
@@ -2099,13 +2173,28 @@ uint64_t bs_prefill(Engine *e, U batch, const unsigned char *raw, U *ids, float 
 // One headless window of WINDOW known prompt positions on the wide list,
 // between the windows of the chosen B3 list. `raw` holds WINDOW frames of
 // the caller, `hidden` receives the WINDOW committed rows.
-uint64_t bs_prefill_wide(Engine *e, const unsigned char *raw, float *hidden) {
-    if (!e || verification_width(e->chosen) != 3 || is_trace(e->chosen) || !e->lists[WIDE16] ||
-        !e->cursor || (!e->verifying && e->cursor != 1) || e->cursor > context_rows(e)-WINDOW ||
+static uint64_t prefill_wide(Engine *e, U width, const unsigned char *raw, float *hidden) {
+    const int group = width != WINDOW;
+    if (!e || verification_width(e->chosen) != 3 || is_trace(e->chosen) || !e->lists[group ? GROUP128 : WIDE16] ||
+        !e->cursor || (!e->verifying && e->cursor != 1) || e->cursor > context_rows(e)-width ||
         !raw || raw == e->frames) fail("Invalid wide prefill request");
-    memcpy(e->frames, raw, WINDOW*FRAME);
+    memcpy(group ? e->group_frames : e->frames, raw, width*FRAME);
     e->arena[0] = (float)e->cursor;
     e->arena[1] = (float)(e->cursor % ROLLBACK);
+    if (group) {
+        const uint64_t elapsed = submit(e, e->group_profile ? GROUP128_TRACE : GROUP128);
+        if (e->group_profile) {
+            const uint64_t mask = UINT64_MAX >> (64-e->props.timestampValidBits);
+            for (U i=0; i<e->dispatches[GROUP128]; ++i)
+                e->group_ticks[e->wide_shape[i]] += (e->timestamps[i+1]-e->timestamps[i]) & mask;
+            e->group_ticks[SHAPES] += elapsed;
+            ++e->group_count;
+        }
+        e->last_target = GROUP128;
+        commit_from(e, e->group_hidden, width, hidden);
+        e->verifying = 1;
+        return elapsed;
+    }
     uint64_t elapsed = submit(e, wide_list(e->wide_arm, e->wide_profile != 0));
     if (e->wide_profile) {
         // The interval after a timestamp belongs to the command it precedes.
@@ -2122,6 +2211,39 @@ uint64_t bs_prefill_wide(Engine *e, const unsigned char *raw, float *hidden) {
     commit_from(e, e->wide_hidden, WINDOW, hidden);
     e->verifying = 1;
     return elapsed;
+}
+
+uint64_t bs_prefill_wide(Engine *e, const unsigned char *raw, float *hidden) {
+    return prefill_wide(e, WINDOW, raw, hidden);
+}
+
+// One headless group of GROUP_WIDTH known prompt positions in layer-major
+// order (GUI-248), with the contract of bs_prefill_wide: every layer runs
+// once for the whole group, so a layer reads each routed expert once for
+// every eight positions that select it.
+uint64_t bs_prefill_group(Engine *e, const unsigned char *raw, float *hidden) {
+    return prefill_wide(e, GROUP_WIDTH, raw, hidden);
+}
+
+// Opt-in profile of the group list, never for a timed run: as
+// bs_wide_profile, by the shape classes of the wide list.
+void bs_group_profile(Engine *e, U on) {
+    const U bits = e ? e->props.timestampValidBits : 0;
+    if (!e || on > 1 || !e->lists[GROUP128_TRACE] || !bits || bits > 64) fail("Invalid group profile");
+    e->group_profile = on;
+    if (!on) return;
+    e->group_count = 0;
+    memset(e->group_ticks, 0, sizeof(e->group_ticks));
+}
+
+// The profiled groups so far. `ticks` receives the timestamp ticks of each
+// shape class, then the queue time of those groups in nanoseconds, and
+// `launches` the launches of each class in one group.
+U bs_group_profile_read(Engine *e, uint64_t *ticks, U *launches) {
+    if (!e || !ticks || !launches || !e->lists[GROUP128_TRACE]) fail("Invalid group profile read");
+    memcpy(ticks, e->group_ticks, sizeof(e->group_ticks));
+    memcpy(launches, e->group_launches, sizeof(e->group_launches));
+    return e->group_count;
 }
 
 // Select the arm of the wide list for the following windows. All arms
@@ -2328,6 +2450,10 @@ void bs_destroy(Engine *e) {
     if (e->wide_attention) ZE(zeMemFree(e->ctx, e->wide_attention));
     if (e->wide_params) ZE(zeMemFree(e->ctx, e->wide_params));
     if (e->items) ZE(zeMemFree(e->ctx, e->items));
+    if (e->group_attention) ZE(zeMemFree(e->ctx, e->group_attention));
+    if (e->group_params) ZE(zeMemFree(e->ctx, e->group_params));
+    if (e->group_items) ZE(zeMemFree(e->ctx, e->group_items));
+    if (e->group_frames) ZE(zeMemFree(e->ctx, e->group_frames));
     if (e->prime_rows) ZE(zeMemFree(e->ctx, e->prime_rows));
     if (e->prime_states) ZE(zeMemFree(e->ctx, e->prime_states));
     if (e->prime_params) ZE(zeMemFree(e->ctx, e->prime_params));

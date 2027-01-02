@@ -23,7 +23,9 @@
 // attention_scores_wide and attention_values_wide are the same code for the
 // 16 positions of a wide prompt window, on a scratch of
 // BS_ATTENTION_WIDE_SCRATCH floats. The kernels for three positions do not
-// change: `slots` is a constant in each kernel.
+// change: `slots` is a constant in each kernel. attention_scores_group and
+// attention_values_group are the same code again for a group of 128
+// positions (GUI-248), on BS_ATTENTION_GROUP_SCRATCH floats.
 #define BS_ATTENTION_CONTEXT 2048u
 // Scores of 16 queries per position of the window, by context position,
 // then 16 floats per context position and (token, KV head): the scores of
@@ -31,6 +33,7 @@
 #define BS_ATTENTION_PEAKS(slots) (16u * (slots) * BS_ATTENTION_CONTEXT)
 #define BS_ATTENTION_SCRATCH (144u * BS_ATTENTION_CONTEXT)
 #define BS_ATTENTION_WIDE_SCRATCH (768u * BS_ATTENTION_CONTEXT)
+#define BS_ATTENTION_GROUP_SCRATCH (6144u * BS_ATTENTION_CONTEXT)
 #define BS_ATTENTION __attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(16, 1, 1))) kernel void
 #define BS_ATTENTION_INLINE static inline __attribute__((always_inline))
 
@@ -102,6 +105,15 @@ BS_ATTENTION attention_scores_wide(global float *a, global const uint *p, global
         count > BS_ATTENTION_CONTEXT || 16u * (uint)get_group_id(0) >= count) return;
     if (p[8]) bs_attention_scores(a, p, scratch, scale, 1u, 16u);
     else bs_attention_scores(a, p, scratch, scale, 0u, 16u);
+}
+
+BS_ATTENTION attention_scores_group(global float *a, global const uint *p, global float *scratch) {
+    const float scale = rsqrt((float)p[5]);
+    const uint count = (uint)a[0] + (uint)get_group_id(1) + 1u;
+    if (p[5] != 256u || p[6] != 8u * p[7] || get_group_id(2) >= p[7] || get_group_id(1) >= 128u ||
+        count > BS_ATTENTION_CONTEXT || 16u * (uint)get_group_id(0) >= count) return;
+    if (p[8]) bs_attention_scores(a, p, scratch, scale, 1u, 128u);
+    else bs_attention_scores(a, p, scratch, scale, 0u, 128u);
 }
 
 // Four value rows are in flight at a time.
@@ -230,8 +242,17 @@ BS_ATTENTION attention_values_wide(global float *a, global const uint *p, global
     else bs_attention_values(a, p, scratch, 0u, 16u);
 }
 
+BS_ATTENTION attention_values_group(global float *a, global const uint *p, global const float *scratch) {
+    const uint count = (uint)a[0] + (uint)get_group_id(1) + 1u;
+    if (p[5] != 256u || p[6] != 8u * p[7] || get_group_id(0) >= p[6] || get_group_id(1) >= 128u ||
+        get_group_id(2) || count > BS_ATTENTION_CONTEXT) return;
+    if (p[8]) bs_attention_values(a, p, scratch, 1u, 128u);
+    else bs_attention_values(a, p, scratch, 0u, 128u);
+}
+
 #undef BS_ATTENTION_INLINE
 #undef BS_ATTENTION
+#undef BS_ATTENTION_GROUP_SCRATCH
 #undef BS_ATTENTION_WIDE_SCRATCH
 #undef BS_ATTENTION_SCRATCH
 #undef BS_ATTENTION_PEAKS

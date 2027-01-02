@@ -55,6 +55,11 @@ struct Mock {
     /// The mode of the block profile, and the blocks of three seen in 1 and 2.
     block_mode: u32,
     block_seen: [u32; 2],
+    /// Commands of the group list, once recorded, and its profile: on, and
+    /// the groups it has seen.
+    group: u32,
+    group_profile: bool,
+    group_profiled: u32,
 }
 
 // A model that repeats 600..=606 for ever. Other tokens count up.
@@ -177,6 +182,20 @@ unsafe extern "C" fn bs_prefill_wide(e: *mut c_void, raw: *const u8, hidden: *mu
         *hidden.add(j * 8192) = (input + 1) as f32;
     }
     16
+}
+
+// A group commits GROUP known positions and returns no winner.
+#[no_mangle]
+unsafe extern "C" fn bs_prefill_group(e: *mut c_void, raw: *const u8, hidden: *mut f32) -> u64 {
+    let target = &mut *e.cast::<Mock>();
+    target.bad |= target.headless == 0;
+    target.group_profiled += target.group_profile as u32;
+    for j in 0..GROUP {
+        let input = raw.add(j * 3456).cast::<u32>().read_unaligned();
+        target.calls.push((GROUP as u32, j as u32, input, 1));
+        *hidden.add(j * 8192) = (input + 1) as f32;
+    }
+    100
 }
 
 struct Prompted(Vec<Vec<u32>>);
@@ -399,6 +418,40 @@ fn copies_need_an_earlier_occurrence_with_two_successors() {
     assert_eq!(copied(&[1, 2], 9), None);
 }
 
+// A group of 128 positions stands for eight windows (GUI-248): the same
+// inputs, first token, tokens and draft rows, with or without batched rows.
+#[test]
+fn groups_read_128_positions_before_the_windows_and_the_tail() {
+    for (len, groups, wide) in [(129, 0, 7), (130, 1, 0), (146, 1, 1), (147, 1, 1), (257, 1, 7), (258, 2, 0),
+                                (400, 3, 0), (1000, 7, 6)] {
+        let prompt: Vec<u32> = (0..len).map(|i| if i == 0 { SEED } else { 10 * i }).collect();
+        let run = |layers: bool, rows: bool| {
+            let mut target = Mock { headless: 1, ..Mock::default() };
+            let (mut draft, mut gather) = (Mock::default(), Prompted(Vec::new()));
+            let (t, d) = (ptr::from_mut(&mut target).cast(), ptr::from_mut(&mut draft).cast());
+            let result = unsafe {
+                if layers { generate_layers(t, d, &mut [[0; 3456]; 3], &mut [0; 1280], &mut gather, &prompt, 9, 0, rows) }
+                else { generate_wide(t, d, &mut [[0; 3456]; 3], &mut [0; 1280], &mut gather, &prompt, 9, 0, rows) }
+            }.unwrap();
+            assert!(!target.bad && !draft.bad);
+            // Batched rows take one submission for each window, also inside a group.
+            assert_eq!(draft.windows as usize, if rows { 8 * groups + wide } else { 0 });
+            for (q, history) in gather.0[..len as usize].iter().enumerate() { assert_eq!(history, &prompt[..=q]); }
+            let inputs: Vec<_> = target.calls.iter().map(|c| c.2).collect();
+            assert_eq!(inputs, prompt[1..]);
+            let count = |width: usize| target.calls.iter().filter(|c| c.0 == width as u32 && c.1 == 0).count();
+            assert_eq!((count(GROUP), count(WINDOW)), if layers { (groups, wide) } else { (0, 8 * groups + wide) });
+            (result.prefill_queue_ns, (result.first, result.tokens, draft.calls))
+        };
+        let (queue, windows) = run(false, false);
+        for rows in [false, true] {
+            let (grouped, layers) = run(true, rows);
+            assert_eq!(grouped + 28 * groups as u64, queue, "prompt of {len}");
+            assert!(layers == windows, "prompt of {len}");
+        }
+    }
+}
+
 // The prompt misleads the first copy, then holds a stretch of the cycle
 // that the draft, which only counts up, cannot cross.
 #[test]
@@ -410,7 +463,7 @@ fn copied_proposals_keep_the_tokens_and_every_draft_row() {
         let (mut gather, mut past) = (Prompted(Vec::new()), Past::default());
         let result = unsafe {
             run_inner(ptr::from_mut(&mut target).cast(), ptr::from_mut(&mut draft).cast(), &mut [[0; 3456]; 3],
-                      &mut [0; 1280], &mut gather, &prompt, count, false, None, Some(&mut past), order, false, false)
+                      &mut [0; 1280], &mut gather, &prompt, count, false, None, Some(&mut past), order, false, false, false)
         }.unwrap();
         assert!(!target.bad && !draft.bad);
         assert_eq!(past.read, prompt.len() + count);
@@ -577,6 +630,35 @@ unsafe extern "C" fn bs_record_wide(e: *mut c_void, hidden: u32, count: u32, pro
     }
     m.wide = count;
     40
+}
+
+#[no_mangle]
+unsafe extern "C" fn bs_record_group(e: *mut c_void, hidden: u32, count: u32, program: *const Command) -> u32 {
+    let m = &mut *e.cast::<Mock>();
+    // After the wide list, once, with the rows of the group program.
+    if m.wide == 0 || m.group != 0 || (*program).op != 17 || (*program).params[0] != hidden { return 0; }
+    m.group = count;
+    40
+}
+
+#[no_mangle]
+unsafe extern "C" fn bs_group_profile(e: *mut c_void, on: u32) {
+    let m = &mut *e.cast::<Mock>();
+    m.bad |= m.group == 0 || on > 1;
+    m.group_profile = on == 1;
+    if m.group_profile { m.group_profiled = 0; }
+}
+
+// Shape class i takes 3i ticks a group in i launches, a group 100 ns.
+#[no_mangle]
+unsafe extern "C" fn bs_group_profile_read(e: *mut c_void, ticks: *mut u64, launches: *mut u32) -> u32 {
+    let m = &*e.cast::<Mock>();
+    for i in 0..31 {
+        *ticks.add(i) = 3 * i as u64 * u64::from(m.group_profiled);
+        *launches.add(i) = i as u32;
+    }
+    *ticks.add(31) = 100 * u64::from(m.group_profiled);
+    m.group_profiled
 }
 
 // Turning the profile on clears its sums.
@@ -931,6 +1013,34 @@ fn session_records_both_widths_resets_and_releases() {
     let cost = session.launch_cost();
     assert_eq!((cost.launches, cost.barriers, cost.wall_ns[0].len(), cost.wall_ns[0][10], cost.wall_ns[1][0]),
                (50, 30, 11, 110, 10));
+    session.wide = true;
+    let after = session.generate(&mut Source, engine::Qkv::NarrowBlock, &long_prompt, 9).unwrap();
+    assert_eq!((after.first, &after.tokens, after.prefill_queue_ns), (wide.first, &wide.tokens, wide.prefill_queue_ns));
+    // Layer-major groups are opt-in on top of the wide list (GUI-248): a
+    // group of 128 positions stands for eight windows and changes nothing.
+    let group_prompt: Vec<u32> = (0..130).map(|i| if i == 0 { SEED } else { 10 * i }).collect();
+    let eight = session.generate(&mut Source, engine::Qkv::NarrowBlock, &group_prompt, 0).unwrap();
+    assert_eq!(eight.prefill_queue_ns, 1 + 8 * 16 + 4);
+    session.layers = true;
+    assert!(matches!(session.generate(&mut Source, engine::Qkv::NarrowBlock, &group_prompt, 0), Err(Error::InvalidPrompt)));
+    assert!(session.profile_layers(&mut Source, engine::Qkv::NarrowBlock, &group_prompt).is_err());
+    assert!(unsafe { session.record_layers(901, &window) }.is_err());
+    unsafe { session.record_layers(900, &window) }.unwrap();
+    assert!(unsafe { session.record_layers(900, &window) }.is_err());
+    let grouped = session.generate(&mut Source, engine::Qkv::NarrowBlock, &group_prompt, 0).unwrap();
+    assert_eq!((grouped.first, &grouped.tokens, grouped.prefill_queue_ns), (eight.first, &eight.tokens, 1 + 100 + 4));
+    // A prompt without a whole group keeps its windows.
+    let windowed = session.generate(&mut Source, engine::Qkv::NarrowBlock, &long_prompt, 9).unwrap();
+    assert_eq!((windowed.first, &windowed.tokens, windowed.prefill_queue_ns), (wide.first, &wide.tokens, wide.prefill_queue_ns));
+    session.wide = false;
+    assert!(matches!(session.generate(&mut Source, engine::Qkv::NarrowBlock, &group_prompt, 0), Err(Error::InvalidPrompt)));
+    // Its profile reads the prompt on the twin of the group list and
+    // leaves the selection as it was.
+    session.layers = false;
+    let (read, profile) = session.profile_layers(&mut Source, engine::Qkv::NarrowBlock, &group_prompt).unwrap();
+    assert_eq!((read.first, read.tokens.len(), read.prefill_queue_ns), (eight.first, 0, grouped.prefill_queue_ns));
+    assert_eq!((profile.groups, profile.queue_ns, profile.ticks[30], profile.launches[30]), (1, 100, 90, 30));
+    assert!(!session.wide && !session.layers && session.rows);
     session.wide = true;
     let after = session.generate(&mut Source, engine::Qkv::NarrowBlock, &long_prompt, 9).unwrap();
     assert_eq!((after.first, &after.tokens, after.prefill_queue_ns), (wide.first, &wide.tokens, wide.prefill_queue_ns));

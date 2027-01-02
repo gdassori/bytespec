@@ -14,6 +14,7 @@ D, HEADS, KV, CONTEXT = 256, 16, 2, 2048
 STRIDE = KV*D
 SCRATCH = 144*CONTEXT
 WINDOW, WIDE_SCRATCH = 16, 768*CONTEXT
+GROUP, GROUP_SCRATCH = 128, 6144*CONTEXT
 NAN = struct.pack("<f", math.nan)
 
 
@@ -51,6 +52,9 @@ class IntelAttention(unittest.TestCase):
         cls.wide = host.attention_wide
         cls.wide.argtypes = cls.long.argtypes
         cls.wide.restype = None
+        cls.group = host.attention_group
+        cls.group.argtypes = cls.long.argtypes
+        cls.group.restype = None
         cls.guarded = host.guarded
         cls.guarded.argtypes = [ct.c_size_t]
         cls.guarded.restype = ct.c_void_p
@@ -73,7 +77,7 @@ class IntelAttention(unittest.TestCase):
         """Run op12 and the two launches on equal arenas that end at a guard
         page behind the last cache row. Returns both outputs. A batch of 16
         runs the kernels of a wide prompt window on their larger scratch."""
-        size = WIDE_SCRATCH if batch == WINDOW else SCRATCH
+        size = {WINDOW: WIDE_SCRATCH, GROUP: GROUP_SCRATCH}.get(batch, SCRATCH)
         rows = min(pos + batch, CONTEXT) + spare
         rng = random.Random(1000*pos)
         head = array("f", [pos, 0])
@@ -109,7 +113,7 @@ class IntelAttention(unittest.TestCase):
                 ct.memmove(arena, bytes(image), len(image))
                 ct.memmove(scratch, NAN*size, 4*size)
                 if long:
-                    (self.wide if batch == WINDOW else self.long)(CONTEXT, batch, arena, p, scratch)
+                    {WINDOW: self.wide, GROUP: self.group}.get(batch, self.long)(CONTEXT, batch, arena, p, scratch)
                 else:
                     self.execute(12, HEADS, batch, arena, p)
                 results.append(ct.string_at(arena, len(image)))
@@ -159,6 +163,14 @@ class IntelAttention(unittest.TestCase):
                     self.assertTrue(all(math.isfinite(x) for x in out))
                     outputs.append(out.tobytes())
             self.assertEqual(outputs[0], outputs[1])
+
+    def test_groups_of_128_positions_match_op12(self):
+        # A group that starts inside a stripe, and the last one.
+        for pos, compact in ((113, 0), (CONTEXT - GROUP, 1)):
+            with self.subTest(pos=pos, compact=compact):
+                out, _ = self.run_pair(pos, compact, keys_last=pos % 2 == 1, batch=GROUP)
+                self.check_written(out, pos, GROUP)
+                self.assertTrue(all(math.isfinite(x) for x in out))
 
     def test_a_wide_window_keeps_the_limits_of_op12(self):
         # Positions past the context write nothing, stale rows behind the
@@ -228,6 +240,9 @@ class IntelAttention(unittest.TestCase):
         self.assertTrue("#define BS_ATTENTION_WIDE_SCRATCH (768u * BS_ATTENTION_CONTEXT)\n" in self.source)
         self.assertTrue("WIDE_ATTENTION_SCRATCH = 768*MAX_CONTEXT" in target)
         self.assertEqual(768, 48*WINDOW)
+        self.assertTrue("#define BS_ATTENTION_GROUP_SCRATCH (6144u * BS_ATTENTION_CONTEXT)\n" in self.source)
+        self.assertTrue("GROUP_ATTENTION_SCRATCH = 6144*MAX_CONTEXT" in target)
+        self.assertEqual(6144, 48*GROUP)
         self.assertTrue("MAX_CONTEXT = 2048," in target)
 
     def test_sums_stay_contracted_as_in_op12(self):
