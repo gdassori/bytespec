@@ -64,6 +64,41 @@ kernel void router3(global float *a, global const uint *p, global const uchar *w
     else if (p[5] == 1 && p[3] == 256 && p[6] == 4096) bs_router_row(a, p, w, row, 1);
 }
 
+// Opt-in candidate for prompt windows wider than three positions. Z selects
+// the position, with 1 to 256 positions in p[4]. One SIMD16 subgroup scores
+// one router row for that position with the chain of bs_router_row, so the
+// result does not depend on the window.
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(16, 1, 1)))
+kernel void router_wide(global float *a, global const uint *p, global const uchar *w) {
+    const uint row = get_group_id(0) + get_num_groups(0) * get_group_id(1);
+    const uint t = get_group_id(2), lane = get_local_id(0);
+    const int binary16 = p[5] == 1 && p[3] == 256 && p[6] == 4096;
+    if (row >= p[3] || !p[4] || p[4] > 256 || t >= p[4] || p[2] != 2048 ||
+        p[7] || p[10] || p[11] != 1 || p[13] ||
+        (!binary16 && !(p[5] == 0 && p[3] == 1 && p[6] == 8192))) return;
+    global const float *x = a + p[0] + t*2048;
+    global const uchar *base = w + row * p[6];
+    float y = 0.0f;
+    for (uint b = 0; b < 2048; b += 128) {
+        const uint8 v = intel_sub_group_block_read8((global const uint *)(x + b));
+        float weight[8];
+        if (binary16) {
+            #pragma unroll 8
+            for (uint j = 0; j < 8; ++j)
+                weight[j] = bs_half_load(base + 2 * (b + 16*j + lane));
+        } else {
+            const uint8 raw = intel_sub_group_block_read8((global const uint *)base + b);
+            #pragma unroll 8
+            for (uint j = 0; j < 8; ++j) weight[j] = as_float(raw[j]);
+        }
+        y = !b ? fma(weight[0], as_float(v[0]), 0.0f) : bs_mad16(weight[0], as_float(v[0]), y);
+        #pragma unroll 7
+        for (uint j = 1; j < 8; ++j) y = bs_mad16(weight[j], as_float(v[j]), y);
+    }
+    const float r = sub_group_reduce_add(y);
+    if (!lane) a[p[1] + t*p[3] + row] = r;
+}
+
 // Opt-in B3 candidate for the binary16 router. Keep router3 as its control.
 // One block read supplies the 128 weights of a block, and the weights of
 // the two following blocks are in flight during the arithmetic of this one.

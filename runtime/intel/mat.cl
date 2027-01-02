@@ -1413,7 +1413,7 @@ kernel void reuse_gu2_wg32(global float *a, global const uint *p,
     bs_reuse_gu(a, p, gate_lo, gate_hi, up_lo, up_hi, members, 1, 0, 2, 1);
 }
 // Opt-in candidates for the routed experts of a prompt window wider than
-// four positions. No list uses them and target.c has no operation number.
+// four positions. Only the wide prompt list of target.c uses them.
 //
 // `expert_items` groups the 8*batch slots of one layer. A slot leads an
 // item if the number of earlier slots with its expert is a multiple of

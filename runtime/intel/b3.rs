@@ -22,6 +22,8 @@ const COUNT: usize = 64;
 pub const SLOTS: u32 = 65;
 /// Attention scores at most this many positions (BS_CONTEXT in ops.cl).
 pub const MAX_CONTEXT: u32 = 2048;
+/// Positions of a wide prompt window (WINDOW in target.c).
+pub const WINDOW: usize = 16;
 type Hidden = [f32; 8192];
 type Frame = [u8; 3456];
 type Row = [u8; 1280];
@@ -32,6 +34,7 @@ extern "C" {
     fn bs_verify4(e: *mut c_void, batch: u32, drafts: *const u32, raw: *const u8,
                   ids: *mut u32, hidden: *mut f32, accepted: *mut u32) -> u64;
     fn bs_prefill(e: *mut c_void, batch: u32, raw: *const u8, ids: *mut u32, hidden: *mut f32) -> u64;
+    fn bs_prefill_wide(e: *mut c_void, raw: *const u8, hidden: *mut f32) -> u64;
     fn bs_mtp_step(e: *mut c_void, pos: u32, prime: u32, raw: *const u8,
                    hc: *const f32, id: *mut u32, out: *mut f32) -> u64;
 }
@@ -112,7 +115,7 @@ pub unsafe fn generate<G: Gather>(
     row: &mut Row, gather: &mut G, prompt: &[u32], count: usize,
     headless: bool,
 ) -> Result<Run, Error<G::Error>> {
-    run_inner(target,draft,frames,row,gather,prompt,count,headless,None,None,0)
+    run_inner(target,draft,frames,row,gather,prompt,count,headless,None,None,0,false)
 }
 
 /// The two tokens that followed the latest earlier occurrence of the last
@@ -142,7 +145,22 @@ pub unsafe fn generate_copying<G: Gather>(
     row: &mut Row, gather: &mut G, prompt: &[u32], count: usize,
     headless: bool, order: usize,
 ) -> Result<Run, Error<G::Error>> {
-    run_inner(target,draft,frames,row,gather,prompt,count,headless,None,None,order)
+    run_inner(target,draft,frames,row,gather,prompt,count,headless,None,None,order,false)
+}
+
+/// As `generate_copying` with headless windows, but the wide list reads the
+/// prompt in windows of `WINDOW` positions while at least one more position
+/// follows. The rest of the prompt and its last window stay on the B3 lists,
+/// so the first token and everything after it are unchanged.
+///
+/// # Safety
+/// As for `generate`. The target needs its wide list and a headless list.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn generate_wide<G: Gather>(
+    target: *mut c_void, draft: *mut c_void, frames: &mut [Frame; 3],
+    row: &mut Row, gather: &mut G, prompt: &[u32], count: usize, order: usize,
+) -> Result<Run, Error<G::Error>> {
+    run_inner(target,draft,frames,row,gather,prompt,count,true,None,None,order,true)
 }
 
 /// Where a conversation stands: how many context positions both engines hold,
@@ -166,7 +184,7 @@ pub unsafe fn resume<G: Gather>(
     row: &mut Row, gather: &mut G, history: &[u32], count: usize,
     headless: bool, past: &mut Past,
 ) -> Result<Run, Error<G::Error>> {
-    run_inner(target,draft,frames,row,gather,history,count,headless,None,Some(past),0)
+    run_inner(target,draft,frames,row,gather,history,count,headless,None,Some(past),0,false)
 }
 
 /// Run one TG64 trial. Reset both engines before retrying any error.
@@ -187,7 +205,7 @@ unsafe fn decode_inner<G: Gather>(
     row: &mut Row, gather: &mut G, states: Option<&mut Vec<Hidden>>,
 ) -> Result<Trial, Error<G::Error>> {
     let Run { first, tokens, steps, elapsed_ns, warm_ns, start_ns, .. } =
-        run_inner(target,draft,frames,row,gather,&[SEED],COUNT,false,states,None,0)?;
+        run_inner(target,draft,frames,row,gather,&[SEED],COUNT,false,states,None,0,false)?;
     Ok(Trial { first, tokens: tokens.try_into().unwrap(), steps, elapsed_ns, warm_ns, start_ns })
 }
 
@@ -196,12 +214,15 @@ unsafe fn run_inner<G: Gather>(
     target: *mut c_void, draft: *mut c_void, frames: &mut [Frame; 3],
     row: &mut Row, gather: &mut G, prompt: &[u32], count: usize,
     headless: bool, mut states: Option<&mut Vec<Hidden>>, past: Option<&mut Past>, order: usize,
+    wide: bool,
 ) -> Result<Run, Error<G::Error>> {
     // The last prompt token sits at context position `base`.
     let base = prompt.len().checked_sub(1).ok_or(Error::InvalidPrompt)?;
     let read = past.as_ref().map_or(0, |p| p.read);
     if read > base { return Err(Error::InvalidPrompt); }
-    let mut history: [Hidden; 3] = [[0.; 8192]; 3];
+    // A wide window returns WINDOW states and reads frames of the host.
+    let mut history: Vec<Hidden> = vec![[0.; 8192]; if wide { WINDOW } else { 3 }];
+    let mut window: Vec<Frame> = vec![[0; 3456]; if wide { WINDOW } else { 0 }];
     let mut tentative: [Hidden; 2] = [[0.; 8192]; 2];
     let mut steps = Vec::with_capacity(count);
     let mut tokens = vec![0; count];
@@ -240,6 +261,15 @@ unsafe fn run_inner<G: Gather>(
         if let Some(buf) = states.as_mut() { buf.extend_from_slice(&history[..n]); }
         at += n;
         if at > base { break; }
+        if wide && at + WINDOW <= base {
+            n = WINDOW;
+            for (j, frame) in window.iter_mut().enumerate() {
+                gather.frame(&inputs[..at + 1 + j], frame).map_err(Error::Gather)?;
+            }
+            prefill_queue_ns += bs_prefill_wide(target, window.as_ptr().cast(), history.as_mut_ptr().cast());
+            (skip, first) = (true, u32::MAX);
+            continue;
+        }
         n = if base + 1 - at >= 3 { 3 } else { 1 };
         for (j, frame) in frames.iter_mut().take(n).enumerate() {
             gather.frame(&inputs[..at + 1 + j], frame).map_err(Error::Gather)?;

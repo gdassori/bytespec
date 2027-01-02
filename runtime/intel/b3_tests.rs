@@ -39,6 +39,8 @@ struct Mock {
     any_tail: bool,
     /// Predict with `cycle` and accept any proposals that match it.
     cyclic: bool,
+    /// Commands of the wide list, once recorded.
+    wide: u32,
 }
 
 // A model that repeats 600..=606 for ever. Other tokens count up.
@@ -133,6 +135,19 @@ unsafe extern "C" fn bs_prefill(e: *mut c_void, batch: u32, raw: *const u8,
         *hidden.add(j * 8192) = (input + 1) as f32;
     }
     4
+}
+
+// A wide window commits WINDOW known positions and returns no winner.
+#[no_mangle]
+unsafe extern "C" fn bs_prefill_wide(e: *mut c_void, raw: *const u8, hidden: *mut f32) -> u64 {
+    let target = &mut *e.cast::<Mock>();
+    target.bad |= target.headless == 0;
+    for j in 0..WINDOW {
+        let input = raw.add(j * 3456).cast::<u32>().read_unaligned();
+        target.calls.push((WINDOW as u32, j as u32, input, 1));
+        *hidden.add(j * 8192) = (input + 1) as f32;
+    }
+    16
 }
 
 struct Prompted(Vec<Vec<u32>>);
@@ -285,6 +300,40 @@ fn prefill_skips_the_output_head_before_the_last_window() {
     assert!(matches!(result, Err(Error::InvalidToken)));
 }
 
+// Wide windows change neither the tokens nor any draft call. They stop
+// while a position is left, and the B3 lists read the rest of the prompt.
+#[test]
+fn wide_windows_read_sixteen_positions_before_the_tail() {
+    let tail = |headless: usize, single: usize| [vec![(3, 1); headless], vec![(1, 0); single]].concat();
+    for (len, wide, rest) in [(1, 0, vec![]), (2, 0, tail(0, 1)), (17, 0, tail(5, 1)), (18, 1, tail(0, 1)),
+                              (19, 1, tail(0, 2)), (21, 1, vec![(3, 1), (1, 0)]), (33, 1, tail(5, 1)),
+                              (34, 2, tail(0, 1)), (1000, 62, tail(2, 1))] {
+        let prompt: Vec<u32> = (0..len).map(|i| if i == 0 { SEED } else { 10 * i }).collect();
+        let run = |window: bool| {
+            let mut target = Mock { headless: 1, ..Mock::default() };
+            let (mut draft, mut gather) = (Mock::default(), Prompted(Vec::new()));
+            let (t, d) = (ptr::from_mut(&mut target).cast(), ptr::from_mut(&mut draft).cast());
+            let result = unsafe {
+                if window { generate_wide(t, d, &mut [[0; 3456]; 3], &mut [0; 1280], &mut gather, &prompt, 9, 0) }
+                else { generate(t, d, &mut [[0; 3456]; 3], &mut [0; 1280], &mut gather, &prompt, 9, true) }
+            }.unwrap();
+            assert!(!target.bad && !draft.bad);
+            // Every frame sees its causal prefix, in a window of any width.
+            for (q, history) in gather.0[..len as usize].iter().enumerate() { assert_eq!(history, &prompt[..=q]); }
+            let inputs: Vec<_> = target.calls.iter().map(|c| c.2).collect();
+            assert_eq!(inputs, prompt[1..]);
+            let seen: Vec<_> = target.calls.iter().filter(|c| c.1 == 0).map(|c| (c.0, c.3)).collect();
+            (seen, result.prefill_queue_ns, (result.first, result.tokens, draft.calls))
+        };
+        let (seen, queue, windows) = run(true);
+        assert_eq!(seen, [vec![(WINDOW as u32, 1); wide], rest.clone()].concat(), "prompt of {len}");
+        assert_eq!(queue, if len == 1 { 1 } else { 1 + 16 * wide as u64 + 4 * rest.len() as u64 });
+        let (seen, _, control) = run(false);
+        assert!(seen.iter().all(|w| w.0 != WINDOW as u32));
+        assert_eq!(windows, control);
+    }
+}
+
 #[test]
 fn copies_need_an_earlier_occurrence_with_two_successors() {
     assert_eq!(copied(&[1, 2, 3, 4, 1, 2], 2), Some([3, 4]));
@@ -319,7 +368,7 @@ fn copied_proposals_keep_the_tokens_and_every_draft_row() {
         let (mut gather, mut past) = (Prompted(Vec::new()), Past::default());
         let result = unsafe {
             run_inner(ptr::from_mut(&mut target).cast(), ptr::from_mut(&mut draft).cast(), &mut [[0; 3456]; 3],
-                      &mut [0; 1280], &mut gather, &prompt, count, false, None, Some(&mut past), order)
+                      &mut [0; 1280], &mut gather, &prompt, count, false, None, Some(&mut past), order, false)
         }.unwrap();
         assert!(!target.bad && !draft.bad);
         assert_eq!(past.read, prompt.len() + count);
@@ -475,6 +524,17 @@ unsafe extern "C" fn bs_record_prefill(e: *mut c_void, arm: u32, keep: u32, coun
         _ => return 0,
     }
     bs_record(e, arm, count, program)
+}
+
+#[no_mangle]
+unsafe extern "C" fn bs_record_wide(e: *mut c_void, hidden: u32, count: u32, program: *const Command) -> u32 {
+    let m = &mut *e.cast::<Mock>();
+    // Long contexts only, once, with the rows of the wide program.
+    if CONTEXT.lock().unwrap().is_empty() || m.wide != 0 || (*program).op != 17 || (*program).params[0] != hidden {
+        return 0;
+    }
+    m.wide = count;
+    40
 }
 
 #[no_mangle]
@@ -665,6 +725,28 @@ fn session_records_both_widths_resets_and_releases() {
     assert_eq!((ARM.load(Ordering::Relaxed), LAST_DRAFT_MODE.load(Ordering::Relaxed)), (92, 2));
     assert_eq!((attention.first, &attention.tokens, attention.prefill_queue_ns), (run.first, &run.tokens, run.prefill_queue_ns));
     assert_eq!(SKIPPED.swap(0, Ordering::Relaxed), 1);
+    // The wide list is opt-in: recorded once, then selected, on the narrow arm only.
+    let mut window = [Command::default(); 3];
+    (window[0].op, window[0].params[0]) = (17, 900);
+    let long_prompt: Vec<u32> = (0..40).map(|i| if i == 0 { SEED } else { 10 * i }).collect();
+    let narrow = session.generate(&mut Source, engine::Qkv::NarrowBlock, &long_prompt, 9).unwrap();
+    session.wide = true;
+    assert!(matches!(session.generate(&mut Source, engine::Qkv::NarrowBlock, &long_prompt, 9), Err(Error::InvalidPrompt)));
+    assert!(unsafe { session.record_wide(901, &window) }.is_err());
+    assert!(unsafe { session.record_wide(900, &window[..1]) }.is_err());
+    unsafe { session.record_wide(900, &window) }.unwrap();
+    assert!(unsafe { session.record_wide(900, &window) }.is_err());
+    assert!(matches!(session.generate(&mut Source, engine::Qkv::Control, &long_prompt, 9), Err(Error::InvalidPrompt)));
+    assert!(matches!(session.generate(&mut Source, engine::Qkv::LongAttention, &long_prompt, 9), Err(Error::InvalidPrompt)));
+    let wide = session.generate(&mut Source, engine::Qkv::NarrowBlock, &long_prompt, 9).unwrap();
+    assert_eq!((ARM.load(Ordering::Relaxed), LAST_DRAFT_MODE.load(Ordering::Relaxed)), (88, 2));
+    assert_eq!((wide.first, &wide.tokens), (narrow.first, &narrow.tokens));
+    // One seed, two windows of 16, two headless windows of three and one position.
+    assert_eq!((narrow.prefill_queue_ns, wide.prefill_queue_ns), (1 + 13 * 4, 1 + 2 * 16 + 3 * 4));
+    session.wide = false;
+    let again = session.generate(&mut Source, engine::Qkv::NarrowBlock, &long_prompt, 9).unwrap();
+    assert_eq!(again.prefill_queue_ns, narrow.prefill_queue_ns);
+    SKIPPED.store(0, Ordering::Relaxed);
     // The serial reference feeds each winner back through the one-position list.
     assert_eq!(session.reference(&mut Source, &PROMPT, 9).unwrap(), (501..=510).collect::<Vec<_>>());
     assert_eq!(ARM.load(Ordering::Relaxed), 4);
@@ -700,7 +782,8 @@ fn session_records_both_widths_resets_and_releases() {
         let mtp = Graph { weights: &["weight"; 20], program: &commands, ..main };
         Session::prepare(&file, &dir, main, mtp, &commands[..3], [&commands[..3]; 2], 40)
     };
-    assert!(tg64.is_ok());
+    let mut tg64 = tg64.unwrap();
+    assert!(unsafe { tg64.record_wide(900, &window) }.is_err());
     assert_eq!(*SPANS.lock().unwrap(), [(2, 33280), (2, 33280), (4, 16640), (4, 16640)]);
     assert_eq!(CONTEXT.lock().unwrap().len(), 2);
     drop((session, tg64));

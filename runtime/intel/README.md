@@ -707,8 +707,8 @@ moves more bytes through shared local memory than the row has weights.
 ## Wide prompt projections
 
 A prompt window reads every dense matrix once for three positions.
-`dense_w8` and `dense_w16` are the first kernels for wider windows. No list
-uses them yet, and `target.c` has no operation number for them.
+`dense_w8` and `dense_w16` are the first kernels for wider windows. Only the
+opt-in wide prompt list below uses them.
 
 One SIMD16 subgroup owns one U27_1 row for 8 or 16 consecutive positions.
 X and Y select the row as in `dense3`, and Z selects the group of positions,
@@ -731,8 +731,8 @@ has run them, so the timing is unknown. The memory probe times them against
 ## Wide prompt experts
 
 `expert_items`, `wide_gu` and `wide_down` are the routed experts of a window
-wider than four positions. No list uses them, `target.c` has no operation
-number for them, and no device has run them.
+wider than four positions. Only the opt-in wide prompt list below uses them,
+and no device has run them.
 
 `expert_items` groups the `8*batch` slots of one layer, sixteen lanes per
 group. A slot leads an item if the number of earlier slots with its expert is
@@ -774,6 +774,74 @@ one greedy continuation in `reuse4.json`, which repeats a phrase. A layer
 there uses 16 distinct experts in a window of 3 (of 24 slots), 29 in 8,
 45 in 16, 65 in 32 and 95 in 64, which makes 48, 76 and 125 items for 16, 32
 and 64 positions. These counts are a single sample, not a property of prompts.
+
+## Wide prompt list
+
+A prompt is read in windows of three positions, 51 to 58 ms each. The
+opt-in wide list (`WIDE16` in `target.c`) reads 16 positions in one window.
+It is headless: the decoder layers up to the last injection, without the
+output head. `Session::generate` uses it only after `Session::record_wide`
+and with `Session::wide` set, on the `narrow_block` arm, for every full
+window of 16 that leaves at least one prompt position. The rest of the
+prompt, at most 16 positions, and the window with the first prediction stay
+on today's lists, so the tokens and the draft rows do not change. No
+default, existing list, output format or benchmark selects it.
+
+`Target::load_wide` records a third program for 16 positions. It shares
+every constant, state and position row with the other programs, which keep
+their offsets. Its 16 hidden and n-gram rows follow the last constant. Its
+scratch holds 16 positions of a layer, about 1.1 million floats by the
+shapes of the checkpoint. The model was not loaded here, so that is an
+estimate, and the loader fails if the arena has no room. `Target::schedule` lowers it for 16 positions, and
+`bs_record_wide` records it with one barrier before every launch:
+
+| Operation | Window of 16 |
+| --- | --- |
+| `embed`, `op0` to `op7`, `op10` | same kernel, one Y group per position |
+| dense U27_1 | `dense_w16`, or `dense_w8` in two Z groups for at most 512 rows |
+| router, FP32 and binary16 | new `router_wide`, one Z group per position |
+| routed experts | `expert_items`, `wide_gu`, `wide_down`, 32 Z groups |
+| `op8` history | same kernel, 16 steps: a step only reads rows that no later step has replaced |
+| `op9` memory | new `delta16_wide`: `delta16` with up to 16 steps through the four slots |
+| `op11`, `op12`, `op13`, `op14` | same kernel: a position reads the rows that earlier positions of its window wrote |
+| frames | 16 frames of 3,456 bytes fit the shared input buffer of 99,584 bytes |
+| commit | `bs_prefill_wide` commits 16 rows and returns 16 hidden states for the draft rows |
+
+`delta16_wide` rotates through the four rollback slots, so they end with the
+last four states, as after narrower windows. The draft still gets one row
+per prompt position from the returned states. Mixer up reads the original
+weights, because its pooled copy is in the signed layout of the B3 lists.
+
+`tests/test_intel_window.py` runs the operations that keep state on the CPU:
+the recurrent history and memory, the attention caches and the PLE rows. One
+window of 16 must leave the same bits as the same positions in windows of
+three and one, in the outputs of every position and in the state, from four
+different cursors, and two injected faults must be caught.
+`tests/test_intel_router.py` compares `router_wide` with the serial
+projection and `router3`. `tests/wide_record.c` records the list with driver
+stubs and runs its windows on a stub queue. No test runs a whole window of
+40 layers on the CPU: the stateless operations are covered only by their
+own kernel tests.
+
+No device has compiled or run this list, so there is no timing, and the
+numbers below are a budget, not a result. Per position of a 1,000-token
+prompt, from run 53263507484 and the run of PR 219:
+
+| Part | ms per position | Source |
+| --- | --- | --- |
+| attention `op12` | 2.3 | measured slope of 14 us per window and context position, mean context 500 |
+| draft rows and host | 1.0 | 20.2 s for the prompt minus 333 windows of 57.6 ms |
+| routed experts | 3.4 | guess: 4.9 today, 45 instead of 85 distinct experts per 16 positions |
+| dense projections | 3.1 to 5.0 | guess: 2.0e9 multiply-adds at the two thresholds of the memory probe |
+| launches, barriers, small operations | 0.5 | guess |
+
+That is 10.3 to 12.2 ms per position, 82 to 97 tok/s, and about 3 % less
+with the seed and the tail on today's lists. The first two rows do not
+shrink with the window. Without the attention part, as with a short prompt
+or with attention kernels for 16 positions, it is 8.0 to 9.9 ms. The list
+has a barrier before each of its about 1,600 launches, without the joined
+levels of the `overlap` schedule, and the
+Z grouping of the experts and of the narrow matrices is untuned.
 
 ## Prefetch of the next fixed matrix
 

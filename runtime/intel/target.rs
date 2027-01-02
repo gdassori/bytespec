@@ -1,6 +1,6 @@
 //! Qwen4 target graph. Offsets use FP32 arena elements, not bytes.
 use super::{arena::Arena, draft::scalar, engine::Command, gguf::Directory, prism::Basis,
-            projection::{Projection, Recorder}, tiers, MAX_CONTEXT, SLOTS, VOCAB};
+            projection::{Projection, Recorder}, tiers, MAX_CONTEXT, SLOTS, VOCAB, WINDOW};
 use std::{fs::File, io};
 
 fn bad() -> io::Error {
@@ -15,6 +15,12 @@ pub struct Target {
     pub weights: Vec<String>,
     pub serial: Vec<Command>,
     pub triple: Vec<Command>,
+    /// The decoder layers for a prompt window of WINDOW positions, without
+    /// the output head, and their hidden and n-gram rows. Empty unless
+    /// `load_wide` recorded them.
+    pub wide: Vec<Command>,
+    pub wide_hidden: u32,
+    pub wide_lookup: u32,
     /// Scratch for the transforms of the overlapped schedule.
     pub private: u32,
     pub capacity: u32,
@@ -194,7 +200,8 @@ impl Builder<'_> {
         Ok(result)
     }
 
-    fn record(&mut self, batch: u32) -> io::Result<Vec<Command>> {
+    // Without `head` the program ends at the last injection.
+    fn record(&mut self, batch: u32, head: bool) -> io::Result<Vec<Command>> {
         self.r.batch = batch;
         for i in 0..40 {
             let p = format!("blk.{i}.");
@@ -206,6 +213,7 @@ impl Builder<'_> {
             let y = self.ffn(i, &format!("{p}ffn_"), x)?;
             self.inject(y, down);
         }
+        if !head { return Ok(std::mem::take(&mut self.r.program)); }
         let (x, _) = self.mix("output_hc_", true)?;
         let hi = self.dense("output_hi", x, 2048, 40960)?;
         let lo = self.dense("output_lo", x, 2048, VOCAB-40960)?;
@@ -223,6 +231,19 @@ impl Target {
     /// Record the graph for `capacity` context positions. Attention stays
     /// dense, which is exact only while every position fits the indexer.
     pub fn load_context(file: &File, dir: &Directory, basis: &Basis, capacity: u32) -> io::Result<Self> {
+        Self::record(file, dir, basis, capacity, false)
+    }
+
+    /// As `load_context` for a long context, with a third program for prompt
+    /// windows of WINDOW positions. It shares every state and constant, so
+    /// the other programs keep their offsets. Its scratch is larger and must
+    /// still fit below the states.
+    pub fn load_wide(file: &File, dir: &Directory, basis: &Basis, capacity: u32) -> io::Result<Self> {
+        if capacity == SLOTS { return Err(bad()); }
+        Self::record(file, dir, basis, capacity, true)
+    }
+
+    fn record(file: &File, dir: &Directory, basis: &Basis, capacity: u32, window: bool) -> io::Result<Self> {
         if !(SLOTS..=MAX_CONTEXT).contains(&capacity) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput,
                 format!("context capacity {capacity} is outside {SLOTS}..={MAX_CONTEXT}")));
@@ -272,12 +293,24 @@ impl Target {
             scale:(if scale==0. {1.} else {scale}).to_bits(), taps:dim("ssm.conv_kernel",64)?,
             width,kernel:dim("ple.conv_kernel",1024)?,order,ple:ple as usize,recurrent:raw[12..].to_vec(),
             capacity };
-        let triple = b.record(3)?;
+        let triple = b.record(3, true)?;
         let n = b.r.weights.len();
-        let serial = b.record(1)?;
+        let serial = b.record(1, true)?;
         if n!=b.r.weights.len() || n>1024 || serial.len()!=triple.len() { return Err(bad()); }
+        let (mut wide, mut wide_hidden, mut wide_lookup) = (Vec::new(), 0, 0);
+        if window {
+            // Rows above every constant and state of the other programs.
+            let (states, used) = (b.r.arena.states().len(), b.r.arena.initial().len());
+            wide_hidden = b.r.arena.reserve(8192*WINDOW)?;
+            wide_lookup = b.r.arena.reserve(2048*WINDOW)?;
+            (b.hidden, b.lookup) = (wide_hidden, wide_lookup);
+            wide = b.record(WINDOW as u32, false)?;
+            if n!=b.r.weights.len() || states!=b.r.arena.states().len()
+                || b.r.arena.initial().len()!=used+(8192+2048)*WINDOW { return Err(bad()); }
+        }
         let private = b.r.arena.private(super::overlap::PRIVATE as usize)?;
-        Ok(Self { arena:b.r.arena, hidden,lookup,winners,weights:b.r.weights,serial,triple,private,capacity,top_k:top })
+        Ok(Self { arena:b.r.arena, hidden,lookup,winners,weights:b.r.weights,serial,triple,wide,wide_hidden,
+                  wide_lookup,private,capacity,top_k:top })
     }
 }
 
@@ -428,6 +461,50 @@ fn records_all_layers_in_both_widths() -> io::Result<()> {
         // Every state is written by an operation that is kept.
         for &(at,n) in graph.arena.states() {
             assert!(triple[..keep].iter().any(|c| spans(c,graph.capacity).1.iter().any(|w| meet(w,&(at,n as u32)))));
+        }
+    }
+    // The opt-in program for windows of 16 leaves every other offset alone.
+    assert!(Target::load_wide(&file,&dir,&Basis::default(),65).is_err());
+    assert!(wide.wide.is_empty() && g.wide.is_empty());
+    let window=Target::load_wide(&file,&dir,&Basis::default(),128)?;
+    let used=wide.arena.initial().len();
+    assert_eq!(window.arena.initial()[..used],*wide.arena.initial());
+    assert_eq!((window.wide_hidden as usize,window.wide_lookup as usize),(used,used+16*8192));
+    assert_eq!(window.arena.initial().len(),used+16*(8192+2048));
+    assert_eq!((window.arena.states(),window.arena.extra(),&window.weights),
+               (wide.arena.states(),wide.arena.extra(),&wide.weights));
+    let fields=|c: &Command| (c.op,c.x,c.y,c.z,c.weight,c.params);
+    for (list,old) in [(&window.serial,&wide.serial),(&window.triple,&wide.triple)] {
+        assert!(list.iter().map(fields).eq(old.iter().map(fields)));
+    }
+    // The same operations as a B3 window up to the last injection, each
+    // with 16 positions, and hidden rows of their own.
+    let body=window.triple.iter().rposition(|c| c.op==3).unwrap()+1;
+    assert_eq!((window.wide.len(),window.wide[body-1].params[0]),(body,window.wide_hidden));
+    for (a,b) in window.wide.iter().zip(&window.triple) {
+        assert_eq!((a.op,a.x,a.weight,a.y*3,a.z*3),(b.op,b.x,b.weight,b.y*if b.y==1 {3} else {16},
+                                                    b.z*if b.z==1 {3} else {16}));
+        match a.op {
+            16 => assert_eq!((a.params[4],b.params[4]),(16,3)),
+            8 => assert_eq!((a.params[9],b.params[9]),(16,3)),
+            9 => assert_eq!((a.params[11],b.params[11],a.params[6]),(16,3,b.params[6])),
+            11 => assert_eq!(a.params[6..8],b.params[6..8]),
+            13 => assert_eq!((a.params[6],a.params[1]),(b.params[6],window.wide_hidden)),
+            _ => {}
+        }
+    }
+    // It writes its own rows, the states and scratch between them and the
+    // end of the base arena, and reads nothing outside the arena.
+    let rows=(window.wide_hidden,16*(8192+2048));
+    let (low,meet)=(window.arena.initial().len() as u32,|a: &(u32,u32),b: &(u32,u32)| a.0<b.0+b.1 && b.0<a.0+a.1);
+    let inside=|s: &(u32,u32),at: &(u32,u32)| s.0>=at.0 && s.0+s.1<=at.0+at.1;
+    for c in &window.wide {
+        let (reads,writes)=spans(c,window.capacity);
+        assert!(reads.iter().chain(&writes).all(|s| s.0>=2 && (s.0+s.1) as usize<=top as usize+window.arena.extra()));
+        assert!(reads.iter().all(|s| !meet(s,&(window.hidden,4*8192))));
+        for w in &writes {
+            let state=window.arena.states().iter().any(|&(at,n)| inside(w,&(at,n as u32)));
+            assert!(state || inside(w,&rows) || w.0>=top || (w.0>=low && w.0+w.1<=top), "op {}",c.op);
         }
     }
     let error=Target::load_context(&file,&dir,&Basis::default(),129).err().unwrap();
