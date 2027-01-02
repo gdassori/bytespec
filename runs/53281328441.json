@@ -1,0 +1,13 @@
+{
+ "attempt": 1,
+ "created_at": "2027-01-02T09:56:19Z",
+ "evidence_sha256": "a5b5d8e10f7b4ba977146cb1da0d307386dac43c990a6cd094dbc7d2d2484205",
+ "extractor": 2,
+ "kernels_ms": {},
+ "memory_bytes": {},
+ "mode": "memory-probe",
+ "panels": {},
+ "request_id": "rust-memory-probe-r2-36aaff36-1",
+ "run_id": 53281328441,
+ "source_revision": "36aaff36659397330fc1168a9d0877d078e75e16"
+}
