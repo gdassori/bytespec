@@ -232,6 +232,24 @@ jobs:
             "$root/shared_rate.c" target.o -lze_loader -lm -o bytespec-shared-rate
           ldd ./bytespec-shared-rate
           sha256sum ./bytespec-shared-rate
+          # Keep the larger rollback arena and eight-position list out of the normal worker.
+          mkdir verify8
+          (
+            cd verify8
+            ocloc compile -file ../target.cl -device 12.74.4 -64 --format zebin -exclude_ir \
+              -options '-cl-std=CL2.0 -DBS_VERIFY8=1' -o target.bin
+            ocloc validate -file target.bin
+            python3 "$root/check_target.py" target.bin
+            ld -r -b binary target.bin -o target.o
+            objcopy --rename-section .data=.rodata,alloc,load,readonly,data,contents target.o
+            cc -std=c11 -D_POSIX_C_SOURCE=200809L -DBS_VERIFY8 -O3 -Wall -Wextra -Werror -fPIC -fopenmp \
+              -c "$root/target.c" -o native.o
+            rustc --edition=2021 --cfg verify8 -Dwarnings -O --crate-type lib "$root/b3.rs" -o libb3.rlib
+            rustc --edition=2021 --cfg verify8 -Dwarnings -O "$root/runner.rs" --extern b3=libb3.rlib \
+              -C link-arg=native.o -C link-arg=target.o -C link-arg=-lze_loader \
+              -C link-arg=-lgomp -C link-arg=-lm -C link-arg=-Wl,-z,noexecstack -o bytespec-verify8
+            sha256sum ./bytespec-verify8
+          )
       - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:
           name: bytespec-b3-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -254,5 +272,11 @@ jobs:
         with:
           name: bytespec-shared-rate-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/intel-target/bytespec-shared-rate
+          if-no-files-found: error
+          retention-days: 3
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: bytespec-verify8-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/intel-target/verify8/bytespec-verify8
           if-no-files-found: error
           retention-days: 3

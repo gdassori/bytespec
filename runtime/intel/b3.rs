@@ -23,7 +23,8 @@ pub const SLOTS: u32 = 65;
 /// Attention scores at most this many positions (BS_CONTEXT in ops.cl).
 pub const MAX_CONTEXT: u32 = 2048;
 /// Positions of a wide prompt window (WINDOW in target.c).
-pub const WINDOW: usize = 16;
+pub const WINDOW: usize = if cfg!(verify8) { 8 } else { 16 };
+pub(crate) const ROLLBACK: u32 = if cfg!(verify8) { 8 } else { 4 };
 type Hidden = [f32; 8192];
 type Frame = [u8; 3456];
 type Row = [u8; 1280];
