@@ -389,6 +389,21 @@ int main(void) {
     assert(at == launches[list] && layer == LAYERS && deltas == 30);
     assert(!memcmp(per_shape, engine.group_launches, sizeof(per_shape)) && per_shape[SHAPE_OP+9] == 240);
 
+    // The item limit reaches the grouping launches of both lists through
+    // their parameters, and nothing else.
+    MUST_FAIL(bs_item_members(&engine, 5));
+    for (U most=4; most<=8; most+=4) {
+        bs_item_members(&engine, most);
+        U found = 0;
+        for (U i=0; i<c; ++i) {
+            const U is_items = g[i].op == GROUP, want = is_items && most == 4 ? 4 : 0;
+            found += is_items;
+            assert(!is_items || (engine.group_params[i*PARAMS+3] == want && engine.wide_params[i*PARAMS+3] == want));
+            assert(!is_items || engine.group_params[i*PARAMS+2] == 1024);
+        }
+        assert(found == LAYERS);
+    }
+
     // Groups commit 128 rows, copy 128 frames and leave the wide list alone.
     engine.chosen = TRIPLE_BASE;
     MUST_FAIL(group()); // Nothing precedes position 0.

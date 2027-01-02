@@ -76,6 +76,7 @@ extern "C" {
     fn bs_mtp_attention(engine: *mut c_void, on: u32);
     fn bs_mtp_record_rows(engine: *mut c_void) -> u32;
     fn bs_wide_profile(engine: *mut c_void, on: u32);
+    fn bs_item_members(engine: *mut c_void, most: u32);
     fn bs_wide_profile_read(engine: *mut c_void, ticks: *mut u64, launches: *mut u32) -> u32;
     fn bs_wide_shapes_read(engine: *mut c_void, ticks: *mut u64, launches: *mut u32) -> u32;
     fn bs_rows_profile(engine: *mut c_void, on: u32);
@@ -224,6 +225,10 @@ pub struct Session<'a> {
     /// default, and only after `record_wide`.
     pub wide: bool,
     recorded_wide: bool,
+    /// With `wide`, give an expert item at most four positions in place
+    /// of eight (GUI-248), in windows and in groups. Off by default. The
+    /// rows do not change.
+    pub items_of_four: bool,
     /// With `wide`, prime the draft rows of a window of 16 positions by one
     /// submission. Off by default. The rows do not change.
     pub rows: bool,
@@ -328,7 +333,7 @@ impl<'a> Session<'a> {
             }
         }
         Ok(Self { target, draft, initial: main.initial, mtp_initial: mtp.initial, device, capacity, copy: 0,
-                  wide: false, recorded_wide: false, rows: false, recorded_rows: false,
+                  wide: false, recorded_wide: false, items_of_four: false, rows: false, recorded_rows: false,
                   layers: false, recorded_layers: false, kv_primes: false, query_free: false, draft_attention: false, attended: false, recorded_steps: 0 })
     }
 
@@ -511,6 +516,7 @@ impl<'a> Session<'a> {
         if self.wide && self.rows && !rows { return Err(Error::InvalidPrompt); }
         if self.layers && !(self.wide && self.recorded_layers) { return Err(Error::InvalidPrompt); }
         let quad = if best { self.pooled_mode() } else { 1 };
+        if self.wide { unsafe { bs_item_members(target, if self.items_of_four { 4 } else { 8 }) }; }
         let begin = std::time::Instant::now();
         unsafe {
             bs_reset(target, self.initial.as_ptr(), self.initial.len(), mode as u32);
@@ -696,6 +702,7 @@ impl<'a> Session<'a> {
         let target = self.target.0.as_ptr();
         let draft = self.draft.0.as_ptr();
         let quad = self.pooled_mode();
+        if self.wide { unsafe { bs_item_members(target, if self.items_of_four { 4 } else { 8 }) }; }
         let (mut history, mut runs, mut past) = (Vec::new(), Vec::new(), Past::default());
         for (i, round) in rounds.iter().enumerate() {
             let begin = std::time::Instant::now();

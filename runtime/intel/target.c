@@ -197,6 +197,7 @@ typedef struct {
     // The list of a prompt group (GUI-248), with its own parameters, items
     // and frames, and its profile: on or off, then the ticks of each shape
     // class and the queue time summed over `group_count` groups.
+    U item_commands[LAYERS];
     U *group_params, *group_items, group_hidden, group_profile, group_count, group_launches[SHAPES];
     unsigned char *group_frames;
     uint64_t group_ticks[SHAPES+1];
@@ -1549,8 +1550,9 @@ static U record_wide(Engine *e, U width, U hidden, U count, const Command *comma
             if (cmd[-1].op != 5 || cmd[-1].y != width || cmd[-1].p[3] != 256 || cmd[-1].p[4] != 8 ||
                 cmd[-1].p[1] != p[0] || p[2] != 8*width || !span_in(limit, p[0], p[2]) || cmd->x != 1 ||
                 cmd->y != 1 || cmd->z != 1 || p[1] != grouped || grouped >= LAYERS ||
-                grouped != projected || grouped != fused || p[20]) fail("Invalid wide route grouping");
+                grouped != projected || grouped != fused || p[20] || p[3]) fail("Invalid wide route grouping");
             p[20] = 2;
+            e->item_commands[grouped] = i;
             items = all_items + words*grouped++;
             data = items;
             selection = p[0];
@@ -2324,6 +2326,18 @@ U bs_group_profile_read(Engine *e, uint64_t *ticks, U *launches) {
     memcpy(ticks, e->group_ticks, sizeof(e->group_ticks));
     memcpy(launches, e->group_launches, sizeof(e->group_launches));
     return e->group_count;
+}
+
+// Opt-in (GUI-248): the most members of an expert item in the wide list
+// and in the group list, 8 as recorded or 4. The grouping launches read it
+// from their parameters, so no list changes, and every chain keeps its
+// arithmetic: an expert with more positions only has more items.
+void bs_item_members(Engine *e, U most) {
+    if (!e || (most != 4 && most != 8) || !e->lists[WIDE16]) fail("Invalid item limit");
+    for (U layer=0; layer<LAYERS; ++layer) {
+        e->wide_params[e->item_commands[layer]*PARAMS+3] = most == 4 ? 4 : 0;
+        if (e->lists[GROUP128]) e->group_params[e->item_commands[layer]*PARAMS+3] = most == 4 ? 4 : 0;
+    }
 }
 
 // Opt-in profile (GUI-248), never for a timed run: while it is on, every

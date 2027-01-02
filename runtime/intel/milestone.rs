@@ -274,6 +274,13 @@ pub fn layers_record(trial: usize, run: &Run) -> String {
             run.first_token_ns, run.prefill_queue_ns, run.draft_ns, rate(PROMPT, run.first_token_ns))
 }
 
+/// The same record for the run with expert items of at most four
+/// positions (GUI-248): `_four` follows the name of the line.
+pub fn four(line: &str) -> String {
+    let (name, fields) = line.split_once(' ').unwrap_or((line, ""));
+    format!("{name}_four {fields}")
+}
+
 /// One untimed pass over the prompt with its groups on the twin of the
 /// group list: the groups, their positions and queue time, then ticks and
 /// launches per group by the shape classes of `shapes_record`.
@@ -589,6 +596,12 @@ mod tests {
                     row_queue_ns=0 prime_wall_ns=640 primes=128 prime_queue_ns=384\n");
         exact.steps[0].copied = true;
         assert!(draft_exact_record(0, "kv_prime", false, &exact, &control).contains(" applied=0 same_blocks=0 "));
+    }
+
+    #[test]
+    fn four_renames_a_line_and_keeps_its_fields() {
+        assert_eq!(four(&layers_record(1, &run(&[3]))), layers_record(1, &run(&[3])).replacen("layers ", "layers_four ", 1));
+        assert!(four("layers_shapes groups=7 positions=896\n").starts_with("layers_shapes_four groups=7 "));
     }
 
     #[test]
