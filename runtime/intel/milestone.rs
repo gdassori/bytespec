@@ -122,6 +122,17 @@ pub fn records(trial: usize, run: &Run, output_sha256: &str, peak_rss_bytes: u64
     out
 }
 
+/// What copying did in one checked trial of a run that allows it: the
+/// blocks that copied their two proposals and how many the target accepted.
+/// The other blocks used the draft.
+pub fn copy_record(trial: usize, order: usize, run: &Run) -> String {
+    let count = |copied| run.steps.iter().filter(|s| s.batch == 3 && s.copied == copied)
+        .fold((0, 0), |(blocks, accepted), s| (blocks + 1, accepted + s.committed - 1));
+    let ((blocks, accepted), (drafted, draft_accepted)) = (count(true), count(false));
+    format!("copy trial={trial} order={order} blocks={blocks} accepted={accepted} proposed={} \
+             draft_blocks={drafted} draft_accepted={draft_accepted} draft_proposed={}\n", 2 * blocks, 2 * drafted)
+}
+
 /// The 257 generated token IDs, so that the text can be read after the run.
 /// Every checked trial returns the same ones.
 pub fn output_record(run: &Run) -> String {
@@ -180,6 +191,20 @@ mod tests {
         assert!(prompt(&bytes[..3996]).is_err() && prompt(&bytes[..3999]).is_err());
         bytes.extend([0; 4]);
         assert!(prompt(&bytes).is_err() && prompt(&[]).is_err());
+    }
+
+    #[test]
+    fn copied_blocks_are_counted_apart() {
+        let mut r = run(&[3, 1, 2]);
+        for s in r.steps.iter_mut().step_by(3) { s.copied = true; }
+        // 127 blocks of three commit 3, 1 and 2 tokens in turn. Every third one copied.
+        assert_eq!(copy_record(1, 5, &r), "copy trial=1 order=5 blocks=43 accepted=86 proposed=86 \
+                                           draft_blocks=84 draft_accepted=42 draft_proposed=168\n");
+        // The serial tail is not a block, copied or not.
+        r.steps.last_mut().unwrap().copied = true;
+        assert!(copy_record(1, 5, &r).starts_with("copy trial=1 order=5 blocks=43 "));
+        assert_eq!(copy_record(0, 4, &run(&[3])), "copy trial=0 order=4 blocks=0 accepted=0 proposed=0 \
+                                                   draft_blocks=85 draft_accepted=170 draft_proposed=170\n");
     }
 
     #[test]

@@ -112,6 +112,9 @@ pub struct Session<'a> {
     mtp_initial: &'a [f32],
     pub device: [u64; 5],
     capacity: u32,
+    /// Context tokens that must repeat before `generate` copies what
+    /// followed them in place of a draft. Zero, the default, never copies.
+    pub copy: usize,
 }
 
 impl<'a> Session<'a> {
@@ -194,7 +197,7 @@ impl<'a> Session<'a> {
                 return Err(invalid());
             }
         }
-        Ok(Self { target, draft, initial: main.initial, mtp_initial: mtp.initial, device, capacity })
+        Ok(Self { target, draft, initial: main.initial, mtp_initial: mtp.initial, device, capacity, copy: 0 })
     }
 
     pub fn trial<G: Gather>(&mut self, gather: &mut G) -> Result<Trial, Error<G::Error>> {
@@ -266,8 +269,8 @@ impl<'a> Session<'a> {
             let row = bs_frames(draft, size_of::<Row>() as u32).cast::<Row>();
             assert!(!frames.is_null() && !row.is_null());
             let reset_ns = begin.elapsed().as_nanos();
-            let run = super::generate(target, draft, &mut *frames, &mut *row, gather, prompt, count,
-                                      best)?;
+            let run = super::generate_copying(target, draft, &mut *frames, &mut *row, gather, prompt, count,
+                                              best, self.copy)?;
             Ok(Run { reset_ns, ..run })
         }
     }

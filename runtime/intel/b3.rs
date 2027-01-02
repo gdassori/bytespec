@@ -64,6 +64,8 @@ pub struct Step {
     pub draft_wall_ns: u64,
     pub gather_ns: u64,
     pub prime_wall_ns: u64,
+    /// The proposals were copied from the context, not drafted.
+    pub copied: bool,
 }
 
 pub struct Trial {
@@ -110,7 +112,37 @@ pub unsafe fn generate<G: Gather>(
     row: &mut Row, gather: &mut G, prompt: &[u32], count: usize,
     headless: bool,
 ) -> Result<Run, Error<G::Error>> {
-    run_inner(target,draft,frames,row,gather,prompt,count,headless,None,None)
+    run_inner(target,draft,frames,row,gather,prompt,count,headless,None,None,0)
+}
+
+/// The two tokens that followed the latest earlier occurrence of the last
+/// `order` tokens of `history`, if both are known. An `order` of zero, a
+/// history without such an occurrence and a successor outside the
+/// vocabulary all give nothing.
+pub fn copied(history: &[u32], order: usize) -> Option<[u32; 2]> {
+    let n = history.len();
+    if order == 0 || n < order + 2 { return None; }
+    let suffix = &history[n - order..];
+    let end = (order..=n - 2).rev().find(|&end| history[end - order..end] == *suffix)?;
+    let found = [history[end], history[end + 1]];
+    found.iter().all(|&id| id < VOCAB).then_some(found)
+}
+
+/// As `generate`, but a block whose last `order` context tokens occurred
+/// before proposes the two tokens that followed them, without the draft.
+/// The target verifies them like any proposal, so the output is the same.
+/// The draft still receives the row of that block's first position. Zero
+/// turns copying off.
+///
+/// # Safety
+/// As for `generate`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn generate_copying<G: Gather>(
+    target: *mut c_void, draft: *mut c_void, frames: &mut [Frame; 3],
+    row: &mut Row, gather: &mut G, prompt: &[u32], count: usize,
+    headless: bool, order: usize,
+) -> Result<Run, Error<G::Error>> {
+    run_inner(target,draft,frames,row,gather,prompt,count,headless,None,None,order)
 }
 
 /// Where a conversation stands: how many context positions both engines hold,
@@ -134,7 +166,7 @@ pub unsafe fn resume<G: Gather>(
     row: &mut Row, gather: &mut G, history: &[u32], count: usize,
     headless: bool, past: &mut Past,
 ) -> Result<Run, Error<G::Error>> {
-    run_inner(target,draft,frames,row,gather,history,count,headless,None,Some(past))
+    run_inner(target,draft,frames,row,gather,history,count,headless,None,Some(past),0)
 }
 
 /// Run one TG64 trial. Reset both engines before retrying any error.
@@ -155,7 +187,7 @@ unsafe fn decode_inner<G: Gather>(
     row: &mut Row, gather: &mut G, states: Option<&mut Vec<Hidden>>,
 ) -> Result<Trial, Error<G::Error>> {
     let Run { first, tokens, steps, elapsed_ns, warm_ns, start_ns, .. } =
-        run_inner(target,draft,frames,row,gather,&[SEED],COUNT,false,states,None)?;
+        run_inner(target,draft,frames,row,gather,&[SEED],COUNT,false,states,None,0)?;
     Ok(Trial { first, tokens: tokens.try_into().unwrap(), steps, elapsed_ns, warm_ns, start_ns })
 }
 
@@ -163,7 +195,7 @@ unsafe fn decode_inner<G: Gather>(
 unsafe fn run_inner<G: Gather>(
     target: *mut c_void, draft: *mut c_void, frames: &mut [Frame; 3],
     row: &mut Row, gather: &mut G, prompt: &[u32], count: usize,
-    headless: bool, mut states: Option<&mut Vec<Hidden>>, past: Option<&mut Past>,
+    headless: bool, mut states: Option<&mut Vec<Hidden>>, past: Option<&mut Past>, order: usize,
 ) -> Result<Run, Error<G::Error>> {
     // The last prompt token sits at context position `base`.
     let base = prompt.len().checked_sub(1).ok_or(Error::InvalidPrompt)?;
@@ -231,7 +263,12 @@ unsafe fn run_inner<G: Gather>(
         let mut candidate = token;
         let mut hc = history[last].as_ptr();
         let at = base + pos;
-        for (j, output) in tentative.iter_mut().take(batch - 1).enumerate() {
+        inputs[at + 1] = token;
+        let found = if batch == 3 { copied(&inputs[..at + 2], order) } else { None };
+        if let Some(found) = found {
+            (step.proposals, step.copied) = (found, true);
+        }
+        for (j, output) in tentative.iter_mut().take(if step.copied { 0 } else { batch - 1 }).enumerate() {
             gather.row(candidate, row).map_err(Error::Gather)?;
             candidate = u32::MAX;
             step.predict_ns[j] = bs_mtp_step(draft, (at + j) as u32, 0, row.as_ptr(),
@@ -243,8 +280,9 @@ unsafe fn run_inner<G: Gather>(
             hc = output.as_ptr();
         }
         // A single position asks for no proposal, so nothing fills its draft
-        // row. Only a conversation that continues will read that row.
-        if batch == 1 && past.is_some() {
+        // row. Only a conversation that continues will read that row. A
+        // copied block skips the draft, whose later proposals read the row.
+        if step.copied || (batch == 1 && past.is_some()) {
             gather.row(token, row).map_err(Error::Gather)?;
             bs_mtp_step(draft, at as u32, 1, row.as_ptr(), hc, ptr::null_mut(), ptr::null_mut());
         }
@@ -252,7 +290,6 @@ unsafe fn run_inner<G: Gather>(
         step.draft_wall_ns = after_draft - before;
         // Overwrite rejected inputs at the committed cursor. Each frame sees
         // its causal prefix, including the seed and its own input token.
-        inputs[at + 1] = token;
         inputs[at + 2..at + 1 + batch].copy_from_slice(&step.proposals[..batch - 1]);
         for (j, frame) in frames.iter_mut().take(batch).enumerate() {
             gather.frame(&inputs[..at + 2 + j], frame).map_err(Error::Gather)?;
