@@ -4,11 +4,11 @@ pub mod record;
 use b3::{draft::Draft, engine::{Graph, Session, Qkv}, model::Model, overlap::overlap, prism::Basis, target::Target};
 use std::{env, io, process::ExitCode};
 
-use Qkv::{PoolShared as C, Overlap as F, OverlapOnce as B};
+use Qkv::{PoolSsm as C, Overlap as F, OverlapOnce as B};
 // Every ordering exactly once to balance position and drift.
 const ORDER: [Qkv; 18] = [C,F,B, B,F,C, F,B,C, C,B,F, B,C,F, F,C,B];
 fn label(mode: Qkv) -> &'static str {
-    match mode { Qkv::Control => "delta_mixer", C => "pool_shared", F => "overlap", B => "overlap_once" }
+    match mode { Qkv::Control => "delta_mixer", Qkv::PoolBoth => "pool_both", C => "pool_ssm", F => "overlap", B => "overlap_once" }
 }
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "failed B3 validation")

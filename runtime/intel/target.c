@@ -898,7 +898,7 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
                 (mixer_up(m.width, m.rows) || (variant >= TRIPLE_POOL_BOTH && mixer_down(m))))
                 data = e->pooled[cmd->weight];
             if ((variant >= TRIPLE_POOL_SHARED && variant <= TRIPLE_OVERLAP_ONCE) &&
-                (cmd->p[30] == 1 || (variant == TRIPLE_POOL_SSM && cmd->p[30] == 2))) {
+                (cmd->p[30] == 1 || (variant >= TRIPLE_POOL_SSM && cmd->p[30] == 2))) {
                 if (!extra_shape(cmd->p[30], m) || op != DENSE3) fail("Unexpected pool binding");
                 data = e->pooled[cmd->weight];
             }

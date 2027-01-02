@@ -162,7 +162,7 @@ unsafe extern "C" fn bs_mtp_record_both(e: *mut c_void, prime: u32, count: u32, 
 unsafe extern "C" fn bs_reset(e: *mut c_void, _: *const f32, _: usize, arm: u32) {
     let m = &mut *e.cast::<Mock>();
     m.cursor = 0;
-    m.bad = !matches!(arm,66|68|83|85|86) || m.recorded != [(2, 2), (4, 2), (66, 3), (68, 3), (83, 3), (85, 3), (86, 3)];
+    m.bad = !matches!(arm,66|68|84|85|86) || m.recorded != [(2, 2), (4, 2), (66, 3), (68, 3), (84, 3), (85, 3), (86, 3)];
 }
 
 #[no_mangle]
