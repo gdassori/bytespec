@@ -1,7 +1,7 @@
 //! Milestone benchmark records: a 1,000-token prompt, then 256 decoded tokens.
 //! Every interval comes from the run. This module does not measure anything.
 //! Build it against the b3 library: rustc --edition=2021 --test --extern b3=libb3.rlib milestone.rs
-use b3::{engine::WideProfile, Run, Step, VOCAB, WINDOW};
+use b3::{engine::{BlockProfile, LaunchCost, WideProfile}, Run, Step, VOCAB, WINDOW};
 use std::fmt::Write as _;
 
 pub const PROMPT: usize = 1000;
@@ -240,6 +240,38 @@ pub fn profile_record(p: &WideProfile) -> String {
     text + "\n"
 }
 
+/// One untimed decode with its verified blocks of three on the twin of the
+/// attention list with a timestamp per level (GUI-165), after the same
+/// decode on the plain list: the blocks and queue time of both, then the
+/// timestamp ticks of each level class over the traced blocks and its
+/// levels and launches in one block.
+pub fn block_record(p: &BlockProfile) -> String {
+    let mut text = format!("block_profile blocks={} queue_ns={} plain_blocks={} plain_queue_ns={}",
+                           p.blocks[0], p.queue_ns[0], p.blocks[1], p.queue_ns[1]);
+    for (i, class) in ["small", "state", "dense", "router", "mixer", "qkv", "attention", "expert_down",
+                       "expert_gu", "head"].into_iter().enumerate() {
+        text += &format!(" {class}_ticks={} {class}_levels={} {class}_launches={}",
+                         p.ticks[i], p.levels[i], p.launches[i]);
+    }
+    text + "\n"
+}
+
+/// The launch control of a decode block: its launches and barriers, the
+/// queue times of the list with those barriers and of the list with one
+/// barrier, and the median of each per launch.
+pub fn launch_record(c: &LaunchCost) -> String {
+    let list = |wall: &[u64]| wall.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
+    let median = |wall: &[u64]| {
+        let mut sorted = wall.to_vec();
+        sorted.sort_unstable();
+        sorted.get(sorted.len() / 2).map_or(0.0, |&ns| ns as f64 / f64::from(c.launches.max(1)))
+    };
+    format!("launch_cost launches={} barriers={} barrier_list_ns={} free_list_ns={} \
+             barrier_list_ns_per_launch={:.1} free_list_ns_per_launch={:.1}\n",
+            c.launches, c.barriers, list(&c.wall_ns[0]), list(&c.wall_ns[1]),
+            median(&c.wall_ns[0]), median(&c.wall_ns[1]))
+}
+
 /// One checked trial with every opt-in path at once: wide prompt windows,
 /// the attention kernels for long contexts and copied proposals.
 pub fn best_record(trial: usize, position: usize, run: &Run) -> String {
@@ -339,6 +371,32 @@ mod tests {
         assert_eq!(rows_record(1, &batched),
                    "rows trial=1 prefill_wall_ns=5000000000 prefill_queue_ns=4000000000 draft_ns=77 \
                     prefill_tok_s=200.00000\n");
+    }
+
+    #[test]
+    fn block_record_lists_every_class() {
+        let p = BlockProfile { blocks: [21, 22], queue_ns: [9, 8], ticks: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+                               levels: [11, 12, 13, 14, 15, 16, 17, 18, 19, 20],
+                               launches: [31, 32, 33, 34, 35, 36, 37, 38, 39, 40] };
+        assert_eq!(block_record(&p),
+                   "block_profile blocks=21 queue_ns=9 plain_blocks=22 plain_queue_ns=8 \
+                    small_ticks=1 small_levels=11 small_launches=31 state_ticks=2 state_levels=12 state_launches=32 \
+                    dense_ticks=3 dense_levels=13 dense_launches=33 router_ticks=4 router_levels=14 router_launches=34 \
+                    mixer_ticks=5 mixer_levels=15 mixer_launches=35 qkv_ticks=6 qkv_levels=16 qkv_launches=36 \
+                    attention_ticks=7 attention_levels=17 attention_launches=37 \
+                    expert_down_ticks=8 expert_down_levels=18 expert_down_launches=38 \
+                    expert_gu_ticks=9 expert_gu_levels=19 expert_gu_launches=39 \
+                    head_ticks=10 head_levels=20 head_launches=40\n");
+    }
+
+    #[test]
+    fn launch_record_keeps_samples_and_medians() {
+        let c = LaunchCost { launches: 1000, barriers: 400, wall_ns: [vec![9_000_000, 7_000_000, 8_000_000],
+                                                                   vec![2_500_000, 1_500_000, 3_500_000]] };
+        assert_eq!(launch_record(&c),
+                   "launch_cost launches=1000 barriers=400 barrier_list_ns=9000000,7000000,8000000 \
+                    free_list_ns=2500000,1500000,3500000 barrier_list_ns_per_launch=8000.0 \
+                    free_list_ns_per_launch=2500.0\n");
     }
 
     #[test]

@@ -252,6 +252,25 @@ fn milestone(root: &std::path::Path, prompt: &[u32], prompt_sha256: &str) -> io:
         return Err(invalid());
     }
     text += &milestone::profile_record(&profile);
+    // Then the decode blocks of the long test on the plain attention list
+    // and on its twin with a timestamp per level (GUI-165), and the launch
+    // control of a block. Both follow every trial and every model step.
+    eprintln!("block profile");
+    let (runs, profile) = session.profile_block(&mut model.gather, prompt, DECODE).map_err(|_| invalid())?;
+    let available = guard::available_kib()?;
+    if let Some(last) = memory.last_mut() { *last = available.min(*last); }
+    for run in &runs {
+        if let Err(reason) = milestone::check(run, reference, first.as_ref(), target.top_k as usize) {
+            eprintln!("block profile: {reason}");
+            return Err(invalid());
+        }
+    }
+    if profile.blocks[0] == 0 || profile.blocks != [profile.blocks[0]; 2] {
+        eprintln!("block profile: {:?} blocks", profile.blocks);
+        return Err(invalid());
+    }
+    text += &milestone::block_record(&profile);
+    text += &milestone::launch_record(&session.launch_cost());
     text += &milestone::memory_record(memory_before, &memory).ok_or_else(invalid)?;
     guard::finish(&core_guard,&table_guard)?;
     print!("{text}");

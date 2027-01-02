@@ -1016,6 +1016,60 @@ the width the device reports, which the sums take into account.
 `tests/wide_record.c` checks the twin, the classes and the sums with driver
 stubs. No device has run it.
 
+### Profile of a decode block
+
+Full verification takes about 60 ms of queue time for a block of three
+positions (run 53282916932), and no part of it is measured on the list
+that decode uses: the attention list with the narrow kernels. That list
+joins sibling launches without a barrier, so a timestamp before every
+command would change it. The recorder therefore gives the attention list
+a twin (GUI-165) with the same launches and joins, where every barrier that
+opens a level becomes a barrier, a global GPU timestamp and a barrier. A
+level is what runs between two such barriers, and takes the class of its
+heaviest launch:
+
+| Class | Levels |
+| --- | --- |
+| `small` | transforms, selection, grouping, activations and every other operation |
+| `state` | `op8`, the recurrence, `op13`, `op14` |
+| `dense` | other U27_1 projections, such as the 4,096 by 2,048 ones and attention Q, K and V |
+| `router` | the router and the scalar gate, with the shared gate and up of their level |
+| `mixer` | mixer down and mixer up |
+| `qkv` | the 2,048 by 12,288 projections |
+| `attention` | `op11`, and the two launches in the place of `op12` |
+| `expert_down` | the routed down projections |
+| `expert_gu` | the routed gate and up, with the shared down of their level |
+| `head` | everything after the last injection |
+
+`Session::profile_block` decodes twice. The first pass runs the plain list
+and only sums the queue time of its verified blocks of three. The second
+runs those blocks on the twin and sums the ticks between consecutive
+timestamps by class. Prompt windows and serial steps are never traced.
+The milestone benchmark runs both after every trial and after the wide
+profile, on the long prompt, and checks their tokens like those of any
+trial. It adds the line `block_profile blocks=... queue_ns=...
+plain_blocks=... plain_queue_ns=...`, followed by `<class>_ticks=...`,
+`<class>_levels=...` and `<class>_launches=...` for the ten classes. The
+levels and launches are those of one block. The two queue times per block
+show what the timestamps add. Read the ticks as shares of their sum.
+
+`bs_launch_cost` then measures the fixed cost that the shares cannot
+separate. Two lists launch `dispatch_marker`, one thread that adds one to
+a word of its own, as often as a block launches any kernel: one with the
+barriers of the block at the same places, one with a single barrier at the
+end. They alternate for eleven samples each after two warm-up rounds. The
+line `launch_cost launches=... barriers=... barrier_list_ns=...
+free_list_ns=...` holds the samples, then the median of each list per
+launch. The second median is the cost of a launch, and the difference of
+the medians over the barriers is the cost of a barrier. Both are lower
+bounds for the decode list, whose launches bind more arguments and start
+thousands of threads.
+
+`tests/attention_record.c` checks with driver stubs that the attention
+list is unchanged launch by launch, that the twin repeats it with one
+timestamp per level, the classes, the sums and the control lists. No
+device has run any of this.
+
 No prompt has been timed on this list, so the numbers below are a budget,
 not a result. Per position of a 1,000-token prompt, from run 53263507484,
 the run of PR 219 and the memory probe of run 53272001099:
