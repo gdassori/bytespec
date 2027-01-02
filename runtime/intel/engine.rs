@@ -1,5 +1,5 @@
 //! Own a synchronous pair of target.c engines for the fixed delta/mixer arm.
-use super::{decode, gguf::Directory, schedule::head, Error, Frame, Gather, Row, Run, Trial, MAX_CONTEXT, SLOTS};
+use super::{decode, gguf::Directory, schedule::head, Error, Frame, Gather, Past, Row, Run, Trial, MAX_CONTEXT, SLOTS};
 use std::{ffi::c_void, fs::File, io, mem::size_of, os::fd::AsRawFd, ptr::NonNull};
 
 const TUNED: u32 = 2;
@@ -270,6 +270,44 @@ impl<'a> Session<'a> {
                                       best)?;
             Ok(Run { reset_ns, ..run })
         }
+    }
+
+    /// A conversation on the fastest lists. Each round adds its tokens, then
+    /// `count` tokens follow the first prediction. The engines are reset once,
+    /// so a round reads only what is new. Returns the runs and the transcript.
+    pub fn chat<G: Gather>(&mut self, gather: &mut G, rounds: &[Vec<u32>], count: usize)
+        -> Result<(Vec<Run>, Vec<u32>), Error<G::Error>>
+    {
+        let total: usize = rounds.iter().map(|r| r.len() + count + 1).sum();
+        // The last token of the last reply is never read.
+        if self.capacity == SLOTS || count == 0 || rounds.iter().any(Vec::is_empty)
+            || !(1..=self.capacity as usize + 1).contains(&total) || self.prepare_mtp_pool() == 0
+        {
+            return Err(Error::InvalidPrompt);
+        }
+        let target = self.target.0.as_ptr();
+        let draft = self.draft.0.as_ptr();
+        let (mut history, mut runs, mut past) = (Vec::new(), Vec::new(), Past::default());
+        for (i, round) in rounds.iter().enumerate() {
+            let begin = std::time::Instant::now();
+            history.extend_from_slice(round);
+            unsafe {
+                if i == 0 {
+                    bs_reset(target, self.initial.as_ptr(), self.initial.len(), PREFILL);
+                    bs_mtp_reset_mode(draft, self.mtp_initial.as_ptr(), self.mtp_initial.len(), 2);
+                }
+                let frames = bs_frames(target, size_of::<[Frame; 3]>() as u32).cast::<[Frame; 3]>();
+                let row = bs_frames(draft, size_of::<Row>() as u32).cast::<Row>();
+                assert!(!frames.is_null() && !row.is_null());
+                let reset_ns = begin.elapsed().as_nanos();
+                let run = super::resume(target, draft, &mut *frames, &mut *row, gather, &history, count,
+                                        true, &mut past)?;
+                history.push(run.first);
+                history.extend_from_slice(&run.tokens);
+                runs.push(Run { reset_ns, ..run });
+            }
+        }
+        Ok((runs, history))
     }
 
     /// Serial greedy reference for a prompted run, outside any timing: the
