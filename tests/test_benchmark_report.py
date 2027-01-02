@@ -221,7 +221,7 @@ class LongRunTest(unittest.TestCase):
         self.assertIn(str(curated["engine_sizes"]["run"]), curated["excluded"])
         self.assertIn(str(curated["engine_sizes"]["run"]), sizes["url"])
         self.assertIn(str(curated["engine_sizes"]["bytespec_run"]), sizes["bytespec_url"])
-        self.assertEqual(sizes["bytespec_pr"], 239)
+        self.assertEqual(sizes["bytespec_pr"], 247)
         self.assertNotIn("run", sizes)
         for row in sizes["rows"]:
             for side in ("bytespec", "processor", "vulkan"):
