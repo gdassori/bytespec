@@ -718,6 +718,88 @@ kernel void dense_w16(global float *a, global const uint *p, global const uchar 
     bs_dense_wide(a, p, w, 16);
 }
 
+// GUI-248 candidate, selected by no list. One SIMD16 subgroup owns two
+// adjacent rows for `count` consecutive positions, so each activation read
+// of bs_dense_wide feeds two rows and each decoded weight `count`
+// positions. X and Y select the row pair, Z the group of positions. Every
+// row and position keeps its own two chains with the multiply, MAD, scale
+// and reduction order of mat66. An odd last row runs twice and stores once.
+// Live SIMD16 values: 2*count sums, 16 weights, 8 activations, 2 parts and
+// the 4 code words of the next block, or 92 and 108 registers of 128.
+BS_MAT_INLINE void bs_dense_rows(global float *a, global const uint *p,
+                                 global const uchar *w, const uint count) {
+    const uint row = 2*(get_group_id(0) + get_num_groups(0) * get_group_id(1));
+    const uint first = count * get_group_id(2);
+    const uint width = p[2], rows = p[3], batch = p[4], blocks = width / 128;
+    if (row >= rows || rows > 248320 || !batch || batch > 256 || batch % count ||
+        first >= batch || p[5] != 66 || p[6] != blocks*82 || p[7] || p[10] ||
+        p[11] != 1 || p[13] ||
+        (width != 256 && width != 512 && width != 2048 && width != 4096 && width != 8192)) return;
+    const uint pair = row + 1 < rows;
+    global const uchar *base0 = w + row*p[6], *base1 = base0 + (pair ? p[6] : 0);
+    global const uchar *scales0 = base0 + 80*blocks, *scales1 = base1 + 80*blocks;
+    global const uint *x = (global const uint *)(a + p[0]) + first*width;
+    float sum0[12], sum1[12];
+    #pragma unroll
+    for (uint t = 0; t < count; ++t) sum0[t] = sum1[t] = 0.0f;
+    uint next_lo0 = intel_sub_group_block_read((global const uint *)base0);
+    uint next_hi0 = intel_sub_group_block_read_uc(base0 + 64);
+    uint next_lo1 = intel_sub_group_block_read((global const uint *)base1);
+    uint next_hi1 = intel_sub_group_block_read_uc(base1 + 64);
+    float next_scale0 = bs_half_load(scales0), next_scale1 = bs_half_load(scales1);
+    #pragma unroll 1
+    for (uint b = 0; b < blocks; ++b) {
+        const uint lo0 = next_lo0, hi0 = next_hi0 << 4, lo1 = next_lo1, hi1 = next_hi1 << 4;
+        const float scale0 = next_scale0, scale1 = next_scale1;
+        if (b + 1 < blocks) {
+            next_lo0 = intel_sub_group_block_read((global const uint *)(base0 + 80*(b + 1)));
+            next_hi0 = intel_sub_group_block_read_uc(base0 + 80*(b + 1) + 64);
+            next_lo1 = intel_sub_group_block_read((global const uint *)(base1 + 80*(b + 1)));
+            next_hi1 = intel_sub_group_block_read_uc(base1 + 80*(b + 1) + 64);
+            next_scale0 = bs_half_load(scales0 + 2*(b + 1));
+            next_scale1 = bs_half_load(scales1 + 2*(b + 1));
+        }
+        float weight0[8], weight1[8];
+        #pragma unroll 8
+        for (uint j = 0; j < 8; ++j) {
+            weight0[j] = bs_u27_weight(lo0, hi0, j);
+            weight1[j] = bs_u27_weight(lo1, hi1, j);
+        }
+        #pragma unroll
+        for (uint t = 0; t < count; ++t) {
+            // Component j of the read holds column 128*b + lane + 16*j.
+            const uint8 v = intel_sub_group_block_read8(x + t*width + 128*b);
+            float part0 = weight0[0] * as_float(v[0]);
+            float part1 = weight1[0] * as_float(v[0]);
+            #pragma unroll 7
+            for (uint j = 1; j < 8; ++j) {
+                part0 = bs_mad16(weight0[j], as_float(v[j]), part0);
+                part1 = bs_mad16(weight1[j], as_float(v[j]), part1);
+            }
+            sum0[t] = fma(part0, scale0, sum0[t]);
+            sum1[t] = fma(part1, scale1, sum1[t]);
+        }
+    }
+    #pragma unroll
+    for (uint t = 0; t < count; ++t) {
+        const float y0 = sub_group_reduce_add(sum0[t]);
+        const float y1 = sub_group_reduce_add(sum1[t]);
+        if (get_local_id(0)) continue;
+        a[p[1] + (first + t)*rows + row] = y0;
+        if (pair) a[p[1] + (first + t)*rows + row + 1] = y1;
+    }
+}
+
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(16, 1, 1)))
+kernel void dense_r2w8(global float *a, global const uint *p, global const uchar *w) {
+    bs_dense_rows(a, p, w, 8);
+}
+
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(16, 1, 1)))
+kernel void dense_r2w12(global float *a, global const uint *p, global const uchar *w) {
+    bs_dense_rows(a, p, w, 12);
+}
+
 // Two SIMD16 subgroups own four rows. Within each subgroup, a single
 // activation load feeds both adjacent rows and six independent MAD chains.
 // The reductions remain private to each row and preserve FP32 block order.

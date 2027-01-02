@@ -8,8 +8,11 @@
 #include <unistd.h>
 #include "mat_host.c"
 
+// `count` is the number of positions of a subgroup. The kernels that own
+// two rows add 256 to it.
 static Projection wide_kernel(uint count) {
-    return count == 8 ? dense_w8 : dense_w16;
+    return count == 8 ? dense_w8 : count == 16 ? dense_w16 :
+           count == 256 + 8 ? dense_r2w8 : dense_r2w12;
 }
 
 // Launch `rows + spare` row groups and `layers` Z groups. Lane zero stores
@@ -33,7 +36,7 @@ static void launch(Projection run, float *arena, const uint *p, const uchar *wei
 // The recorded grid has one Z group per `count` positions. The test adds
 // one more, and one more row pair, to exercise the guards.
 void simulate_wide(uint count, float *arena, uint *p, const uchar *weights) {
-    launch(wide_kernel(count), arena, p, weights, 2, p[4]/count + 1);
+    launch(wide_kernel(count), arena, p, weights, 2, p[4]/(count & 255) + 1);
 }
 
 // The serial reference: one position with mat66.
@@ -45,7 +48,7 @@ void simulate_serial(float *arena, uint *p, const uchar *weights) {
 // the eight-word reads through `wide`, summed over all sixteen lanes.
 uint count_wide_reads(uint count, float *arena, uint *p, const uchar *weights, uint *wide) {
     narrow_reads = unaligned_reads = block_reads = 0;
-    launch(wide_kernel(count), arena, p, weights, 0, p[4]/count);
+    launch(wide_kernel(count), arena, p, weights, 0, p[4]/(count & 255));
     *wide = block_reads;
     return unaligned_reads ? UINT32_MAX : narrow_reads;
 }
@@ -69,7 +72,7 @@ static void on_fault(int signal) {
 // Returns 0 if the launch touches an inaccessible page.
 static int survives(uint count, float *arena, uint *p, const uchar *weights) {
     if (sigsetjmp(escape, 1)) return 0;
-    launch(wide_kernel(count), arena, p, weights, 0, p[4]/count);
+    launch(wide_kernel(count), arena, p, weights, 0, p[4]/(count & 255));
     return 1;
 }
 
