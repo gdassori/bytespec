@@ -262,7 +262,7 @@ unsafe extern "C" fn bs_reset(e: *mut c_void, _: *const f32, _: usize, arm: u32)
     let m = &mut *e.cast::<Mock>();
     m.cursor = 0;
     LAST_TARGET_MODE.store(arm as usize, Ordering::Relaxed);
-    m.bad = !matches!(arm,66|68|84|85|86) || m.recorded != [(2, 2), (4, 2), (66, 3), (68, 3), (84, 3), (85, 3), (86, 3)];
+    m.bad = !matches!(arm,66|68|84|85|86|87) || m.recorded != [(2, 2), (4, 2), (66, 3), (68, 3), (84, 3), (85, 3), (86, 3), (87, 3)];
 }
 
 static LAST_DRAFT_MODE: AtomicUsize = AtomicUsize::new(0);

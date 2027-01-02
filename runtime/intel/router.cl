@@ -63,3 +63,74 @@ kernel void router3(global float *a, global const uint *p, global const uchar *w
     if (p[5] == 0 && p[3] == 1 && p[6] == 8192) bs_router_row(a, p, w, row, 0);
     else if (p[5] == 1 && p[3] == 256 && p[6] == 4096) bs_router_row(a, p, w, row, 1);
 }
+
+// Opt-in B3 candidate for the binary16 router. Keep router3 as its control.
+// One block read supplies the 128 weights of a block, and the weights of
+// the two following blocks are in flight during the arithmetic of this one.
+#ifndef BS_MAT_TEST
+#pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
+#endif
+
+// The value of bs_half_load for a binary16 pattern that is already loaded.
+static inline __attribute__((always_inline))
+float bs_half_widen(uint h) {
+    const uint sign = (h & 0x8000u) << 16;
+    const uint magnitude = h & 0x7fffu;
+    const uint bias = magnitude < 0x7c00u ? 112u : 224u;
+    const uint subnormal = as_uint((float)magnitude * 0x1p-24f);
+    return as_float(sign | (magnitude < 1024u ? subnormal : (magnitude << 13) + (bias << 23)));
+}
+
+// The same MAD order as one block of bs_router_row. Component j of each
+// read holds column b + lane + 16*j.
+static inline __attribute__((always_inline))
+bs_dense_sums bs_router_block(bs_dense_sums y, global const float *x, ushort8 codes, uint b) {
+    const uint8 x0 = intel_sub_group_block_read8((global const uint *)(x + b));
+    const uint8 x1 = intel_sub_group_block_read8((global const uint *)(x + 2048 + b));
+    const uint8 x2 = intel_sub_group_block_read8((global const uint *)(x + 4096 + b));
+    #pragma unroll 8
+    for (uint j = 0; j < 8; ++j) {
+        const float weight = bs_half_widen(codes[j]);
+        if (!b && !j) {
+            y.t0 = fma(weight, as_float(x0[0]), 0.0f);
+            y.t1 = fma(weight, as_float(x1[0]), 0.0f);
+            y.t2 = fma(weight, as_float(x2[0]), 0.0f);
+        } else {
+            y.t0 = bs_mad16(weight, as_float(x0[j]), y.t0);
+            y.t1 = bs_mad16(weight, as_float(x1[j]), y.t1);
+            y.t2 = bs_mad16(weight, as_float(x2[j]), y.t2);
+        }
+    }
+    return y;
+}
+
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(16, 1, 1)))
+kernel void router3_block(global float *a, global const uint *p, global const uchar *w) {
+    const uint row = get_group_id(0) + get_num_groups(0) * get_group_id(1);
+    if (row >= p[3] || get_group_id(2) || p[2] != 2048 || p[4] != 3 ||
+        p[7] || p[10] || p[11] != 1 || p[13] ||
+        p[5] != 1 || p[3] != 256 || p[6] != 4096) return;
+    global const float *x = a + p[0];
+    global const ushort *base = (global const ushort *)(w + row * p[6]);
+    bs_dense_sums y = {0.0f, 0.0f, 0.0f, 0.0f};
+    ushort8 next = intel_sub_group_block_read_us8(base);
+    ushort8 later = intel_sub_group_block_read_us8(base + 128);
+    #pragma unroll 1
+    for (uint b = 0; b < 2048 - 256; b += 128) {
+        const ushort8 now = next;
+        next = later;
+        later = intel_sub_group_block_read_us8(base + b + 256);
+        y = bs_router_block(y, x, now, b);
+    }
+    y = bs_router_block(y, x, next, 2048 - 256);
+    y = bs_router_block(y, x, later, 2048 - 128);
+    const float r0 = sub_group_reduce_add(y.t0);
+    const float r1 = sub_group_reduce_add(y.t1);
+    const float r2 = sub_group_reduce_add(y.t2);
+    if (!get_local_id(0)) {
+        global float *out = a + p[1] + row;
+        out[0] = r0;
+        out[p[3]] = r1;
+        out[2*p[3]] = r2;
+    }
+}

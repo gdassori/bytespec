@@ -6,7 +6,7 @@
 
 _Static_assert(ARENA == 66u*1024*1024, "Four recurrent state slots must fit");
 _Static_assert(GROUP_DOWN4 == 110 && GROUP_GU2_BLOCK == 111, "Expert kernel ABI changed");
-_Static_assert(MAT8_QUAD == 112 && DELTA16_B3 == 113 && TILE3_PLANES_BLOCK == 114 && GROUP_GU_WG32 == 115 && QKV4_ADJACENT == 116 && QKV4_STRIPED == 117 && QKV2_S3072 == 118 && QKV2_S6144 == 119 && MIX_S2048 == 120 && MIX_S4096 == 121 && GROUP_GU_S256 == 122 && KERNELS == GROUP_GU_S256, "Draft kernel ABI changed");
+_Static_assert(MAT8_QUAD == 112 && DELTA16_B3 == 113 && TILE3_PLANES_BLOCK == 114 && GROUP_GU_WG32 == 115 && QKV4_ADJACENT == 116 && QKV4_STRIPED == 117 && QKV2_S3072 == 118 && QKV2_S6144 == 119 && MIX_S2048 == 120 && MIX_S4096 == 121 && GROUP_GU_S256 == 122 && DENSE3_BLOCK == 123 && ROUTER3_BLOCK == 124 && KERNELS == ROUTER3_BLOCK, "Draft kernel ABI changed");
 _Static_assert(TILE3_QKV == 108 && TILE3_MIXER == 109, "Fixed kernel ABI changed");
 _Static_assert(REUSE_TRIPLE == 22 && REUSE_PAIR == 23, "Verification ABI changed");
 _Static_assert(TRIPLE_BASE == 24 && TRIPLE_DOWN2 == 25 && TRIPLE_SIGNED == 26 &&
@@ -29,7 +29,7 @@ _Static_assert(QUAD_DELTA == 32 && QUAD_BOTH == 33 && TRACE_QUAD_BOTH == 34 &&
                TRIPLE_MIXER_READS == 64 && TRACE_MIXER_READS == 65 &&
                TRIPLE_DELTA_MIXER == 66 && TRACE_DELTA_MIXER == 67 &&
                TRIPLE_GU_WG32 == 68 && TRIPLE_DM_QKV_FIXED == 69 && TRIPLE_DM_QKV_BLOCK == 70 &&
-               TRIPLE_QKV4_ADJACENT == 71 && TRIPLE_QKV4_STRIPED == 72 && TRIPLE_QKV2_S3072 == 73 && TRIPLE_QKV2_S6144 == 74 && TRIPLE_MIX_S2048 == 75 && TRIPLE_MIX_S4096 == 76 && TRIPLE_QGU_BLOCK == 77 && TRIPLE_QGU_S256 == 78 && TRIPLE_JOIN_SHARED == 79 && TRIPLE_JOIN_ALL == 80 && TRIPLE_POOL_UP == 81 && TRIPLE_POOL_BOTH == 82 && TRIPLE_POOL_SHARED == 83 && TRIPLE_POOL_SSM == 84 && TRIPLE_OVERLAP == 85 && TRIPLE_OVERLAP_ONCE == 86 && LISTS == 87 && MTP_FULL == LISTS &&
+               TRIPLE_QKV4_ADJACENT == 71 && TRIPLE_QKV4_STRIPED == 72 && TRIPLE_QKV2_S3072 == 73 && TRIPLE_QKV2_S6144 == 74 && TRIPLE_MIX_S2048 == 75 && TRIPLE_MIX_S4096 == 76 && TRIPLE_QGU_BLOCK == 77 && TRIPLE_QGU_S256 == 78 && TRIPLE_JOIN_SHARED == 79 && TRIPLE_JOIN_ALL == 80 && TRIPLE_POOL_UP == 81 && TRIPLE_POOL_BOTH == 82 && TRIPLE_POOL_SHARED == 83 && TRIPLE_POOL_SSM == 84 && TRIPLE_OVERLAP == 85 && TRIPLE_NARROW_BLOCK == 86 && TRIPLE_OVERLAP_ONCE == 87 && LISTS == 88 && MTP_FULL == LISTS &&
                MTP_PRIME == LISTS+1 && MTP_QUAD_FULL == LISTS+2 &&
                MTP_QUAD_PRIME == LISTS+3 && MTP_POOL_FULL == LISTS+4 &&
                MTP_POOL_PRIME == LISTS+5 && ALL_LISTS == LISTS+6, "Quad and draft lists overlap");
@@ -1006,6 +1006,23 @@ static void long_context(void) {
 int main(void) {
     overlap_rules();
     Matrix shared_gate = {.kind=66, .depth=1, .width=2048, .rows=512};
+    // Only the narrow list rebinds, and only these three projections.
+    const Matrix down = {.kind=66, .depth=1, .width=8192, .rows=260};
+    const Matrix router = {.kind=1, .depth=1, .width=2048, .rows=256};
+    const U narrow = TRIPLE_NARROW_BLOCK;
+    assert(narrow_block(narrow, DENSE3, down, 0) == DENSE3_BLOCK);
+    assert(narrow_block(narrow, DENSE3, shared_gate, 1) == DENSE3_BLOCK);
+    assert(narrow_block(narrow, ROUTER3, router, 0) == ROUTER3_BLOCK);
+    assert(narrow_block(narrow, DENSE3, shared_gate, 0) == DENSE3);
+    assert(narrow_block(narrow, DENSE3, (Matrix){.kind=66, .depth=1, .width=512, .rows=2048}, 1) == DENSE3);
+    assert(narrow_block(narrow, ROUTER3, (Matrix){.kind=0, .depth=1, .width=2048, .rows=1}, 0) == ROUTER3);
+    assert(narrow_block(narrow, TILE3_PLANES_BLOCK, down, 0) == TILE3_PLANES_BLOCK);
+    for (U v=0; v<LISTS; ++v) if (v != narrow)
+        assert(narrow_block(v, DENSE3, down, 1) == DENSE3 && narrow_block(v, ROUTER3, router, 0) == ROUTER3);
+    U level = 0;
+    const Command joined[2] = {{.op=16, .p={1000, 20000, 2048, 256, 3, 1}},
+                               {.op=16, .p={1000, 30000, 2048, 512, 3, 66, [29]=1}}};
+    assert(join_level(narrow, joined, 1, &level) && !level);
     assert(extra_shape(1, shared_gate) && !extra_shape(2, shared_gate));
     assert(extra_shape(2, (Matrix){.kind=66, .depth=1, .width=4096, .rows=2048}));
     assert(!extra_shape(3, shared_gate));
