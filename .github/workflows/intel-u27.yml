@@ -138,6 +138,10 @@ jobs:
             -ffunction-sections -fdata-sections -Wl,--gc-sections "$root/tests/attention_record.c" \
             -lm -o attention_record
           ./attention_record
+          cc -std=c11 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror -pthread \
+            "$root/tests/shared_rate_host.c" -lm -o shared_rate_host
+          ./shared_rate_host | python3 -c 'import json, sys; r = json.load(sys.stdin); assert len(r["processors"]) == 7 and len(r["results"]) == 9'
+          if WRONG_GPU=1 ./shared_rate_host; then exit 1; fi
           cc -std=c11 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror -fopenmp \
             -ffunction-sections -fdata-sections -Wl,--gc-sections "$root/tests/mtp_host.c" \
             -lm -o mtp_host
@@ -208,6 +212,10 @@ jobs:
             "$root/cold.c" target.o -lze_loader -lm -o bytespec-memory-probe
           ldd ./bytespec-memory-probe
           sha256sum ./bytespec-memory-probe
+          cc -std=c11 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror -pthread -Wl,-z,noexecstack \
+            "$root/shared_rate.c" target.o -lze_loader -lm -o bytespec-shared-rate
+          ldd ./bytespec-shared-rate
+          sha256sum ./bytespec-shared-rate
       - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:
           name: bytespec-b3-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -224,5 +232,11 @@ jobs:
         with:
           name: bytespec-memory-probe-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/intel-target/bytespec-memory-probe
+          if-no-files-found: error
+          retention-days: 3
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: bytespec-shared-rate-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/intel-target/bytespec-shared-rate
           if-no-files-found: error
           retention-days: 3
