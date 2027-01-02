@@ -40,6 +40,11 @@ class ReuseMatrixTests(unittest.TestCase):
         cls.host.simulate_reuse_gu2.argtypes, cls.host.simulate_reuse_gu2.restype = [ptr]*7, U
         cls.host.simulate_reuse_gu2_block.argtypes, cls.host.simulate_reuse_gu2_block.restype = [ptr]*7, U
         cls.host.simulate_reuse_gu2_wg32.argtypes, cls.host.simulate_reuse_gu2_wg32.restype = [ptr]*7, U
+        cls.host.simulate_reuse_gu2_signed.argtypes, cls.host.simulate_reuse_gu2_signed.restype = [ptr]*7, U
+        cls.host.simulate_reuse_down4_signed.argtypes, cls.host.simulate_reuse_down4_signed.restype = [ptr]*4, U
+        cls.host.recode_signed.argtypes, cls.host.recode_signed.restype = [U, U, ct.c_size_t, ptr, ptr], ct.c_int
+        cls.host.check_signed_words.argtypes, cls.host.check_signed_words.restype = [ct.c_int], U
+        cls.host.probe_signed_grid.argtypes, cls.host.probe_signed_grid.restype = [ptr, ct.c_int, U, U, U], None
         for fn, args in (
                 (cls.host.pack, [U, U, U, ptr, ptr]),
                 (cls.host.simulate, [ptr, ptr, ptr, U]),
@@ -337,6 +342,115 @@ class ReuseMatrixTests(unittest.TestCase):
                     self.assertEqual(self.host.simulate_reuse_down2(self.arena, self.down, None, (U*24)(1)), 0)
                     self.assertEqual(self.host.simulate_reuse_down4(self.arena, self.down, None, (U*24)(1)), 0)
             self.arena[i] = before
+
+    def recoded(self, kind, width, packed):
+        stride = 200 if width == 512 else 528 if kind == 67 else 800
+        out = ct.create_string_buffer(len(packed))
+        self.assertEqual(self.host.recode_signed(kind, width, len(packed)//stride, packed, out), 1)
+        self.assertNotEqual(out.raw, packed.raw)
+        # In-place recoding must produce the same bytes.
+        again = ct.create_string_buffer(packed.raw, len(packed))
+        self.assertEqual(self.host.recode_signed(kind, width, len(packed)//stride, again, again), 1)
+        self.assertTrue(again.raw == out.raw)
+        return out
+
+    def test_signed_layout_decodes_every_lane_word(self):
+        # 3^8 ternary and 5^8 five-level words are valid. All remaining
+        # 16-bit and 24-bit patterns must be rejected before any write.
+        self.assertEqual(self.host.check_signed_words(0), 3**8)
+        self.assertEqual(self.host.check_signed_words(1), 5**8)
+
+    def test_signed_recode_rejects_bad_arguments_without_writing(self):
+        packed = self.weights(67, 2048, 1)
+        out = ct.create_string_buffer(b"\xa5"*len(packed), len(packed))
+        untouched = out.raw
+        view = (ct.c_char*len(packed)).from_buffer(packed)
+        for kind, width, rows, src, dst in (
+                (66, 2048, 512, packed, out), (67, 2048, 0, packed, out), (67, 1024+128, 512, packed, out),
+                (67, 2048, 512, None, out), (67, 2048, 512, packed, None),
+                (67, 2048, 511, packed, ct.byref(view, 528))):
+            with self.subTest(kind=kind, width=width, rows=rows):
+                self.assertEqual(self.host.recode_signed(kind, width, rows, src, dst), 0)
+        # A single invalid digit in the final row rejects the whole tensor.
+        packed[511*528 + 15*32 + 16 + 15] = b"\xc0"
+        self.assertEqual(self.host.recode_signed(67, 2048, 512, packed, out), 0)
+        self.assertTrue(out.raw == untouched)
+
+    def test_signed_gu2_matches_control_for_both_tiers_and_ranks(self):
+        # Same schedule as the paired control: ranks 0/1 hold three tokens,
+        # ranks 12/13 two, and the rest one, over both quantizers.
+        experts = list(dict.fromkeys(self.selection))
+        order = [*range(8), 0, 1, *range(8, 14), 0, 1, 12, 13, 2, 3, 14, 5]
+        ids = [experts[i] for i in order]
+        self.arena[:24] = ids
+        groups = (U*24)(*(w for w in members_for(ids) if w))
+        self.assertEqual(groups[:2], [0x110901, 0x120a02])
+        self.assertEqual(groups[12:15], [0x130f, 0x1410, 23])
+        kinds = ((67, 8), (64, 7))*2
+        weights = [self.weights(kind, 2048, planes) for kind, planes in kinds]
+        signed = [self.recoded(kind, 2048, w) for (kind, _), w in zip(kinds, weights)]
+        tiers = {self.arena[32+e] != -1 for e in ids}
+        self.assertEqual(tiers, {True, False})
+        expected = type(self.arena).from_buffer_copy(self.arena)
+        for token in range(3):
+            serial = type(self.gu).from_buffer_copy(self.gu)
+            serial[0] += token*2048
+            serial[1] += token*8*512
+            serial[16] += token*8*512
+            serial[4] = 1
+            serial[8] += token*8
+            self.host.simulate_gu(expected, serial, *weights)
+        self.gu[4], self.gu[20] = 3, 1
+        control = type(self.arena).from_buffer_copy(self.arena)
+        self.assertEqual(self.host.simulate_reuse_gu2(control, self.gu, *weights, groups), 2*24*512)
+        result = type(self.arena).from_buffer_copy(self.arena)
+        self.assertEqual(self.host.simulate_reuse_gu2_signed(result, self.gu, *signed, groups), 2*24*512)
+        self.assertTrue(bytes(result) == bytes(control))
+        self.assertTrue(bytes(result) == bytes(expected))
+        # The layouts are not interchangeable: the control must not
+        # reproduce the result from recoded rows.
+        wrong = type(self.arena).from_buffer_copy(self.arena)
+        self.host.simulate_reuse_gu2(wrong, self.gu, *signed, groups)
+        self.assertFalse(bytes(wrong) == bytes(expected))
+
+    def test_signed_down4_matches_control_with_independent_scales(self):
+        # Triple at rank 0, pair at rank 12, singletons elsewhere. Vary
+        # all four scales per row, including zeros and subnormals.
+        experts = list(dict.fromkeys(self.selection))
+        order = [*range(8), 0, *range(8, 15), 0, 1, 2, 3, 4, 12, 5, 6]
+        ids = [experts[i] for i in order]
+        self.arena[:24] = ids
+        groups = (U*24)(*(w for w in members_for(ids) if w))
+        self.assertEqual((groups[0], groups[12], groups[14]), (0x110901, 0x160e, 16))
+        scales = (0., -0., 2**-24, -2**-17, 0.15, -0.25, 0.7, -3.5, 65504.)
+        weights = self.weights(64, 512, 15)
+        for row in range(15*2048):
+            struct.pack_into("<4e", weights, row*200+192, *self.rng.sample(scales, 4))
+        signed = self.recoded(64, 512, weights)
+        expected = self.serial_down3(weights)
+        self.down[4], self.down[20] = 3, 1
+        control = type(self.arena).from_buffer_copy(self.arena)
+        self.assertEqual(self.host.simulate_reuse_down4(control, self.down, weights, groups), 24*2048)
+        result = type(self.arena).from_buffer_copy(self.arena)
+        self.assertEqual(self.host.simulate_reuse_down4_signed(result, self.down, signed, groups), 24*2048)
+        self.assertTrue(bytes(result) == bytes(control))
+        self.assertTrue(bytes(result) == bytes(expected))
+
+    def test_signed_kernels_reject_invalid_geometry_before_reads(self):
+        self.gu[4] = self.down[4] = 3
+        self.gu[20] = self.down[20] = 1
+        for field in (2, 3, 4, 5, 6, 7, 10, 11, 12, 14, 15, 20):
+            bad = type(self.gu).from_buffer_copy(self.gu)
+            bad[field] ^= 1
+            self.assertEqual(self.host.simulate_reuse_gu2_signed(None, bad, *([None]*5)), 0)
+        for field in (2, 3, 4, 5, 6, 7, 10, 11, 12, 20):
+            bad = type(self.down).from_buffer_copy(self.down)
+            bad[field] ^= 1
+            self.assertEqual(self.host.simulate_reuse_down4_signed(None, bad, None, None), 0)
+        for down, params, x in ((0, self.gu, 256), (1, self.down, 512)):
+            for grid in ((x-1, 1, 12), (x+1, 1, 12), (x, 2, 12), (x, 1, 11), (x, 1, 13)):
+                with self.subTest(down=down, grid=grid):
+                    self.host.probe_signed_grid(params, down, *grid)
 
     def test_compact_geometry(self):
         for batch in (2, 3, 4):
