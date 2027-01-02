@@ -222,7 +222,8 @@ fn write_evidence(trials:&[b3::Trial], ids:&[u32;65], teacher:[u32;64],
     let run=env::var("GITHUB_RUN_ID").ok().and_then(|v| v.parse::<u64>().ok()).ok_or_else(invalid)?;
     let reference=record::Reference {first:ids[0],tokens:ids[1..].try_into().unwrap(),teacher:Some(teacher)};
     let calls=std::array::from_fn::<_, {ORDER.len()}, _>(|i| record::Dispatches {
-        serial: serial as u64, verify: verify[i] as u64, draft: 40,
+        // The prefetch recorder requires 2 * 40 + 1 extra launches.
+        serial: serial as u64, verify: verify[i] as u64 + if matches!(ORDER[i], F) { 81 } else { 0 }, draft: 40,
         prime: match ORDER[i] { B => 10, _ => 11 },
     });
     record::write_per_trial(&out.join("mtp4.json"),"causal_mtp3_delta_mixer_fp16",
