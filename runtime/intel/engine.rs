@@ -278,7 +278,8 @@ impl<'a> Session<'a> {
     pub fn chat<G: Gather>(&mut self, gather: &mut G, rounds: &[Vec<u32>], count: usize)
         -> Result<(Vec<Run>, Vec<u32>), Error<G::Error>>
     {
-        let total: usize = rounds.iter().map(|r| r.len() + count + 1).sum();
+        let total = rounds.iter().try_fold(0usize, |sum, r| sum.checked_add(r.len())?.checked_add(count)?.checked_add(1))
+            .unwrap_or(usize::MAX);
         // The last token of the last reply is never read.
         if self.capacity == SLOTS || count == 0 || rounds.iter().any(Vec::is_empty)
             || !(1..=self.capacity as usize + 1).contains(&total) || self.prepare_mtp_pool() == 0
