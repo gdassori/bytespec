@@ -61,7 +61,7 @@ fn peak_rss() -> io::Result<u64> {
 }
 
 /// 1,000 prompt tokens, then 256 decoded tokens on the fastest arm, three
-/// times, then the shorter prompts. Nothing is printed unless every trial
+/// times, then the shorter prompts and a chat of four messages. Nothing is printed unless every trial
 /// repeats the serial reference.
 fn milestone(root: &std::path::Path, prompt: &[u32], prompt_sha256: &str) -> io::Result<()> {
     use milestone::{DECODE, LENGTHS, PROMPT};
@@ -147,6 +147,27 @@ fn milestone(root: &std::path::Path, prompt: &[u32], prompt_sha256: &str) -> io:
             }
             text += &milestone::length_record(trial, tokens, &run);
         }
+    }
+    // The chat is read in parts, so its check is one serial pass over all of it.
+    let rounds = milestone::chat_rounds().map_err(|reason| { eprintln!("chat: {reason}"); invalid() })?;
+    let mut chat: Option<(Vec<b3::Run>, Vec<u32>)> = None;
+    for trial in 0..3 {
+        eprintln!("chat trial {trial}");
+        let (runs, transcript) = session.chat(&mut model.gather, &rounds, milestone::CHAT).map_err(|_| invalid())?;
+        memory.push(guard::available_kib()?);
+        let winners = match &chat {
+            Some((_, winners)) => winners.clone(),
+            None => {
+                let (_, read) = transcript.split_last().ok_or_else(invalid)?;
+                session.serial_winners(&mut model.gather, read, 0).map_err(|_| invalid())?
+            }
+        };
+        if let Err(reason) = milestone::check_chat(&runs, &rounds, &winners, chat.as_ref().map(|c| &c.0[..])) {
+            eprintln!("chat trial {trial}: {reason}");
+            return Err(invalid());
+        }
+        text += &milestone::chat_records(trial, &runs, &rounds);
+        chat.get_or_insert((runs, winners));
     }
     text += &milestone::memory_record(memory_before, &memory).ok_or_else(invalid)?;
     guard::finish(&core_guard,&table_guard)?;

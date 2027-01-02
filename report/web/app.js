@@ -235,6 +235,18 @@ function trends() {
     ["Whole test", "seconds, lower is better", r => all(r.total_s), 1]], longRuns);
 }
 
+function engineSizes(sizes) {
+  if (!sizes) return;
+  $("#size-link").href = sizes.url;
+  $("#size-own-link").href = sizes.bytespec_url;
+  $("#size-own-link").textContent = `the long test of #${sizes.bytespec_pr}`;
+  const cells = values => (values || [null, null, null]).map((x, i) => `<td>${x == null ? '<span class="none">–</span>' : fix(x, i === 1 && x < 10 ? 2 : 1)}</td>`).join("");
+  $("#engine-sizes").innerHTML = table(["Test", "ByteSpec: prompt, tok/s", "First token, s", "Generation, tok/s", "Processor: prompt, tok/s", "First token, s", "Generation, tok/s", "Vulkan: prompt, tok/s", "First token, s", "Generation, tok/s"],
+    sizes.rows.map(r => `<tr><td>${esc(r.test)}</td>${cells(r.bytespec)}${cells(r.processor)}${cells(r.vulkan)}</tr>`));
+  $("#engine-agreement").innerHTML = table(["Program", "Same choice as ByteSpec", "Share"],
+    sizes.agreement.map(a => `<tr><td>${esc(a.name)}</td><td>${a.same} of ${a.of}</td><td>${fix(a.same / a.of * 100, 1)}%</td></tr>`));
+}
+
 function engines(others, runs) {
   const long = runs.at(-1), short = data.at(-1), serial = data.filter(v => v.arm === "fp16" && !v.speculation).at(-1);
   $("#engines").hidden = !others.length || !long;
@@ -337,7 +349,7 @@ function exportCSV() {
 fetch("data.json").then(r => { if (!r.ok) throw Error(r.status); return r.json(); }).then(json => {
   data = json.versions; longRuns = json.long_runs; selected = data.length - 1;
   $("#report").hidden = false;
-  stats(); comparisons(); costs(); memory(); longTests(json.long_runs); engines(json.other_engines, json.long_runs); milestones(); log();
+  stats(); comparisons(); costs(); memory(); longTests(json.long_runs); engines(json.other_engines, json.long_runs); engineSizes(json.engine_sizes); milestones(); log();
   $$("[data-jump]").forEach(b => b.onclick = () => { selected = +b.dataset.jump; setRange("all"); if (location.hash === "#progress") route(); else location.hash = "progress"; });
   $$("[data-range]").forEach(b => b.onclick = () => setRange(b.dataset.range));
   $$("[data-log]").forEach(b => b.onclick = () => {
