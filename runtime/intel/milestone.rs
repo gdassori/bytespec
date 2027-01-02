@@ -325,7 +325,8 @@ pub fn launch_record(c: &LaunchCost) -> String {
 }
 
 /// One checked trial with every opt-in path at once: wide prompt windows,
-/// the attention kernels for long contexts and copied proposals.
+/// groups of 128 positions, batched draft rows, the attention kernels for
+/// long contexts and copied proposals.
 pub fn best_record(trial: usize, position: usize, run: &Run) -> String {
     let wall = run.elapsed_ns + run.warm_ns - run.first_token_ns;
     let blocks = |copied| run.steps.iter().filter(move |s| s.batch == 3 && s.copied == copied).count();

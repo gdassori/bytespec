@@ -1452,8 +1452,9 @@ Each record is one line of `key=value` pairs after its name:
   token IDs are in `prompts/chat-ids.txt`. The llama.cpp benchmark uses the
   same user messages, but each program continues from its own answers.
 - `best` and `best_chat` repeat the long test and the chat with every opt-in
-  path at once: wide prompt windows, the attention kernels for long contexts
-  and copied proposals. Every token must equal the serial reference. Copying
+  path at once: wide prompt windows, batched draft rows, the attention kernels
+  for long contexts and copied proposals. `best` also reads the prompt in
+  groups of 128 positions. Every token must equal the serial reference. Copying
   can change the blocks, so those of `best_chat` are compared only among its
   own trials. Each `best` run comes last in its trial, so a slowdown over
   time counts against it. Both keep the number of memory samples.
