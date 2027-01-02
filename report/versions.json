@@ -2,8 +2,24 @@
   "excluded": {
     "52949097747": "Repeat of the KV comparison, already covered by PR 129",
     "52955960900": "Ideal-input verification, repeated by run 52956911310",
-    "52959845146": "Known-token replay of expert reuse"
+    "52959845146": "Known-token replay of expert reuse",
+    "53233809494": "Long prompt test, listed under long_runs"
   },
+  "long_runs": [
+    {
+      "pr": 217,
+      "run": 53233809494,
+      "date": "2027-01-02",
+      "configuration": "overlap",
+      "prompt_tokens": 1000,
+      "decode_tokens": 256,
+      "prefill_tok_s": [44.16344, 44.2257, 44.14272],
+      "first_token_s": [22.679, 22.64, 22.67],
+      "decode_tok_s": [28.1151, 28.28407, 28.50198],
+      "proposals": 202,
+      "accepted": 153
+    }
+  ],
   "versions": [
     {
       "pr": 71,

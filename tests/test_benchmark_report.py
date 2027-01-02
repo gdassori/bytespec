@@ -182,5 +182,20 @@ class BuildTest(unittest.TestCase):
                 self.assertTrue("tok_s" in note or {"panel", "arm"} <= set(note))
 
 
+class LongRunTest(unittest.TestCase):
+    def test_long_runs_stay_out_of_the_short_series(self):
+        curated = json.loads((build.ROOT / "versions.json").read_text(encoding="utf-8"))
+        runs = build.long_runs(curated)
+        self.assertEqual(len(runs), len(curated["long_runs"]))
+        short = {run for version in curated["versions"] for run in version["runs"]}
+        for source, run in zip(curated["long_runs"], runs):
+            self.assertIn(str(source["run"]), curated["excluded"])
+            self.assertNotIn(source["run"], short)
+            self.assertNotIn("run", run)
+            self.assertEqual(len(run["decode_tok_s"]), len(run["first_token_s"]))
+            self.assertLessEqual(run["accepted"], run["proposals"])
+        self.assertEqual(build.long_runs({}), [])
+
+
 if __name__ == "__main__":
     unittest.main()

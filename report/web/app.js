@@ -174,6 +174,12 @@ function log() {
   $("#log").innerHTML = table(["Date, UTC", "PR", "Change", "tok/s", "Peak GB", "Measurement"], rows, [1, 2, 5]);
 }
 
+function longTests(runs) {
+  const mid = a => [...a].sort((x, y) => x - y)[a.length >> 1];
+  $("#long").innerHTML = table(["Date", "PR", "Configuration", "Wait for first token, s", "Prompt, tok/s", "Generation, tok/s", "Proposals accepted", "Trials", "Run"], runs.map(r => `<tr><td>${day(r.date)}</td><td class="left"><a href="${r.code}">#${r.pr}</a></td><td class="left"><code>${esc(r.configuration)}</code></td>
+    <td><b>${fix(mid(r.first_token_s), 1)}</b></td><td>${fix(mid(r.prefill_tok_s), 1)}</td><td><b>${fix(mid(r.decode_tok_s))}</b></td><td>${r.accepted} of ${r.proposals}</td><td>${r.decode_tok_s.length}</td><td><a href="${r.url}">Private</a></td></tr>`), [1, 2]);
+}
+
 function milestones() {
   const rows = data.map((v, i) => v.milestone ? `<li><div><b>${fix(v.tok_s)}</b><em>tok/s</em><span class="sub">${pr(v)}, ${day(v.date)}</span></div>
     <div><h3><button type="button" data-jump="${i}">${esc(v.milestone)}</button></h3><p>${esc(v.title === v.milestone ? "" : v.title + ". ")}${esc(v.note)}</p></div></li>` : "").reverse();
@@ -198,7 +204,7 @@ function exportCSV() {
 fetch("data.json").then(r => { if (!r.ok) throw Error(r.status); return r.json(); }).then(json => {
   data = json.versions; selected = data.length - 1;
   $("#report").hidden = false;
-  stats(); comparison(data.at(-1)); costs(); memory(); milestones(); log(); chart();
+  stats(); comparison(data.at(-1)); costs(); memory(); longTests(json.long_runs); milestones(); log(); chart();
   $$("[data-jump]").forEach(b => b.onclick = () => { selected = +b.dataset.jump; setRange("all"); $("#progress").scrollIntoView(); });
   $$("[data-range]").forEach(b => b.onclick = () => setRange(b.dataset.range));
   $$("[data-log]").forEach(b => b.onclick = () => {

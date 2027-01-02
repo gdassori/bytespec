@@ -12,7 +12,7 @@
 <body>
 <header><div class="wrap top">
   <a class="brand" href="#top">ByteSpec</a>
-  <nav aria-label="Sections"><a href="#progress">Progress</a><a href="#costs">GPU costs</a><a href="#memory">Memory</a><a href="#hardware">Hardware</a><a href="#versions">Versions</a></nav>
+  <nav aria-label="Sections"><a href="#progress">Progress</a><a href="#tests">Tests</a><a href="#costs">GPU costs</a><a href="#memory">Memory</a><a href="#hardware">Hardware</a><a href="#versions">Versions</a></nav>
   <button id="export" class="button" type="button">Export CSV</button>
 </div></header>
 <main class="wrap" id="top">
@@ -29,13 +29,45 @@
         <button type="button" data-range="all" aria-pressed="true">All</button>
         <button type="button" data-range="b3" aria-pressed="false">Since B3</button>
         <button type="button" data-range="last" aria-pressed="false">Last 10</button></div></div>
+    <p class="sub">Short test only: 64 tokens, no prompt, always the same text. Real use with a long prompt is slower, see <a href="#tests">what is measured</a>.</p>
     <p class="legend" id="legend"></p>
     <div id="chart"></div>
     <div id="detail" aria-live="polite"></div>
     <p class="hint" id="hint"></p>
   </section>
 
-  <section class="card" id="milestones"><h2>Milestones</h2><p class="sub">The most important changes, newest first. Select one to show it in the chart.</p>
+  <section class="card" id="tests"><h2>What is measured</h2>
+    <h3>Short test, used for every version since PR 118</h3>
+    <ul>
+      <li>It starts from one fixed start token, with no prompt, and generates 64 tokens. It says nothing about reading a prompt or about long contexts.</li>
+      <li>Every trial generates the same text, and the program is tuned on that same text. Other texts can be faster or slower, mainly because the share of accepted proposals changes.</li>
+      <li>The timer starts after the model is loaded and after the first token. Both are left out of the rate.</li>
+      <li>Each point is the median of one session, usually 6 trials in recent versions. If a version has two sessions, the point uses the last one and the text describes both.</li>
+      <li>Changes of a few percent are close to the variation between sessions. We compare configurations in the same session, in balanced order, and count how many pairs each one wins. We do not run a statistical test.</li>
+      <li>"Best median" is the highest of many measurements, so luck is part of it.</li>
+    </ul>
+    <h3>Long test, run by hand</h3>
+    <p class="sub">It reads a prompt of 1,000 tokens, an original story with a request to summarize it, and then generates 256 tokens. This is closer to real use, but it is still one text.</p>
+    <div class="scroll" id="long"></div>
+    <ul>
+      <li>The wait for the first token is long because the program reads only three prompt tokens at a time.</li>
+      <li>Generation is measured on its own, after that wait.</li>
+      <li>We read the summary of the first run. It was accurate, but it stopped in the middle of a sentence at the limit of 256 tokens. This is not a quality test.</li>
+    </ul>
+    <h3>What "same output" means</h3>
+    <ul>
+      <li>Optimized versions must give exactly the same tokens as the plain path of this program, which runs one token at a time.</li>
+      <li>The 32-bit cache path gives the same tokens as our own CPU program. Since PR 129 the tests use a 16-bit cache, and its 64-token text is different from the 32-bit one. We have not measured whether that affects quality.</li>
+      <li>Tokens are always the most likely choice. Random sampling has not been tested.</li>
+    </ul>
+    <h3>Not tested</h3>
+    <ul>
+      <li>Battery power, other laptops, several requests at once, or contexts above 1,256 tokens.</li>
+      <li>Answer quality on a standard test set.</li>
+      <li>Other inference programs under the same conditions. This page makes no claim of being faster than any of them.</li>
+    </ul></section>
+
+  <section class="card" id="milestones"><h2>Milestones</h2><p class="sub">Changes we chose to highlight, newest first. Not all of them made it faster, and the speeds come from different sessions. Select one to show it in the chart.</p>
     <ol id="milestone-list"></ol></section>
 
   <section class="card"><h2 id="compare-title"></h2><p class="sub" id="compare-note"></p><div class="scroll" id="compare"></div></section>
@@ -70,7 +102,7 @@
 
   <section class="method"><h2>How to read these numbers</h2>
     <p>The first two versions use a short test on one E-core. From PR 118 on, a standalone runtime generates 64 tokens in a single sequence. The two protocols are not directly comparable.</p>
-    <p>Each point is the median of all timed trials of the named configuration. GPU frequency varies between sessions, so compare a version with the control measured in the same session before comparing it with an older version.</p>
+    <p>Each point is the median of the timed trials of the named configuration in its last session. GPU frequency varies between sessions, so compare a version with the control measured in the same session before comparing it with an older version.</p>
     <p>Total time includes proposals, verification, rejected tokens, cache rollback and the final serial steps. Tests that replay known tokens are left out, and so are failed sessions.</p>
     <p>B3 means that each verification block covers three positions: the current token and two proposals. MTP is the model's trained block for proposing the next tokens.</p>
     <p>The numbers are extracted from benchmark evidence after its checksums are verified. Benchmark sessions run in a private repository, so links to them need access. An entry marked as not reviewed was imported automatically and shows the fastest configuration in its session.</p></section>

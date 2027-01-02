@@ -98,6 +98,13 @@ def assemble(records, curated):
     return sorted(result, key=lambda e: e["date"])
 
 
+def long_runs(curated):
+    """Long prompt tests are entered by hand and never mixed with the 64-token series."""
+    return [{**{k: v for k, v in r.items() if k != "run"},
+             "code": f"{PUBLIC}/pull/{r['pr']}", "url": f"{PRIVATE}/actions/runs/{r['run']}"}
+            for r in curated.get("long_runs", [])]
+
+
 def build(records, output):
     loaded = {int(p.stem): json.loads(p.read_text(encoding="utf-8")) for p in records.glob("*.json")}
     curated = json.loads((ROOT / "versions.json").read_text(encoding="utf-8"))
@@ -105,7 +112,8 @@ def build(records, output):
     if not entries:
         raise ValueError("No measurements to publish")
     shutil.copytree(ROOT / "web", output, dirs_exist_ok=True)
-    (output / "data.json").write_text(json.dumps({"versions": entries}, separators=(",", ":")),
+    (output / "data.json").write_text(json.dumps({"versions": entries, "long_runs": long_runs(curated)},
+                                                     separators=(",", ":")),
                                       encoding="utf-8")
     print(f"{len(entries)} versions, latest {entries[-1]['tok_s']:.2f} tok/s")
     return entries
