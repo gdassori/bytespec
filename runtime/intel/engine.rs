@@ -18,6 +18,9 @@ pub enum Qkv {
     NarrowSplit = 90,
     /// The narrow list with a prefetch of mixer up beside every mixer down.
     Prefetch = 91,
+    /// The narrow list with the long-context attention kernels in the place
+    /// of op12. Same caches and output bits. It has its own headless twin.
+    LongAttention = 92,
     OverlapOnce = 86,
 }
 
@@ -37,6 +40,8 @@ const NARROW_ROUTER: u32 = 89;
 /// Base of the headless prefill list, recorded for long contexts only.
 /// It is the fastest verifier list, and `generate` pairs it with the pooled draft.
 const PREFILL: u32 = Qkv::NarrowBlock as u32;
+/// The opt-in attention list prefills the same way, on a twin of its own.
+const ATTENTION: u32 = Qkv::LongAttention as u32;
 
 /// TG64 verifier schedules with the same pooled draft and command count.
 #[derive(Clone, Copy)]
@@ -175,9 +180,10 @@ impl<'a> Session<'a> {
                                    (Qkv::NarrowBlock as u32, overlapped[0]),
                                    (Qkv::NarrowSplit as u32, overlapped[0]),
                                    (Qkv::Prefetch as u32, overlapped[0]),
+                                   (ATTENTION, overlapped[0]),
                                    (Qkv::OverlapOnce as u32, overlapped[1])] {
             let (raw, count) = (target.0.as_ptr(), program.len() as u32);
-            let fused = if keep != 0 && variant == PREFILL {
+            let fused = if keep != 0 && (variant == PREFILL || variant == ATTENTION) {
                 bs_record_prefill(raw, variant, keep, count, program.as_ptr())
             } else {
                 bs_record(raw, variant, count, program.as_ptr())
@@ -301,8 +307,8 @@ impl<'a> Session<'a> {
 
     /// Prefill `prompt` through the verifier lists, then decode `count`
     /// tokens after the first prediction. Both must fit the capacity. Full
-    /// windows before the last one skip the output head on the PREFILL arm,
-    /// which also uses the pooled draft weights.
+    /// windows before the last one skip the output head on the PREFILL arm
+    /// and on `Qkv::LongAttention`, which also use the pooled draft weights.
     pub fn generate<G: Gather>(&mut self, gather: &mut G, mode: Qkv, prompt: &[u32], count: usize)
         -> Result<Run, Error<G::Error>>
     {
@@ -311,7 +317,7 @@ impl<'a> Session<'a> {
         }
         let target = self.target.0.as_ptr();
         let draft = self.draft.0.as_ptr();
-        let best = self.capacity != SLOTS && mode as u32 == PREFILL;
+        let best = self.capacity != SLOTS && matches!(mode as u32, PREFILL | ATTENTION);
         // Allocated on the first use, outside the timed interval.
         if best && self.prepare_mtp_pool() == 0 { return Err(Error::InvalidPrompt); }
         let begin = std::time::Instant::now();

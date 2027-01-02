@@ -34,6 +34,7 @@ struct Mock {
     pooled: bool,
     kv_prime: bool,
     headless: u32,
+    attention_twin: bool,
     /// Accept the serial tail at any cursor, not only at the end of TG64.
     any_tail: bool,
     /// Predict with `cycle` and accept any proposals that match it.
@@ -465,9 +466,14 @@ unsafe extern "C" fn bs_record(e: *mut c_void, arm: u32, count: u32, program: *c
 #[no_mangle]
 unsafe extern "C" fn bs_record_prefill(e: *mut c_void, arm: u32, keep: u32, count: u32, program: *const Command) -> u32 {
     let m = &mut *e.cast::<Mock>();
-    // Long contexts only, once, on the narrow list.
-    if CONTEXT.lock().unwrap().is_empty() || m.headless != 0 || arm != 88 { return 0; }
-    m.headless = keep;
+    // Long contexts only, once on the narrow list and then once on the
+    // attention list, with the same head.
+    if CONTEXT.lock().unwrap().is_empty() { return 0; }
+    match arm {
+        88 if m.headless == 0 => m.headless = keep,
+        92 if m.headless == keep && !m.attention_twin => m.attention_twin = true,
+        _ => return 0,
+    }
     bs_record(e, arm, count, program)
 }
 
@@ -484,9 +490,9 @@ unsafe extern "C" fn bs_reset(e: *mut c_void, _: *const f32, _: usize, arm: u32)
     m.cursor = 0;
     LAST_TARGET_MODE.store(arm as usize, Ordering::Relaxed);
     let n = if m.headless == 0 { 3 } else { m.headless + 11 };
-    let base = [(2, 2), (4, 2), (66, 3), (68, 3), (84, 3), (85, n), (88, n), (90, n), (91, n), (86, 3)];
+    let base = [(2, 2), (4, 2), (66, 3), (68, 3), (84, 3), (85, n), (88, n), (90, n), (91, n), (92, n), (86, 3)];
     let extra = m.recorded.strip_prefix(&base[..]);
-    m.bad = !matches!(arm,66|68|84|85|86|87|88|89|90|91) ||
+    m.bad = !matches!(arm,66|68|84|85|86|87|88|89|90|91|92) ||
         !(extra == Some(&[(87, 3), (89, 3)][..]) || (arm != 87 && arm != 89 && extra == Some(&[][..])));
 }
 
@@ -565,6 +571,9 @@ fn session_records_both_widths_resets_and_releases() {
     let prefetch = session.qkv_trial(&mut Source, engine::Qkv::Prefetch).unwrap();
     assert_eq!(modes(), (91, 1));
     assert!(prefetch.matches_replay(&control));
+    let attention = session.qkv_trial(&mut Source, engine::Qkv::LongAttention).unwrap();
+    assert_eq!(modes(), (92, 1));
+    assert!(attention.matches_replay(&control));
     assert!(router.matches_replay(&control));
     use engine::PooledVerifier::{Narrow, NarrowRouter, NarrowSplit, Overlap, Prefetch, Router};
     for (mode, target) in [(Router, 87), (NarrowRouter, 89), (Narrow, 88), (Overlap, 85), (NarrowSplit, 90), (Prefetch, 91), (NarrowRouter, 89)] {
@@ -650,6 +659,11 @@ fn session_records_both_widths_resets_and_releases() {
     let skipped = session.generate(&mut Source, engine::Qkv::NarrowBlock, &PROMPT, 9).unwrap();
     assert_eq!((ARM.load(Ordering::Relaxed), LAST_DRAFT_MODE.load(Ordering::Relaxed)), (88, 2));
     assert_eq!((skipped.first, &skipped.tokens, skipped.prefill_queue_ns), (run.first, &run.tokens, run.prefill_queue_ns));
+    assert_eq!(SKIPPED.swap(0, Ordering::Relaxed), 1);
+    // So does the attention arm, on its own headless list.
+    let attention = session.generate(&mut Source, engine::Qkv::LongAttention, &PROMPT, 9).unwrap();
+    assert_eq!((ARM.load(Ordering::Relaxed), LAST_DRAFT_MODE.load(Ordering::Relaxed)), (92, 2));
+    assert_eq!((attention.first, &attention.tokens, attention.prefill_queue_ns), (run.first, &run.tokens, run.prefill_queue_ns));
     assert_eq!(SKIPPED.swap(0, Ordering::Relaxed), 1);
     // The serial reference feeds each winner back through the one-position list.
     assert_eq!(session.reference(&mut Source, &PROMPT, 9).unwrap(), (501..=510).collect::<Vec<_>>());

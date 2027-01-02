@@ -19,10 +19,12 @@ enum { ARENA = 66u*1024*1024, FRAME = 3456, HIDDEN = 8192, VOCAB = 248320,
        GROUP_DOWN4 = 110, GROUP_GU2_BLOCK = 111, MAT8_QUAD = 112,
        DELTA16_B3 = 113, TILE3_PLANES_BLOCK = 114, GROUP_GU_WG32 = 115, QKV4_ADJACENT = 116, QKV4_STRIPED = 117,
        QKV2_S3072 = 118, QKV2_S6144 = 119, MIX_S2048 = 120, MIX_S4096 = 121, GROUP_GU_S256 = 122,
-       DENSE3_BLOCK = 123, ROUTER3_BLOCK = 124, DENSE3_SPLIT = 125, PREFETCH_LINES = 126, MTP_KV_PRIME_KERNEL = 127, KERNELS = MTP_KV_PRIME_KERNEL,
+       DENSE3_BLOCK = 123, ROUTER3_BLOCK = 124, DENSE3_SPLIT = 125, PREFETCH_LINES = 126, MTP_KV_PRIME_KERNEL = 127,
+       ATTENTION_SCORES = 128, ATTENTION_VALUES = 129, KERNELS = ATTENTION_VALUES,
        SIGNED_LIMIT = 1536u*1024*1024,
        LAYERS = 40, ROUTE_WORDS = 64*LAYERS,
        SLOTS = 65, MAX_CONTEXT = 2048, ROW_FLOATS = HIDDEN + 2*512*LAYERS,
+       ATTENTION_LAYERS = 10, ATTENTION_SCRATCH = 144*MAX_CONTEXT,
        EMBED = 17, WINNER = 18, CONTROL = 19, MAT_BASE = 20 };
 // Timestamped replays have their own lists. The throughput lists contain
 // no instrumentation. Paired verification stays separate from greedy trials.
@@ -47,9 +49,9 @@ enum { BASELINE, PAIRED, TUNED, HALF_INPUT, KV16, RESTORE_SHARED, RESTORE_MIXER,
        TRIPLE_QGU_BLOCK, TRIPLE_QGU_S256, TRIPLE_JOIN_SHARED, TRIPLE_JOIN_ALL,
        TRIPLE_POOL_UP, TRIPLE_POOL_BOTH, TRIPLE_POOL_SHARED, TRIPLE_POOL_SSM,
        TRIPLE_OVERLAP, TRIPLE_OVERLAP_ONCE, TRIPLE_POOL_ROUTER, TRIPLE_NARROW_BLOCK, TRIPLE_NARROW_ROUTER,
-       TRIPLE_NARROW_SPLIT, TRIPLE_PREFETCH, LISTS,
+       TRIPLE_NARROW_SPLIT, TRIPLE_PREFETCH, TRIPLE_ATTENTION, LISTS,
        MTP_FULL = LISTS, MTP_PRIME, MTP_QUAD_FULL, MTP_QUAD_PRIME, MTP_POOL_FULL, MTP_POOL_PRIME,
-       MTP_POOL_KV_PRIME, HEADLESS, ALL_LISTS };
+       MTP_POOL_KV_PRIME, HEADLESS, HEADLESS_ATTENTION, ALL_LISTS };
 enum { MTP_PREFIX = 12, MTP_COMMANDS = 41, MTP_ROW = 1280, MTP_ROWS = 40960,
        MTP_HC_BYTES = HIDDEN*sizeof(float), MTP_FRAME_BYTES = MTP_ROW+3*MTP_HC_BYTES };
 _Static_assert(MTP_FRAME_BYTES >= 4*FRAME && MTP_ROW % 64 == 0 && sizeof(float) == 4,
@@ -81,12 +83,12 @@ static int is_triple_trace(U variant) {
 
 static int is_triple(U variant) {
     return (variant >= TRIPLE_BASE && variant <= TRACE_TRIPLE_BOTH) ||
-           (variant >= TRIPLE_GU2 && variant <= TRIPLE_PREFETCH);
+           (variant >= TRIPLE_GU2 && variant <= TRIPLE_ATTENTION);
 }
 
 static int is_down4(U variant) {
     return variant == TRIPLE_DOWN4 || variant == TRACE_DOWN4 ||
-           (variant >= TRIPLE_SELECTIVE4 && variant <= TRIPLE_PREFETCH);
+           (variant >= TRIPLE_SELECTIVE4 && variant <= TRIPLE_ATTENTION);
 }
 
 static int is_fixed(U variant) {
@@ -94,13 +96,13 @@ static int is_fixed(U variant) {
 }
 
 static int is_selective(U variant) {
-    return variant >= TRIPLE_SELECTIVE && variant <= TRIPLE_PREFETCH;
+    return variant >= TRIPLE_SELECTIVE && variant <= TRIPLE_ATTENTION;
 }
 
 static int uses_fixed_delta(U variant) {
     return variant == TRIPLE_QKV_DELTA || variant == TRACE_QKV_DELTA ||
            variant == TRIPLE_DELTA_MIXER || variant == TRACE_DELTA_MIXER ||
-           variant == TRIPLE_GU_WG32 || (variant >= TRIPLE_DM_QKV_FIXED && variant <= TRIPLE_PREFETCH);
+           variant == TRIPLE_GU_WG32 || (variant >= TRIPLE_DM_QKV_FIXED && variant <= TRIPLE_ATTENTION);
 }
 
 static int is_block_gate_up(U variant) {
@@ -157,6 +159,7 @@ typedef struct {
     void *signed_weights[MAX_MAT];
     unsigned char *mix_pool, *extra_pool, *router_pool;
     U *prefetch_sink;
+    float *attention;
     void *pooled[MAX_MAT];
     U count, ordinal, hidden, winners, cursor, chosen, last_target, verifying, dispatches[ALL_LISTS];
     U mtp_perm, mtp_scores, mtp_updates, mtp_last_update, mtp_quad;
@@ -336,6 +339,8 @@ static ze_kernel_handle_t get_kernel(Engine *e, U op) {
         else if (op == DENSE3_SPLIT) strcpy(name, "dense3_split");
         else if (op == PREFETCH_LINES) strcpy(name, "prefetch_lines");
         else if (op == MTP_KV_PRIME_KERNEL) strcpy(name, "mtp_kv_prime");
+        else if (op == ATTENTION_SCORES) strcpy(name, "attention_scores");
+        else if (op == ATTENTION_VALUES) strcpy(name, "attention_values");
         else if (op >= MAT_BASE) snprintf(name, sizeof(name), "mat%u", op-MAT_BASE);
         else snprintf(name, sizeof(name), "op%u", op);
         ze_kernel_desc_t desc = {.stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName=name};
@@ -510,7 +515,7 @@ static int ssm_qkv(U width, U rows) {
 static U selective_tile(U variant, U width, U rows) {
     const int mixer_reads = variant == TRIPLE_MIXER_READS || variant == TRACE_MIXER_READS ||
                             variant == TRIPLE_DELTA_MIXER || variant == TRACE_DELTA_MIXER ||
-           variant == TRIPLE_GU_WG32 || (variant >= TRIPLE_DM_QKV_FIXED && variant <= TRIPLE_PREFETCH);
+           variant == TRIPLE_GU_WG32 || (variant >= TRIPLE_DM_QKV_FIXED && variant <= TRIPLE_ATTENTION);
     if (mixer_up(width, rows)) {
         if (variant == TRIPLE_MIX_S2048) return MIX_S2048;
         if (variant == TRIPLE_MIX_S4096) return MIX_S4096;
@@ -519,7 +524,7 @@ static U selective_tile(U variant, U width, U rows) {
     if (ssm_qkv(width, rows)) {
         if (variant == TRIPLE_QKV2_S3072 || variant == TRIPLE_MIX_S2048 || variant == TRIPLE_MIX_S4096 ||
             variant == TRIPLE_QGU_BLOCK || variant == TRIPLE_QGU_S256 ||
-            (variant >= TRIPLE_JOIN_SHARED && variant <= TRIPLE_PREFETCH)) return QKV2_S3072;
+            (variant >= TRIPLE_JOIN_SHARED && variant <= TRIPLE_ATTENTION)) return QKV2_S3072;
         if (variant == TRIPLE_QKV2_S6144) return QKV2_S6144;
         if (variant == TRIPLE_QKV4_ADJACENT) return QKV4_ADJACENT;
         if (variant == TRIPLE_QKV4_STRIPED) return QKV4_STRIPED;
@@ -682,7 +687,21 @@ static int mixer_down(Matrix m) {
 // `shared` is the recorder tag of the shared expert projections.
 static int uses_narrow(U variant) {
     return variant == TRIPLE_NARROW_BLOCK || variant == TRIPLE_NARROW_ROUTER ||
-           variant == TRIPLE_NARROW_SPLIT || variant == TRIPLE_PREFETCH;
+           variant == TRIPLE_NARROW_SPLIT || variant == TRIPLE_PREFETCH ||
+           variant == TRIPLE_ATTENTION;
+}
+
+// The attention list is the narrow list with two launches in the place of
+// every op12: attention_scores on one subgroup per 16 context positions,
+// position of the block and KV head, then attention_values on the grid of
+// op12. Both take the parameters of op12 and a scratch outside the arena.
+// The list has its own headless twin, so both can prefill in one session.
+static U headless_list(U variant) {
+    return variant == TRIPLE_ATTENTION ? HEADLESS_ATTENTION : HEADLESS;
+}
+
+static ze_group_count_t attention_grid(const Engine *e, U batch) {
+    return (ze_group_count_t){(context_rows(e)+15)/16, batch, 2};
 }
 
 static int uses_router_pool(U variant) {
@@ -887,7 +906,7 @@ static int accesses_conflict(const Access *a, const Access *b) {
 enum { LEVEL = 8 };
 static int join_level(U variant, const Command *commands, U i, U *first) {
     const Command *c = commands+i;
-    if (variant < TRIPLE_OVERLAP || variant > TRIPLE_PREFETCH || !i ||
+    if (variant < TRIPLE_OVERLAP || variant > TRIPLE_ATTENTION || !i ||
         (!c->p[29] && !c->p[31])) {
         *first = i;
         return 0;
@@ -962,7 +981,7 @@ static U record_list(Engine *e, U variant, U keep, U count, const Command *comma
     const int folded = (specialized && mode != TRIPLE_BASE) || quad_tiled;
     const U expected_tiles = folded ? 123u : 0u;
     U delta_count = 0, dense_count = 0, tile_count = 0, routers[2] = {0};
-    U joined = 0, level = 0, narrowed = 0, split = 0, prefetched = 0;
+    U joined = 0, level = 0, narrowed = 0, split = 0, prefetched = 0, attention = 0;
     U qkv_count = 0, mixer_count = 0, block_count = 0;
     U fused = 0, grouped = 0, projected = 0, selection = 0;
     U *members = NULL;
@@ -1071,10 +1090,10 @@ static U record_list(Engine *e, U variant, U keep, U count, const Command *comma
                     fail("Missing half input producer");
             }
             data = op == DENSE3_SIGNED || planar_tile3(op) ? e->signed_weights[cmd->weight] : m.data;
-            if ((variant >= TRIPLE_POOL_UP && variant <= TRIPLE_PREFETCH) && m.kind == 66 &&
+            if ((variant >= TRIPLE_POOL_UP && variant <= TRIPLE_ATTENTION) && m.kind == 66 &&
                 (mixer_up(m.width, m.rows) || (variant >= TRIPLE_POOL_BOTH && mixer_down(m))))
                 data = e->pooled[cmd->weight];
-            if ((variant >= TRIPLE_POOL_SHARED && variant <= TRIPLE_PREFETCH) &&
+            if ((variant >= TRIPLE_POOL_SHARED && variant <= TRIPLE_ATTENTION) &&
                 (cmd->p[30] == 1 || (variant >= TRIPLE_POOL_SSM && cmd->p[30] == 2))) {
                 if (!extra_shape(cmd->p[30], m) || op != DENSE3) fail("Unexpected pool binding");
                 data = e->pooled[cmd->weight];
@@ -1104,6 +1123,11 @@ static U record_list(Engine *e, U variant, U keep, U count, const Command *comma
                 fail("Invalid half scratch consumer");
         } else if (op == 11 || op == 12) {
             check_kv(e, cmd, batch, compact);
+            if (variant == TRIPLE_ATTENTION && op == 12) {
+                op = ATTENTION_VALUES;
+                data = e->attention;
+                ++attention;
+            }
             if (kv_prime && i == MTP_PREFIX-1) {
                 op = MTP_KV_PRIME_KERNEL;
                 groups.groupCountX = p[10];
@@ -1129,9 +1153,22 @@ static U record_list(Engine *e, U variant, U keep, U count, const Command *comma
             ZE(zeCommandListAppendWriteGlobalTimestamp(list, e->timestamps+i, NULL, 0, NULL));
             ZE(zeCommandListAppendBarrier(list, NULL, 0, NULL));
         }
+        // The scores are complete before any value subgroup reads them.
+        ze_kernel_handle_t scores = NULL;
+        ze_group_count_t grid = attention_grid(e, batch);
+        if (op == ATTENTION_VALUES) {
+            if (join) fail("Attention cannot overlap");
+            scores = bind_kernel(e, ATTENTION_SCORES, p, e->attention);
+            ZE(zeCommandListAppendLaunchKernel(list, scores, &grid, NULL, 0, NULL));
+            ZE(zeCommandListAppendBarrier(list, NULL, 0, NULL));
+        }
         ZE(zeCommandListAppendLaunchKernel(list, kernel, &groups, NULL, 0, NULL));
         if (i < keep) {
             if (!join) ZE(zeCommandListAppendBarrier(headless, NULL, 0, NULL));
+            if (scores) {
+                ZE(zeCommandListAppendLaunchKernel(headless, scores, &grid, NULL, 0, NULL));
+                ZE(zeCommandListAppendBarrier(headless, NULL, 0, NULL));
+            }
             ZE(zeCommandListAppendLaunchKernel(headless, kernel, &groups, NULL, 0, NULL));
         }
         const Command *target = prefetch_target(e, variant, count, commands, i);
@@ -1144,7 +1181,7 @@ static U record_list(Engine *e, U variant, U keep, U count, const Command *comma
             ZE(zeCommandListAppendLaunchKernel(list, kernel, &groups, NULL, 0, NULL));
         }
     }
-    if (variant >= TRIPLE_JOIN_SHARED && variant <= TRIPLE_PREFETCH) {
+    if (variant >= TRIPLE_JOIN_SHARED && variant <= TRIPLE_ATTENTION) {
         if (!joined) fail("Empty sibling experiment");
         fprintf(stderr, "variant=%u joined_barriers=%u\n", variant, joined);
     }
@@ -1156,6 +1193,8 @@ static U record_list(Engine *e, U variant, U keep, U count, const Command *comma
     // Every mixer down has its mixer up as the next projection.
     if (prefetched != (variant == TRIPLE_PREFETCH ? 2u*LAYERS+1 : 0u))
         fail("Incomplete prefetch schedule");
+    if (attention != (variant == TRIPLE_ATTENTION ? (U)ATTENTION_LAYERS : 0u))
+        fail("Incomplete attention schedule");
     if (reuse && projected != LAYERS) fail("Incomplete grouped expert schedule");
     if (delta_width && delta_count != 30) fail("Incomplete SIMD16 recurrence schedule");
     if (specialized && (dense_count != 415 || tile_count != expected_tiles ||
@@ -1176,9 +1215,9 @@ static U record_list(Engine *e, U variant, U keep, U count, const Command *comma
     if (keep) {
         ZE(zeCommandListAppendBarrier(headless, NULL, 0, NULL));
         ZE(zeCommandListClose(headless));
-        e->lists[HEADLESS] = headless;
-        e->dispatches[HEADLESS] = keep;
-        e->headless_base = variant;
+        e->lists[headless_list(variant)] = headless;
+        e->dispatches[headless_list(variant)] = keep;
+        if (headless_list(variant) == HEADLESS) e->headless_base = variant;
         fprintf(stderr, "headless_base=%u commands=%u skipped=%u\n", variant, keep, count-keep);
     }
     return fused;
@@ -1202,13 +1241,15 @@ static U record_target(Engine *e, U variant, U keep, U count, const Command *com
         count < 2 || count > MAX_OP || commands[0].op != EMBED || commands[count-1].op != WINNER ||
         e->lists[variant] || e->lists[MTP_FULL] || e->lists[MTP_PRIME]) fail("Invalid graph");
     cache_projections(e, variant, count, commands);
-    if (variant >= TRIPLE_POOL_UP && variant <= TRIPLE_PREFETCH)
+    if (variant >= TRIPLE_POOL_UP && variant <= TRIPLE_ATTENTION)
         prepare_mix_pool(e, count, commands);
-    if (variant >= TRIPLE_POOL_SHARED && variant <= TRIPLE_PREFETCH)
+    if (variant >= TRIPLE_POOL_SHARED && variant <= TRIPLE_ATTENTION)
         prepare_extra_pool(e, count, commands);
     if (uses_router_pool(variant)) prepare_router_pool(e, count, commands);
     if (variant == TRIPLE_PREFETCH && !e->prefetch_sink)
         e->prefetch_sink = shared(e, PREFETCH_GROUPS*16*sizeof(U));
+    if (variant == TRIPLE_ATTENTION && !e->attention)
+        e->attention = shared(e, ATTENTION_SCRATCH*sizeof(float));
     return record_list(e, variant, keep, count, commands);
 }
 
@@ -1221,7 +1262,7 @@ U bs_record(Engine *e, U variant, U count, const Command *commands) {
 // it reads the hidden state and writes scratch and winners. Long contexts only.
 U bs_record_prefill(Engine *e, U variant, U keep, U count, const Command *commands) {
     if (!e || !commands || !is_triple(variant) || is_trace(variant) || context_rows(e) == SLOTS ||
-        e->lists[HEADLESS] || count > MAX_OP || keep < 2 || keep >= count ||
+        e->lists[headless_list(variant)] || count > MAX_OP || keep < 2 || keep >= count ||
         commands[keep-1].op != 3 || commands[keep-1].p[0] != e->hidden) fail("Invalid headless graph");
     for (U i=keep; i<count; ++i) {
         const U op = commands[i].op;
@@ -1584,9 +1625,11 @@ uint64_t bs_prefill(Engine *e, U batch, const unsigned char *raw, U *ids, float 
     if (width != 3 || is_trace(e->chosen) || !e->cursor || (!e->verifying && e->cursor != 1) ||
         (batch != 1 && batch != width) || e->cursor > context_rows(e)-batch)
         fail("Invalid prefill request");
-    if (!ids && (batch != width || !e->lists[HEADLESS] || e->headless_base != e->chosen))
+    const U headless = headless_list(e->chosen);
+    if (!ids && (batch != width || !e->lists[headless] ||
+                 (headless == HEADLESS && e->headless_base != e->chosen)))
         fail("Missing headless list");
-    uint64_t elapsed = ids ? predict(e, batch, raw, ids) : consume(e, HEADLESS, batch, raw);
+    uint64_t elapsed = ids ? predict(e, batch, raw, ids) : consume(e, headless, batch, raw);
     commit(e, batch, hidden);
     e->verifying = 1;
     return elapsed;
@@ -1648,6 +1691,7 @@ void bs_destroy(Engine *e) {
     if (e->extra_pool) ZE(zeMemFree(e->ctx, e->extra_pool));
     if (e->mix_pool) ZE(zeMemFree(e->ctx, e->mix_pool));
     if (e->prefetch_sink) ZE(zeMemFree(e->ctx, e->prefetch_sink));
+    if (e->attention) ZE(zeMemFree(e->ctx, e->attention));
     ZE(zeMemFree(e->ctx, e->arena));
     ZE(zeMemFree(e->ctx, e->frames));
     ZE(zeMemFree(e->ctx, e->params));
