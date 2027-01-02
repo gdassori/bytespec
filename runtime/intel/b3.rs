@@ -72,6 +72,12 @@ pub struct Step {
     pub draft_wall_ns: u64,
     pub gather_ns: u64,
     pub prime_wall_ns: u64,
+    /// Wall time from the last frame gather to the first prime: the
+    /// verification call with `verify_ns` inside, and the checks after it.
+    pub verify_wall_ns: u64,
+    /// Queue time of the prime of a copied or single block, inside
+    /// `draft_wall_ns`.
+    pub row_ns: u64,
     /// The proposals were copied from the context, not drafted.
     pub copied: bool,
 }
@@ -358,7 +364,7 @@ unsafe fn run_inner<G: Gather>(
         // copied block skips the draft, whose later proposals read the row.
         if step.copied || (batch == 1 && past.is_some()) {
             gather.row(token, row).map_err(Error::Gather)?;
-            bs_mtp_step(draft, at as u32, 1, row.as_ptr(), hc, ptr::null_mut(), ptr::null_mut());
+            step.row_ns = bs_mtp_step(draft, at as u32, 1, row.as_ptr(), hc, ptr::null_mut(), ptr::null_mut());
         }
         let after_draft = monotonic_ns();
         step.draft_wall_ns = after_draft - before;
@@ -368,7 +374,8 @@ unsafe fn run_inner<G: Gather>(
         for (j, frame) in frames.iter_mut().take(batch).enumerate() {
             gather.frame(&inputs[..at + 2 + j], frame).map_err(Error::Gather)?;
         }
-        step.gather_ns = monotonic_ns() - after_draft;
+        let after_gather = monotonic_ns();
+        step.gather_ns = after_gather - after_draft;
         let proposals = if batch == 1 { ptr::null() } else { step.proposals.as_ptr() };
         let mut n = 0;
         step.verify_ns = bs_verify4(target, batch as u32, proposals, frames.as_ptr().cast(),
@@ -387,6 +394,7 @@ unsafe fn run_inner<G: Gather>(
         tokens[pos..pos + expected].copy_from_slice(&step.winners[..expected]);
         // Repair accepted successors with verified predecessor states only.
         let before_prime = monotonic_ns();
+        step.verify_wall_ns = before_prime - after_gather;
         for j in 1..expected {
             gather.row(step.winners[j - 1], row).map_err(Error::Gather)?;
             step.prime_ns[j - 1] = bs_mtp_step(draft, (at + j) as u32, 1, row.as_ptr(),

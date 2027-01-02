@@ -50,6 +50,9 @@ struct Mock {
     /// The rows profile is on, and the windows it has seen.
     rows_profile: bool,
     rows_profiled: u32,
+    steps_list: bool,
+    steps_from: Option<u32>,
+    steps_profiled: [u32; 2],
     /// The mode of the block profile, and the blocks of three seen in 1 and 2.
     block_mode: u32,
     block_seen: [u32; 2],
@@ -84,6 +87,7 @@ unsafe extern "C" fn bs_mtp_step(e: *mut c_void, pos: u32, prime: u32, raw: *con
     let draft = &mut *e.cast::<Mock>();
     let token = raw.cast::<u32>().read_unaligned();
     draft.calls.push((pos, prime, token, *hc as i32));
+    if draft.steps_from.is_some_and(|first| pos >= first) { draft.steps_profiled[prime as usize] += 1; }
     if prime == 0 {
         *id = token + 1;
         *out = -(*id as f32);
@@ -746,6 +750,36 @@ unsafe extern "C" fn bs_wide_profile_read(e: *mut c_void, ticks: *mut u64, launc
     m.profiled
 }
 
+// Once, after the pooled draft lists: 40 and 11 timestamps.
+#[no_mangle]
+unsafe extern "C" fn bs_mtp_record_steps(e: *mut c_void) -> u32 {
+    let m = &mut *e.cast::<Mock>();
+    if m.steps_list || !m.pooled { return 0; }
+    m.steps_list = true;
+    51
+}
+
+#[no_mangle]
+unsafe extern "C" fn bs_mtp_step_profile(e: *mut c_void, on: u32, first: u32) {
+    let m = &mut *e.cast::<Mock>();
+    m.bad |= !m.steps_list || on > 1;
+    m.steps_from = (on == 1).then_some(first);
+    if on == 1 { m.steps_profiled = [0; 2]; }
+}
+
+// Command i of a full step takes i+1 ticks and of a prime 2i+2. A full
+// step takes 7 ns and a prime 3 ns.
+#[no_mangle]
+unsafe extern "C" fn bs_mtp_step_profile_read(e: *mut c_void, steps: *mut u32, ticks: *mut u64) {
+    let m = &*e.cast::<Mock>();
+    for kind in 0..2 {
+        let n = u64::from(m.steps_profiled[kind]);
+        *steps.add(kind) = m.steps_profiled[kind];
+        for i in 0..41 { *ticks.add(42 * kind + i) = (kind as u64 + 1) * (i as u64 + 1) * n; }
+        *ticks.add(42 * kind + 41) = if kind == 0 { 7 } else { 3 } * n;
+    }
+}
+
 // Once, after the pooled draft lists.
 #[no_mangle]
 unsafe extern "C" fn bs_mtp_record_rows(e: *mut c_void) -> u32 {
@@ -996,6 +1030,15 @@ fn session_records_both_widths_resets_and_releases() {
     let cost = session.launch_cost();
     assert_eq!((cost.launches, cost.barriers, cost.wall_ns[0].len(), cost.wall_ns[0][10], cost.wall_ns[1][0]),
                (50, 30, 11, 110, 10));
+    // The steps profile decodes with the options of the session and counts
+    // the draft steps of the decode only, not the rows of the prompt.
+    let (traced, steps) = session.profile_steps(&mut Source, engine::Qkv::LongAttention, &long_prompt, 9).unwrap();
+    assert_eq!((traced.first, &traced.tokens), (wide.first, &wide.tokens));
+    let full = traced.steps.iter().filter(|s| !s.copied).map(|s| s.batch as u32 - 1).sum::<u32>();
+    let primes = traced.steps.iter().map(|s| s.committed as u32 - 1 + (s.row_ns != 0) as u32).sum::<u32>();
+    assert!(full > 0 && primes > 0);
+    assert_eq!((steps.steps, steps.queue_ns), ([full, primes], [7 * u64::from(full), 3 * u64::from(primes)]));
+    assert_eq!((steps.ticks[0][40], steps.ticks[1][11]), (41 * u64::from(full), 24 * u64::from(primes)));
     session.wide = true;
     let after = session.generate(&mut Source, engine::Qkv::NarrowBlock, &long_prompt, 9).unwrap();
     assert_eq!((after.first, &after.tokens, after.prefill_queue_ns), (wide.first, &wide.tokens, wide.prefill_queue_ns));

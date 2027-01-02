@@ -67,7 +67,7 @@ enum { BASELINE, PAIRED, TUNED, HALF_INPUT, KV16, RESTORE_SHARED, RESTORE_MIXER,
        TRIPLE_NARROW_SPLIT, TRIPLE_PREFETCH, TRIPLE_ATTENTION, LISTS,
        MTP_FULL = LISTS, MTP_PRIME, MTP_QUAD_FULL, MTP_QUAD_PRIME, MTP_POOL_FULL, MTP_POOL_PRIME,
        MTP_POOL_KV_PRIME, HEADLESS, HEADLESS_ATTENTION, WIDE16, MTP_PRIME_ROWS, WIDE16_TRACE, BLOCK_TRACE, MTP_ROWS_TRACE,
-       GROUP128, GROUP128_TRACE, ALL_LISTS };
+       GROUP128, GROUP128_TRACE, MTP_FULL_TRACE, MTP_PRIME_TRACE, ALL_LISTS };
 // Operation classes of the wide profile (GUI-248), and the queue time after them.
 enum { WIDE_DENSE, WIDE_ROUTER, WIDE_EXPERTS, WIDE_ATTENTION, WIDE_STATE, WIDE_SMALL, WIDE_CLASSES };
 // Finer classes of the same profile: the dense projections by shape, the
@@ -211,6 +211,13 @@ typedef struct {
     U rows_profile, rows_windows, rows_stamps;
     unsigned char rows_slot[WINDOW*(MTP_PREFIX+1)];
     uint64_t rows_ticks[MTP_PREFIX+2];
+    // The profile of the draft steps of a decode (GUI-165), for the full
+    // step and then the prime: on or off, whether the twins use the pool,
+    // the command after each timestamp of a twin, the steps seen, and the
+    // ticks of each command followed by the queue time of those steps.
+    U step_profile, step_first, step_pooled, step_stamps[2], step_count[2];
+    unsigned char step_slot[2][MTP_COMMANDS];
+    uint64_t step_ticks[2][MTP_COMMANDS+1];
     // The profile of the decode list: 1 runs the twin with timestamps, 2
     // only adds the queue time of the plain list. Then the class and the
     // launches of each level, and the sums over `block_count[mode-1]` blocks.
@@ -1051,8 +1058,13 @@ static U record_list(Engine *e, U variant, U keep, U count, const Command *comma
     const U rounds = variant == MTP_PRIME_ROWS ? WINDOW : 1;
     const int kv_prime = variant == MTP_POOL_KV_PRIME ||
         (rounds > 1 && count == MTP_PREFIX && mtp_prime_layout(e, commands));
-    const U slot = rounds > 1 ? (e->prime_pooled ? MTP_POOL_PRIME : MTP_QUAD_PRIME) : variant;
-    const int quad_ingress = (variant >= MTP_QUAD_FULL && variant <= MTP_POOL_KV_PRIME) || rounds > 1;
+    // The twins of the draft steps repeat the quad or pooled full step and
+    // prime, with a timestamp before every launch (GUI-165).
+    const int step_trace = variant == MTP_FULL_TRACE || variant == MTP_PRIME_TRACE;
+    const U traced = variant == MTP_PRIME_TRACE;
+    const U slot = rounds > 1 ? (e->prime_pooled ? MTP_POOL_PRIME : MTP_QUAD_PRIME) :
+        step_trace ? (e->step_pooled ? MTP_POOL_FULL : MTP_QUAD_FULL)+traced : variant;
+    const int quad_ingress = (variant >= MTP_QUAD_FULL && variant <= MTP_POOL_KV_PRIME) || rounds > 1 || step_trace;
     if (kv_prime && (count != MTP_PREFIX || keep || !mtp_prime_layout(e, commands)))
         fail("Invalid query-free MTP prime");
     const U width = verification_width(variant);
@@ -1218,7 +1230,7 @@ static U record_list(Engine *e, U variant, U keep, U count, const Command *comma
             if (uses_router_pool(variant) && op == ROUTER3 && m.kind == 1)
                 data = e->pooled[cmd->weight];
             if (variant == MTP_POOL_FULL || variant == MTP_POOL_PRIME || variant == MTP_POOL_KV_PRIME ||
-                (rounds > 1 && e->prime_pooled))
+                (rounds > 1 && e->prime_pooled) || (step_trace && e->step_pooled))
                 data = e->pooled[cmd->weight];
             if (!data) fail("Missing projection data");
             const U narrow_op = narrow_block(variant, op, m, cmd->p[30] == 1);
@@ -1268,6 +1280,11 @@ static U record_list(Engine *e, U variant, U keep, U count, const Command *comma
         if (join) ++joined;
         else ZE(zeCommandListAppendBarrier(list, NULL, 0, NULL));
         if (stamped) stamp(e, stamped, i);
+        if (step_trace) {
+            ZE(zeCommandListAppendWriteGlobalTimestamp(list, e->timestamps+e->step_stamps[traced], NULL, 0, NULL));
+            ZE(zeCommandListAppendBarrier(list, NULL, 0, NULL));
+            e->step_slot[traced][e->step_stamps[traced]++] = (unsigned char)i;
+        }
         if (twin) {
             if (!join) {
                 ZE(zeCommandListAppendBarrier(twin, NULL, 0, NULL));
@@ -1351,6 +1368,8 @@ static U record_list(Engine *e, U variant, U keep, U count, const Command *comma
     if (quad_tiled && tile_count != expected_tiles) fail("Incomplete tile4 specialization");
     ZE(zeCommandListAppendBarrier(list, NULL, 0, NULL));
     if (tracing) ZE(zeCommandListAppendWriteGlobalTimestamp(list, e->timestamps+count, NULL, 0, NULL));
+    if (step_trace)
+        ZE(zeCommandListAppendWriteGlobalTimestamp(list, e->timestamps+e->step_stamps[traced], NULL, 0, NULL));
     ZE(zeCommandListClose(list));
     e->lists[variant] = list;
     if (twin) {
@@ -1827,6 +1846,21 @@ U bs_mtp_record_rows(Engine *e) {
     return e->dispatches[MTP_PRIME_ROWS];
 }
 
+// Opt-in (GUI-165): record twins of the full draft step and of the prime
+// that a decode uses, the pooled lists if the pool exists and else the
+// quad lists, with a global timestamp before every launch.
+U bs_mtp_record_steps(Engine *e) {
+    if (!e || !e->lists[MTP_QUAD_FULL] || !e->lists[MTP_QUAD_PRIME] || e->lists[MTP_FULL_TRACE] ||
+        (e->mtp_pool && (!e->lists[MTP_POOL_FULL] || !e->lists[MTP_POOL_PRIME])))
+        fail("Invalid MTP step recording");
+    e->step_pooled = e->mtp_pool != NULL;
+    check_mtp(e, e->mtp_program, MTP_COMMANDS);
+    check_mtp_quad(e, e->mtp_program);
+    record_list(e, MTP_FULL_TRACE, 0, MTP_COMMANDS, e->mtp_program);
+    record_list(e, MTP_PRIME_TRACE, 0, MTP_PREFIX, e->mtp_program);
+    return e->step_stamps[0] + e->step_stamps[1];
+}
+
 void bs_mtp_reset_mode(Engine *e, const float *initial, size_t n, U quad) {
     if (!e || !initial || quad > 3 ||
         (quad == 3 && !e->lists[MTP_POOL_KV_PRIME]) ||
@@ -1965,7 +1999,16 @@ static uint64_t mtp_step(Engine *e, U position, U prime, const unsigned char *to
     e->arena[0] = (float)position;
     e->arena[1] = update;
     e->cursor = position;
-    uint64_t elapsed = submit(e, selected);
+    // The profile runs the twin of the same list and adds up its ticks.
+    const int profiled = e->step_profile && position >= e->step_first && e->mtp_quad == 1+e->step_pooled;
+    uint64_t elapsed = submit(e, profiled ? MTP_FULL_TRACE+prime : selected);
+    if (profiled) {
+        const uint64_t mask = UINT64_MAX >> (64-e->props.timestampValidBits);
+        for (U i=0; i<e->step_stamps[prime]; ++i)
+            e->step_ticks[prime][e->step_slot[prime][i]] += (e->timestamps[i+1]-e->timestamps[i]) & mask;
+        e->step_ticks[prime][MTP_COMMANDS] += elapsed;
+        ++e->step_count[prime];
+    }
     // Keep logical full/prime identity for rank and correction guards.
     e->last_target = MTP_FULL+prime;
     if (prime) {
@@ -2282,6 +2325,30 @@ U bs_rows_profile_read(Engine *e, uint64_t *ticks) {
     if (!e || !ticks || !e->lists[MTP_ROWS_TRACE]) fail("Invalid rows profile read");
     memcpy(ticks, e->rows_ticks, sizeof(e->rows_ticks));
     return e->rows_windows;
+}
+
+// Opt-in profile of the draft steps (GUI-165), never for a timed run: while
+// it is on, every full step and prime of the recorded kind at position
+// `first` or later runs its twin, so the rows of a prompt stay out of it.
+// Turning it on clears the sums. The steps compute the same values.
+void bs_mtp_step_profile(Engine *e, U on, U first) {
+    const U bits = e ? e->props.timestampValidBits : 0;
+    if (!e || on > 1 || !e->lists[MTP_FULL_TRACE] || !e->lists[MTP_PRIME_TRACE] || !bits || bits > 64)
+        fail("Invalid MTP step profile");
+    e->step_profile = on;
+    if (!on) return;
+    e->step_first = first;
+    memset(e->step_count, 0, sizeof(e->step_count));
+    memset(e->step_ticks, 0, sizeof(e->step_ticks));
+}
+
+// The profiled steps so far, full steps and then primes. `ticks` receives
+// for each kind the timestamp ticks of each of the MTP_COMMANDS commands
+// and then the queue time of its steps in nanoseconds.
+void bs_mtp_step_profile_read(Engine *e, U *steps, uint64_t *ticks) {
+    if (!e || !steps || !ticks || !e->lists[MTP_FULL_TRACE]) fail("Invalid MTP step profile read");
+    memcpy(steps, e->step_count, sizeof(e->step_count));
+    memcpy(ticks, e->step_ticks, sizeof(e->step_ticks));
 }
 
 // Opt-in profile of the decode list (GUI-165), never for a timed run. With
