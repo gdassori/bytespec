@@ -766,6 +766,24 @@ The list has no number of its own in the ABI. TG64 sessions do not record it.
 That arm also uses the pooled draft weights. They are packed before the clock starts.
 The device ran this path with the `overlap` list. The narrow list has not run with a prompt yet.
 
+## Shared memory rate
+
+`bytespec-shared-rate` (`shared_rate.c`) asks one question: how fast do the
+GPU and the processor read the same RAM when they run together? Splitting a
+verification between them can only pay if the sum is clearly above the GPU
+alone. The GPU reads 256 MiB with `stream_read`. Each of 1, 2, 4 or 6
+processor threads reads its own 128 MiB with AVX2, on the fastest processors
+first. The submitting thread has a processor of its own.
+
+Nine cases run in eight rounds with a rotating order: the GPU alone, the
+processor alone, and both. Every case lasts 250 ms, so the program takes
+about 25 s. Both sides check what they read. The output is one JSON object
+with `gpu_rate` and `cpu_rate` in GB/s for each round. It needs no model and
+no runtime list uses it. No device has run it.
+
+The rates are those of plain reading without arithmetic. They are an upper
+limit for a split, not its speed.
+
 ## Milestone benchmark
 
 `bytespec-b3 <config> --milestone <prompt.u32> --decode 256` runs a manual
