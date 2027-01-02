@@ -32,7 +32,7 @@ _Static_assert(QUAD_DELTA == 32 && QUAD_BOTH == 33 && TRACE_QUAD_BOTH == 34 &&
                TRIPLE_QKV4_ADJACENT == 71 && TRIPLE_QKV4_STRIPED == 72 && TRIPLE_QKV2_S3072 == 73 && TRIPLE_QKV2_S6144 == 74 && TRIPLE_MIX_S2048 == 75 && TRIPLE_MIX_S4096 == 76 && TRIPLE_QGU_BLOCK == 77 && TRIPLE_QGU_S256 == 78 && TRIPLE_JOIN_SHARED == 79 && TRIPLE_JOIN_ALL == 80 && TRIPLE_POOL_UP == 81 && TRIPLE_POOL_BOTH == 82 && TRIPLE_POOL_SHARED == 83 && TRIPLE_POOL_SSM == 84 && TRIPLE_OVERLAP == 85 && TRIPLE_OVERLAP_ONCE == 86 && TRIPLE_POOL_ROUTER == 87 && TRIPLE_NARROW_BLOCK == 88 && LISTS == 89 && MTP_FULL == LISTS &&
                MTP_PRIME == LISTS+1 && MTP_QUAD_FULL == LISTS+2 &&
                MTP_QUAD_PRIME == LISTS+3 && MTP_POOL_FULL == LISTS+4 &&
-               MTP_POOL_PRIME == LISTS+5 && ALL_LISTS == LISTS+6, "Quad and draft lists overlap");
+               MTP_POOL_PRIME == LISTS+5 && HEADLESS == LISTS+6 && ALL_LISTS == LISTS+7, "Quad and draft lists overlap");
 
 static Engine engine;
 static float arena[ARENA], hidden[4*HIDDEN+1];
@@ -59,7 +59,8 @@ ze_result_t zeCommandQueueExecuteCommandLists(ze_command_queue_handle_t queue, U
     if (batch < 4) assert(frames[batch*FRAME] == 0xff);
     for (U i=0; i<batch; ++i) {
         float *winner = arena + engine.winners + i*512;
-        winner[0] = 0.5f;
+        // The headless list leaves old winners, here invalid ones.
+        winner[0] = selected == HEADLESS ? NAN : 0.5f;
         winner[1] = (float)(700+position+i);
         for (U j=0; j<HIDDEN; ++j)
             arena[engine.hidden+i*HIDDEN+j] = i < keep ? (float)((position+i)*HIDDEN+j) : NAN;
@@ -931,6 +932,47 @@ static void prefill(U width) {
     check(1);
 }
 
+// The hidden states and the cursor advance as in a full window. The mock
+// leaves invalid winners, so reading one would exit.
+static void headless_prefill(void) {
+    prepare(HEADLESS, 3, 3);
+    bs_prefill(&engine, 3, upload(), NULL, hidden);
+    assert(launches == 1 && engine.cursor == position+3 && engine.verifying);
+    assert(engine.last_target == HEADLESS);
+    for (U i=0; i<3; ++i) assert(ids[i] == UINT32_MAX);
+    for (U i=0; i<=4*HIDDEN; ++i)
+        assert(hidden[i] == (i<3*HIDDEN ? (float)(position*HIDDEN+i) : -1.f));
+    position += 3;
+}
+
+static void headless_windows(void) {
+    engine.context = 131;
+    seed(TRIPLE_OVERLAP);
+    MUST_FAIL(headless_prefill()); // Not recorded.
+    engine.lists[HEADLESS] = (ze_command_list_handle_t)(uintptr_t)(HEADLESS+1);
+    engine.headless_base = TRIPLE_OVERLAP;
+    MUST_FAIL(engine.headless_base = TRIPLE_NARROW_BLOCK; headless_prefill());
+    MUST_FAIL(engine.chosen = TRIPLE_NARROW_BLOCK; headless_prefill());
+    MUST_FAIL(engine.cursor = 0; bs_prefill(&engine, 3, raw, NULL, hidden));
+    MUST_FAIL(bs_prefill(&engine, 1, raw, NULL, hidden));
+    MUST_FAIL(bs_prefill(&engine, 2, raw, NULL, hidden));
+    MUST_FAIL(bs_prefill(&engine, 3, NULL, NULL, hidden));
+    MUST_FAIL(fault = BAD_HIDDEN; headless_prefill());
+    MUST_FAIL(bs_reset(&engine, NULL, 0, HEADLESS));
+    U drafts[] = {1, 2};
+    MUST_FAIL(bs_verify4(&engine, 3, drafts, raw, NULL, hidden, &accepted));
+    headless_prefill();
+    headless_prefill();
+    prefill(3);
+    headless_prefill();
+    prefill(1);
+    verify(3, 2);
+    while (position <= 131-3) headless_prefill();
+    MUST_FAIL(headless_prefill());
+    engine.lists[HEADLESS] = NULL;
+    engine.context = 0;
+}
+
 // A 131-slot context. Prompt windows commit whole, verification continues
 // to the last slot, and every 65-slot guard moves with the capacity.
 static void long_context(void) {
@@ -1182,6 +1224,7 @@ int main(void) {
         check(1);
     }
     long_context();
+    headless_windows();
     // Do not fork further guard checks after the parallel cache build.
     planar_cache();
     selective_cache();

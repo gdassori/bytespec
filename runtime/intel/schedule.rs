@@ -170,6 +170,38 @@ impl Target {
     }
 }
 
+/// Count the commands before the output head of a lowered B3 program. The
+/// head is everything after the last injection into the hidden state: the
+/// output mixer, both vocabulary projections and the winner selection. Any
+/// other layout, name or operand fails, so nothing else can be skipped.
+pub(crate) fn head(program: &[Command], weights: &[&str]) -> io::Result<usize> {
+    let keep = program.iter().rposition(|c| c.op==3).ok_or_else(bad)?+1;
+    let (body, tail) = program.split_at(keep);
+    let name = |c: &Command| weights.get(c.weight as usize).copied().unwrap_or("");
+    if body[0].op!=17 || body.iter().filter(|c| c.op==3).count()!=80
+        || body.iter().any(|c| matches!(c.op,16|89) && !name(c).starts_with("blk.")) { return Err(bad()); }
+    let hidden = body[0].params[0];
+    // Fold each transform into the mixer projection right after it.
+    let mut ops = tail.to_vec();
+    for i in 0..ops.len() {
+        if ops[i].op!=4 { continue; }
+        let input = ops[i].params;
+        let next = ops.get_mut(i+1).ok_or_else(bad)?;
+        if next.op!=16 || !name(next).starts_with("output_hc_") || next.params[0]!=input[1] { return Err(bad()); }
+        next.params[0] = input[0];
+    }
+    ops.retain(|c| c.op!=4);
+    let &[norm,down,mix,up,reduce,hi,lo,select,last] = ops.as_slice() else { return Err(bad()); };
+    if ops.iter().map(|c| c.op).ne([0,16,1,16,2,16,16,15,18]) || ops.iter().any(|c| c.y!=if c.op==16 {1} else {3})
+        || [&down,&up,&hi,&lo].map(name)!=["output_hc_down.weight","output_hc_up.weight","output_hi.weight","output_lo.weight"]
+    { return Err(bad()); }
+    if norm.params[0]!=hidden || down.params[0]!=norm.params[1] || mix.params[0]!=down.params[1]
+        || up.params[0]!=mix.params[1] || reduce.params[..2]!=[norm.params[1],up.params[1]]
+        || [hi,lo].iter().any(|m| m.params[0]!=reduce.params[2])
+        || select.params[..2]!=[hi.params[1],lo.params[1]] || select.params[3]!=last.params[0] { return Err(bad()); }
+    Ok(keep)
+}
+
 #[test]
 fn shared_transform_and_tier_indices() -> io::Result<()> {
     use super::gguf::Tensor;
@@ -238,4 +270,72 @@ fn shared_transform_and_tier_indices() -> io::Result<()> {
         assert!(compact(&mut attend,Some(&rotate),rows+1).is_err());
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) const HEAD_NAMES: [&str; 5] = ["blk.0.any.weight", "output_hc_down.weight", "output_hc_up.weight",
+                                          "output_hi.weight", "output_lo.weight"];
+
+/// 40 overlapped layers with two injections each, then the output head.
+#[cfg(test)]
+pub(crate) fn head_sample() -> Vec<Command> {
+    let op = |op, y, weight, p: &[u32]| {
+        let mut c = Command { op, x:1, y, z:1, weight, ..Command::default() };
+        c.params[..p.len()].copy_from_slice(p);
+        c
+    };
+    let mut program = Vec::new();
+    for c in super::overlap::sample() {
+        program.push(c);
+        if c.op==7 { program.extend([op(3,3,0,&[2,c.params[4]]); 2]); }
+    }
+    program[0].params[0] = 2;
+    program.pop();
+    program = super::overlap::overlap(&program, 400_000, false).unwrap();
+    program.extend([
+        op(0,3,0,&[2,600_000]), op(4,3,0,&[600_000,500_000,8192]), op(16,1,1,&[500_000,630_000]),
+        op(1,3,0,&[630_000,631_000]), op(4,3,0,&[631_000,500_000,256]), op(16,1,2,&[500_000,640_000]),
+        op(2,3,0,&[600_000,640_000,670_000]), op(16,1,3,&[670_000,700_000]), op(16,1,4,&[670_000,900_000]),
+        op(15,3,0,&[700_000,900_000,50_000,40_000]), op(18,3,0,&[40_000]),
+    ]);
+    program
+}
+
+#[test]
+fn finds_only_the_exact_output_head() {
+    let program = head_sample();
+    let keep = program.len()-11;
+    assert_eq!(head(&program,&HEAD_NAMES).unwrap(),keep);
+    assert_eq!(program[keep-1].op,3);
+    // PRISM transforms are optional. Without them the input is read directly.
+    let mut raw = program.clone();
+    for (at, input) in [(keep+4,631_000),(keep+1,600_000)] {
+        raw.remove(at);
+        raw[at].params[0] = input;
+    }
+    assert_eq!(head(&raw,&HEAD_NAMES).unwrap(),keep);
+    let fails = |edit: &dyn Fn(&mut Vec<Command>)| {
+        let mut changed = program.clone();
+        edit(&mut changed);
+        assert!(head(&changed,&HEAD_NAMES).is_err());
+    };
+    // A missing, extra, reordered or renamed command.
+    for at in keep..program.len() { fails(&|p| { p.remove(at); }); }
+    for op in [0,3,4,6,12,13,16] { for at in keep..=program.len() {
+        fails(&|p| p.insert(at,Command { op,..p[keep] }));
+    }}
+    for at in keep..program.len()-1 { fails(&|p| p.swap(at,at+1)); }
+    for (at,_) in program.iter().enumerate().filter(|(i,c)| *i>=keep && c.op==16) {
+        for weight in [0,5] { fails(&|p| p[at].weight=weight); }
+    }
+    // A head weight inside a layer, a missing layer, another hidden state.
+    fails(&|p| { let at=p.iter().position(|c| c.op==16).unwrap(); p[at].weight=4; });
+    fails(&|p| { let at=p.iter().position(|c| c.op==3).unwrap(); p.remove(at); });
+    fails(&|p| p[0].params[0]+=1);
+    // Every operand of the chain is checked.
+    for (at,slots) in [(0,2),(1,2),(2,2),(3,2),(4,2),(5,2),(6,3),(7,2),(8,2),(9,2),(10,1)] {
+        for slot in 0..slots { fails(&|p| p[keep+at].params[slot]+=1); }
+    }
+    fails(&|p| p[keep+9].params[3]+=1);
+    assert!(head(&[],&HEAD_NAMES).is_err() && head(&program[..1],&HEAD_NAMES).is_err());
 }

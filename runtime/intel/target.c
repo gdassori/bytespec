@@ -47,7 +47,8 @@ enum { BASELINE, PAIRED, TUNED, HALF_INPUT, KV16, RESTORE_SHARED, RESTORE_MIXER,
        TRIPLE_QGU_BLOCK, TRIPLE_QGU_S256, TRIPLE_JOIN_SHARED, TRIPLE_JOIN_ALL,
        TRIPLE_POOL_UP, TRIPLE_POOL_BOTH, TRIPLE_POOL_SHARED, TRIPLE_POOL_SSM,
        TRIPLE_OVERLAP, TRIPLE_OVERLAP_ONCE, TRIPLE_POOL_ROUTER, TRIPLE_NARROW_BLOCK, LISTS,
-       MTP_FULL = LISTS, MTP_PRIME, MTP_QUAD_FULL, MTP_QUAD_PRIME, MTP_POOL_FULL, MTP_POOL_PRIME, ALL_LISTS };
+       MTP_FULL = LISTS, MTP_PRIME, MTP_QUAD_FULL, MTP_QUAD_PRIME, MTP_POOL_FULL, MTP_POOL_PRIME,
+       HEADLESS, ALL_LISTS };
 enum { MTP_PREFIX = 12, MTP_COMMANDS = 41, MTP_ROW = 1280, MTP_ROWS = 40960,
        MTP_HC_BYTES = HIDDEN*sizeof(float), MTP_FRAME_BYTES = MTP_ROW+3*MTP_HC_BYTES };
 _Static_assert(MTP_FRAME_BYTES >= 4*FRAME && MTP_ROW % 64 == 0 && sizeof(float) == 4,
@@ -157,7 +158,7 @@ typedef struct {
     void *pooled[MAX_MAT];
     U count, ordinal, hidden, winners, cursor, chosen, last_target, verifying, dispatches[ALL_LISTS];
     U mtp_perm, mtp_scores, mtp_updates, mtp_last_update, mtp_quad;
-    U context, extra;
+    U context, extra, headless_base;
     Command mtp_prefix[MTP_PREFIX], mtp_program[MTP_COMMANDS];
     unsigned char *mtp_pool;
     size_t mtp_pool_bytes;
@@ -214,7 +215,8 @@ Engine *bs_create(U hidden, U winners, uint64_t *info) {
     ZE(zeCommandQueueCreate(e->ctx, e->dev, &qd, &e->queue));
     e->arena = shared(e, sizeof(float)*ARENA);
     e->frames = shared(e, MTP_FRAME_BYTES);
-    e->params = shared(e, ALL_LISTS*MAX_OP*PARAMS*sizeof(U));
+    // The headless list binds the parameters of its base list.
+    e->params = shared(e, HEADLESS*MAX_OP*PARAMS*sizeof(U));
     e->routes = shared(e, ROUTE_WORDS*sizeof(U));
     e->timestamps = shared(e, (MAX_OP+1)*sizeof(uint64_t));
     e->hidden = hidden;
@@ -848,7 +850,9 @@ static void check_kv(const Engine *e, const Command *cmd, U batch, U compact) {
         fail("Invalid KV storage layout");
 }
 
-static U record_list(Engine *e, U variant, U count, const Command *commands) {
+// A nonzero `keep` also records the first `keep` commands as the headless
+// list. Every command still passes all binding and count checks.
+static U record_list(Engine *e, U variant, U keep, U count, const Command *commands) {
     const int mtp = variant >= LISTS;
     const int quad_ingress = variant >= MTP_QUAD_FULL && variant <= MTP_POOL_PRIME;
     const U width = verification_width(variant);
@@ -876,8 +880,9 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
     U *members = NULL;
     ze_command_list_desc_t desc = {.stype=ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC,
                                    .commandQueueGroupOrdinal=e->ordinal};
-    ze_command_list_handle_t list;
+    ze_command_list_handle_t list, headless = NULL;
     ZE(zeCommandListCreate(e->ctx, e->dev, &desc, &list));
+    if (keep) ZE(zeCommandListCreate(e->ctx, e->dev, &desc, &headless));
     for (U i=0; i<count; i++) {
         if (quad_ingress && i == 2) continue;
         const Command *cmd = commands+i;
@@ -1021,13 +1026,18 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
         if (op == GROUP_DOWN || op == GROUP_DOWN2 || op == GROUP_DOWN4)
             ZE(zeKernelSetArgumentValue(kernel, 3, sizeof(members), &members));
         const int independent = join_level(variant, commands, i, &level);
-        if (!tracing && (independent || join_projection(variant, commands, i))) ++joined;
+        const int join = !tracing && (independent || join_projection(variant, commands, i));
+        if (join) ++joined;
         else ZE(zeCommandListAppendBarrier(list, NULL, 0, NULL));
         if (tracing) {
             ZE(zeCommandListAppendWriteGlobalTimestamp(list, e->timestamps+i, NULL, 0, NULL));
             ZE(zeCommandListAppendBarrier(list, NULL, 0, NULL));
         }
         ZE(zeCommandListAppendLaunchKernel(list, kernel, &groups, NULL, 0, NULL));
+        if (i < keep) {
+            if (!join) ZE(zeCommandListAppendBarrier(headless, NULL, 0, NULL));
+            ZE(zeCommandListAppendLaunchKernel(headless, kernel, &groups, NULL, 0, NULL));
+        }
     }
     if (variant >= TRIPLE_JOIN_SHARED && variant <= TRIPLE_NARROW_BLOCK) {
         if (!joined) fail("Empty sibling experiment");
@@ -1054,6 +1064,14 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
     ZE(zeCommandListClose(list));
     e->lists[variant] = list;
     e->dispatches[variant] = count - (U)quad_ingress;
+    if (keep) {
+        ZE(zeCommandListAppendBarrier(headless, NULL, 0, NULL));
+        ZE(zeCommandListClose(headless));
+        e->lists[HEADLESS] = headless;
+        e->dispatches[HEADLESS] = keep;
+        e->headless_base = variant;
+        fprintf(stderr, "headless_base=%u commands=%u skipped=%u\n", variant, keep, count-keep);
+    }
     return fused;
 }
 
@@ -1070,7 +1088,7 @@ static void cache_projections(Engine *e, U variant, U count, const Command *comm
     }
 }
 
-U bs_record(Engine *e, U variant, U count, const Command *commands) {
+static U record_target(Engine *e, U variant, U keep, U count, const Command *commands) {
     if (!e || !commands || variant >= LISTS || count < 2 || count > MAX_OP ||
         commands[0].op != EMBED || commands[count-1].op != WINNER ||
         e->lists[variant] || e->lists[MTP_FULL] || e->lists[MTP_PRIME]) fail("Invalid graph");
@@ -1080,7 +1098,26 @@ U bs_record(Engine *e, U variant, U count, const Command *commands) {
     if (variant >= TRIPLE_POOL_SHARED && variant <= TRIPLE_NARROW_BLOCK)
         prepare_extra_pool(e, count, commands);
     if (variant == TRIPLE_POOL_ROUTER) prepare_router_pool(e, count, commands);
-    return record_list(e, variant, count, commands);
+    return record_list(e, variant, keep, count, commands);
+}
+
+U bs_record(Engine *e, U variant, U count, const Command *commands) {
+    return record_target(e, variant, 0, count, commands);
+}
+
+// As bs_record, with a headless twin for prompt windows whose predictions
+// are not needed. Only the output head may follow the last injection (op3):
+// it reads the hidden state and writes scratch and winners. Long contexts only.
+U bs_record_prefill(Engine *e, U variant, U keep, U count, const Command *commands) {
+    if (!e || !commands || !is_triple(variant) || is_trace(variant) || context_rows(e) == SLOTS ||
+        e->lists[HEADLESS] || count > MAX_OP || keep < 2 || keep >= count ||
+        commands[keep-1].op != 3 || commands[keep-1].p[0] != e->hidden) fail("Invalid headless graph");
+    for (U i=keep; i<count; ++i) {
+        const U op = commands[i].op;
+        if (op != 0 && op != 1 && op != 2 && op != 4 && op != 15 && op != 16 && op != WINNER)
+            fail("Only the output head can be skipped");
+    }
+    return record_target(e, variant, keep, count, commands);
 }
 
 static U mtp_record(Engine *e, U prime, U count, const Command *commands, int both) {
@@ -1099,9 +1136,9 @@ static U mtp_record(Engine *e, U prime, U count, const Command *commands, int bo
         e->mtp_perm = commands[count-2].p[2];
         e->mtp_scores = commands[count-2].p[0];
     }
-    record_list(e, MTP_FULL+prime, count, commands);
+    record_list(e, MTP_FULL+prime, 0, count, commands);
     if (both) {
-        record_list(e, MTP_QUAD_FULL+prime, count, commands);
+        record_list(e, MTP_QUAD_FULL+prime, 0, count, commands);
         return e->dispatches[MTP_QUAD_FULL+prime];
     }
     return count;
@@ -1158,8 +1195,8 @@ size_t bs_mtp_prepare_pool(Engine *e) {
         e->pooled[i] = e->mtp_pool + offsets[i];
         memcpy(e->pooled[i], m.data, (size_t)m.rows*m.depth*m.stride);
     }
-    record_list(e, MTP_POOL_FULL, MTP_COMMANDS, e->mtp_program);
-    record_list(e, MTP_POOL_PRIME, MTP_PREFIX, e->mtp_program);
+    record_list(e, MTP_POOL_FULL, 0, MTP_COMMANDS, e->mtp_program);
+    record_list(e, MTP_POOL_PRIME, 0, MTP_PREFIX, e->mtp_program);
     for (U i=0; i<2; ++i)
         if (e->dispatches[MTP_POOL_FULL+i] != e->dispatches[MTP_QUAD_FULL+i])
             fail("MTP pool dispatch mismatch");
@@ -1243,17 +1280,23 @@ static int final_pair(const Engine *e, U batch) {
            e->verifying && batch == 2 && e->cursor == context_rows(e)-2;
 }
 
-static uint64_t predict(Engine *e, U batch, const unsigned char *raw, U *ids) {
-    U selected = verification_width(e->chosen) && batch == 1 ? KV16 :
-                 e->chosen == PAIRED && batch == 1 ? BASELINE :
-                 final_pair(e, batch) ? REUSE_PAIR : e->chosen;
-    if (!raw || !ids || selected >= LISTS || !e->lists[selected]) fail("Invalid decode request");
+static uint64_t consume(Engine *e, U selected, U batch, const unsigned char *raw) {
+    if (!raw || !e->lists[selected]) fail("Invalid decode request");
     if (raw == e->frames) (void)bs_frames(e, direct_frame_bytes(e->chosen));
     else memcpy(e->frames, raw, batch*FRAME);
     e->arena[0] = (float)e->cursor;
     e->arena[1] = (float)(e->cursor % 4);
     uint64_t elapsed = submit(e, selected);
     e->last_target = selected;
+    return elapsed;
+}
+
+static uint64_t predict(Engine *e, U batch, const unsigned char *raw, U *ids) {
+    U selected = verification_width(e->chosen) && batch == 1 ? KV16 :
+                 e->chosen == PAIRED && batch == 1 ? BASELINE :
+                 final_pair(e, batch) ? REUSE_PAIR : e->chosen;
+    if (!ids || selected >= LISTS) fail("Invalid decode request");
+    uint64_t elapsed = consume(e, selected, batch, raw);
     for (U i=0; i<batch; i++) ids[i] = winner_id(e->arena + e->winners + i*512);
     return elapsed;
 }
@@ -1407,13 +1450,16 @@ uint64_t bs_verify4(Engine *e, U batch, const U *drafts, const unsigned char *ra
 
 // Prompt inputs are all known, so commit the whole window without comparing
 // predictions. Seed with bs_step(1) as for verification. Only the last
-// prediction of a prompt is a generated token.
+// prediction of a prompt is a generated token. NULL ids ask for the headless
+// list: a full window without predictions, whose winner slots stay stale.
 uint64_t bs_prefill(Engine *e, U batch, const unsigned char *raw, U *ids, float *hidden) {
     const U width = e ? verification_width(e->chosen) : 0;
     if (width != 3 || is_trace(e->chosen) || !e->cursor || (!e->verifying && e->cursor != 1) ||
         (batch != 1 && batch != width) || e->cursor > context_rows(e)-batch)
         fail("Invalid prefill request");
-    uint64_t elapsed = predict(e, batch, raw, ids);
+    if (!ids && (batch != width || !e->lists[HEADLESS] || e->headless_base != e->chosen))
+        fail("Missing headless list");
+    uint64_t elapsed = ids ? predict(e, batch, raw, ids) : consume(e, HEADLESS, batch, raw);
     commit(e, batch, hidden);
     e->verifying = 1;
     return elapsed;

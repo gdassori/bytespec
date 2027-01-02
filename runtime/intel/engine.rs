@@ -1,5 +1,5 @@
 //! Own a synchronous pair of target.c engines for the fixed delta/mixer arm.
-use super::{decode, gguf::Directory, Error, Frame, Gather, Row, Run, Trial, MAX_CONTEXT, SLOTS};
+use super::{decode, gguf::Directory, schedule::head, Error, Frame, Gather, Row, Run, Trial, MAX_CONTEXT, SLOTS};
 use std::{ffi::c_void, fs::File, io, mem::size_of, os::fd::AsRawFd, ptr::NonNull};
 
 const TUNED: u32 = 2;
@@ -30,6 +30,8 @@ pub struct Command {
 }
 
 const POOL_ROUTER: u32 = 87;
+/// Base of the headless prefill list, recorded for long contexts only.
+const PREFILL: u32 = Qkv::Overlap as u32;
 
 /// TG64 verifier schedules with the same pooled draft and command count.
 #[derive(Clone, Copy)]
@@ -45,6 +47,7 @@ extern "C" {
     fn bs_weight(engine: *mut c_void, fd: i32, offset: u64, bytes: u64,
                  kind: u32, width: u32, rows: u32, depth: u32) -> u64;
     fn bs_record(engine: *mut c_void, variant: u32, count: u32, program: *const Command) -> u32;
+    fn bs_record_prefill(engine: *mut c_void, variant: u32, keep: u32, count: u32, program: *const Command) -> u32;
     fn bs_mtp_record_both(engine: *mut c_void, prime: u32, count: u32, program: *const Command) -> u32;
     fn bs_reset(engine: *mut c_void, initial: *const f32, count: usize, variant: u32);
     fn bs_mtp_prepare_pool(engine: *mut c_void) -> usize;
@@ -135,6 +138,8 @@ impl<'a> Session<'a> {
         {
             return Err(invalid());
         }
+        // Zero records no headless list. TG64 has no prompt to prefill.
+        let keep = if capacity == SLOTS { 0 } else { head(overlapped[0], main.weights)? as u32 };
         let (target, device) = Engine::load(file, dir, &main, false)?;
         let (draft, other) = Engine::load(file, dir, &mtp, true)?;
         if device != other { return Err(invalid()); }
@@ -156,10 +161,13 @@ impl<'a> Session<'a> {
                                    (Qkv::PoolSsm as u32, verifier), (Qkv::Overlap as u32, overlapped[0]),
                                    (Qkv::NarrowBlock as u32, overlapped[0]),
                                    (Qkv::OverlapOnce as u32, overlapped[1])] {
-            if bs_record(target.0.as_ptr(), variant, program.len() as u32,
-                         program.as_ptr()) != fused_layers {
-                return Err(invalid());
-            }
+            let (raw, count) = (target.0.as_ptr(), program.len() as u32);
+            let fused = if keep != 0 && variant == PREFILL {
+                bs_record_prefill(raw, variant, keep, count, program.as_ptr())
+            } else {
+                bs_record(raw, variant, count, program.as_ptr())
+            };
+            if fused != fused_layers { return Err(invalid()); }
         }
         // Keep the long-prompt session free of the extra 40 MiB allocation.
         if capacity == SLOTS {
@@ -221,7 +229,8 @@ impl<'a> Session<'a> {
     }
 
     /// Prefill `prompt` through the verifier lists, then decode `count`
-    /// tokens after the first prediction. Both must fit the capacity.
+    /// tokens after the first prediction. Both must fit the capacity. Full
+    /// windows before the last one skip the output head on the PREFILL arm.
     pub fn generate<G: Gather>(&mut self, gather: &mut G, mode: Qkv, prompt: &[u32], count: usize)
         -> Result<Run, Error<G::Error>>
     {
@@ -238,7 +247,8 @@ impl<'a> Session<'a> {
             let row = bs_frames(draft, size_of::<Row>() as u32).cast::<Row>();
             assert!(!frames.is_null() && !row.is_null());
             let reset_ns = begin.elapsed().as_nanos();
-            let run = super::generate(target, draft, &mut *frames, &mut *row, gather, prompt, count)?;
+            let run = super::generate(target, draft, &mut *frames, &mut *row, gather, prompt, count,
+                                      self.capacity != SLOTS && mode as u32 == PREFILL)?;
             Ok(Run { reset_ns, ..run })
         }
     }
