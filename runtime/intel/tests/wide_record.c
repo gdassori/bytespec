@@ -344,9 +344,11 @@ int main(void) {
         for (U j=0; j<PARAMS; ++j)
             if (j != 6 && j != 11 && j != 12 && j != 14 && j != 20) assert(l->p[j] == c->p[j]);
         if (c->op == 16 && !c->p[7] && m.kind == 66) {
+            // Two rows per subgroup and two groups of eight positions,
+            // whatever the number of rows.
             const U narrow = m.rows <= 512;
-            assert(!strcmp(l->name, narrow ? "dense_w8" : "dense_w16") && l->size == 16);
-            assert(l->x == m.rows && l->y == 1 && l->z == (narrow ? 2u : 1u));
+            assert(!strcmp(l->name, "dense_r2w8") && l->size == 16);
+            assert(l->x == (m.rows+1)/2 && l->y == 1 && l->z == WINDOW/8);
             assert(l->p[6] == m.stride && l->p[11] == 1 && l->p[12] == 256);
             // A pooled copy, but never the signed planes of mixer up.
             const U id = c->weight;

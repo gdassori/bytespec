@@ -713,8 +713,9 @@ moves more bytes through shared local memory than the row has weights.
 ## Wide prompt projections
 
 A prompt window reads every dense matrix once for three positions.
-`dense_w8` and `dense_w16` are the first kernels for wider windows. Only the
-opt-in wide prompt list below uses them.
+`dense_w8` and `dense_w16` are the first kernels for wider windows. The
+opt-in wide prompt list below used them until `dense_r2w8` replaced both.
+They remain as the controls of the memory probe.
 
 One SIMD16 subgroup owns one U27_1 row for 8 or 16 consecutive positions.
 X and Y select the row as in `dense3`, and Z selects the group of positions,
@@ -784,6 +785,26 @@ the cached case of one list (1.61e9 multiply-adds), against 2.8 ms today:
 By instruction count alone, with free reads, the estimate is 1.5 to 1.7 ms:
 decoding two rows costs as many instructions as six positions of
 multiply-adds. It is an estimate, not a measurement.
+
+The probe of run 53281328441 measured, per list of 1.61e9 multiply-adds:
+
+| Kernel | Cached weights, ms | Distinct weights, ms |
+| --- | --- | --- |
+| `dense_w16` | 2.81 to 2.92, both cases | |
+| `dense_w8` | 2.83 to 2.96, both cases | |
+| `dense_r2w8` | 2.06 to 2.14 | 2.12 to 2.22 |
+| `dense_r2w12` | 1.91 to 1.96 | 1.97 to 2.05 |
+
+Both meet the first limit, so the reads were part of the bound, but the
+gain is 26 and 33 %, less than the estimate, and the two-row kernels are
+the first whose time depends on the weights. The wide list now uses
+`dense_r2w8` for every dense U27_1 matrix: half of the row groups, rounded
+up, and two Z groups of 8 positions. That includes the matrices of at most
+512 rows, which ran `dense_w8` in two Z groups. Mixer down, with 260 rows,
+now starts 260 subgroups instead of 520 for about 1,000 hardware threads.
+The probe has 2,048 rows and does not cover that case, so only a timed
+prompt and the `dense` share of the profile below can tell whether those
+matrices gain. `dense_r2w12` needs a window that is a multiple of 12.
 
 ## Wide prompt experts
 
@@ -859,7 +880,7 @@ list if the arena has no room. `Target::schedule` lowers it for 16 positions, an
 | Operation | Window of 16 |
 | --- | --- |
 | `embed`, `op0` to `op7`, `op10` | same kernel, one Y group per position |
-| dense U27_1 | `dense_w16`, or `dense_w8` in two Z groups for at most 512 rows |
+| dense U27_1 | `dense_r2w8`: two rows per subgroup, half of the row groups and two Z groups of 8 positions |
 | router, FP32 and binary16 | new `router_wide`, one Z group per position |
 | routed experts | `expert_items`, `wide_gu`, `wide_down`, 32 Z groups |
 | `op8` history | same kernel, 16 steps: a step only reads rows that no later step has replaced |
@@ -967,7 +988,7 @@ the command that follows the first of them:
 
 | Class | Commands |
 | --- | --- |
-| `dense` | `dense_w8`, `dense_w16` |
+| `dense` | `dense_r2w8` |
 | `router` | `router_wide` |
 | `experts` | `expert_items`, `wide_gu`, `wide_down` |
 | `attention` | `op11`, and the two launches in the place of `op12` |
@@ -1006,6 +1027,11 @@ the run of PR 219 and the memory probe of run 53272001099:
 | routed experts | 3.4 | guess: 4.9 today, 45 instead of 85 distinct experts per 16 positions |
 | dense projections | 3.5 | derived: the probe ran `dense_w16` at 2.8 to 2.9 ms per list of 8 matrices and 48 positions, `dense3` at 4.5 to 4.8 |
 | launches, barriers, small operations | 0.5 | guess |
+
+The table dates from the list with `dense_w16` and `dense_w8`. Run
+53276693850 then measured 10.8 ms per position, 9.7 of them queue time.
+With `dense_r2w8` the probe ratio of 2.1 to 2.85 ms would take 0.9 ms
+from the dense row (derived, not timed on a prompt).
 
 That is 8.7 to 9.7 ms per position, 103 to 115 tok/s, and about 3 % less with the seed
 and the tail on today's lists. The draft rows and the host do not shrink

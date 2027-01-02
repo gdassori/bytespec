@@ -22,7 +22,7 @@ enum { ARENA = 66u*1024*1024, FRAME = 3456, HIDDEN = 8192, VOCAB = 248320,
        DENSE3_BLOCK = 123, ROUTER3_BLOCK = 124, DENSE3_SPLIT = 125, PREFETCH_LINES = 126, MTP_KV_PRIME_KERNEL = 127,
        ATTENTION_SCORES = 128, ATTENTION_VALUES = 129, DENSE_W8 = 130, DENSE_W16 = 131,
        EXPERT_ITEMS = 132, WIDE_GU = 133, WIDE_DOWN = 134, DELTA16_WIDE = 135, ROUTER_WIDE = 136,
-       ATTENTION_SCORES_WIDE = 137, ATTENTION_VALUES_WIDE = 138, MTP_STAGE = 139, KERNELS = MTP_STAGE,
+       ATTENTION_SCORES_WIDE = 137, ATTENTION_VALUES_WIDE = 138, MTP_STAGE = 139, DENSE_R2W8 = 140, KERNELS = DENSE_R2W8,
        SIGNED_LIMIT = 1536u*1024*1024,
        LAYERS = 40, ROUTE_WORDS = 64*LAYERS,
        SLOTS = 65, MAX_CONTEXT = 2048, ROW_FLOATS = HIDDEN + 2*512*LAYERS,
@@ -360,8 +360,7 @@ static ze_kernel_handle_t get_kernel(Engine *e, U op) {
         else if (op == MTP_STAGE) strcpy(name, "mtp_stage");
         else if (op == ATTENTION_SCORES) strcpy(name, "attention_scores");
         else if (op == ATTENTION_VALUES) strcpy(name, "attention_values");
-        else if (op == DENSE_W8) strcpy(name, "dense_w8");
-        else if (op == DENSE_W16) strcpy(name, "dense_w16");
+        else if (op == DENSE_R2W8) strcpy(name, "dense_r2w8");
         else if (op == EXPERT_ITEMS) strcpy(name, "expert_items");
         else if (op == WIDE_GU) strcpy(name, "wide_gu");
         else if (op == WIDE_DOWN) strcpy(name, "wide_down");
@@ -1400,9 +1399,12 @@ U bs_record_wide(Engine *e, U hidden, U count, const Command *commands) {
                 projected++;
             } else if (m.kind == 66) {
                 check_wide_dense(cmd, m);
-                // Few rows start few threads: split their positions in two.
-                op = m.rows <= 512 ? DENSE_W8 : DENSE_W16;
-                groups.groupCountZ = m.rows <= 512 ? WINDOW/8 : WINDOW/16;
+                // One subgroup owns two rows for 8 positions, so every
+                // activation read feeds both: half the row groups, rounded
+                // up, and two groups of positions.
+                op = DENSE_R2W8;
+                groups.groupCountX = (m.rows+1)/2;
+                groups.groupCountZ = WINDOW/8;
                 // The pooled mixer up is in the signed layout of the B3 lists.
                 if (e->pooled[cmd->weight] && !mixer_up(m.width, m.rows)) data = e->pooled[cmd->weight];
             } else if ((m.kind == 0 || m.kind == 1) && m.width == 2048 && m.depth == 1 &&
@@ -1432,7 +1434,7 @@ U bs_record_wide(Engine *e, U hidden, U count, const Command *commands) {
             fail("Invalid wide dispatch");
         if (!kernel) kernel = bind_kernel(e, op, p, data);
         if (op == WIDE_DOWN) ZE(zeKernelSetArgumentValue(kernel, 3, sizeof(items), &items));
-        const U class = op == DENSE_W8 || op == DENSE_W16 ? WIDE_DENSE : op == ROUTER_WIDE ? WIDE_ROUTER :
+        const U class = op == DENSE_R2W8 ? WIDE_DENSE : op == ROUTER_WIDE ? WIDE_ROUTER :
             op == EXPERT_ITEMS || op == ROUTE_GU || op == WIDE_DOWN ? WIDE_EXPERTS :
             op == 11 || op == ATTENTION_VALUES_WIDE ? WIDE_ATTENTION :
             op == 8 || op == DELTA16_WIDE || op == 13 || op == 14 ? WIDE_STATE : WIDE_SMALL;

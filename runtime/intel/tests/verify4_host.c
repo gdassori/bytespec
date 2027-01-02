@@ -9,7 +9,7 @@ _Static_assert(GROUP_DOWN4 == 110 && GROUP_GU2_BLOCK == 111, "Expert kernel ABI 
 _Static_assert(MAT8_QUAD == 112 && DELTA16_B3 == 113 && TILE3_PLANES_BLOCK == 114 && GROUP_GU_WG32 == 115 && QKV4_ADJACENT == 116 && QKV4_STRIPED == 117 && QKV2_S3072 == 118 && QKV2_S6144 == 119 && MIX_S2048 == 120 && MIX_S4096 == 121 && GROUP_GU_S256 == 122 && DENSE3_BLOCK == 123 && ROUTER3_BLOCK == 124 && DENSE3_SPLIT == 125 && PREFETCH_LINES == 126 && MTP_KV_PRIME_KERNEL == 127 && ATTENTION_SCORES == 128 && ATTENTION_VALUES == 129, "Draft kernel ABI changed");
 _Static_assert(DENSE_W8 == 130 && DENSE_W16 == 131 && EXPERT_ITEMS == 132 && WIDE_GU == 133 && WIDE_DOWN == 134 &&
                DELTA16_WIDE == 135 && ROUTER_WIDE == 136 && ATTENTION_SCORES_WIDE == 137 &&
-               ATTENTION_VALUES_WIDE == 138 && MTP_STAGE == 139 && KERNELS == MTP_STAGE, "Wide kernel ABI changed");
+               ATTENTION_VALUES_WIDE == 138 && MTP_STAGE == 139 && DENSE_R2W8 == 140 && KERNELS == DENSE_R2W8, "Wide kernel ABI changed");
 _Static_assert(TILE3_QKV == 108 && TILE3_MIXER == 109, "Fixed kernel ABI changed");
 _Static_assert(REUSE_TRIPLE == 22 && REUSE_PAIR == 23, "Verification ABI changed");
 _Static_assert(TRIPLE_BASE == 24 && TRIPLE_DOWN2 == 25 && TRIPLE_SIGNED == 26 &&
