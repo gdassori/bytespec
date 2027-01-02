@@ -18,6 +18,8 @@ pub struct Target {
     /// Scratch for the transforms of the overlapped schedule.
     pub private: u32,
     pub capacity: u32,
+    /// attention.indexer.top_k: dense attention is exact up to this context.
+    pub top_k: u32,
 }
 
 struct Builder<'a> {
@@ -275,7 +277,7 @@ impl Target {
         let serial = b.record(1)?;
         if n!=b.r.weights.len() || n>1024 || serial.len()!=triple.len() { return Err(bad()); }
         let private = b.r.arena.private(super::overlap::PRIVATE as usize)?;
-        Ok(Self { arena:b.r.arena, hidden,lookup,winners,weights:b.r.weights,serial,triple,private,capacity })
+        Ok(Self { arena:b.r.arena, hidden,lookup,winners,weights:b.r.weights,serial,triple,private,capacity,top_k:top })
     }
 }
 
@@ -356,7 +358,7 @@ fn records_all_layers_in_both_widths() -> io::Result<()> {
     }
     assert_eq!(g.serial.iter().filter(|c| c.op==5).count(),40);
     assert_eq!(g.triple.last().unwrap().op,15);
-    assert_eq!((g.capacity,g.arena.extra()),(65,0));
+    assert_eq!((g.capacity,g.arena.extra(),g.top_k),(65,0,128));
     // A long context moves only the PLE and K/V rows, above the base arena.
     let base=g.arena.initial().len();
     let same=Target::load_context(&file,&dir,&Basis::default(),65)?;

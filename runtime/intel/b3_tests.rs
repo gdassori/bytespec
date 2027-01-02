@@ -37,12 +37,13 @@ struct Mock {
 #[no_mangle]
 unsafe extern "C" fn bs_step(_: *mut c_void, batch: u32, draft: u32, raw: *const u8,
                              ids: *mut u32, hidden: *mut f32) -> u64 {
-    *ids = if (batch, draft, raw.cast::<u32>().read_unaligned()) == (1, u32::MAX, SEED) {
-        10
-    } else {
-        VOCAB
+    let token = raw.cast::<u32>().read_unaligned();
+    *ids = match (batch, draft) {
+        (1, u32::MAX) if token == SEED => 10,
+        (1, u32::MAX) if token < 1000 => token + 1, // Serial reference of a prompt.
+        _ => VOCAB,
     };
-    *hidden = 10.;
+    if !hidden.is_null() { *hidden = 10.; }
     1
 }
 
@@ -162,6 +163,10 @@ fn prompt_prefill_commits_windows_and_primes_the_draft() {
                  &mut [[0; 3456]; 3], &mut [0; 1280], &mut gather, &PROMPT[..4], 9)
     }.unwrap();
     assert_eq!((result.first, result.tokens[0], target.calls.len()), (301, 306, 3));
+    // Its last two draft rows are primed after the first token is known.
+    assert!(result.first_token_ns < result.warm_ns);
+    assert!(result.draft_ns > 0 && result.late_draft_ns > 0);
+    assert!(u128::from(result.draft_ns) <= result.first_token_ns);
     assert_eq!(draft.calls[..5], [(0, 1, 100, 10), (1, 1, 200, 101), (2, 1, 300, 201),
                                   (3, 0, 301, 301), (4, 0, 302, -302)]);
     let empty = unsafe {
@@ -210,6 +215,7 @@ use engine::{Command, Graph, Session};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 static LIVE: AtomicUsize = AtomicUsize::new(0);
+static ARM: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 #[no_mangle]
 unsafe extern "C" fn bs_create(_: u32, _: u32, info: *mut u64) -> *mut c_void {
@@ -259,10 +265,14 @@ unsafe extern "C" fn bs_mtp_record_both(e: *mut c_void, prime: u32, count: u32, 
 
 #[no_mangle]
 unsafe extern "C" fn bs_reset(e: *mut c_void, _: *const f32, _: usize, arm: u32) {
+    ARM.store(arm, Ordering::Relaxed);
     let m = &mut *e.cast::<Mock>();
     m.cursor = 0;
     LAST_TARGET_MODE.store(arm as usize, Ordering::Relaxed);
-    m.bad = !matches!(arm,66|68|84|85|86|87) || m.recorded != [(2, 2), (4, 2), (66, 3), (68, 3), (84, 3), (85, 3), (86, 3), (87, 3)];
+    let base = [(2, 2), (4, 2), (66, 3), (68, 3), (84, 3), (85, 3), (88, 3), (86, 3)];
+    let extra = m.recorded.strip_prefix(&base[..]);
+    m.bad = !matches!(arm,66|68|84|85|86|87|88) ||
+        !(extra == Some(&[(87, 3)][..]) || (arm != 87 && extra == Some(&[][..])));
 }
 
 static LAST_DRAFT_MODE: AtomicUsize = AtomicUsize::new(0);
@@ -320,6 +330,12 @@ fn session_records_both_widths_resets_and_releases() {
     let control = session.qkv_trial(&mut Source, engine::Qkv::Overlap).unwrap();
     assert_eq!(modes(), (85, 1));
     assert!(pooled.matches_replay(&control));
+    let router = session.router_trial(&mut Source).unwrap();
+    assert_eq!(modes(), (87, 1));
+    let narrow = session.qkv_trial(&mut Source, engine::Qkv::NarrowBlock).unwrap();
+    assert_eq!(modes(), (88, 1));
+    assert!(narrow.matches_replay(&control));
+    assert!(router.matches_replay(&control));
     let mut snapshot = Vec::new();
     assert!(session.state_matches(&[(2, 4)], &mut snapshot).unwrap());
     assert_eq!(snapshot, vec![42; 16]);
@@ -360,10 +376,23 @@ fn session_records_both_widths_resets_and_releases() {
     assert!(long(64, 0).is_err() && long(2049, 0).is_err() && long(65, 1).is_err());
     assert!(CONTEXT.lock().unwrap().is_empty());
     let mut session = long(131, 7).unwrap();
+    assert!(matches!(session.router_trial(&mut Source), Err(Error::InvalidPrompt)));
     assert_eq!(*CONTEXT.lock().unwrap(), [(131, 7), (131, 0)]);
     assert_eq!(*SPANS.lock().unwrap(), [(2, 131 * 512), (2, 131 * 512), (4, 131 * 256), (4, 131 * 256)]);
     let run = session.generate(&mut Source, engine::Qkv::Control, &PROMPT, 9).unwrap();
     assert_eq!((run.first, run.tokens.as_slice()), (501, &PROMPTED[..]));
+    assert!(run.reset_ns > 0 && run.first_token_ns <= run.warm_ns);
+    assert_eq!(ARM.load(Ordering::Relaxed), 66);
+    // The prompt has five target lists of queue time 1 or 4 and five draft rows.
+    assert_eq!(run.prefill_queue_ns, 1 + 3 * 4);
+    assert!(run.draft_ns > 0 && u128::from(run.draft_ns) <= run.first_token_ns);
+    assert_eq!(run.late_draft_ns, 0);
+    // The serial reference feeds each winner back through the one-position list.
+    assert_eq!(session.reference(&mut Source, &PROMPT, 9).unwrap(), (501..=510).collect::<Vec<_>>());
+    assert_eq!(ARM.load(Ordering::Relaxed), 4);
+    assert_eq!(session.reference(&mut Source, &PROMPT[..1], 0).unwrap(), [10]);
+    assert!(matches!(session.reference(&mut Source, &[], 9), Err(Error::InvalidPrompt)));
+    assert!(matches!(session.reference(&mut Source, &PROMPT, 126), Err(Error::InvalidPrompt)));
     assert!(matches!(session.generate(&mut Source, engine::Qkv::Control, &[], 9), Err(Error::InvalidPrompt)));
     assert!(matches!(session.generate(&mut Source, engine::Qkv::Control, &PROMPT, 126), Err(Error::InvalidPrompt)));
     // The default session keeps the 33280-float FP32 span of TG64.

@@ -700,3 +700,61 @@ three-position window without comparing predictions, since prompt tokens are
 known. Each verified prompt state then primes the draft cache together with
 the next prompt token. Decoding continues as in TG64 from the last prompt
 position. Prefill runs one verifier list per three prompt tokens.
+
+## Milestone benchmark
+
+`bytespec-b3 <config> --milestone <prompt.u32> --decode 256` runs a manual
+long-context benchmark. Without these arguments the worker runs TG64 as
+before. The prompt file must hold exactly 4000 bytes: 1,000 little-endian
+u32 token IDs below the vocabulary size. No long run has been made on a
+device yet, so there are no results.
+
+The run uses 1256 context positions: 1,000 for the prompt and 256 for the
+inputs of the decoded tokens. The last decoded token reads position 1255.
+The loop switches to single positions for the last two tokens, so no
+rejected proposal looks further. The capacity is therefore exactly 1256,
+and the loader and each trial reject a model whose
+`attention.indexer.top_k` is smaller.
+
+The order is: model load, the two 65-token TG64 controls, a serial
+reference, then three trials on the `overlap` arm. The reference feeds the
+prompt and then its own output through the one-position FP16 list, 1256
+steps in all. At the roughly 71 ms per serial step seen on the device this
+takes about 90 s, plus about 9 s for the two controls. Every trial must
+return the 257 reference tokens, and the three trials must propose and
+commit the same blocks. Otherwise the worker prints no record and fails.
+This proves the prefill and the speculative path against the serial path
+of this runtime. It does not compare with another implementation. Hidden
+states and caches are not compared: `bs_state` reads only the base arena
+of a full context, so it is not used here.
+
+Each record is one line of `key=value` pairs after its name:
+
+    milestone prompt_sha256 prompt_tokens decode_tokens capacity top_k arm
+    prefill   trial wall_ns queue_ns draft_ns tok_s first_token_ns
+    decode    trial section start_token tokens wall_ns queue_ns accepted proposed tok_s
+    total     trial decode_wall_ns decode_tok_s output_sha256 peak_rss_bytes
+
+- The prefill clock starts after both engines are reset and stops when the
+  host knows the first token after the prompt. `wall_ns` is that interval
+  and `tok_s` divides the 1,000 prompt tokens by it. `queue_ns` is the part
+  spent in target lists. `draft_ns` is the wall time of the
+  draft cache preparation before the first token: one row gather and one
+  12-command draft list for each of the prompt tokens 2 to 998. These run
+  between the target windows, so `wall_ns - draft_ns` is a prefill without
+  the draft. `first_token_ns` adds the engine
+  reset to `wall_ns`.
+- The decode clock starts at the first token and stops after 256 more
+  committed tokens. The first token does not count. The prompt is
+  one token and 333 full windows, so its last two draft rows are prepared
+  after the first token. They count on the decode clock, not in `draft_ns`.
+- A block belongs to the section that holds its first token, so the four
+  sections hold about 64 tokens each and 256 in all. `queue_ns` is the
+  verifier queue time. `proposed` and `accepted` count draft tokens.
+  The section `wall_ns` values add up to slightly less than
+  `decode_wall_ns`.
+- `output_sha256` covers the 257 tokens as little-endian u32.
+  `peak_rss_bytes` is `VmHWM` after the trial. Model loading and the
+  reference are outside all intervals.
+
+The power and runtime guard still stops the worker 1200 s after admission.

@@ -16,7 +16,7 @@ pub mod overlap;
 use std::{ffi::c_void, ptr, time::Instant};
 
 pub const SEED: u32 = 248044;
-const VOCAB: u32 = 248320;
+pub const VOCAB: u32 = 248320;
 const COUNT: usize = 64;
 /// Context positions of TG64: the seed and 64 decoded tokens.
 pub const SLOTS: u32 = 65;
@@ -76,7 +76,9 @@ pub struct Trial {
 }
 
 /// A prompted run. `first` follows the last prompt token and `tokens` holds
-/// the `count` tokens decoded after it. `warm_ns` covers the whole prefill.
+/// the `count` tokens decoded after it. `warm_ns` covers the whole prefill,
+/// up to the last draft row. `first_token_ns` ends earlier, when the host
+/// knows `first`: the states of a final full window prime the draft after it.
 pub struct Run {
     pub first: u32,
     pub tokens: Vec<u32>,
@@ -84,6 +86,15 @@ pub struct Run {
     pub elapsed_ns: u128,
     pub warm_ns: u128,
     pub start_ns: u64,
+    pub first_token_ns: u128,
+    /// Queue time of the target lists that consumed the prompt.
+    pub prefill_queue_ns: u64,
+    /// Wall time of the row gathers and draft lists before the first token.
+    pub draft_ns: u64,
+    /// The same work after the first token, outside `first_token_ns`.
+    pub late_draft_ns: u64,
+    /// Set by the session: resetting both engines before the prefill.
+    pub reset_ns: u128,
 }
 
 /// Prefill `prompt`, then decode `count` tokens. The engines must hold at
@@ -115,7 +126,7 @@ unsafe fn decode_inner<G: Gather>(
     target: *mut c_void, draft: *mut c_void, frames: &mut [Frame; 3],
     row: &mut Row, gather: &mut G, states: Option<&mut Vec<Hidden>>,
 ) -> Result<Trial, Error<G::Error>> {
-    let Run { first, tokens, steps, elapsed_ns, warm_ns, start_ns } =
+    let Run { first, tokens, steps, elapsed_ns, warm_ns, start_ns, .. } =
         run_inner(target,draft,frames,row,gather,&[SEED],COUNT,states)?;
     Ok(Trial { first, tokens: tokens.try_into().unwrap(), steps, elapsed_ns, warm_ns, start_ns })
 }
@@ -137,7 +148,9 @@ unsafe fn run_inner<G: Gather>(
     let mut inputs = vec![SEED; prompt.len() + count];
     inputs[..=base].copy_from_slice(prompt);
     gather.frame(&inputs[..1], &mut frames[0]).map_err(Error::Gather)?;
-    bs_step(target, 1, u32::MAX, frames.as_ptr().cast(), &mut first, history.as_mut_ptr().cast());
+    let mut prefill_queue_ns =
+        bs_step(target, 1, u32::MAX, frames.as_ptr().cast(), &mut first, history.as_mut_ptr().cast());
+    let (mut draft_ns, mut late_draft_ns, mut first_token_ns) = (0, 0, None);
     // Prompt inputs are known, so whole windows commit. Draft row q pairs
     // the verified state of position q with prompt token q+1.
     let (mut at, mut n) = (0, 1);
@@ -147,9 +160,12 @@ unsafe fn run_inner<G: Gather>(
         }
         for (j, state) in history.iter().take(n).enumerate() {
             if at + j < base {
+                let before = monotonic_ns();
                 gather.row(prompt[at + j + 1], row).map_err(Error::Gather)?;
                 bs_mtp_step(draft, (at + j) as u32, 1, row.as_ptr(), state.as_ptr(),
                             ptr::null_mut(), ptr::null_mut());
+                let spent = monotonic_ns() - before;
+                if first_token_ns.is_none() { draft_ns += spent; } else { late_draft_ns += spent; }
             }
         }
         if let Some(buf) = states.as_mut() { buf.extend_from_slice(&history[..n]); }
@@ -160,10 +176,13 @@ unsafe fn run_inner<G: Gather>(
             gather.frame(&inputs[..at + 1 + j], frame).map_err(Error::Gather)?;
         }
         let mut ids = [u32::MAX; 3];
-        bs_prefill(target, n as u32, frames.as_ptr().cast(), ids.as_mut_ptr(), history.as_mut_ptr().cast());
+        prefill_queue_ns +=
+            bs_prefill(target, n as u32, frames.as_ptr().cast(), ids.as_mut_ptr(), history.as_mut_ptr().cast());
         first = ids[n - 1];
+        if at + n > base { first_token_ns = Some(warm.elapsed().as_nanos()); }
     }
     let warm_ns = warm.elapsed().as_nanos();
+    let first_token_ns = first_token_ns.unwrap_or(warm_ns);
     let (mut pos, mut token, mut last) = (0, first, n - 1);
     let start_ns = monotonic_ns();
     while pos < count {
@@ -225,7 +244,8 @@ unsafe fn run_inner<G: Gather>(
         step.wall_ns = (monotonic_ns() - before) as u128;
         steps.push(step);
     }
-    Ok(Run { first, tokens, steps, warm_ns, start_ns, elapsed_ns: (monotonic_ns() - start_ns) as u128 })
+    Ok(Run { first, tokens, steps, warm_ns, start_ns, first_token_ns, prefill_queue_ns, draft_ns, late_draft_ns,
+             reset_ns: 0, elapsed_ns: (monotonic_ns() - start_ns) as u128 })
 }
 
 #[cfg(test)]

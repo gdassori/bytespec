@@ -14,8 +14,8 @@ pub enum Qkv {
     PoolBoth = 82,
     PoolSsm = 84,
     Overlap = 85,
-    NarrowBlock = 86,
-    OverlapOnce = 87,
+    NarrowBlock = 88,
+    OverlapOnce = 86,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -28,6 +28,8 @@ pub struct Command {
     pub weight: u32,
     pub params: [u32; 32],
 }
+
+const POOL_ROUTER: u32 = 87;
 
 extern "C" {
     fn bs_create(hidden: u32, winners: u32, info: *mut u64) -> *mut c_void;
@@ -151,6 +153,14 @@ impl<'a> Session<'a> {
                 return Err(invalid());
             }
         }
+        // Keep the long-prompt session free of the extra 40 MiB allocation.
+        if capacity == SLOTS {
+            let program = overlapped[0];
+            if bs_record(target.0.as_ptr(), POOL_ROUTER, program.len() as u32,
+                         program.as_ptr()) != fused_layers {
+                return Err(invalid());
+            }
+        }
         for (prime, count) in [(0, 41), (1, 12)] {
             if bs_mtp_record_both(draft.0.as_ptr(), prime, count, mtp.program.as_ptr()) != count - 1 {
                 return Err(invalid());
@@ -166,6 +176,12 @@ impl<'a> Session<'a> {
     pub fn paired_trial<G: Gather>(&mut self, gather: &mut G, wg32: bool) -> Result<Trial, Error<G::Error>> {
         let variant = if wg32 { TRIPLE_GU_WG32 } else { TRIPLE_DELTA_MIXER };
         self.run_variant(gather, variant, 1)
+    }
+
+    /// TG64 control with only the FP16 router bindings changed.
+    pub fn router_trial<G: Gather>(&mut self, gather: &mut G) -> Result<Trial, Error<G::Error>> {
+        if self.capacity != SLOTS { return Err(Error::InvalidPrompt); }
+        self.run_variant(gather, POOL_ROUTER, 1)
     }
 
     pub fn qkv_trial<G: Gather>(&mut self, gather: &mut G, mode: Qkv) -> Result<Trial, Error<G::Error>> {
@@ -193,14 +209,44 @@ impl<'a> Session<'a> {
         }
         let target = self.target.0.as_ptr();
         let draft = self.draft.0.as_ptr();
+        let begin = std::time::Instant::now();
         unsafe {
             bs_reset(target, self.initial.as_ptr(), self.initial.len(), mode as u32);
             bs_mtp_reset_mode(draft, self.mtp_initial.as_ptr(), self.mtp_initial.len(), 1);
             let frames = bs_frames(target, size_of::<[Frame; 3]>() as u32).cast::<[Frame; 3]>();
             let row = bs_frames(draft, size_of::<Row>() as u32).cast::<Row>();
             assert!(!frames.is_null() && !row.is_null());
-            super::generate(target, draft, &mut *frames, &mut *row, gather, prompt, count)
+            let reset_ns = begin.elapsed().as_nanos();
+            let run = super::generate(target, draft, &mut *frames, &mut *row, gather, prompt, count)?;
+            Ok(Run { reset_ns, ..run })
         }
+    }
+
+    /// Serial greedy reference for a prompted run, outside any timing: the
+    /// first prediction and `count` more tokens from the one-position FP16
+    /// list. It checks the prefill and the speculative path against the
+    /// serial path of this runtime, not against another implementation.
+    pub fn reference<G: Gather>(&mut self, gather: &mut G, prompt: &[u32], count: usize)
+        -> Result<Vec<u32>, Error<G::Error>>
+    {
+        if prompt.is_empty() || prompt.len().saturating_add(count) > self.capacity as usize {
+            return Err(Error::InvalidPrompt);
+        }
+        let target = self.target.0.as_ptr();
+        let base = prompt.len() - 1;
+        let mut inputs = prompt.to_vec();
+        let mut frame = [0; 3456];
+        unsafe { bs_reset(target, self.initial.as_ptr(), self.initial.len(), KV16); }
+        for i in 0..=base + count {
+            gather.frame(&inputs[..=i], &mut frame).map_err(Error::Gather)?;
+            let mut next = u32::MAX;
+            unsafe {
+                super::bs_step(target, 1, u32::MAX, frame.as_ptr(), &mut next, std::ptr::null_mut());
+            }
+            if next >= super::VOCAB { return Err(Error::InvalidToken); }
+            if i >= base { inputs.push(next); }
+        }
+        Ok(inputs.split_off(base + 1))
     }
 
     fn run_variant<G: Gather>(&mut self, gather: &mut G, variant: u32, draft_mode: u32) -> Result<Trial, Error<G::Error>> {
