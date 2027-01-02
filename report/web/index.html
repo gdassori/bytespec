@@ -37,8 +37,9 @@
   </section>
 
   <section class="card" id="long-test"><h2>Long test: 1,000-token prompt, 256 more tokens</h2>
-    <p class="sub">Run by hand on selected versions. Bars show the median of three trials, and the thin line shows their range. All trials use the same text. Different versions come from different sessions, so small differences can be chance.</p>
-    <div class="plots" id="long-bars"></div>
+    <p class="sub">Run by hand on selected versions. Each point is the median of three trials, and the vertical line shows their range. All trials use the same text. Different versions come from different sessions, so small differences can be chance.</p>
+    <h3>Speed by version</h3>
+    <div class="plots lines" id="long-lines"></div>
     <h3>Generation speed along the text</h3>
     <p class="sub">The 256 tokens in four consecutive parts of 62 to 65 tokens, median of three trials. Part 1, the slowest, also has the lowest share of accepted proposals.</p>
     <div class="scroll" id="long-parts"></div>
@@ -47,7 +48,7 @@
 
   <section class="card" id="measures"><h2>Short test: other measures by version</h2>
     <p class="sub">From the same sessions as the speed chart. In all three, lower is better. Versions without a measurement are left out: memory has not been recorded since #176. The short test has no prompt, so it has no prompt reading speed.</p>
-    <div class="plots three" id="trends"></div></section>
+    <div class="plots three lines" id="trends"></div></section>
 
   <section class="card" id="comparisons">
     <div class="head"><h2>Comparisons in the same session</h2><label>Version <select id="compare-pick"></select></label></div>

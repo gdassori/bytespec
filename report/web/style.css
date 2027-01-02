@@ -54,7 +54,7 @@ figure{margin:0}figcaption span{color:var(--sub);font-size:.88rem}
 .dots .track u{top:0;width:4px;height:22px;margin-left:-2px;background:var(--gpu)}.dots .track u.old{background:var(--ink)}.axis em{position:absolute;transform:translateX(-50%);font-style:normal;color:var(--sub);font-size:.82rem}
 .columns{display:grid;grid-template-columns:repeat(4,1fr);gap:18px;min-width:520px;align-items:end;text-align:center}.columns p{color:var(--sub);font-size:.9rem;border-top:1px solid var(--edge);padding-top:5px}
 .pair{display:flex;justify-content:center;align-items:flex-end;gap:6px}.pair span{width:52px}.pair b,.pair small{display:block;font-size:.84rem}.pair small{color:var(--sub)}.pair i{display:block;background:var(--gpu);print-color-adjust:exact}
-#trends svg{display:block;width:100%;overflow:visible}#trends text{fill:var(--sub);font-size:12px}#trends .value{fill:var(--ink);font-size:14px;font-weight:650}
+.lines svg{display:block;width:100%;overflow:visible}.lines text{fill:var(--sub);font-size:12px}.lines .value{fill:var(--ink);font-size:14px;font-weight:650}
 select{font:inherit;color:inherit;background:var(--card);border:1px solid var(--edge);padding:6px 8px;max-width:min(100%,420px)}label{max-width:100%}
 .tag{display:inline-block;font-size:.8rem;border:1px solid var(--edge);padding:0 6px;color:var(--sub);font-weight:400;margin-left:6px}
 details{margin-top:12px}summary{cursor:pointer;color:var(--link)}

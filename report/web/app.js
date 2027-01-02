@@ -22,7 +22,7 @@ const FEATURES = [
   ["Contexts longer than 2,048 tokens", 0, 1, 1],
   ["Random sampling", 0, 1, 1],
   ["Ready to use, with a command line and a server", 0, 1, 1]];
-let data = [], range = "all", selected = 0;
+let data = [], longRuns = [], range = "all", selected = 0;
 
 // A missing value is always shown as a dash, never as an empty cell.
 const NONE = '<span class="none">–</span>';
@@ -178,33 +178,49 @@ function comparisons() {
   comparison(usable[0]);
 }
 
-function trends() {
-  const sets = [["GPU verification", "ms per block", v => v.verify_ms, 1],
-    ["MTP proposals", "ms per block", v => v.phases_ms && v.speculation?.blocks ? v.phases_ms.draft / v.speculation.blocks : null, 1],
-    ["Peak system memory", "GB", v => v.memory_bytes?.peak_use ? v.memory_bytes.peak_use / 1e9 : null, 1]];
-  $("#trends").innerHTML = sets.map(([name, unit]) => `<figure><figcaption><b>${name}</b> <span>${unit}</span></figcaption><div></div></figure>`).join("");
+// Small line charts by version, from zero. A point is [value, lowest trial, highest trial] or null.
+function lines(target, sets, versions) {
+  target.innerHTML = sets.map(([name, unit]) => `<figure><figcaption><b>${name}</b> <span>${unit}</span></figcaption><div></div></figure>`).join("");
   const tip = $("#tip");
   sets.forEach(([name, unit, get, digits], k) => {
-    const view = $$("#trends figure > div")[k], points = data.map(v => [v, get(v)]).filter(p => p[1]);
+    const view = target.querySelectorAll("figure > div")[k], points = versions.map(v => [v, get(v)]).filter(p => p[1]);
     if (!points.length) { view.textContent = "Not measured"; return; }
-    const W = view.clientWidth || 320, H = 170, left = 30, right = 40, high = Math.max(...points.map(p => p[1])), step = niceStep(high), max = Math.ceil(high / step) * step;
-    const X = i => left + i * (W - left - right) / Math.max(1, points.length - 1), Y = y => 140 - y / max * 125;
+    const few = points.length <= 6, last = points.length - 1, side = few ? 44 : 0;
+    const W = view.clientWidth || 320, H = 170, left = 30, right = few ? 0 : 40, high = Math.max(...points.map(p => p[1][2])), step = niceStep(high), max = Math.ceil(high / step) * step;
+    const X = i => last ? left + side + i * (W - left - right - 2 * side) / last : (left + W - right) / 2, Y = y => 140 - y / max * 125, value = i => points[i][1][0];
     let s = "";
     for (let t = 0; t <= max + step / 100; t += step) s += `<line class="grid" x1="${left}" x2="${W - right}" y1="${Y(t)}" y2="${Y(t)}"/><text x="${left - 6}" y="${Y(t) + 4}" text-anchor="end">${fix(t, 0)}</text>`;
-    const last = points.length - 1;
-    s += `<polyline class="line gpu" points="${points.map((p, i) => `${X(i)},${Y(p[1])}`).join(" ")}"/><circle class="dot gpu" r="4.5" cx="${X(last)}" cy="${Y(points[last][1])}"/>
-      <text class="value" x="${X(last) + 8}" y="${Y(points[last][1]) + 5}">${fix(points[last][1], digits)}</text><text x="${left}" y="162">${pr(points[0][0])}</text><text x="${X(last)}" y="162" text-anchor="end">${pr(points[last][0])}</text><circle class="dot gpu mark" r="5" visibility="hidden"/>`;
-    view.innerHTML = `<svg viewBox="0 0 ${W} ${H}" height="${H}" role="img" aria-label="${name}, ${unit}: from ${fix(points[0][1], digits)} in ${pr(points[0][0])} to ${fix(points[last][1], digits)} in ${pr(points[last][0])}">${s}</svg>`;
+    s += `<polyline class="line gpu" points="${points.map((p, i) => `${X(i)},${Y(value(i))}`).join(" ")}"/>`;
+    // With few versions, every point has its value and name.
+    points.forEach(([v, [, low, top]], i) => {
+      if (!few && i !== last) return;
+      s += `<line class="whisker gpu" x1="${X(i)}" x2="${X(i)}" y1="${Y(top)}" y2="${Y(low)}"/><circle class="dot gpu" r="4.5" cx="${X(i)}" cy="${Y(value(i))}"/>` +
+        (few ? `<text class="value" x="${X(i)}" y="${Y(value(i)) + 22}" text-anchor="middle">${fix(value(i), digits)}</text>` : `<text class="value" x="${X(i) + 8}" y="${Y(value(i)) + 5}">${fix(value(i), digits)}</text>`);
+    });
+    (few ? points.map((_, i) => i) : [0, last]).forEach(i => { s += `<text x="${X(i)}" y="162" text-anchor="${few ? "middle" : i ? "end" : "start"}">${pr(points[i][0])}</text>`; });
+    s += '<circle class="dot gpu mark" r="5" visibility="hidden"/>';
+    view.innerHTML = `<svg viewBox="0 0 ${W} ${H}" height="${H}" role="img" aria-label="${name}, ${unit}: from ${fix(value(0), digits)} in ${pr(points[0][0])} to ${fix(value(last), digits)} in ${pr(points[last][0])}">${s}</svg>`;
     const mark = view.querySelector(".mark");
     view.onpointermove = e => {
-      const box = view.getBoundingClientRect(), i = Math.max(0, Math.min(last, Math.round((e.clientX - box.left - left) / ((W - left - right) / Math.max(1, last)))));
-      mark.setAttribute("cx", X(i)); mark.setAttribute("cy", Y(points[i][1])); mark.setAttribute("visibility", "visible");
-      tip.innerHTML = `<b>${fix(points[i][1], digits)} ${unit}</b>${pr(points[i][0])}, ${esc(points[i][0].title)}`; tip.hidden = false;
+      const box = view.getBoundingClientRect(), i = Math.max(0, Math.min(last, Math.round((e.clientX - box.left - X(0)) / (last ? X(1) - X(0) : 1)))), [v, [y, low, top]] = points[i];
+      mark.setAttribute("cx", X(i)); mark.setAttribute("cy", Y(y)); mark.setAttribute("visibility", "visible");
+      tip.innerHTML = `<b>${fix(y, digits)} ${unit.split(",")[0]}</b>${pr(v)}${v.title ? `, ${esc(v.title)}` : ""}${top > low ? `<br>Range ${fix(low, digits)} to ${fix(top, digits)}` : ""}`; tip.hidden = false;
       tip.style.left = Math.max(8, Math.min(innerWidth - tip.offsetWidth - 8, box.left + X(i) - tip.offsetWidth / 2)) + "px";
-      tip.style.top = box.top + Y(points[i][1]) + 16 + "px";
+      tip.style.top = box.top + Y(y) + 16 + "px";
     };
     view.onpointerleave = () => { tip.hidden = true; mark.setAttribute("visibility", "hidden"); };
   });
+}
+
+function trends() {
+  const one = y => y ? [y, y, y] : null, all = a => [mid(a), Math.min(...a), Math.max(...a)];
+  lines($("#trends"), [["GPU verification", "ms per block", v => one(v.verify_ms), 1],
+    ["MTP proposals", "ms per block", v => one(v.phases_ms && v.speculation?.blocks ? v.phases_ms.draft / v.speculation.blocks : 0), 1],
+    ["Peak system memory", "GB", v => one(v.memory_bytes?.peak_use / 1e9), 1]], data);
+  if (longRuns.length) lines($("#long-lines"), [["Generating 256 tokens", "tok/s, higher is better", r => all(r.decode_tok_s), 2],
+    ["Reading the prompt", "tok/s, higher is better", r => all(r.prefill_tok_s), 1],
+    ["Wait for the first token", "seconds, lower is better", r => all(r.first_token_s), 1],
+    ["Whole test", "seconds, lower is better", r => all(r.total_s), 1]], longRuns);
 }
 
 function engines(others, runs) {
@@ -265,9 +281,6 @@ function log() {
 function longTests(runs) {
   $("#long-test").hidden = !runs.length;
   if (!runs.length) return;
-  const set = (title, hint, key, digits) => bars(title, hint, runs.map((r, i) => ({label: `#${r.pr}`, value: mid(r[key]), samples: r[key], old: i < runs.length - 1})), digits);
-  $("#long-bars").innerHTML = set("Reading the prompt", "tok/s, higher is better", "prefill_tok_s") + set("Wait for the first token", "seconds, lower is better", "first_token_s") +
-    set("Generating 256 tokens", "tok/s, higher is better", "decode_tok_s") + set("Whole test", "seconds, lower is better", "total_s");
   const top = Math.max(...runs.flatMap(r => r.section_tok_s));
   $("#long-parts").innerHTML = `<div class="columns">${[0, 1, 2, 3].map(k => `<div><div class="pair">${runs.map((r, i) => `<span><b>${fix(r.section_tok_s[k], 1)}</b><i class="${i < runs.length - 1 ? "old" : ""}" style="height:${(r.section_tok_s[k] / top * 120).toFixed(1)}px"></i><small>#${r.pr}</small></span>`).join("")}</div><p>Part ${k + 1}</p></div>`).join("")}</div>`;
   $("#long").innerHTML = table(["Date", "PR", "Configuration", "Prompt, tok/s", "Wait for first token, s", "Generation, tok/s", "Whole test, s", "Proposals accepted", "Trials", "Log"], runs.map(r => `<tr><td>${day(r.date)}</td><td class="left"><a href="${r.code}">#${r.pr}</a></td><td class="left"><code>${esc(r.configuration)}</code></td>
@@ -296,7 +309,7 @@ function exportCSV() {
 }
 
 fetch("data.json").then(r => { if (!r.ok) throw Error(r.status); return r.json(); }).then(json => {
-  data = json.versions; selected = data.length - 1;
+  data = json.versions; longRuns = json.long_runs; selected = data.length - 1;
   $("#report").hidden = false;
   stats(); comparisons(); costs(); memory(); longTests(json.long_runs); engines(json.other_engines, json.long_runs); milestones(); log(); chart(); trends();
   $$("[data-jump]").forEach(b => b.onclick = () => { selected = +b.dataset.jump; setRange("all"); $("#progress").scrollIntoView(); });
