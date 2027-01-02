@@ -53,6 +53,7 @@ extern "C" {
     fn bs_mtp_record_both(engine: *mut c_void, prime: u32, count: u32, program: *const Command) -> u32;
     fn bs_reset(engine: *mut c_void, initial: *const f32, count: usize, variant: u32);
     fn bs_mtp_prepare_pool(engine: *mut c_void) -> usize;
+    fn bs_mtp_prepare_kv_prime(engine: *mut c_void) -> u32;
     fn bs_mtp_reset_mode(engine: *mut c_void, initial: *const f32, count: usize, quad: u32);
     fn bs_frames(engine: *mut c_void, bytes: u32) -> *mut u8;
     fn bs_context(engine: *mut c_void, rows: u32, extra: u32);
@@ -222,6 +223,20 @@ impl<'a> Session<'a> {
     pub fn pooled_trial<G: Gather>(&mut self, gather: &mut G, verifier: PooledVerifier)
         -> Result<Trial, Error<G::Error>>
     {
+        self.pooled_trial_mode(gather, verifier, false)
+    }
+
+    /// Keep the pooled full prediction and target schedule; omit unused Q
+    /// work only during draft KV repair. Opt-in, not selected by the runner.
+    pub fn pooled_kv_prime_trial<G: Gather>(&mut self, gather: &mut G, verifier: PooledVerifier)
+        -> Result<Trial, Error<G::Error>>
+    {
+        self.pooled_trial_mode(gather, verifier, true)
+    }
+
+    fn pooled_trial_mode<G: Gather>(&mut self, gather: &mut G, verifier: PooledVerifier, kv_prime: bool)
+        -> Result<Trial, Error<G::Error>>
+    {
         if self.capacity != SLOTS { return Err(Error::InvalidPrompt); }
         let variant = match verifier {
             PooledVerifier::Overlap => Qkv::Overlap as u32,
@@ -230,7 +245,12 @@ impl<'a> Session<'a> {
             PooledVerifier::NarrowRouter => NARROW_ROUTER,
         };
         self.prepare_mtp_pool();
-        self.run_variant(gather, variant, 2)
+        if kv_prime {
+            if unsafe { bs_mtp_prepare_kv_prime(self.draft.0.as_ptr()) } != 10 {
+                return Err(Error::InvalidPrefix);
+            }
+        }
+        self.run_variant(gather, variant, if kv_prime { 3 } else { 2 })
     }
 
     /// Prefill `prompt` through the verifier lists, then decode `count`
