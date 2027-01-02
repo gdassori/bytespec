@@ -57,7 +57,9 @@ enum { BASELINE, PAIRED, TUNED, HALF_INPUT, KV16, RESTORE_SHARED, RESTORE_MIXER,
        TRIPLE_OVERLAP, TRIPLE_OVERLAP_ONCE, TRIPLE_POOL_ROUTER, TRIPLE_NARROW_BLOCK, TRIPLE_NARROW_ROUTER,
        TRIPLE_NARROW_SPLIT, TRIPLE_PREFETCH, TRIPLE_ATTENTION, LISTS,
        MTP_FULL = LISTS, MTP_PRIME, MTP_QUAD_FULL, MTP_QUAD_PRIME, MTP_POOL_FULL, MTP_POOL_PRIME,
-       MTP_POOL_KV_PRIME, HEADLESS, HEADLESS_ATTENTION, WIDE16, MTP_PRIME_ROWS, ALL_LISTS };
+       MTP_POOL_KV_PRIME, HEADLESS, HEADLESS_ATTENTION, WIDE16, MTP_PRIME_ROWS, WIDE16_TRACE, ALL_LISTS };
+// Operation classes of the wide profile (GUI-248), and the queue time after them.
+enum { WIDE_DENSE, WIDE_ROUTER, WIDE_EXPERTS, WIDE_ATTENTION, WIDE_STATE, WIDE_SMALL, WIDE_CLASSES };
 enum { MTP_PREFIX = 12, MTP_COMMANDS = 41, MTP_ROW = 1280, MTP_ROWS = 40960,
        MTP_HC_BYTES = HIDDEN*sizeof(float), MTP_FRAME_BYTES = MTP_ROW+3*MTP_HC_BYTES };
 _Static_assert(MTP_FRAME_BYTES >= WINDOW*FRAME && MTP_ROW % 64 == 0 && sizeof(float) == 4,
@@ -171,6 +173,11 @@ typedef struct {
     U mtp_perm, mtp_scores, mtp_updates, mtp_last_update, mtp_quad;
     U context, extra, headless_base, wide_hidden;
     U *wide_params, *items;
+    // The profile of the wide list: on or off, the class of each command,
+    // and the ticks, launches and queue time summed over `wide_windows`.
+    U wide_profile, wide_windows, wide_launches[WIDE_CLASSES];
+    unsigned char wide_class[MAX_OP];
+    uint64_t wide_ticks[WIDE_CLASSES+1];
     Command mtp_prefix[MTP_PREFIX], mtp_program[MTP_COMMANDS];
     unsigned char *mtp_pool;
     size_t mtp_pool_bytes;
@@ -1323,7 +1330,8 @@ static void check_wide_dense(const Command *cmd, Matrix m) {
 // reads the original weights, or a pooled copy in the same layout. Every
 // launch has its own barrier. As in the attention list, two launches stand
 // in the place of every op12, here on a scratch for WINDOW positions.
-// Long contexts only.
+// Long contexts only. A twin list for the profile holds the same launches
+// with a global timestamp before every command, between two barriers.
 U bs_record_wide(Engine *e, U hidden, U count, const Command *commands) {
     if (!e || !commands || context_rows(e) == SLOTS || e->lists[WIDE16] || e->lists[MTP_FULL] ||
         e->lists[MTP_PRIME] || count < 2 || count > MAX_OP || commands[0].op != EMBED ||
@@ -1337,8 +1345,9 @@ U bs_record_wide(Engine *e, U hidden, U count, const Command *commands) {
     U *items = NULL;
     ze_command_list_desc_t desc = {.stype=ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC,
                                    .commandQueueGroupOrdinal=e->ordinal};
-    ze_command_list_handle_t list;
+    ze_command_list_handle_t list, trace;
     ZE(zeCommandListCreate(e->ctx, e->dev, &desc, &list));
+    ZE(zeCommandListCreate(e->ctx, e->dev, &desc, &trace));
     for (U i=0; i<count; i++) {
         const Command *cmd = commands+i;
         U *p = e->wide_params + i*PARAMS;
@@ -1423,21 +1432,37 @@ U bs_record_wide(Engine *e, U hidden, U count, const Command *commands) {
             fail("Invalid wide dispatch");
         if (!kernel) kernel = bind_kernel(e, op, p, data);
         if (op == WIDE_DOWN) ZE(zeKernelSetArgumentValue(kernel, 3, sizeof(items), &items));
+        const U class = op == DENSE_W8 || op == DENSE_W16 ? WIDE_DENSE : op == ROUTER_WIDE ? WIDE_ROUTER :
+            op == EXPERT_ITEMS || op == ROUTE_GU || op == WIDE_DOWN ? WIDE_EXPERTS :
+            op == 11 || op == ATTENTION_VALUES_WIDE ? WIDE_ATTENTION :
+            op == 8 || op == DELTA16_WIDE || op == 13 || op == 14 ? WIDE_STATE : WIDE_SMALL;
+        e->wide_class[i] = (unsigned char)class;
+        e->wide_launches[class] += 1 + (op == ATTENTION_VALUES_WIDE);
         ZE(zeCommandListAppendBarrier(list, NULL, 0, NULL));
+        ZE(zeCommandListAppendBarrier(trace, NULL, 0, NULL));
+        ZE(zeCommandListAppendWriteGlobalTimestamp(trace, e->timestamps+i, NULL, 0, NULL));
+        ZE(zeCommandListAppendBarrier(trace, NULL, 0, NULL));
         if (op == ATTENTION_VALUES_WIDE) {
             // The scores are complete before any value subgroup reads them.
             const ze_group_count_t grid = attention_grid(e, WINDOW);
             ze_kernel_handle_t scores = bind_kernel(e, ATTENTION_SCORES_WIDE, p, e->wide_attention);
             ZE(zeCommandListAppendLaunchKernel(list, scores, &grid, NULL, 0, NULL));
             ZE(zeCommandListAppendBarrier(list, NULL, 0, NULL));
+            ZE(zeCommandListAppendLaunchKernel(trace, scores, &grid, NULL, 0, NULL));
+            ZE(zeCommandListAppendBarrier(trace, NULL, 0, NULL));
         }
         ZE(zeCommandListAppendLaunchKernel(list, kernel, &groups, NULL, 0, NULL));
+        ZE(zeCommandListAppendLaunchKernel(trace, kernel, &groups, NULL, 0, NULL));
     }
     if (grouped != LAYERS || fused != LAYERS || projected != LAYERS || deltas != 30 ||
         attention != ATTENTION_LAYERS)
         fail("Incomplete wide schedule");
     ZE(zeCommandListAppendBarrier(list, NULL, 0, NULL));
     ZE(zeCommandListClose(list));
+    ZE(zeCommandListAppendBarrier(trace, NULL, 0, NULL));
+    ZE(zeCommandListAppendWriteGlobalTimestamp(trace, e->timestamps+count, NULL, 0, NULL));
+    ZE(zeCommandListClose(trace));
+    e->lists[WIDE16_TRACE] = trace;
     e->lists[WIDE16] = list;
     e->dispatches[WIDE16] = count;
     e->wide_hidden = hidden;
@@ -1863,11 +1888,41 @@ uint64_t bs_prefill_wide(Engine *e, const unsigned char *raw, float *hidden) {
     memcpy(e->frames, raw, WINDOW*FRAME);
     e->arena[0] = (float)e->cursor;
     e->arena[1] = (float)(e->cursor % 4);
-    uint64_t elapsed = submit(e, WIDE16);
+    uint64_t elapsed = submit(e, e->wide_profile ? WIDE16_TRACE : WIDE16);
+    if (e->wide_profile) {
+        // The interval after a timestamp belongs to the command it precedes.
+        const uint64_t mask = UINT64_MAX >> (64-e->props.timestampValidBits);
+        for (U i=0; i<e->dispatches[WIDE16]; ++i)
+            e->wide_ticks[e->wide_class[i]] += (e->timestamps[i+1]-e->timestamps[i]) & mask;
+        e->wide_ticks[WIDE_CLASSES] += elapsed;
+        ++e->wide_windows;
+    }
     e->last_target = WIDE16;
     commit_from(e, e->wide_hidden, WINDOW, hidden);
     e->verifying = 1;
     return elapsed;
+}
+
+// Opt-in profile (GUI-248), never for a timed run: while it is on, every
+// wide window runs its twin list with timestamps and adds to the sums.
+// Turning it on clears them. The windows compute and commit the same rows.
+void bs_wide_profile(Engine *e, U on) {
+    const U bits = e ? e->props.timestampValidBits : 0;
+    if (!e || on > 1 || !e->lists[WIDE16_TRACE] || !bits || bits > 64) fail("Invalid wide profile");
+    e->wide_profile = on;
+    if (!on) return;
+    e->wide_windows = 0;
+    memset(e->wide_ticks, 0, sizeof(e->wide_ticks));
+}
+
+// The profiled windows so far. `ticks` receives the timestamp ticks of each
+// class, then the queue time of those windows in nanoseconds, and
+// `launches` the launches of each class in one window.
+U bs_wide_profile_read(Engine *e, uint64_t *ticks, U *launches) {
+    if (!e || !ticks || !launches || !e->lists[WIDE16_TRACE]) fail("Invalid wide profile read");
+    memcpy(ticks, e->wide_ticks, sizeof(e->wide_ticks));
+    memcpy(launches, e->wide_launches, sizeof(e->wide_launches));
+    return e->wide_windows;
 }
 
 // Read only completed, synchronous validation replays. The worker hashes

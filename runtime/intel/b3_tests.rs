@@ -44,6 +44,9 @@ struct Mock {
     /// Windows of draft rows primed by one submission, and their list.
     windows: u32,
     rows_list: bool,
+    /// The wide profile is on, and the windows it has seen.
+    profile: bool,
+    profiled: u32,
 }
 
 // A model that repeats 600..=606 for ever. Other tokens count up.
@@ -157,6 +160,7 @@ unsafe extern "C" fn bs_prefill(e: *mut c_void, batch: u32, raw: *const u8,
 unsafe extern "C" fn bs_prefill_wide(e: *mut c_void, raw: *const u8, hidden: *mut f32) -> u64 {
     let target = &mut *e.cast::<Mock>();
     target.bad |= target.headless == 0;
+    target.profiled += target.profile as u32;
     for j in 0..WINDOW {
         let input = raw.add(j * 3456).cast::<u32>().read_unaligned();
         target.calls.push((WINDOW as u32, j as u32, input, 1));
@@ -565,6 +569,27 @@ unsafe extern "C" fn bs_record_wide(e: *mut c_void, hidden: u32, count: u32, pro
     40
 }
 
+// Turning the profile on clears its sums.
+#[no_mangle]
+unsafe extern "C" fn bs_wide_profile(e: *mut c_void, on: u32) {
+    let m = &mut *e.cast::<Mock>();
+    m.bad |= m.wide == 0 || on > 1;
+    m.profile = on == 1;
+    if m.profile { m.profiled = 0; }
+}
+
+// Class i takes i+1 ticks a window and 10+i launches, a window 16 ns.
+#[no_mangle]
+unsafe extern "C" fn bs_wide_profile_read(e: *mut c_void, ticks: *mut u64, launches: *mut u32) -> u32 {
+    let m = &*e.cast::<Mock>();
+    for i in 0..6 {
+        *ticks.add(i) = (i as u64 + 1) * u64::from(m.profiled);
+        *launches.add(i) = 10 + i as u32;
+    }
+    *ticks.add(6) = 16 * u64::from(m.profiled);
+    m.profiled
+}
+
 // Once, after the pooled draft lists.
 #[no_mangle]
 unsafe extern "C" fn bs_mtp_record_rows(e: *mut c_void) -> u32 {
@@ -787,6 +812,17 @@ fn session_records_both_widths_resets_and_releases() {
     let batched = session.generate(&mut Source, engine::Qkv::NarrowBlock, &long_prompt, 9).unwrap();
     assert_eq!((batched.first, &batched.tokens, batched.prefill_queue_ns),
                (wide.first, &wide.tokens, wide.prefill_queue_ns));
+    // The profile reads the prompt on the twin list, whatever is selected,
+    // and leaves the selection and the next run as they were.
+    session.wide = false;
+    let (read, profile) = session.profile_wide(&mut Source, engine::Qkv::NarrowBlock, &long_prompt).unwrap();
+    assert_eq!((read.first, read.tokens.len(), read.prefill_queue_ns), (wide.first, 0, wide.prefill_queue_ns));
+    assert_eq!((profile.windows, profile.queue_ns, profile.ticks, profile.launches),
+               (2, 32, [2, 4, 6, 8, 10, 12], [10, 11, 12, 13, 14, 15]));
+    assert!(!session.wide && session.rows);
+    session.wide = true;
+    let after = session.generate(&mut Source, engine::Qkv::NarrowBlock, &long_prompt, 9).unwrap();
+    assert_eq!((after.first, &after.tokens, after.prefill_queue_ns), (wide.first, &wide.tokens, wide.prefill_queue_ns));
     // Without the wide list they are not used.
     session.wide = false;
     let again = session.generate(&mut Source, engine::Qkv::NarrowBlock, &long_prompt, 9).unwrap();
@@ -839,6 +875,7 @@ fn session_records_both_widths_resets_and_releases() {
     };
     let mut tg64 = tg64.unwrap();
     assert!(unsafe { tg64.record_wide(900, &window) }.is_err());
+    assert!(matches!(tg64.profile_wide(&mut Source, engine::Qkv::NarrowBlock, &PROMPT), Err(Error::InvalidPrompt)));
     assert_eq!(*SPANS.lock().unwrap(), [(2, 33280), (2, 33280), (4, 16640), (4, 16640)]);
     assert_eq!(CONTEXT.lock().unwrap().len(), 2);
     drop((session, tg64));

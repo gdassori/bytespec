@@ -67,6 +67,8 @@ extern "C" {
     fn bs_mtp_prepare_pool(engine: *mut c_void) -> usize;
     fn bs_mtp_prepare_kv_prime(engine: *mut c_void) -> u32;
     fn bs_mtp_record_rows(engine: *mut c_void) -> u32;
+    fn bs_wide_profile(engine: *mut c_void, on: u32);
+    fn bs_wide_profile_read(engine: *mut c_void, ticks: *mut u64, launches: *mut u32) -> u32;
     fn bs_mtp_cache(engine: *mut c_void, plane: u32, rows: u32) -> *const u8;
     fn bs_mtp_reset_mode(engine: *mut c_void, initial: *const f32, count: usize, quad: u32);
     fn bs_frames(engine: *mut c_void, bytes: u32) -> *mut u8;
@@ -112,6 +114,18 @@ impl Engine {
         if mtp && packed != 987_115_520 { return Err(invalid()); }
         Ok((engine, info))
     }
+}
+
+/// Where the wide windows of one pass spent their time, by operation class:
+/// dense projections, routers, routed experts, attention, recurrent state
+/// and the small operations. `ticks` are GPU timestamp ticks summed over
+/// `windows`, `launches` the launches of each class in one window, and
+/// `queue_ns` the queue time of those windows with their timestamps.
+pub struct WideProfile {
+    pub windows: u32,
+    pub queue_ns: u64,
+    pub ticks: [u64; 6],
+    pub launches: [u32; 6],
 }
 
 pub struct Session<'a> {
@@ -377,6 +391,29 @@ impl<'a> Session<'a> {
             };
             Ok(Run { reset_ns, ..run })
         }
+    }
+
+    /// Read `prompt` once as `generate` does with `wide`, on a twin of the
+    /// wide list with a GPU timestamp before every command (GUI-248), and
+    /// decode nothing. The timestamps and their barriers slow the windows,
+    /// so this is a profile and never a timed run. The first token is that
+    /// of `generate`.
+    pub fn profile_wide<G: Gather>(&mut self, gather: &mut G, mode: Qkv, prompt: &[u32])
+        -> Result<(Run, WideProfile), Error<G::Error>>
+    {
+        if !self.recorded_wide { return Err(Error::InvalidPrompt); }
+        let target = self.target.0.as_ptr();
+        let before = (self.wide, self.rows);
+        (self.wide, self.rows) = (true, false);
+        unsafe { bs_wide_profile(target, 1) };
+        let run = self.generate(gather, mode, prompt, 0);
+        let (mut sums, mut launches) = ([0u64; 7], [0u32; 6]);
+        let windows = unsafe { bs_wide_profile_read(target, sums.as_mut_ptr(), launches.as_mut_ptr()) };
+        unsafe { bs_wide_profile(target, 0) };
+        (self.wide, self.rows) = before;
+        let mut ticks = [0; 6];
+        ticks.copy_from_slice(&sums[..6]);
+        Ok((run?, WideProfile { windows, queue_ns: sums[6], ticks, launches }))
     }
 
     /// A conversation on the lists of `mode`, which is `Qkv::NarrowBlock` or

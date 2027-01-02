@@ -16,6 +16,10 @@ static unsigned char pool[3][64];
 static float arena[WIDE+WINDOW*HIDDEN], hidden[WINDOW*HIDDEN+1];
 static Command commands[MAX_OP];
 static U count, created, recorded, barriers, launches, closed, submitted, fault;
+// The twin list of the profile: its events in order, as 'b', 't' and 'l'.
+static char events[4*MAX_OP];
+static U traced, trace_launches, stamps, trace_closed, profiled;
+static uint64_t timestamps[MAX_OP+1];
 static size_t allocated;
 
 typedef struct {
@@ -56,22 +60,46 @@ ze_result_t zeKernelSetArgumentValue(ze_kernel_handle_t handle, U i, size_t size
 
 ze_result_t zeCommandListCreate(ze_context_handle_t ctx, ze_device_handle_t dev,
                                 const ze_command_list_desc_t *desc, ze_command_list_handle_t *list) {
-    assert(!ctx && !dev && desc->commandQueueGroupOrdinal == engine.ordinal && !recorded);
+    assert(!ctx && !dev && desc->commandQueueGroupOrdinal == engine.ordinal && recorded < 2);
     *list = (ze_command_list_handle_t)(uintptr_t)++recorded;
     return ZE_RESULT_SUCCESS;
 }
 
 ze_result_t zeCommandListAppendBarrier(ze_command_list_handle_t list, ze_event_handle_t event,
                                       U waits, ze_event_handle_t *wait) {
-    assert((uintptr_t)list == 1 && !closed && !event && !waits && !wait);
+    assert(!event && !waits && !wait);
+    if ((uintptr_t)list == 2) {
+        assert(!trace_closed && traced < sizeof(events));
+        events[traced++] = 'b';
+        return ZE_RESULT_SUCCESS;
+    }
+    assert((uintptr_t)list == 1 && !closed);
     ++barriers;
+    return ZE_RESULT_SUCCESS;
+}
+
+ze_result_t zeCommandListAppendWriteGlobalTimestamp(ze_command_list_handle_t list, uint64_t *dst,
+                 ze_event_handle_t event, U waits, ze_event_handle_t *wait) {
+    assert((uintptr_t)list == 2 && !trace_closed && !event && !waits && !wait);
+    assert(dst == timestamps + stamps++ && traced < sizeof(events));
+    events[traced++] = 't';
     return ZE_RESULT_SUCCESS;
 }
 
 ze_result_t zeCommandListAppendLaunchKernel(ze_command_list_handle_t list, ze_kernel_handle_t handle,
                   const ze_group_count_t *groups, ze_event_handle_t event, U waits, ze_event_handle_t *wait) {
-    assert((uintptr_t)list == 1 && !closed && !event && !waits && !wait && launches < MAX_OP);
+    assert(!event && !waits && !wait);
     const Kernel *k = (const Kernel *)handle;
+    if ((uintptr_t)list == 2) {
+        // The same launch as the one just appended to the timed list.
+        assert(!trace_closed && traced < sizeof(events) && trace_launches+1 == launches);
+        const Launch *l = logs + trace_launches++;
+        assert(l->name == k->name && l->p == k->args[1] && !memcmp(l->args, k->args, sizeof(l->args)));
+        assert(l->x == groups->groupCountX && l->y == groups->groupCountY && l->z == groups->groupCountZ);
+        events[traced++] = 'l';
+        return ZE_RESULT_SUCCESS;
+    }
+    assert((uintptr_t)list == 1 && !closed && launches < MAX_OP);
     Launch *l = logs + launches++;
     *l = (Launch){k->name, k->size, barriers, groups->groupCountX, groups->groupCountY,
                   groups->groupCountZ, k->args[1], {0}};
@@ -80,6 +108,11 @@ ze_result_t zeCommandListAppendLaunchKernel(ze_command_list_handle_t list, ze_ke
 }
 
 ze_result_t zeCommandListClose(ze_command_list_handle_t list) {
+    if ((uintptr_t)list == 2) {
+        assert(closed && !trace_closed);
+        trace_closed = 1;
+        return ZE_RESULT_SUCCESS;
+    }
     assert((uintptr_t)list == 1 && !closed);
     closed = 1;
     return ZE_RESULT_SUCCESS;
@@ -98,7 +131,14 @@ ze_result_t zeMemAllocShared(ze_context_handle_t ctx, const ze_device_mem_alloc_
 // WINDOW hidden rows where the wide program keeps them.
 ze_result_t zeCommandQueueExecuteCommandLists(ze_command_queue_handle_t queue, U n,
                                               ze_command_list_handle_t *lists, ze_fence_handle_t fence) {
-    assert(queue == engine.queue && n == 1 && !fence && *lists == engine.lists[WIDE16]);
+    assert(queue == engine.queue && n == 1 && !fence &&
+           *lists == engine.lists[engine.wide_profile ? WIDE16_TRACE : WIDE16]);
+    // Command i takes i+1 ticks of a 32-bit clock that wraps on the way.
+    if (engine.wide_profile) {
+        uint64_t tick = 0xffffff00u;
+        for (U i=0; i<=count; tick += ++i) timestamps[i] = tick & 0xffffffffu;
+        ++profiled;
+    }
     assert(arena[0] == (float)engine.cursor && arena[1] == (float)(engine.cursor % 4));
     assert(!memcmp(frames, raw, sizeof(raw)));
     for (U i=0; i<WINDOW*HIDDEN; ++i) arena[WIDE+i] = (float)(engine.cursor*HIDDEN + i);
@@ -146,6 +186,8 @@ static void prepare(void) {
     engine.props.maxMemAllocSize = SIZE_MAX;
     engine.context = ROWS;
     engine.extra = 2*SPAN;
+    engine.timestamps = timestamps;
+    engine.props.timestampValidBits = 32;
     // All zero codes and scales are valid packed rows.
     for (U i=0; i<2*LAYERS; ++i) matrix(DOWN+i, 66, 8192, 260, 1);
     for (U i=0; i<2*LAYERS; ++i) matrix(UP+i, 66, 256, 8192, 1);
@@ -285,7 +327,8 @@ int main(void) {
     assert(REJECTED(engine.context = 0) && REJECTED(engine.lists[MTP_FULL] = (void *)1));
 
     assert(bs_record_wide(&engine, WIDE, count, commands) == LAYERS);
-    assert(recorded == 1 && closed && engine.lists[WIDE16] && engine.dispatches[WIDE16] == count);
+    assert(recorded == 2 && closed && engine.lists[WIDE16] && engine.dispatches[WIDE16] == count);
+    assert(trace_closed && (uintptr_t)engine.lists[WIDE16_TRACE] == 2 && trace_launches == launches);
     // Two launches stand in the place of every op12.
     assert(engine.wide_hidden == WIDE && launches == count+ATTENTION_LAYERS && barriers == launches+1);
     // The scratch was allocated last, for the scores of WINDOW positions.
@@ -357,6 +400,27 @@ int main(void) {
     // Mixer down, shared gate and up, attention keys and values.
     assert(names[1] == 2*LAYERS + 2*LAYERS + 10*2);
     assert(REJECTED((void)0)); // One wide list.
+    // The twin list: a timestamp between two barriers before every
+    // command, the same launches, and a last timestamp behind a barrier.
+    U at = 0, classes[WIDE_CLASSES] = {0};
+    uint64_t expected[WIDE_CLASSES] = {0};
+    for (U i=0; i<count; ++i) {
+        const U op = commands[i].op, weight = commands[i].weight;
+        const char *want = op == 12 ? "btblbl" : "btbl";
+        assert(!strncmp(events+at, want, strlen(want)));
+        at += (U)strlen(want);
+        const U class = op == GROUP || op == ROUTE_GU || (op == 16 && commands[i].p[7]) ? WIDE_EXPERTS :
+            op == 16 ? (engine.matrices[weight].kind == 66 ? WIDE_DENSE : WIDE_ROUTER) :
+            op == 11 || op == 12 ? WIDE_ATTENTION :
+            op == 8 || op == 9 || op == 13 || op == 14 ? WIDE_STATE : WIDE_SMALL;
+        assert(engine.wide_class[i] == class);
+        classes[class] += 1 + (op == 12);
+        expected[class] += i+1;
+    }
+    assert(!strcmp(events+at, "bt") && stamps == count+1 && at+2 == traced);
+    assert(classes[WIDE_DENSE] == names[0]+names[1] && classes[WIDE_ROUTER] == names[2]);
+    assert(classes[WIDE_EXPERTS] == 3*LAYERS && classes[WIDE_ATTENTION] == 3*ATTENTION_LAYERS);
+    assert(classes[WIDE_STATE] > names[5] && classes[WIDE_SMALL] > 0);
 
     // Windows run between the windows of the chosen B3 list, after the seed.
     engine.chosen = TRIPLE_NARROW_BLOCK;
@@ -371,7 +435,32 @@ int main(void) {
     window();
     engine.cursor = POSITION;
     window();
-    assert(submitted == 2);
+    assert(submitted == 2 && !profiled);
+    // The profile is off by default. While it is on, a window runs the twin
+    // list, commits the same rows and adds its ticks to the sums.
+    uint64_t ticks[WIDE_CLASSES+1];
+    U per_window[WIDE_CLASSES];
+    assert(!bs_wide_profile_read(&engine, ticks, per_window));
+    for (U i=0; i<=WIDE_CLASSES; ++i) assert(!ticks[i]);
+    assert(!memcmp(per_window, classes, sizeof(classes)));
+    MUST_FAIL(bs_wide_profile(&engine, 2));
+    MUST_FAIL(bs_wide_profile(NULL, 1));
+    MUST_FAIL(engine.lists[WIDE16_TRACE] = NULL; bs_wide_profile(&engine, 1));
+    MUST_FAIL(engine.props.timestampValidBits = 0; bs_wide_profile(&engine, 1));
+    MUST_FAIL(bs_wide_profile_read(&engine, NULL, per_window));
+    bs_wide_profile(&engine, 1);
+    window();
+    window();
+    assert(bs_wide_profile_read(&engine, ticks, per_window) == 2 && profiled == 2 && submitted == 4);
+    for (U i=0; i<WIDE_CLASSES; ++i) assert(ticks[i] == 2*expected[i]);
+    bs_wide_profile(&engine, 0);
+    window();
+    assert(bs_wide_profile_read(&engine, ticks, per_window) == 2 && profiled == 2 && submitted == 5);
+    bs_wide_profile(&engine, 1);
+    assert(!bs_wide_profile_read(&engine, ticks, per_window) && !ticks[WIDE_DENSE]);
+    bs_wide_profile(&engine, 0);
+    engine.cursor = POSITION+WINDOW;
+    submitted = 2;
     // A nonfinite row is an error, and a window must fit the context.
     MUST_FAIL(fault = 1; bs_prefill_wide(&engine, raw, hidden));
     engine.cursor = ROWS-WINDOW;

@@ -897,6 +897,47 @@ the `prefill` line. The tokens and every block must equal those of the
 control, which also compares the proposals that read the rows. Compare
 `draft_ns` with that of the `prefill` lines. No other line changes.
 
+### Profile of a wide window
+
+Run 53276693850 reads the long prompt at 9.7 ms of queue time per position
+on this list, 1 to 2 ms more than the budget below explains, and no part
+inside the queue is measured. `bs_record_wide` therefore records a twin of
+the list (GUI-248) with the same launches and a global GPU timestamp
+before every command and after the last one. No timed run submits it.
+`Session::profile_wide` reads a prompt once with every wide window on the
+twin and sums the ticks between consecutive timestamps by the class of
+the command that follows the first of them:
+
+| Class | Commands |
+| --- | --- |
+| `dense` | `dense_w8`, `dense_w16` |
+| `router` | `router_wide` |
+| `experts` | `expert_items`, `wide_gu`, `wide_down` |
+| `attention` | `op11`, and the two launches in the place of `op12` |
+| `state` | `op8`, `delta16_wide`, `op13`, `op14` |
+| `small` | `embed` and every other operation |
+
+The windows compute and commit the same rows, so the pass returns the
+first token of an ordinary one. The milestone benchmark runs it last, after
+every trial, and checks that token. It adds one line, `wide_profile
+windows=... positions=... queue_ns=...`, followed by `<class>_ticks=...`
+and `<class>_launches=...` for the six classes. `queue_ns` is the queue
+time of the profiled windows only, the ticks are sums over all of them in
+the unit of the GPU timestamp, and the launches are those of one window.
+No other line changes, and the memory record keeps its samples.
+
+Read the ticks as shares of their sum, not as times of the timed list.
+A timestamp is written when the commands before it have finished, so the
+twin has two barriers per command in the place of one and a store between
+them. Each interval thus holds one command with its launch and wait, and
+a class of many short launches looks larger than it is in the timed list.
+`queue_ns` per position against the 9.7 ms of the `wide` lines shows how
+much the timestamps add. Time outside the GPU, before the first timestamp
+and after the last, is in `queue_ns` but in no class. The counters wrap at
+the width the device reports, which the sums take into account.
+`tests/wide_record.c` checks the twin, the classes and the sums with driver
+stubs. No device has run it.
+
 No prompt has been timed on this list, so the numbers below are a budget,
 not a result. Per position of a 1,000-token prompt, from run 53263507484,
 the run of PR 219 and the memory probe of run 53272001099:

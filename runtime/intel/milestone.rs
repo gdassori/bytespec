@@ -1,7 +1,7 @@
 //! Milestone benchmark records: a 1,000-token prompt, then 256 decoded tokens.
 //! Every interval comes from the run. This module does not measure anything.
 //! Build it against the b3 library: rustc --edition=2021 --test --extern b3=libb3.rlib milestone.rs
-use b3::{Run, Step, VOCAB};
+use b3::{engine::WideProfile, Run, Step, VOCAB, WINDOW};
 use std::fmt::Write as _;
 
 pub const PROMPT: usize = 1000;
@@ -228,6 +228,18 @@ pub fn rows_record(trial: usize, run: &Run) -> String {
             run.first_token_ns, run.prefill_queue_ns, run.draft_ns, rate(PROMPT, run.first_token_ns))
 }
 
+/// One untimed pass over the prompt on the twin of the wide list with
+/// timestamps (GUI-248): the windows, their positions and queue time, then
+/// the timestamp ticks and the launches per window of each operation class.
+pub fn profile_record(p: &WideProfile) -> String {
+    let mut text = format!("wide_profile windows={} positions={} queue_ns={}", p.windows,
+                           p.windows as usize * WINDOW, p.queue_ns);
+    for (i, class) in ["dense", "router", "experts", "attention", "state", "small"].into_iter().enumerate() {
+        text += &format!(" {class}_ticks={} {class}_launches={}", p.ticks[i], p.launches[i]);
+    }
+    text + "\n"
+}
+
 /// One checked trial with every opt-in path at once: wide prompt windows,
 /// the attention kernels for long contexts and copied proposals.
 pub fn best_record(trial: usize, position: usize, run: &Run) -> String {
@@ -327,6 +339,16 @@ mod tests {
         assert_eq!(rows_record(1, &batched),
                    "rows trial=1 prefill_wall_ns=5000000000 prefill_queue_ns=4000000000 draft_ns=77 \
                     prefill_tok_s=200.00000\n");
+    }
+
+    #[test]
+    fn profile_record_lists_every_class() {
+        let p = WideProfile { windows: 62, queue_ns: 9, ticks: [1, 2, 3, 4, 5, 6], launches: [7, 8, 9, 10, 11, 12] };
+        assert_eq!(profile_record(&p),
+                   "wide_profile windows=62 positions=992 queue_ns=9 dense_ticks=1 dense_launches=7 \
+                    router_ticks=2 router_launches=8 experts_ticks=3 experts_launches=9 \
+                    attention_ticks=4 attention_launches=10 state_ticks=5 state_launches=11 \
+                    small_ticks=6 small_launches=12\n");
     }
 
     #[test]

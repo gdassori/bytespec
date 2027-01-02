@@ -237,6 +237,17 @@ fn milestone(root: &std::path::Path, prompt: &[u32], prompt_sha256: &str) -> io:
         text += &milestone::rows_record(trial, &run);
     }
     (session.wide, session.rows) = (false, false);
+    // Last of all, and timed by nothing: where the wide windows spend their
+    // time. The timestamps slow this pass, so it only splits the queue time.
+    eprintln!("wide profile");
+    let (run, profile) = session.profile_wide(&mut model.gather, Qkv::NarrowBlock, prompt).map_err(|_| invalid())?;
+    let available = guard::available_kib()?;
+    if let Some(last) = memory.last_mut() { *last = available.min(*last); }
+    if run.first != reference[0] || profile.windows == 0 {
+        eprintln!("wide profile: another first token or no window");
+        return Err(invalid());
+    }
+    text += &milestone::profile_record(&profile);
     text += &milestone::memory_record(memory_before, &memory).ok_or_else(invalid)?;
     guard::finish(&core_guard,&table_guard)?;
     print!("{text}");
