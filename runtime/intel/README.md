@@ -637,3 +637,37 @@ much of the expert time is arithmetic.
 It allocates about 1.9 GB, writes JSON to standard output and exits with an
 error if an output is missing or differs between allocations. The synthetic
 sets are smaller than the real model, so the times are not decode throughput.
+
+## Signed digit layout for the B3 expert kernels
+
+`reuse_gu2_signed` and `reuse_down4_signed` are opt-in candidates next to
+`reuse_gu2` and `reuse_down4`. No schedule selects them, and `target.c` does
+not bind them yet. They read rows recoded by `bs_signed_code_rows` in
+`pack.h`. Row size, plane offsets, scales and padding do not change. Within a
+lane's two or three bytes, digit `j` becomes the weight itself as a
+two's-complement field: bits `2j..2j+1` for ternary rows and `3j..3j+2` for
+five-level rows. The kernel sign-extends the top plane while loading and
+extracts a weight with a left shift, an arithmetic right shift and one
+conversion. The control needs a shift, a mask and a bias for a ternary
+digit, and two planes, a merge and a bias for a five-level digit. The
+activation loads, the MAD chains, the scale FMAs and the SIMD16 reductions
+are the same source lines in both kernels, so the FP32 order is unchanged.
+
+The signed fields hold -1..1 and -2..2 only. Rows written by `pack_rows` never
+hold another digit. The recoder validates the entire tensor first and rejects
+it without a write if any digit is out of range.
+
+`tests/test_intel_reuse_mat.py` checks on the CPU that every valid 16-bit and
+24-bit lane word decodes to the same eight weights in both layouts, that
+every other word is rejected, and that both candidates reproduce their
+controls and the serial projections bit for bit for groups of one, two and
+three tokens in both quantizers.
+
+`codes.c` is the device measurement. It is built like the memory probe and
+uses the same sizes, launch grid and member table. It fills both layouts
+with the same valid synthetic matrices, alternates control and candidate,
+and fails if any candidate output differs from its control. Besides the
+distinct and cached sets of the memory probe it times cached sets that hold
+only ternary or only five-level experts. The expected effect is largest for
+five-level rows and for the down projection. No device time has been
+measured for these kernels.

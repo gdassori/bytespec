@@ -141,7 +141,7 @@ jobs:
           ocloc validate -file target.bin
           python3 "$root/check_target.py" target.bin
           ocloc disasm -file target.bin -dump disassembly
-          for kernel in mat8 mat67 control67 route_gu dense66 wide66 dense3 tile3 tile3_planes tile3_qkv tile3_mixer tile3_block tile4 router3 triple quad reuse_down reuse_down2 reuse_down4 reuse_gu reuse_gu2; do
+          for kernel in mat8 mat67 control67 route_gu dense66 wide66 dense3 tile3 tile3_planes tile3_qkv tile3_mixer tile3_block tile4 router3 triple quad reuse_down reuse_down2 reuse_down4 reuse_gu reuse_gu2 reuse_gu2_signed reuse_down4_signed; do
             asm="disassembly/.text.$kernel.asm"
             test -s "$asm"
             awk -v kernel="$kernel" '
@@ -170,6 +170,22 @@ jobs:
             "$root/cold.c" target.o -lze_loader -lm -o bytespec-memory-probe
           ldd ./bytespec-memory-probe
           sha256sum ./bytespec-memory-probe
+          # Report static counts for the signed expert layout next to its
+          # controls. The MAD counts should match and the candidates should
+          # need fewer integer instructions. Only the device can show a time.
+          for kernel in reuse_gu2 reuse_gu2_signed reuse_down4 reuse_down4_signed; do
+            awk -v kernel="$kernel" '
+              /(^|[[:space:]])mad[[:space:]]+\(16\|/ && /:f[[:space:]]/ { mad++ }
+              /(^|[[:space:]])(shl|shr|asr|and|or|add)[[:space:]]+\(/ { integer++ }
+              /(^|[[:space:]])sendg?s?c?[[:space:]]+\(/ { send++ }
+              END { printf "%s: %d lines, %d SIMD16 MAD, %d shift/logic/add, %d send\n",
+                           kernel, NR, mad, integer, send }
+            ' "disassembly/.text.$kernel.asm"
+          done
+          cc -std=c11 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror -Wl,-z,noexecstack \
+            "$root/codes.c" target.o -lze_loader -lm -o bytespec-code-probe
+          ldd ./bytespec-code-probe
+          sha256sum ./bytespec-code-probe
       - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:
           name: bytespec-b3-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -186,5 +202,11 @@ jobs:
         with:
           name: bytespec-memory-probe-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/intel-target/bytespec-memory-probe
+          if-no-files-found: error
+          retention-days: 3
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: bytespec-code-probe-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/intel-target/bytespec-code-probe
           if-no-files-found: error
           retention-days: 3
