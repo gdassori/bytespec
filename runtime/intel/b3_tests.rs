@@ -226,18 +226,23 @@ fn prompt_prefill_commits_windows_and_primes_the_draft() {
 // conversation, apart from how the inputs are grouped.
 #[test]
 fn a_conversation_reads_every_position_once() {
-    for count in [1, 2, 3, 7, 8, 9] {
+    let long: Vec<u32> = (0..40).map(|i| 1000 + 10 * i).collect();
+    for (count, order, wide) in [1, 2, 3, 7, 8, 9].into_iter()
+        .flat_map(|count| [(count, 0, false), (count, 0, true), (count, 2, false), (count, 2, true)]) {
         let (mut target, mut draft) = (Mock { headless: 1, any_tail: true, ..Mock::default() }, Mock::default());
         let (mut past, mut history, mut gather) = (Past::default(), Vec::new(), Prompted(Vec::new()));
-        for (i, round) in [&PROMPT[..], &[700, 800], &[900]].into_iter().enumerate() {
+        for (i, round) in [&PROMPT[..], &[700, 800], &long, &[900], &[800]].into_iter().enumerate() {
             history.extend_from_slice(round);
             let (calls, rows, held) = (target.calls.len(), draft.calls.len(), past.read);
             let run = unsafe {
                 resume(ptr::from_mut(&mut target).cast(), ptr::from_mut(&mut draft).cast(),
-                       &mut [[0; 3456]; 3], &mut [0; 1280], &mut gather, &history, count, true, &mut past)
+                       &mut [[0; 3456]; 3], &mut [0; 1280], &mut gather, &history, count, true, &mut past,
+                       order, wide)
             }.unwrap();
             assert_eq!((run.first, run.tokens.len()), (round.last().unwrap() + 1, count));
             assert_eq!(past.read, history.len() + count);
+            // The last message repeats one token, so its answer repeats an earlier one.
+            assert_eq!(run.steps.iter().any(|s| s.copied), i == 4 && order > 0 && count >= 3);
             if i > 0 {
                 // The last token of the reply comes first, then the new ones.
                 let read: Vec<_> = target.calls[calls..].iter().map(|c| c.2).collect();
@@ -253,11 +258,11 @@ fn a_conversation_reads_every_position_once() {
         assert!(!draft.bad);
         for at in 0..past.read - 1 {
             let last = draft.calls.iter().rev().find(|c| c.0 as usize == at).unwrap();
-            assert_eq!(last.2, history[at + 1], "row {at}, count {count}");
+            assert_eq!(last.2, history[at + 1], "row {at}, count {count}, order {order}, wide {wide}");
         }
         let stale = unsafe {
             resume(ptr::from_mut(&mut target).cast(), ptr::from_mut(&mut draft).cast(), &mut [[0; 3456]; 3],
-                   &mut [0; 1280], &mut gather, &history[..past.read], count, true, &mut past)
+                   &mut [0; 1280], &mut gather, &history[..past.read], count, true, &mut past, order, wide)
         };
         assert!(matches!(stale, Err(Error::InvalidPrompt)));
     }
@@ -737,7 +742,9 @@ fn session_records_both_widths_resets_and_releases() {
     unsafe { session.record_wide(900, &window) }.unwrap();
     assert!(unsafe { session.record_wide(900, &window) }.is_err());
     assert!(matches!(session.generate(&mut Source, engine::Qkv::Control, &long_prompt, 9), Err(Error::InvalidPrompt)));
-    assert!(matches!(session.generate(&mut Source, engine::Qkv::LongAttention, &long_prompt, 9), Err(Error::InvalidPrompt)));
+    let both = session.generate(&mut Source, engine::Qkv::LongAttention, &long_prompt, 9).unwrap();
+    assert_eq!((ARM.load(Ordering::Relaxed), LAST_DRAFT_MODE.load(Ordering::Relaxed)), (92, 2));
+    assert_eq!((both.first, &both.tokens, both.prefill_queue_ns), (narrow.first, &narrow.tokens, 1 + 2 * 16 + 3 * 4));
     let wide = session.generate(&mut Source, engine::Qkv::NarrowBlock, &long_prompt, 9).unwrap();
     assert_eq!((ARM.load(Ordering::Relaxed), LAST_DRAFT_MODE.load(Ordering::Relaxed)), (88, 2));
     assert_eq!((wide.first, &wide.tokens), (narrow.first, &narrow.tokens));
@@ -761,14 +768,24 @@ fn session_records_both_widths_resets_and_releases() {
     assert_eq!(session.reference(&mut Source, &PROMPT[..1], 0).unwrap(), [10]);
     // A conversation resets the engines once and returns its transcript.
     let rounds = [PROMPT.to_vec(), vec![700, 800]];
-    let (runs, transcript) = session.chat(&mut Source, &rounds, 9).unwrap();
+    let (runs, transcript) = session.chat(&mut Source, engine::Qkv::NarrowBlock, &rounds, 9).unwrap();
     assert_eq!((runs.len(), transcript.len()), (2, 8 + 2 * 10));
     assert_eq!((runs[0].first, &runs[0].tokens[..], runs[1].first), (501, &PROMPTED[..], 801));
     assert_eq!((&transcript[..6], transcript[6], &transcript[16..18]), (&PROMPT[..], 501, &[700, 800][..]));
     assert_eq!((ARM.load(Ordering::Relaxed), LAST_DRAFT_MODE.load(Ordering::Relaxed)), (88, 2));
     for (rounds, count) in [(vec![], 9), (vec![vec![]], 9), (vec![vec![100]], 0), (vec![vec![100; 123]], 9), (vec![vec![100]], usize::MAX)] {
-        assert!(matches!(session.chat(&mut Source, &rounds, count), Err(Error::InvalidPrompt)));
+        assert!(matches!(session.chat(&mut Source, engine::Qkv::NarrowBlock, &rounds, count), Err(Error::InvalidPrompt)));
     }
+    // The same conversation on the attention arm, with a wide window in its second message.
+    let rounds = [PROMPT.to_vec(), long_prompt.clone()];
+    let (plain, expected) = session.chat(&mut Source, engine::Qkv::NarrowBlock, &rounds, 9).unwrap();
+    session.wide = true;
+    let (wide, transcript) = session.chat(&mut Source, engine::Qkv::LongAttention, &rounds, 9).unwrap();
+    assert_eq!((transcript, ARM.load(Ordering::Relaxed)), (expected, 92));
+    assert_eq!(wide[0].prefill_queue_ns, plain[0].prefill_queue_ns);
+    assert!(wide[1].prefill_queue_ns < plain[1].prefill_queue_ns);
+    session.wide = false;
+    assert!(matches!(session.chat(&mut Source, engine::Qkv::Control, &rounds, 9), Err(Error::InvalidPrompt)));
     SKIPPED.store(0, Ordering::Relaxed);
     assert!(matches!(session.reference(&mut Source, &[], 9), Err(Error::InvalidPrompt)));
     assert!(matches!(session.reference(&mut Source, &PROMPT, 126), Err(Error::InvalidPrompt)));
