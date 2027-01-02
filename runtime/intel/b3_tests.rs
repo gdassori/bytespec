@@ -262,7 +262,10 @@ unsafe extern "C" fn bs_reset(e: *mut c_void, _: *const f32, _: usize, arm: u32)
     let m = &mut *e.cast::<Mock>();
     m.cursor = 0;
     LAST_TARGET_MODE.store(arm as usize, Ordering::Relaxed);
-    m.bad = !matches!(arm,66|68|84|85|86) || m.recorded != [(2, 2), (4, 2), (66, 3), (68, 3), (84, 3), (85, 3), (86, 3)];
+    let base = [(2, 2), (4, 2), (66, 3), (68, 3), (84, 3), (85, 3), (86, 3)];
+    let extra = m.recorded.strip_prefix(&base[..]);
+    m.bad = !matches!(arm,66|68|84|85|86|87) ||
+        !(extra == Some(&[(87, 3)][..]) || (arm != 87 && extra == Some(&[][..])));
 }
 
 static LAST_DRAFT_MODE: AtomicUsize = AtomicUsize::new(0);
@@ -320,6 +323,9 @@ fn session_records_both_widths_resets_and_releases() {
     let control = session.qkv_trial(&mut Source, engine::Qkv::Overlap).unwrap();
     assert_eq!(modes(), (85, 1));
     assert!(pooled.matches_replay(&control));
+    let router = session.router_trial(&mut Source).unwrap();
+    assert_eq!(modes(), (87, 1));
+    assert!(router.matches_replay(&control));
     let mut snapshot = Vec::new();
     assert!(session.state_matches(&[(2, 4)], &mut snapshot).unwrap());
     assert_eq!(snapshot, vec![42; 16]);
@@ -360,6 +366,7 @@ fn session_records_both_widths_resets_and_releases() {
     assert!(long(64, 0).is_err() && long(2049, 0).is_err() && long(65, 1).is_err());
     assert!(CONTEXT.lock().unwrap().is_empty());
     let mut session = long(131, 7).unwrap();
+    assert!(matches!(session.router_trial(&mut Source), Err(Error::InvalidPrompt)));
     assert_eq!(*CONTEXT.lock().unwrap(), [(131, 7), (131, 0)]);
     assert_eq!(*SPANS.lock().unwrap(), [(2, 131 * 512), (2, 131 * 512), (4, 131 * 256), (4, 131 * 256)]);
     let run = session.generate(&mut Source, engine::Qkv::Control, &PROMPT, 9).unwrap();

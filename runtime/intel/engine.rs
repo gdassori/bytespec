@@ -28,6 +28,8 @@ pub struct Command {
     pub params: [u32; 32],
 }
 
+const POOL_ROUTER: u32 = 87;
+
 extern "C" {
     fn bs_create(hidden: u32, winners: u32, info: *mut u64) -> *mut c_void;
     fn bs_destroy(engine: *mut c_void);
@@ -149,6 +151,14 @@ impl<'a> Session<'a> {
                 return Err(invalid());
             }
         }
+        // Keep the long-prompt session free of the extra 40 MiB allocation.
+        if capacity == SLOTS {
+            let program = overlapped[0];
+            if bs_record(target.0.as_ptr(), POOL_ROUTER, program.len() as u32,
+                         program.as_ptr()) != fused_layers {
+                return Err(invalid());
+            }
+        }
         for (prime, count) in [(0, 41), (1, 12)] {
             if bs_mtp_record_both(draft.0.as_ptr(), prime, count, mtp.program.as_ptr()) != count - 1 {
                 return Err(invalid());
@@ -164,6 +174,12 @@ impl<'a> Session<'a> {
     pub fn paired_trial<G: Gather>(&mut self, gather: &mut G, wg32: bool) -> Result<Trial, Error<G::Error>> {
         let variant = if wg32 { TRIPLE_GU_WG32 } else { TRIPLE_DELTA_MIXER };
         self.run_variant(gather, variant, 1)
+    }
+
+    /// TG64 control with only the FP16 router bindings changed.
+    pub fn router_trial<G: Gather>(&mut self, gather: &mut G) -> Result<Trial, Error<G::Error>> {
+        if self.capacity != SLOTS { return Err(Error::InvalidPrompt); }
+        self.run_variant(gather, POOL_ROUTER, 1)
     }
 
     pub fn qkv_trial<G: Gather>(&mut self, gather: &mut G, mode: Qkv) -> Result<Trial, Error<G::Error>> {

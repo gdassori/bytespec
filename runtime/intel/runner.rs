@@ -5,12 +5,12 @@ use b3::{draft::Draft, engine::{Graph, Session, Qkv}, model::Model, overlap::ove
 use std::{env, io, process::ExitCode};
 
 #[derive(Clone, Copy)]
-enum Arm { PoolSsm, Overlap, PoolMtp }
-use Arm::{PoolSsm as C, Overlap as F, PoolMtp as B};
+enum Arm { PoolRouter, Overlap, PoolMtp }
+use Arm::{PoolRouter as C, Overlap as F, PoolMtp as B};
 // Every ordering exactly once to balance position and drift.
 const ORDER: [Arm; 18] = [C,F,B, B,F,C, F,B,C, C,B,F, B,C,F, F,C,B];
 fn label(mode: Arm) -> &'static str {
-    match mode { C => "pool_ssm", F => "overlap", B => "pool_mtp" }
+    match mode { C => "pool_router", F => "overlap", B => "pool_mtp" }
 }
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "failed B3 validation")
@@ -68,7 +68,7 @@ fn run() -> io::Result<()> {
     if !session.state_matches(target.arena.states(), &mut state)? { return Err(invalid()); }
     eprintln!("draft_pool_bytes={}", session.prepare_mtp_pool());
     let mut run_arm = |session: &mut Session<'_>, mode| match mode {
-        C => session.qkv_trial(&mut model.gather, Qkv::PoolSsm),
+        C => session.router_trial(&mut model.gather),
         F => session.qkv_trial(&mut model.gather, Qkv::Overlap),
         B => session.pooled_mtp_trial(&mut model.gather),
     };
@@ -97,9 +97,7 @@ fn run() -> io::Result<()> {
     guard::finish(&core_guard,&table_guard)?;
     eprintln!("validating timing records");
     write_evidence(&trials, &reference, teacher, serial.len(),
-        ORDER.map(|arm| match arm {
-            C => triple.len(), F | B => apart.len(),
-        }), session.device[2])?;
+        [apart.len(); ORDER.len()], session.device[2])?;
     for (i, trial) in trials.iter().enumerate() {
         println!("trial={} arm={} submitting_thread_cpu_ns={} session_wall_ns={} thread_cpu_percent={:.2}",
                  i,label(ORDER[i]),cpu_ns[i].0,cpu_ns[i].1,100. * cpu_ns[i].0 as f64 / cpu_ns[i].1 as f64);
