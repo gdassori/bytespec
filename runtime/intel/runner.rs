@@ -183,14 +183,16 @@ fn milestone(root: &std::path::Path, prompt: &[u32], prompt_sha256: &str) -> io:
                 // The same path once more with each exact change of its
                 // draft steps (GUI-165), checked like the run before it.
                 let control = first.as_ref().ok_or_else(invalid)?;
-                for change in ["kv_prime"] {
+                // The order of the changes turns with the trial.
+                for i in 0..3 {
+                    let change = ["kv_prime", "attention", "both"][(i + trial) % 3];
                     eprintln!("milestone trial {trial}, draft change {change}");
                     session.copy = milestone::COPY;
                     (session.wide, session.rows, session.layers) = (true, true, layered);
-                    session.kv_primes = true;
+                    (session.kv_primes, session.draft_attention) = (change != "attention", change != "kv_prime");
                     let exact = session.generate(&mut model.gather, list, prompt, DECODE);
                     (session.wide, session.rows, session.layers) = (false, false, false);
-                    (session.copy, session.kv_primes) = (0, false);
+                    (session.copy, session.kv_primes, session.draft_attention) = (0, false, false);
                     let exact = exact.map_err(|_| invalid())?;
                     let available = guard::available_kib()?;
                     if let Some(last) = memory.last_mut() { *last = available.min(*last); }
@@ -198,7 +200,9 @@ fn milestone(root: &std::path::Path, prompt: &[u32], prompt_sha256: &str) -> io:
                         eprintln!("milestone trial {trial}, draft change {change}: {reason}");
                         return Err(invalid());
                     }
-                    text += &milestone::draft_exact_record(trial, change, session.query_free(), &exact, &run);
+                    let applied = (change == "attention" || session.query_free())
+                        && (change == "kv_prime" || session.attended());
+                    text += &milestone::draft_exact_record(trial, change, applied, &exact, &run);
                 }
             } else if wide {
                 text += &milestone::wide_record(trial, position, &run);
@@ -326,9 +330,10 @@ fn milestone(root: &std::path::Path, prompt: &[u32], prompt_sha256: &str) -> io:
     // the draft steps. Timed by nothing.
     for suffix in ["", "_exact"] {
         eprintln!("draft steps profile{suffix}");
-        (session.copy, session.wide, session.kv_primes) = (milestone::COPY, true, !suffix.is_empty());
+        (session.copy, session.wide) = (milestone::COPY, true);
+        (session.kv_primes, session.draft_attention) = (!suffix.is_empty(), !suffix.is_empty());
         let steps = session.profile_steps(&mut model.gather, Qkv::LongAttention, prompt, DECODE);
-        (session.copy, session.wide, session.kv_primes) = (0, false, false);
+        (session.copy, session.wide, session.kv_primes, session.draft_attention) = (0, false, false, false);
         let (run, steps) = steps.map_err(|_| invalid())?;
         let available = guard::available_kib()?;
         if let Some(last) = memory.last_mut() { *last = available.min(*last); }

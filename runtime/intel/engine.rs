@@ -72,6 +72,8 @@ extern "C" {
     fn bs_reset(engine: *mut c_void, initial: *const f32, count: usize, variant: u32);
     fn bs_mtp_prepare_pool(engine: *mut c_void) -> usize;
     fn bs_mtp_prepare_kv_prime(engine: *mut c_void) -> u32;
+    fn bs_mtp_prepare_attention(engine: *mut c_void) -> u32;
+    fn bs_mtp_attention(engine: *mut c_void, on: u32);
     fn bs_mtp_record_rows(engine: *mut c_void) -> u32;
     fn bs_wide_profile(engine: *mut c_void, on: u32);
     fn bs_wide_profile_read(engine: *mut c_void, ticks: *mut u64, launches: *mut u32) -> u32;
@@ -236,6 +238,11 @@ pub struct Session<'a> {
     /// for the batched rows. Off by default. The rows do not change.
     pub kv_primes: bool,
     query_free: bool,
+    /// On the pooled draft, run the attention of the full steps on the
+    /// kernels of the long-context list, which give the bits of op12
+    /// (GUI-165). Off by default. The predictions do not change.
+    pub draft_attention: bool,
+    attended: bool,
     recorded_steps: u32,
 }
 
@@ -322,7 +329,7 @@ impl<'a> Session<'a> {
         }
         Ok(Self { target, draft, initial: main.initial, mtp_initial: mtp.initial, device, capacity, copy: 0,
                   wide: false, recorded_wide: false, rows: false, recorded_rows: false,
-                  layers: false, recorded_layers: false, kv_primes: false, query_free: false, recorded_steps: 0 })
+                  layers: false, recorded_layers: false, kv_primes: false, query_free: false, draft_attention: false, attended: false, recorded_steps: 0 })
     }
 
     /// Record the opt-in headless list for prompt windows of 16 positions:
@@ -358,14 +365,21 @@ impl<'a> Session<'a> {
     }
 
     /// The mode of the pooled draft for the next run. Records the list of
-    /// the query-free prime on the first use, outside the timed interval.
+    /// the query-free prime and that of the step with the attention kernels
+    /// on the first use, outside the timed interval.
     fn pooled_mode(&mut self) -> u32 {
-        self.query_free = self.kv_primes && unsafe { bs_mtp_prepare_kv_prime(self.draft.0.as_ptr()) } == 10;
+        let draft = self.draft.0.as_ptr();
+        self.query_free = self.kv_primes && unsafe { bs_mtp_prepare_kv_prime(draft) } == 10;
+        // The 40 launches of the pooled step and that of the scores.
+        self.attended = self.draft_attention && unsafe { bs_mtp_prepare_attention(draft) } == 41;
         if self.query_free { 3 } else { 2 }
     }
 
     /// Whether the last run on the pooled draft had query-free single primes.
     pub fn query_free(&self) -> bool { self.query_free }
+
+    /// Whether its full steps ran the attention kernels.
+    pub fn attended(&self) -> bool { self.attended }
 
     /// Whether this run batches the draft rows. Records their list on the
     /// first use, after the pooled draft lists and outside the timed interval.
@@ -501,6 +515,7 @@ impl<'a> Session<'a> {
         unsafe {
             bs_reset(target, self.initial.as_ptr(), self.initial.len(), mode as u32);
             bs_mtp_reset_mode(draft, self.mtp_initial.as_ptr(), self.mtp_initial.len(), quad);
+            if best && self.attended { bs_mtp_attention(draft, 1); }
             let frames = bs_frames(target, size_of::<[Frame; 3]>() as u32).cast::<[Frame; 3]>();
             let row = bs_frames(draft, size_of::<Row>() as u32).cast::<Row>();
             assert!(!frames.is_null() && !row.is_null());
@@ -599,12 +614,15 @@ impl<'a> Session<'a> {
         if prompt.is_empty() || self.capacity == SLOTS || self.prepare_mtp_pool() == 0 {
             return Err(Error::InvalidPrompt);
         }
-        // One timestamp per launch: 40 of a full step, 11 of a prime and 10
-        // of a query-free prime, whose twin follows its list.
-        let stamps = if self.pooled_mode() == 3 { 61 } else { 51 };
-        if self.recorded_steps < stamps {
-            self.recorded_steps = unsafe { bs_mtp_record_steps(draft) };
-            if self.recorded_steps != stamps { return Err(Error::InvalidPrompt); }
+        // One timestamp per launch: 40 of a full step and 11 of a prime. The
+        // twins of a query-free prime, with 10, and of a step with the
+        // attention kernels, with 40, follow their lists.
+        self.pooled_mode();
+        for (used, bit) in [(true, 1), (self.query_free, 2), (self.attended, 4)] {
+            if used && self.recorded_steps & bit == 0 {
+                let stamps = unsafe { bs_mtp_record_steps(draft) };
+                self.recorded_steps = match stamps { 51 => 1, 61 => 3, 91 => 5, 101 => 7, _ => return Err(Error::InvalidPrompt) };
+            }
         }
         unsafe { bs_mtp_step_profile(draft, 1, prompt.len() as u32 - 1) };
         let run = self.generate(gather, mode, prompt, count);
@@ -686,6 +704,7 @@ impl<'a> Session<'a> {
                 if i == 0 {
                     bs_reset(target, self.initial.as_ptr(), self.initial.len(), mode as u32);
                     bs_mtp_reset_mode(draft, self.mtp_initial.as_ptr(), self.mtp_initial.len(), quad);
+                    if self.attended { bs_mtp_attention(draft, 1); }
                 }
                 let frames = bs_frames(target, size_of::<[Frame; 3]>() as u32).cast::<[Frame; 3]>();
                 let row = bs_frames(draft, size_of::<Row>() as u32).cast::<Row>();

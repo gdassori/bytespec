@@ -52,6 +52,9 @@ struct Mock {
     rows_profiled: u32,
     steps_list: bool,
     steps_kv: bool,
+    steps_attention: bool,
+    attention_list: bool,
+    attended: bool,
     steps_from: Option<u32>,
     steps_profiled: [u32; 2],
     /// The mode of the block profile, and the blocks of three seen in 1 and 2.
@@ -752,13 +755,30 @@ unsafe extern "C" fn bs_wide_profile_read(e: *mut c_void, ticks: *mut u64, launc
 }
 
 // After the pooled draft lists: 40 and 11 timestamps, and once more for
-// the 10 of the query-free prime after its list.
+// the 10 of the query-free prime and the 40 of the step with the attention
+// kernels, after the list of each.
 #[no_mangle]
 unsafe extern "C" fn bs_mtp_record_steps(e: *mut c_void) -> u32 {
     let m = &mut *e.cast::<Mock>();
-    if !m.pooled || (m.steps_list && (m.steps_kv || !m.kv_prime)) { return 0; }
-    (m.steps_list, m.steps_kv) = (true, m.kv_prime);
-    if m.kv_prime { 61 } else { 51 }
+    let twins = (true, m.kv_prime, m.attention_list);
+    if !m.pooled || (m.steps_list && (m.steps_kv, m.steps_attention) == (twins.1, twins.2)) { return 0; }
+    (m.steps_list, m.steps_kv, m.steps_attention) = twins;
+    51 + 10 * u32::from(m.kv_prime) + 40 * u32::from(m.attention_list)
+}
+
+#[no_mangle]
+unsafe extern "C" fn bs_mtp_prepare_attention(e: *mut c_void) -> u32 {
+    let m = &mut *e.cast::<Mock>();
+    m.attention_list = m.pooled;
+    if m.pooled { 41 } else { 0 }
+}
+
+// Only after a reset of the pooled draft, which turns it off again.
+#[no_mangle]
+unsafe extern "C" fn bs_mtp_attention(e: *mut c_void, on: u32) {
+    let m = &mut *e.cast::<Mock>();
+    m.bad |= on != 1 || !m.attention_list || m.attended;
+    m.attended = true;
 }
 
 #[no_mangle]
@@ -831,6 +851,7 @@ unsafe extern "C" fn bs_mtp_prepare_kv_prime(e: *mut c_void) -> u32 {
 unsafe extern "C" fn bs_mtp_reset_mode(e: *mut c_void, _: *const f32, _: usize, quad: u32) {
     let m = &mut *e.cast::<Mock>();
     LAST_DRAFT_MODE.store(quad as usize, Ordering::Relaxed);
+    m.attended = false;
     m.bad = !(quad == 1 || (quad == 2 && m.pooled) || (quad == 3 && m.kv_prime)) ||
         m.recorded != [(0, 41), (1, 12)];
 }
@@ -1053,6 +1074,17 @@ fn session_records_both_widths_resets_and_releases() {
     session.kv_primes = false;
     let (again, _) = session.profile_steps(&mut Source, engine::Qkv::LongAttention, &long_prompt, 9).unwrap();
     assert!(!session.query_free() && again.tokens == wide.tokens);
+    // So are the attention kernels in the full steps, alone or with them.
+    session.draft_attention = true;
+    let (kernels, kernel_steps) = session.profile_steps(&mut Source, engine::Qkv::LongAttention, &long_prompt, 9).unwrap();
+    assert!(session.attended() && !session.query_free());
+    assert_eq!((kernels.first, &kernels.tokens, kernel_steps.steps), (wide.first, &wide.tokens, steps.steps));
+    session.kv_primes = true;
+    let both = session.generate(&mut Source, engine::Qkv::LongAttention, &long_prompt, 9).unwrap();
+    assert!(session.attended() && session.query_free() && both.tokens == wide.tokens);
+    (session.kv_primes, session.draft_attention) = (false, false);
+    let off = session.generate(&mut Source, engine::Qkv::LongAttention, &long_prompt, 9).unwrap();
+    assert!(!session.attended() && !session.query_free() && off.tokens == wide.tokens);
     session.wide = true;
     let after = session.generate(&mut Source, engine::Qkv::NarrowBlock, &long_prompt, 9).unwrap();
     assert_eq!((after.first, &after.tokens, after.prefill_queue_ns), (wide.first, &wide.tokens, wide.prefill_queue_ns));
