@@ -404,8 +404,8 @@ int main(void) {
     assert(REJECTED((void)0)); // One wide list.
     // The twin list: a timestamp between two barriers before every
     // command, the same launches, and a last timestamp behind a barrier.
-    U at = 0, classes[WIDE_CLASSES] = {0};
-    uint64_t expected[WIDE_CLASSES] = {0};
+    U at = 0, classes[WIDE_CLASSES] = {0}, shapes[SHAPES] = {0}, per_shape[SHAPES];
+    uint64_t expected[WIDE_CLASSES] = {0}, shape_ticks[SHAPES] = {0}, by_shape[SHAPES];
     for (U i=0; i<count; ++i) {
         const U op = commands[i].op, weight = commands[i].weight;
         const char *want = op == 12 ? "btblbl" : "btbl";
@@ -418,7 +418,20 @@ int main(void) {
         assert(engine.wide_class[i] == class);
         classes[class] += 1 + (op == 12);
         expected[class] += i+1;
+        // The finer classes: dense shapes, the shared expert after the
+        // routed down of its layer, and the operation number otherwise.
+        const Matrix m = engine.matrices[weight];
+        const U shape = op == GROUP ? SHAPE_ITEMS : op == ROUTE_GU ? SHAPE_GU : op != 16 ? SHAPE_OP+op :
+            commands[i].p[7] ? SHAPE_DOWN : m.kind != 66 ? SHAPE_ROUTER :
+            weight == QKV ? SHAPE_QKV : weight < UP ? SHAPE_MIXER_DOWN : weight < SHARED ? SHAPE_MIXER_UP :
+            weight < SSM ? SHAPE_SHARED : weight < QKV || weight == OUTPUT ? SHAPE_SSM : SHAPE_ATTENTION;
+        assert(engine.wide_shape[i] == shape && shape < SHAPES);
+        shapes[shape] += 1 + (op == 12);
+        shape_ticks[shape] += i+1;
     }
+    assert(shapes[SHAPE_QKV] == 30 && shapes[SHAPE_MIXER_DOWN] == 2*LAYERS && shapes[SHAPE_SHARED] == 3*LAYERS);
+    assert(shapes[SHAPE_ATTENTION] == 30 && shapes[SHAPE_SSM] == 40 && !shapes[SHAPE_REST]);
+    assert(shapes[SHAPE_OP+12] == 2*ATTENTION_LAYERS && shapes[SHAPE_OP+EMBED] == 1);
     assert(!strcmp(events+at, "bt") && stamps == count+1 && at+2 == traced);
     assert(classes[WIDE_DENSE] == names[0]+names[1] && classes[WIDE_ROUTER] == names[2]);
     assert(classes[WIDE_EXPERTS] == 3*LAYERS && classes[WIDE_ATTENTION] == 3*ATTENTION_LAYERS);
@@ -455,11 +468,15 @@ int main(void) {
     window();
     assert(bs_wide_profile_read(&engine, ticks, per_window) == 2 && profiled == 2 && submitted == 4);
     for (U i=0; i<WIDE_CLASSES; ++i) assert(ticks[i] == 2*expected[i]);
+    MUST_FAIL(bs_wide_shapes_read(&engine, NULL, per_shape));
+    assert(bs_wide_shapes_read(&engine, by_shape, per_shape) == SHAPES);
+    for (U i=0; i<SHAPES; ++i) assert(by_shape[i] == 2*shape_ticks[i] && per_shape[i] == shapes[i]);
     bs_wide_profile(&engine, 0);
     window();
     assert(bs_wide_profile_read(&engine, ticks, per_window) == 2 && profiled == 2 && submitted == 5);
     bs_wide_profile(&engine, 1);
     assert(!bs_wide_profile_read(&engine, ticks, per_window) && !ticks[WIDE_DENSE]);
+    assert(bs_wide_shapes_read(&engine, by_shape, per_shape) == SHAPES && !by_shape[SHAPE_QKV]);
     bs_wide_profile(&engine, 0);
     engine.cursor = POSITION+WINDOW;
     submitted = 2;

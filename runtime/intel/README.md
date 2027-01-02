@@ -1016,6 +1016,38 @@ the width the device reports, which the sums take into account.
 `tests/wide_record.c` checks the twin, the classes and the sums with driver
 stubs. No device has run it.
 
+### Shapes of a wide window and the draft rows
+
+Run 53285117473 puts 4.07 ms per position in the `dense` class and 3.76 ms
+in `experts`, and neither says which launches cost it. The twin of the
+wide list therefore also sums its ticks by a finer class, printed as one
+more line, `wide_shapes windows=...` with `<class>_ticks=...` and
+`<class>_launches=...`. The `wide_profile` line does not change.
+
+| Class | Commands |
+| --- | --- |
+| `qkv` | 2,048 by 12,288 |
+| `mixer_down`, `mixer_up` | 8,192 by 260 or 256, and 256 by 8,192 |
+| `ssm` | 4,096 by 2,048 |
+| `shared` | the 2,048 by 512 and 512 by 2,048 projections between the routed down of a layer and its reduction |
+| `attention` | the other 2,048 by 8,192 and 2,048 by 512 projections |
+| `rest` | every other U27_1 projection |
+| `router` | `router_wide` |
+| `items`, `expert_gu`, `expert_down` | `expert_items`, `wide_gu`, `wide_down` |
+| `op<N>` | every other command by its operation number, if the list launches it |
+
+The batched draft rows cost about 0.9 ms per row in the same run, far
+more than their arithmetic. `bs_mtp_record_rows` now also records a twin
+of the rows list with a timestamp before every launch, and
+`Session::profile_rows` reads the prompt once with every window of rows on
+it. The line `rows_profile windows=... rows=... queue_ns=...
+stage_ticks=... c0_ticks=... ... c11_ticks=...` holds the ticks of the
+stage launch and of each of the twelve prime commands, summed over all
+rows. Command 2 is folded into command 1 by the quad ingress and stays at
+zero. Both passes run after every trial. `tests/wide_record.c` and
+`tests/mtp_host.c` check the classes, the twin and the sums with driver
+stubs. No device has run them.
+
 ### Profile of a decode block
 
 Full verification takes about 60 ms of queue time for a block of three

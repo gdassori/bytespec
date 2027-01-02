@@ -252,6 +252,15 @@ fn milestone(root: &std::path::Path, prompt: &[u32], prompt_sha256: &str) -> io:
         return Err(invalid());
     }
     text += &milestone::profile_record(&profile);
+    text += &milestone::shapes_record(&profile);
+    // The same prompt with the draft rows of each window on their twin.
+    eprintln!("rows profile");
+    let (run, rows) = session.profile_rows(&mut model.gather, Qkv::NarrowBlock, prompt).map_err(|_| invalid())?;
+    if run.first != reference[0] || rows.windows == 0 {
+        eprintln!("rows profile: another first token or no window");
+        return Err(invalid());
+    }
+    text += &milestone::rows_profile_record(&rows);
     // Then the decode blocks of the long test on the plain attention list
     // and on its twin with a timestamp per level (GUI-165), and the launch
     // control of a block. Both follow every trial and every model step.

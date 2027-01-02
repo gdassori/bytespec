@@ -47,6 +47,9 @@ struct Mock {
     /// The wide profile is on, and the windows it has seen.
     profile: bool,
     profiled: u32,
+    /// The rows profile is on, and the windows it has seen.
+    rows_profile: bool,
+    rows_profiled: u32,
     /// The mode of the block profile, and the blocks of three seen in 1 and 2.
     block_mode: u32,
     block_seen: [u32; 2],
@@ -94,6 +97,7 @@ unsafe extern "C" fn bs_mtp_prime_rows(e: *mut c_void, pos: u32, rows: *const u8
         draft.calls.push((pos + j as u32, 1, token, *hc.add(j * 8192) as i32));
     }
     draft.windows += 1;
+    draft.rows_profiled += draft.rows_profile as u32;
     5
 }
 
@@ -582,6 +586,34 @@ unsafe extern "C" fn bs_wide_profile(e: *mut c_void, on: u32) {
     if m.profile { m.profiled = 0; }
 }
 
+// Shape class i takes 2i ticks a window, and only the even ones launch.
+#[no_mangle]
+unsafe extern "C" fn bs_wide_shapes_read(e: *mut c_void, ticks: *mut u64, launches: *mut u32) -> u32 {
+    let m = &*e.cast::<Mock>();
+    for i in 0..31 {
+        *ticks.add(i) = 2 * i as u64 * u64::from(m.profiled);
+        *launches.add(i) = (i % 2 == 0) as u32;
+    }
+    31
+}
+
+#[no_mangle]
+unsafe extern "C" fn bs_rows_profile(e: *mut c_void, on: u32) {
+    let m = &mut *e.cast::<Mock>();
+    m.bad |= !m.rows_list || on > 1;
+    m.rows_profile = on == 1;
+    if m.rows_profile { m.rows_profiled = 0; }
+}
+
+// Command i takes i+1 ticks a window, the stage 13, a window 9 ns.
+#[no_mangle]
+unsafe extern "C" fn bs_rows_profile_read(e: *mut c_void, ticks: *mut u64) -> u32 {
+    let m = &*e.cast::<Mock>();
+    for i in 0..13 { *ticks.add(i) = (i as u64 + 1) * u64::from(m.rows_profiled); }
+    *ticks.add(13) = 9 * u64::from(m.rows_profiled);
+    m.rows_profiled
+}
+
 // Turning the block profile on clears its sums.
 #[no_mangle]
 unsafe extern "C" fn bs_block_profile(e: *mut c_void, mode: u32) {
@@ -861,6 +893,12 @@ fn session_records_both_widths_resets_and_releases() {
     assert_eq!((read.first, read.tokens.len(), read.prefill_queue_ns), (wide.first, 0, wide.prefill_queue_ns));
     assert_eq!((profile.windows, profile.queue_ns, profile.ticks, profile.launches),
                (2, 32, [2, 4, 6, 8, 10, 12], [10, 11, 12, 13, 14, 15]));
+    assert!(!session.wide && session.rows);
+    assert_eq!((profile.shape_ticks[30], profile.shape_launches[30], profile.shape_launches[29]), (120, 1, 0));
+    // The rows profile reads it with batched draft rows on their twin.
+    let (read, rows) = session.profile_rows(&mut Source, engine::Qkv::NarrowBlock, &long_prompt).unwrap();
+    assert_eq!((read.first, read.tokens.len(), read.prefill_queue_ns), (wide.first, 0, wide.prefill_queue_ns));
+    assert_eq!((rows.windows, rows.queue_ns, rows.ticks[0], rows.ticks[11], rows.stage_ticks), (2, 18, 2, 24, 26));
     assert!(!session.wide && session.rows);
     // The block profile decodes twice on the attention list, first plain
     // and then traced, with the tokens of any other run, and turns itself off.

@@ -1,7 +1,7 @@
 //! Milestone benchmark records: a 1,000-token prompt, then 256 decoded tokens.
 //! Every interval comes from the run. This module does not measure anything.
 //! Build it against the b3 library: rustc --edition=2021 --test --extern b3=libb3.rlib milestone.rs
-use b3::{engine::{BlockProfile, LaunchCost, WideProfile}, Run, Step, VOCAB, WINDOW};
+use b3::{engine::{BlockProfile, LaunchCost, RowsProfile, WideProfile}, Run, Step, VOCAB, WINDOW};
 use std::fmt::Write as _;
 
 pub const PROMPT: usize = 1000;
@@ -240,6 +240,35 @@ pub fn profile_record(p: &WideProfile) -> String {
     text + "\n"
 }
 
+/// The windows of `profile_record` by shape: ticks and launches per window
+/// of each dense shape, the router and the three expert launches, then of
+/// every other operation that the list launches, by its number.
+pub fn shapes_record(p: &WideProfile) -> String {
+    const NAMES: [&str; 11] = ["qkv", "mixer_down", "mixer_up", "ssm", "shared", "attention", "rest",
+                               "router", "items", "expert_gu", "expert_down"];
+    let mut text = format!("wide_shapes windows={}", p.windows);
+    for (i, (ticks, launches)) in p.shape_ticks.iter().zip(p.shape_launches).enumerate() {
+        match NAMES.get(i) {
+            Some(class) => text += &format!(" {class}_ticks={ticks} {class}_launches={launches}"),
+            None if launches != 0 => {
+                text += &format!(" op{0}_ticks={ticks} op{0}_launches={launches}", i - NAMES.len());
+            }
+            None => {}
+        }
+    }
+    text + "\n"
+}
+
+/// One untimed pass over the prompt with the draft rows of every window on
+/// the twin of their list (GUI-248): the windows, their rows and queue
+/// time, then the ticks of the stage launch and of each prime command.
+pub fn rows_profile_record(p: &RowsProfile) -> String {
+    let mut text = format!("rows_profile windows={} rows={} queue_ns={} stage_ticks={}", p.windows,
+                           p.windows as usize * WINDOW, p.queue_ns, p.stage_ticks);
+    for (i, ticks) in p.ticks.iter().enumerate() { text += &format!(" c{i}_ticks={ticks}"); }
+    text + "\n"
+}
+
 /// One untimed decode with its verified blocks of three on the twin of the
 /// attention list with a timestamp per level (GUI-165), after the same
 /// decode on the plain list: the blocks and queue time of both, then the
@@ -401,7 +430,25 @@ mod tests {
 
     #[test]
     fn profile_record_lists_every_class() {
-        let p = WideProfile { windows: 62, queue_ns: 9, ticks: [1, 2, 3, 4, 5, 6], launches: [7, 8, 9, 10, 11, 12] };
+        let (mut shape_ticks, mut shape_launches) = ([0; b3::engine::SHAPES], [0; b3::engine::SHAPES]);
+        for i in 0..11 { (shape_ticks[i], shape_launches[i]) = (i as u64 + 1, 20 + i as u32); }
+        (shape_ticks[11 + 4], shape_launches[11 + 4]) = (77, 3);
+        shape_ticks[11 + 5] = 5; // No launch, no field.
+        (shape_ticks[30], shape_launches[30]) = (88, 1);
+        let p = WideProfile { windows: 62, queue_ns: 9, ticks: [1, 2, 3, 4, 5, 6], launches: [7, 8, 9, 10, 11, 12],
+                              shape_ticks, shape_launches };
+        assert_eq!(shapes_record(&p),
+                   "wide_shapes windows=62 qkv_ticks=1 qkv_launches=20 mixer_down_ticks=2 mixer_down_launches=21 \
+                    mixer_up_ticks=3 mixer_up_launches=22 ssm_ticks=4 ssm_launches=23 shared_ticks=5 shared_launches=24 \
+                    attention_ticks=6 attention_launches=25 rest_ticks=7 rest_launches=26 \
+                    router_ticks=8 router_launches=27 items_ticks=9 items_launches=28 \
+                    expert_gu_ticks=10 expert_gu_launches=29 expert_down_ticks=11 expert_down_launches=30 \
+                    op4_ticks=77 op4_launches=3 op19_ticks=88 op19_launches=1\n");
+        let rows = RowsProfile { windows: 62, queue_ns: 9, ticks: [1, 2, 0, 4, 5, 6, 7, 8, 9, 10, 11, 12], stage_ticks: 13 };
+        assert_eq!(rows_profile_record(&rows),
+                   "rows_profile windows=62 rows=992 queue_ns=9 stage_ticks=13 c0_ticks=1 c1_ticks=2 c2_ticks=0 \
+                    c3_ticks=4 c4_ticks=5 c5_ticks=6 c6_ticks=7 c7_ticks=8 c8_ticks=9 c9_ticks=10 c10_ticks=11 \
+                    c11_ticks=12\n");
         assert_eq!(profile_record(&p),
                    "wide_profile windows=62 positions=992 queue_ns=9 dense_ticks=1 dense_launches=7 \
                     router_ticks=2 router_launches=8 experts_ticks=3 experts_launches=9 \

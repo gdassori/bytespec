@@ -62,9 +62,14 @@ enum { BASELINE, PAIRED, TUNED, HALF_INPUT, KV16, RESTORE_SHARED, RESTORE_MIXER,
        TRIPLE_OVERLAP, TRIPLE_OVERLAP_ONCE, TRIPLE_POOL_ROUTER, TRIPLE_NARROW_BLOCK, TRIPLE_NARROW_ROUTER,
        TRIPLE_NARROW_SPLIT, TRIPLE_PREFETCH, TRIPLE_ATTENTION, LISTS,
        MTP_FULL = LISTS, MTP_PRIME, MTP_QUAD_FULL, MTP_QUAD_PRIME, MTP_POOL_FULL, MTP_POOL_PRIME,
-       MTP_POOL_KV_PRIME, HEADLESS, HEADLESS_ATTENTION, WIDE16, MTP_PRIME_ROWS, WIDE16_TRACE, BLOCK_TRACE, ALL_LISTS };
+       MTP_POOL_KV_PRIME, HEADLESS, HEADLESS_ATTENTION, WIDE16, MTP_PRIME_ROWS, WIDE16_TRACE, BLOCK_TRACE, MTP_ROWS_TRACE, ALL_LISTS };
 // Operation classes of the wide profile (GUI-248), and the queue time after them.
 enum { WIDE_DENSE, WIDE_ROUTER, WIDE_EXPERTS, WIDE_ATTENTION, WIDE_STATE, WIDE_SMALL, WIDE_CLASSES };
+// Finer classes of the same profile: the dense projections by shape, the
+// router, the three expert launches, and every other command by its
+// operation number.
+enum { SHAPE_QKV, SHAPE_MIXER_DOWN, SHAPE_MIXER_UP, SHAPE_SSM, SHAPE_SHARED, SHAPE_ATTENTION, SHAPE_REST,
+       SHAPE_ROUTER, SHAPE_ITEMS, SHAPE_GU, SHAPE_DOWN, SHAPE_OP, SHAPES = SHAPE_OP+MAT_BASE };
 // Level classes of the block profile (GUI-165), in rising precedence: a
 // level of joined launches takes the highest class among them. The router
 // level holds the shared gate and up, the expert gate/up level the shared down.
@@ -186,8 +191,15 @@ typedef struct {
     // The profile of the wide list: on or off, the class of each command,
     // and the ticks, launches and queue time summed over `wide_windows`.
     U wide_profile, wide_windows, wide_launches[WIDE_CLASSES];
-    unsigned char wide_class[MAX_OP];
-    uint64_t wide_ticks[WIDE_CLASSES+1];
+    unsigned char wide_class[MAX_OP], wide_shape[MAX_OP];
+    uint64_t wide_ticks[WIDE_CLASSES+1], shape_ticks[SHAPES];
+    U shape_launches[SHAPES];
+    // The profile of the rows list: on or off, the command after each
+    // timestamp of its twin (MTP_PREFIX for the stage), and the ticks of
+    // each command and the queue time summed over `rows_windows`.
+    U rows_profile, rows_windows, rows_stamps;
+    unsigned char rows_slot[WINDOW*(MTP_PREFIX+1)];
+    uint64_t rows_ticks[MTP_PREFIX+2];
     // The profile of the decode list: 1 runs the twin with timestamps, 2
     // only adds the queue time of the plain list. Then the class and the
     // launches of each level, and the sums over `block_count[mode-1]` blocks.
@@ -1001,6 +1013,16 @@ static int mtp_prime_layout(const Engine *e, const Command *c) {
 
 // A nonzero `keep` also records the first `keep` commands as the headless
 // list. Every command still passes all binding and count checks.
+// A barrier, a timestamp and a barrier in the twin of the rows list, before
+// the launch of command `slot`.
+static void stamp(Engine *e, ze_command_list_handle_t list, U slot) {
+    if (e->rows_stamps >= sizeof(e->rows_slot)) fail("Too many row timestamps");
+    ZE(zeCommandListAppendBarrier(list, NULL, 0, NULL));
+    ZE(zeCommandListAppendWriteGlobalTimestamp(list, e->timestamps+e->rows_stamps, NULL, 0, NULL));
+    ZE(zeCommandListAppendBarrier(list, NULL, 0, NULL));
+    e->rows_slot[e->rows_stamps++] = (unsigned char)slot;
+}
+
 static U record_list(Engine *e, U variant, U keep, U count, const Command *commands) {
     const int mtp = variant >= LISTS;
     const int kv_prime = variant == MTP_POOL_KV_PRIME;
@@ -1048,12 +1070,20 @@ static U record_list(Engine *e, U variant, U keep, U count, const Command *comma
         while (head && commands[head-1].op != 3) --head;
         e->block_levels = 0;
     }
+    // The rows list has a twin with a timestamp before every launch.
+    ze_command_list_handle_t stamped = NULL;
+    if (rounds > 1) {
+        ZE(zeCommandListCreate(e->ctx, e->dev, &desc, &stamped));
+        e->rows_stamps = 0;
+    }
     for (U round=0; round<rounds; ++round) for (U i=0; i<count; i++) {
         if (rounds > 1 && !i) {
             const ze_group_count_t all = {HIDDEN/128, 1, 1};
             ze_kernel_handle_t stage = bind_kernel(e, MTP_STAGE, e->prime_params + round*PARAMS, e->prime_states);
             ZE(zeCommandListAppendBarrier(list, NULL, 0, NULL));
             ZE(zeCommandListAppendLaunchKernel(list, stage, &all, NULL, 0, NULL));
+            stamp(e, stamped, MTP_PREFIX);
+            ZE(zeCommandListAppendLaunchKernel(stamped, stage, &all, NULL, 0, NULL));
         }
         if (quad_ingress && i == 2) continue;
         const Command *cmd = commands+i;
@@ -1215,6 +1245,7 @@ static U record_list(Engine *e, U variant, U keep, U count, const Command *comma
         const int join = !tracing && (independent || join_projection(variant, commands, i));
         if (join) ++joined;
         else ZE(zeCommandListAppendBarrier(list, NULL, 0, NULL));
+        if (stamped) stamp(e, stamped, i);
         if (twin) {
             if (!join) {
                 ZE(zeCommandListAppendBarrier(twin, NULL, 0, NULL));
@@ -1251,6 +1282,7 @@ static U record_list(Engine *e, U variant, U keep, U count, const Command *comma
         }
         ZE(zeCommandListAppendLaunchKernel(list, kernel, &groups, NULL, 0, NULL));
         if (twin) ZE(zeCommandListAppendLaunchKernel(twin, kernel, &groups, NULL, 0, NULL));
+        if (stamped) ZE(zeCommandListAppendLaunchKernel(stamped, kernel, &groups, NULL, 0, NULL));
         if (i < keep) {
             if (!join) ZE(zeCommandListAppendBarrier(headless, NULL, 0, NULL));
             if (scores) {
@@ -1304,6 +1336,12 @@ static U record_list(Engine *e, U variant, U keep, U count, const Command *comma
         ZE(zeCommandListAppendWriteGlobalTimestamp(twin, e->timestamps+e->block_levels, NULL, 0, NULL));
         ZE(zeCommandListClose(twin));
         e->lists[BLOCK_TRACE] = twin;
+    }
+    if (stamped) {
+        ZE(zeCommandListAppendBarrier(stamped, NULL, 0, NULL));
+        ZE(zeCommandListAppendWriteGlobalTimestamp(stamped, e->timestamps+e->rows_stamps, NULL, 0, NULL));
+        ZE(zeCommandListClose(stamped));
+        e->lists[MTP_ROWS_TRACE] = stamped;
     }
     e->dispatches[variant] = rounds*(count - (U)quad_ingress - (U)kv_prime + (rounds > 1));
     if (keep) {
@@ -1395,7 +1433,7 @@ U bs_record_wide(Engine *e, U hidden, U count, const Command *commands) {
     e->items = shared(e, LAYERS*ITEM_WORDS*sizeof(U));
     memset(e->items, 0, LAYERS*ITEM_WORDS*sizeof(U));
     e->wide_attention = shared(e, WIDE_ATTENTION_SCRATCH*sizeof(float));
-    U attention = 0, deltas = 0, fused = 0, grouped = 0, projected = 0, selection = 0;
+    U attention = 0, deltas = 0, fused = 0, grouped = 0, projected = 0, selection = 0, tail = 0;
     U *items = NULL;
     ze_command_list_desc_t desc = {.stype=ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC,
                                    .commandQueueGroupOrdinal=e->ordinal};
@@ -1519,6 +1557,24 @@ U bs_record_wide(Engine *e, U hidden, U count, const Command *commands) {
             op == 11 || op == ATTENTION_VALUES_WIDE ? WIDE_ATTENTION :
             op == 8 || op == DELTA16_WIDE || op == 13 || op == 14 ? WIDE_STATE : WIDE_SMALL;
         e->wide_class[i] = (unsigned char)class;
+        // The shared expert follows the routed down projection of its layer
+        // and ends with the reduction (op7).
+        if (op == WIDE_DOWN) tail = 1;
+        else if (cmd->op == 7) tail = 0;
+        U shape = SHAPE_OP + (cmd->op < MAT_BASE ? cmd->op : 0);
+        if (op == EXPERT_ITEMS) shape = SHAPE_ITEMS;
+        else if (cmd->op == ROUTE_GU) shape = SHAPE_GU;
+        else if (op == WIDE_DOWN) shape = SHAPE_DOWN;
+        else if (op == ROUTER_WIDE) shape = SHAPE_ROUTER;
+        else if (class == WIDE_DENSE) {
+            const Matrix m = e->matrices[cmd->weight];
+            shape = ssm_qkv(m.width, m.rows) ? SHAPE_QKV : mixer_down(m) ? SHAPE_MIXER_DOWN :
+                mixer_up(m.width, m.rows) ? SHAPE_MIXER_UP :
+                m.width == 4096 && m.rows == 2048 ? SHAPE_SSM : tail && extra_shape(1, m) ? SHAPE_SHARED :
+                m.width == 2048 && (m.rows == 8192 || m.rows == 512) ? SHAPE_ATTENTION : SHAPE_REST;
+        }
+        e->wide_shape[i] = (unsigned char)shape;
+        e->shape_launches[shape] += 1 + (op == ATTENTION_VALUES_WIDE) + (op == QUAD_MAT);
         e->wide_launches[class] += 1 + (op == ATTENTION_VALUES_WIDE);
         ZE(zeCommandListAppendBarrier(list, NULL, 0, NULL));
         ZE(zeCommandListAppendBarrier(trace, NULL, 0, NULL));
@@ -1845,7 +1901,14 @@ uint64_t bs_mtp_prime_rows(Engine *e, U position, const unsigned char *rows, con
     memcpy(e->prime_states, hc, WINDOW*MTP_HC_BYTES);
     for (U j=0; j<WINDOW; ++j) e->prime_params[j*PARAMS+2] = position+j;
     e->cursor = position;
-    uint64_t elapsed = submit(e, MTP_PRIME_ROWS);
+    uint64_t elapsed = submit(e, e->rows_profile ? MTP_ROWS_TRACE : MTP_PRIME_ROWS);
+    if (e->rows_profile) {
+        const uint64_t mask = UINT64_MAX >> (64-e->props.timestampValidBits);
+        for (U i=0; i<e->rows_stamps; ++i)
+            e->rows_ticks[e->rows_slot[i]] += (e->timestamps[i+1]-e->timestamps[i]) & mask;
+        e->rows_ticks[MTP_PREFIX+1] += elapsed;
+        ++e->rows_windows;
+    }
     // As after the last bs_mtp_step: its token row, position and cursor.
     memcpy(e->frames, rows + (WINDOW-1)*MTP_ROW, MTP_ROW);
     e->last_target = MTP_PRIME;
@@ -2014,8 +2077,11 @@ uint64_t bs_prefill_wide(Engine *e, const unsigned char *raw, float *hidden) {
     if (e->wide_profile) {
         // The interval after a timestamp belongs to the command it precedes.
         const uint64_t mask = UINT64_MAX >> (64-e->props.timestampValidBits);
-        for (U i=0; i<e->dispatches[WIDE16]; ++i)
-            e->wide_ticks[e->wide_class[i]] += (e->timestamps[i+1]-e->timestamps[i]) & mask;
+        for (U i=0; i<e->dispatches[WIDE16]; ++i) {
+            const uint64_t ticks = (e->timestamps[i+1]-e->timestamps[i]) & mask;
+            e->wide_ticks[e->wide_class[i]] += ticks;
+            e->shape_ticks[e->wide_shape[i]] += ticks;
+        }
         e->wide_ticks[WIDE_CLASSES] += elapsed;
         ++e->wide_windows;
     }
@@ -2035,6 +2101,7 @@ void bs_wide_profile(Engine *e, U on) {
     if (!on) return;
     e->wide_windows = 0;
     memset(e->wide_ticks, 0, sizeof(e->wide_ticks));
+    memset(e->shape_ticks, 0, sizeof(e->shape_ticks));
 }
 
 // The profiled windows so far. `ticks` receives the timestamp ticks of each
@@ -2045,6 +2112,36 @@ U bs_wide_profile_read(Engine *e, uint64_t *ticks, U *launches) {
     memcpy(ticks, e->wide_ticks, sizeof(e->wide_ticks));
     memcpy(launches, e->wide_launches, sizeof(e->wide_launches));
     return e->wide_windows;
+}
+
+// The same windows by shape class: the ticks of each class, and its
+// launches in one window. Returns the number of classes.
+U bs_wide_shapes_read(Engine *e, uint64_t *ticks, U *launches) {
+    if (!e || !ticks || !launches || !e->lists[WIDE16_TRACE]) fail("Invalid wide shapes read");
+    memcpy(ticks, e->shape_ticks, sizeof(e->shape_ticks));
+    memcpy(launches, e->shape_launches, sizeof(e->shape_launches));
+    return SHAPES;
+}
+
+// Opt-in profile of the rows list (GUI-248), never for a timed run: while
+// it is on, bs_mtp_prime_rows runs the twin with a timestamp before every
+// launch. Turning it on clears the sums. The rows get the same bits.
+void bs_rows_profile(Engine *e, U on) {
+    const U bits = e ? e->props.timestampValidBits : 0;
+    if (!e || on > 1 || !e->lists[MTP_ROWS_TRACE] || !bits || bits > 64) fail("Invalid rows profile");
+    e->rows_profile = on;
+    if (!on) return;
+    e->rows_windows = 0;
+    memset(e->rows_ticks, 0, sizeof(e->rows_ticks));
+}
+
+// The profiled windows so far. `ticks` receives the timestamp ticks of each
+// of the MTP_PREFIX commands over all rows, those of the stage launches,
+// and then the queue time of the windows in nanoseconds.
+U bs_rows_profile_read(Engine *e, uint64_t *ticks) {
+    if (!e || !ticks || !e->lists[MTP_ROWS_TRACE]) fail("Invalid rows profile read");
+    memcpy(ticks, e->rows_ticks, sizeof(e->rows_ticks));
+    return e->rows_windows;
 }
 
 // Opt-in profile of the decode list (GUI-165), never for a timed run. With
