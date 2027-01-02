@@ -36,13 +36,13 @@ def finite_scales(raw, stride, blocks):
     return bytes(raw)
 
 
-def expected_items(ids):
-    """Independent grouping: runs of up to eight slots of one expert, at the first of them."""
+def expected_items(ids, most=8):
+    """Independent grouping: runs of up to `most` slots of one expert, at the first of them."""
     words = [0] * (4*len(ids))
     for expert in set(ids):
         slots = [i for i, x in enumerate(ids) if x == expert]
-        for first in range(0, len(slots), 8):
-            for k, slot in enumerate(slots[first:first+8]):
+        for first in range(0, len(slots), most):
+            for k, slot in enumerate(slots[first:first+most]):
                 words[4*slots[first] + k//2] |= (slot+1) << (16*(k % 2))
     return words
 
@@ -136,9 +136,9 @@ class WideExpertTests(unittest.TestCase):
         self.assertFalse(any(left.values()))
         return [float(e) for e in ids]
 
-    def items(self, window):
+    def items(self, window, most=0):
         words = (U * (4*window.slots))()
-        p = (U*32)(0, 0, window.slots)
+        p = (U*32)(0, 0, window.slots, most)
         p[20] = 2
         self.host.group_items(window.clean, p, words, window.slots)
         return words
@@ -200,6 +200,31 @@ class WideExpertTests(unittest.TestCase):
         # Every item size ran, and so did experts split into several items.
         self.assertEqual(seen, set(range(9)))
 
+    def test_items_of_four_keep_every_bit(self):
+        """GUI-248: experts that serve 1 to 16 positions, in items of at most four."""
+        rng = Random(24810)
+        counts = list(range(16, 0, -1))
+        for large, layers in ((0, 136), (0, 32), (1, 16)):
+            with self.subTest(large=large, layers=layers):
+                window = Window(self, rng, self.selection(rng, counts), large)
+                self.assertEqual(window.batch, 17)
+                eight, four = self.items(window), self.items(window, 4)
+                self.assertEqual(list(eight), expected_items(window.ids))
+                self.assertEqual(list(self.items(window, 8)), list(eight))
+                self.assertEqual(list(four), expected_items(window.ids, 4))
+                sizes = sorted(sum(1 for k in range(8) if (four[4*s + k//2] >> (16*(k % 2))) & 0xffff)
+                               for s in range(window.slots) if four[4*s])
+                # An expert of n positions has n//4 items of four and the rest in one more.
+                self.assertEqual(sizes, sorted([4]*sum(n//4 for n in counts) + [n % 4 for n in counts if n % 4]))
+                expected = self.serial(window)
+                results = []
+                for items in (eight, four):
+                    result = window.copy()
+                    self.assertEqual(self.wide(window, result, items, layers),
+                                     (2*window.slots*len(GU_ROWS), window.slots*len(DOWN_ROWS)))
+                    results.append(bytes(result))
+                self.assertTrue(results[0] == bytes(expected) and results[1] == bytes(expected))
+
     def test_all_rows_of_a_window_of_eight(self):
         rng = Random(24802)
         window = Window(self, rng, self.selection(rng, SHARING[8]))
@@ -254,7 +279,7 @@ class WideExpertTests(unittest.TestCase):
                     expected[4*i:4*i+4] = [0]*4
             self.assertEqual(list(words), expected + [sentinel]*8)
         arena = (F * 24)(*range(24))
-        for field, value in ((20, 0), (20, 1), (20, 3), (2, 0), (2, 12), (2, 2056), (2, 4096)):
+        for field, value in ((20, 0), (20, 1), (20, 3), (2, 0), (2, 12), (2, 2056), (2, 4096), (3, 1), (3, 5), (3, 16)):
             p = (U*32)(0, 0, 24)
             p[20] = 2
             p[field] = value

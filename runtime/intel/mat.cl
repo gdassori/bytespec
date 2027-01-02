@@ -1550,11 +1550,13 @@ kernel void reuse_gu2_wg32(global float *a, global const uint *p,
 // that expert in ascending order, sixteen bits each, zero padded. Every
 // other slot gets four zero words, so an expert that serves more than
 // eight positions has several items. p[0] is the selection, p[2] the
-// number of slots and p[20] is 2, the tag of this layout.
+// number of slots and p[20] is 2, the tag of this layout. With 4 in p[3]
+// an item holds up to four slots and a slot leads at every multiple of
+// four (GUI-248). The chains of a slot do not depend on its item.
 __attribute__((reqd_work_group_size(16, 1, 1)))
 kernel void expert_items(global const float *a, global const uint *p, global uint *items) {
-    const uint slot = 16*get_group_id(0) + get_local_id(0), slots = p[2];
-    if (p[20] != 2 || !slots || slots > 2048 || slots % 8 || slot >= slots ||
+    const uint slot = 16*get_group_id(0) + get_local_id(0), slots = p[2], most = p[3] ? p[3] : 8;
+    if (p[20] != 2 || !slots || slots > 2048 || slots % 8 || slot >= slots || (most != 4 && most != 8) ||
         get_group_id(1) || get_group_id(2)) return;
     global const float *ids = a + p[0];
     const float id = ids[slot];
@@ -1562,9 +1564,9 @@ kernel void expert_items(global const float *a, global const uint *p, global uin
     if (id >= 0.0f && id < 256.0f && (float)(uint)id == id) {
         uint earlier = 0;
         for (uint i = 0; i < slot; ++i) earlier += ids[i] == id;
-        if (earlier % 8 == 0) {
+        if (earlier % most == 0) {
             uint count = 0;
-            for (uint i = slot; i < slots && count < 8; ++i) {
+            for (uint i = slot; i < slots && count < most; ++i) {
                 if (ids[i] != id) continue;
                 words[count/2] |= (i+1) << (16*(count%2));
                 ++count;

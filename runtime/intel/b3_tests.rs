@@ -51,6 +51,7 @@ struct Mock {
     rows_profile: bool,
     rows_profiled: u32,
     steps_list: bool,
+    item_members: u32,
     steps_kv: bool,
     steps_attention: bool,
     attention_list: bool,
@@ -709,6 +710,15 @@ unsafe extern "C" fn bs_group_profile_read(e: *mut c_void, ticks: *mut u64, laun
     m.group_profiled
 }
 
+// Only after the wide list, with four or eight.
+#[no_mangle]
+unsafe extern "C" fn bs_item_members(e: *mut c_void, most: u32) {
+    let m = &mut *e.cast::<Mock>();
+    m.bad |= m.wide == 0 || (most != 4 && most != 8);
+    m.item_members = most;
+    ITEM_MEMBERS.store(most as usize, Ordering::Relaxed);
+}
+
 // Turning the profile on clears its sums.
 #[no_mangle]
 unsafe extern "C" fn bs_wide_profile(e: *mut c_void, on: u32) {
@@ -873,6 +883,7 @@ unsafe extern "C" fn bs_reset(e: *mut c_void, _: *const f32, _: usize, arm: u32)
 }
 
 static LAST_DRAFT_MODE: AtomicUsize = AtomicUsize::new(0);
+static ITEM_MEMBERS: AtomicUsize = AtomicUsize::new(0);
 static LAST_TARGET_MODE: AtomicUsize = AtomicUsize::new(0);
 
 #[no_mangle]
@@ -1155,8 +1166,14 @@ fn session_records_both_widths_resets_and_releases() {
     assert_eq!((read.first, read.tokens.len(), read.prefill_queue_ns), (eight.first, 0, grouped.prefill_queue_ns));
     assert_eq!((profile.groups, profile.queue_ns, profile.ticks[30], profile.launches[30]), (1, 100, 90, 30));
     assert!(!session.wide && !session.layers && session.rows);
+    // Items of four are opt-in (GUI-248) and change nothing that is read.
+    session.items_of_four = true;
+    let (four, _) = session.profile_layers(&mut Source, engine::Qkv::NarrowBlock, &group_prompt).unwrap();
+    assert_eq!((four.first, four.prefill_queue_ns, ITEM_MEMBERS.load(Ordering::Relaxed)), (read.first, read.prefill_queue_ns, 4));
+    session.items_of_four = false;
     session.wide = true;
     let after = session.generate(&mut Source, engine::Qkv::NarrowBlock, &long_prompt, 9).unwrap();
+    assert_eq!(ITEM_MEMBERS.load(Ordering::Relaxed), 8);
     assert_eq!((after.first, &after.tokens, after.prefill_queue_ns), (wide.first, &wide.tokens, wide.prefill_queue_ns));
     // Without the wide list they are not used.
     session.wide = false;

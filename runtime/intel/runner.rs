@@ -298,6 +298,17 @@ fn milestone(root: &std::path::Path, prompt: &[u32], prompt_sha256: &str) -> io:
     }
     text += &milestone::profile_record(&profile);
     text += &milestone::shapes_record(1, &profile);
+    // The same pass with expert items of at most four positions (GUI-248).
+    eprintln!("wide profile, items of four");
+    session.items_of_four = true;
+    let four = session.profile_wide(&mut model.gather, Qkv::NarrowBlock, prompt);
+    session.items_of_four = false;
+    let (run, profile) = four.map_err(|_| invalid())?;
+    if run.first != reference[0] || profile.windows == 0 {
+        eprintln!("wide profile, items of four: another first token or no window");
+        return Err(invalid());
+    }
+    text += &milestone::four(&milestone::shapes_record(1, &profile));
     // The same prompt with the draft rows of each window on their twin.
     eprintln!("rows profile");
     let (run, rows) = session.profile_rows(&mut model.gather, Qkv::NarrowBlock, prompt).map_err(|_| invalid())?;
@@ -351,26 +362,42 @@ fn milestone(root: &std::path::Path, prompt: &[u32], prompt_sha256: &str) -> io:
     // groups of 128 positions with batched draft rows (GUI-248), and then
     // one untimed pass with its groups on their twin.
     (session.wide, session.rows, session.layers) = (true, true, layered);
+    // Each trial runs twice, with expert items of up to eight positions
+    // and of up to four (GUI-248). The second trial starts with four.
     for trial in 0..if layered { 3 } else { 0 } {
-        eprintln!("milestone trial {trial}, layer-major groups");
-        let run = session.generate(&mut model.gather, Qkv::NarrowBlock, prompt, DECODE).map_err(|_| invalid())?;
-        let available = guard::available_kib()?;
-        if let Some(last) = memory.last_mut() { *last = available.min(*last); }
-        if let Err(reason) = milestone::check(&run, reference, first.as_ref(), target.top_k as usize) {
-            eprintln!("milestone trial {trial}, layer-major groups: {reason}");
-            return Err(invalid());
+        let mut lines = [String::new(), String::new()];
+        for i in 0..2 {
+            let four = (i == 1) != (trial == 1);
+            eprintln!("milestone trial {trial}, layer-major groups, items of four {four}");
+            session.items_of_four = four;
+            let run = session.generate(&mut model.gather, Qkv::NarrowBlock, prompt, DECODE);
+            session.items_of_four = false;
+            let run = run.map_err(|_| invalid())?;
+            let available = guard::available_kib()?;
+            if let Some(last) = memory.last_mut() { *last = available.min(*last); }
+            if let Err(reason) = milestone::check(&run, reference, first.as_ref(), target.top_k as usize) {
+                eprintln!("milestone trial {trial}, layer-major groups: {reason}");
+                return Err(invalid());
+            }
+            let line = milestone::layers_record(trial, &run);
+            lines[four as usize] = if four { milestone::four(&line) } else { line };
         }
-        text += &milestone::layers_record(trial, &run);
+        text += &lines.concat();
     }
     (session.wide, session.rows, session.layers) = (false, false, false);
-    if layered {
-        eprintln!("layers profile");
-        let (run, layers) = session.profile_layers(&mut model.gather, Qkv::NarrowBlock, prompt).map_err(|_| invalid())?;
+    for four in [false, true] {
+        if !layered { break; }
+        eprintln!("layers profile, items of four {four}");
+        session.items_of_four = four;
+        let profiled = session.profile_layers(&mut model.gather, Qkv::NarrowBlock, prompt);
+        session.items_of_four = false;
+        let (run, layers) = profiled.map_err(|_| invalid())?;
         if run.first != reference[0] || layers.groups == 0 {
             eprintln!("layers profile: another first token or no group");
             return Err(invalid());
         }
-        text += &milestone::layers_profile_record(&layers);
+        let line = milestone::layers_profile_record(&layers);
+        text += &if four { milestone::four(&line) } else { line };
     }
     text += &milestone::memory_record(memory_before, &memory).ok_or_else(invalid)?;
     guard::finish(&core_guard,&table_guard)?;

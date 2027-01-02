@@ -1573,6 +1573,28 @@ the three kernel files on the processor, lane by lane. It emulates the two
 built-ins from their definitions, so it checks the layouts, the decoding
 and the item rules, and not the instructions. No device has run the probe.
 
+### Items of four
+
+Run 53305241916 of the expert probe, distinct weights and 128 positions:
+an item of eight members costs more than two items of four, 57.0 against
+40.0 us for ternary experts and 87.7 against 46.6 us for five-level ones,
+although two items decode the weights twice. With 4 in p[3],
+`expert_items` gives an item at most four slots (GUI-248). `wide_gu` and
+`wide_down` do not change: a chain reads its own inputs and keeps its
+arithmetic and order whatever its item is, so every bit stays equal, and
+`tests/test_intel_expert_wide.py` checks that with experts that serve 1
+to 16 positions. `bs_item_members` writes the limit into the parameters
+of the grouping launches of the wide list and of the group list, so no
+list is recorded again. `Session::items_of_four` is off by default.
+
+In the long run every layer-major trial runs twice, with eight and with
+four, the second trial in the other order: `layers_four trial=...` with
+the fields of `layers` follows each `layers` line. `layers_shapes_four`
+follows `layers_shapes` and `wide_shapes_four arm=1` follows
+`wide_shapes arm=1`, each from one more untimed pass, so gate/up and down
+can be read apart. Down has never been probed with eight members. No
+device has run this.
+
 ## Processor split study
 
 GUI-165 asked whether the processor can take rows of a verification
