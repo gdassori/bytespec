@@ -162,7 +162,7 @@ unsafe extern "C" fn bs_mtp_record_both(e: *mut c_void, prime: u32, count: u32, 
 unsafe extern "C" fn bs_reset(e: *mut c_void, _: *const f32, _: usize, arm: u32) {
     let m = &mut *e.cast::<Mock>();
     m.cursor = 0;
-    m.bad = !matches!(arm,66|68|83|82|84) || m.recorded != [(2, 2), (4, 2), (66, 3), (68, 3), (83, 3), (82, 3), (84, 3)];
+    m.bad = !matches!(arm,66|68|83|85|86) || m.recorded != [(2, 2), (4, 2), (66, 3), (68, 3), (83, 3), (85, 3), (86, 3)];
 }
 
 #[no_mangle]
@@ -191,7 +191,7 @@ fn session_records_both_widths_resets_and_releases() {
         let main = Graph { hidden: 2, winners: 4, weights: &["weight"],
                            initial: &[0.; 16], program: &commands[..2] };
         let mtp = Graph { weights: &["weight"; 20], program: &commands, ..main };
-        Session::prepare(&file, &dir, main, mtp, &commands[..3], fused)
+        Session::prepare(&file, &dir, main, mtp, &commands[..3], [&commands[..3]; 2], fused)
     };
     assert!(prepare(39).is_err());
     assert_eq!(LIVE.load(Ordering::Relaxed), 0);

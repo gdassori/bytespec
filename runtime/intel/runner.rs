@@ -1,14 +1,14 @@
 //! Isolated native TG64 worker. The supervisor verifies all inputs before launch.
 mod guard;
 pub mod record;
-use b3::{draft::Draft, engine::{Graph, Session, Qkv}, model::Model, prism::Basis, target::Target};
+use b3::{draft::Draft, engine::{Graph, Session, Qkv}, model::Model, overlap::overlap, prism::Basis, target::Target};
 use std::{env, io, process::ExitCode};
 
-use Qkv::{PoolBoth as C, PoolShared as F, PoolSsm as B};
+use Qkv::{PoolShared as C, Overlap as F, OverlapOnce as B};
 // Every ordering exactly once to balance position and drift.
 const ORDER: [Qkv; 18] = [C,F,B, B,F,C, F,B,C, C,B,F, B,C,F, F,C,B];
 fn label(mode: Qkv) -> &'static str {
-    match mode { Qkv::Control => "delta_mixer", C => "pool_both", F => "pool_shared", B => "pool_ssm" }
+    match mode { Qkv::Control => "delta_mixer", C => "pool_shared", F => "overlap", B => "overlap_once" }
 }
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "failed B3 validation")
@@ -41,6 +41,9 @@ fn run() -> io::Result<()> {
     let target = Target::load(&core, &model.core, &basis)?;
     let serial = target.schedule(&model.core, 1, model.scale)?;
     let triple = target.schedule(&model.core, 3, model.scale)?;
+    let [apart, once] = [false, true].map(|once| overlap(&triple, target.private, once));
+    let (apart, once) = (apart?, once?);
+    eprintln!("verifier commands: control={} overlap={} overlap_once={}", triple.len(), apart.len(), once.len());
     let weights: Vec<_> = target.weights.iter().map(String::as_str).collect();
     let proposal: Vec<_> = draft.weights.iter().map(String::as_str).collect();
     let main = Graph { hidden:target.hidden, winners:target.winners, weights:&weights,
@@ -48,7 +51,7 @@ fn run() -> io::Result<()> {
     let mtp = Graph { hidden:draft.hidden, winners:draft.winners, weights:&proposal,
                       initial:draft.arena.initial(), program:&draft.program };
     // Only the two validated, pinned graphs are passed to the native ABI.
-    let mut session = unsafe { Session::prepare(&core,&model.core,main,mtp,&triple,40)? };
+    let mut session = unsafe { Session::prepare(&core,&model.core,main,mtp,&triple,[&apart,&once],40)? };
     if session.device[0]!=0x8086 { return Err(invalid()); }
     eprintln!("checking FP32 control");
     let fp32 = session.greedy(&mut model.gather,false).map_err(|_|invalid())?;
@@ -61,7 +64,7 @@ fn run() -> io::Result<()> {
     if replay.first!=reference[0] || replay.tokens!=reference[1..] { return Err(invalid()); }
     let mut state = Vec::new();
     if !session.state_matches(target.arena.states(), &mut state)? { return Err(invalid()); }
-    eprintln!("timing balanced shared expert and SSM pools with QKV stride 3072");
+    eprintln!("timing balanced overlap of the shared and routed experts");
     let mut trials = Vec::new();
     let mut cpu_ns = Vec::new();
     for mode in ORDER {

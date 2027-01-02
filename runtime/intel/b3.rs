@@ -12,6 +12,7 @@ pub mod prism;
 pub mod projection;
 pub mod target;
 mod schedule;
+pub mod overlap;
 use std::{ffi::c_void, ptr, time::Instant};
 
 pub const SEED: u32 = 248044;

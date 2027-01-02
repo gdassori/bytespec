@@ -637,3 +637,19 @@ much of the expert time is arithmetic.
 It allocates about 1.9 GB, writes JSON to standard output and exits with an
 error if an output is missing or differs between allocations. The synthetic
 sets are smaller than the real model, so the times are not decode throughput.
+
+## Overlapped feed-forward schedule
+
+In each layer, the shared expert and the routed experts read the same hidden
+vector and meet only in the final reduction. `overlap.rs` reorders the lowered
+B3 program so that both branches run together, with 9 barriers per layer
+instead of 17. Two opt-in lists use it:
+
+- `overlap` gives every input transform its own buffer.
+- `overlap_once` also shares transforms that apply the same block size and
+  signs to the same input.
+
+The default schedule reuses one scratch address for all transforms, so
+reordering it directly would corrupt data. The recorder therefore checks the
+arena spans of every command that skips a barrier. It stops if the command
+depends on anything launched since the last one.
