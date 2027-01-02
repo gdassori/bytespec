@@ -7,11 +7,11 @@ use b3::{draft::Draft, engine::{Graph, Session, Qkv}, model::Model, overlap::ove
 use std::{env, io, process::ExitCode};
 
 use b3::engine::PooledVerifier as Arm;
-use Arm::{Narrow as C, Router as F, Overlap as B};
+use Arm::{Narrow as C, Router as F, NarrowRouter as B};
 // Every ordering exactly once to balance position and drift.
 const ORDER: [Arm; 18] = [C,F,B, B,F,C, F,B,C, C,B,F, B,C,F, F,C,B];
 fn label(mode: Arm) -> &'static str {
-    match mode { C => "narrow_mtp", F => "router_mtp", B => "pool_mtp" }
+    match mode { C => "narrow_mtp", F => "router_mtp", B => "narrow_router_mtp", Arm::Overlap => "pool_mtp" }
 }
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "failed B3 validation")

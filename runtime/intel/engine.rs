@@ -30,6 +30,7 @@ pub struct Command {
 }
 
 const POOL_ROUTER: u32 = 87;
+const NARROW_ROUTER: u32 = 89;
 /// Base of the headless prefill list, recorded for long contexts only.
 const PREFILL: u32 = Qkv::Overlap as u32;
 
@@ -39,6 +40,7 @@ pub enum PooledVerifier {
     Overlap,
     Router,
     Narrow,
+    NarrowRouter,
 }
 
 extern "C" {
@@ -172,9 +174,11 @@ impl<'a> Session<'a> {
         // Keep the long-prompt session free of the extra 40 MiB allocation.
         if capacity == SLOTS {
             let program = overlapped[0];
-            if bs_record(target.0.as_ptr(), POOL_ROUTER, program.len() as u32,
-                         program.as_ptr()) != fused_layers {
-                return Err(invalid());
+            for variant in [POOL_ROUTER, NARROW_ROUTER] {
+                if bs_record(target.0.as_ptr(), variant, program.len() as u32,
+                             program.as_ptr()) != fused_layers {
+                    return Err(invalid());
+                }
             }
         }
         for (prime, count) in [(0, 41), (1, 12)] {
@@ -223,6 +227,7 @@ impl<'a> Session<'a> {
             PooledVerifier::Overlap => Qkv::Overlap as u32,
             PooledVerifier::Router => POOL_ROUTER,
             PooledVerifier::Narrow => Qkv::NarrowBlock as u32,
+            PooledVerifier::NarrowRouter => NARROW_ROUTER,
         };
         self.prepare_mtp_pool();
         self.run_variant(gather, variant, 2)
