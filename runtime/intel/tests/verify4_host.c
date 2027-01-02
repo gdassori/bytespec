@@ -31,7 +31,8 @@ _Static_assert(QUAD_DELTA == 32 && QUAD_BOTH == 33 && TRACE_QUAD_BOTH == 34 &&
                TRIPLE_GU_WG32 == 68 && TRIPLE_DM_QKV_FIXED == 69 && TRIPLE_DM_QKV_BLOCK == 70 &&
                TRIPLE_QKV4_ADJACENT == 71 && TRIPLE_QKV4_STRIPED == 72 && TRIPLE_QKV2_S3072 == 73 && TRIPLE_QKV2_S6144 == 74 && TRIPLE_MIX_S2048 == 75 && TRIPLE_MIX_S4096 == 76 && TRIPLE_QGU_BLOCK == 77 && TRIPLE_QGU_S256 == 78 && TRIPLE_JOIN_SHARED == 79 && TRIPLE_JOIN_ALL == 80 && TRIPLE_POOL_UP == 81 && TRIPLE_POOL_BOTH == 82 && TRIPLE_POOL_SHARED == 83 && TRIPLE_POOL_SSM == 84 && TRIPLE_OVERLAP == 85 && TRIPLE_OVERLAP_ONCE == 86 && LISTS == 87 && MTP_FULL == LISTS &&
                MTP_PRIME == LISTS+1 && MTP_QUAD_FULL == LISTS+2 &&
-               MTP_QUAD_PRIME == LISTS+3 && ALL_LISTS == LISTS+4, "Quad and draft lists overlap");
+               MTP_QUAD_PRIME == LISTS+3 && MTP_POOL_FULL == LISTS+4 &&
+               MTP_POOL_PRIME == LISTS+5 && ALL_LISTS == LISTS+6, "Quad and draft lists overlap");
 
 static Engine engine;
 static float arena[ARENA], hidden[4*HIDDEN+1];
