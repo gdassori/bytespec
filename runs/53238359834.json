@@ -1,0 +1,82 @@
+{
+ "attempt": 1,
+ "created_at": "2027-01-02T02:52:21Z",
+ "evidence_sha256": "89667c0b1419c439204b9b7a249a0eab81af349eebb8c1d9b65ae8524152226a",
+ "extractor": 2,
+ "kernels_ms": {},
+ "memory_bytes": {},
+ "mode": "intel-decode",
+ "panels": {
+  "mtp": {
+   "narrow_mtp": {
+    "accepted": 33,
+    "blocks": 29,
+    "phases_ms": {
+     "cache": 35.16,
+     "draft": 242.7785,
+     "input": 1.5207,
+     "other": 0.407,
+     "serial": 155.3241,
+     "verify": 1553.9084
+    },
+    "proposals": 58,
+    "tok_s": [
+     32.15501,
+     31.79371,
+     31.85774,
+     32.66875,
+     32.86299,
+     32.19577
+    ],
+    "verify_ms_per_block": 53.583
+   },
+   "narrow_router_mtp": {
+    "accepted": 33,
+    "blocks": 29,
+    "phases_ms": {
+     "cache": 35.6541,
+     "draft": 245.496,
+     "input": 1.6676,
+     "other": 0.2637,
+     "serial": 141.2757,
+     "verify": 1541.8711
+    },
+    "proposals": 58,
+    "tok_s": [
+     31.86963,
+     32.90215,
+     32.9014,
+     32.20531,
+     32.91413,
+     32.01028
+    ],
+    "verify_ms_per_block": 53.168
+   },
+   "router_mtp": {
+    "accepted": 33,
+    "blocks": 29,
+    "phases_ms": {
+     "cache": 34.9057,
+     "draft": 240.5449,
+     "input": 1.626,
+     "other": 0.2858,
+     "serial": 141.9784,
+     "verify": 1548.3856
+    },
+    "proposals": 58,
+    "tok_s": [
+     32.54385,
+     32.53859,
+     32.58853,
+     31.78019,
+     31.60986,
+     32.51112
+    ],
+    "verify_ms_per_block": 53.3926
+   }
+  }
+ },
+ "request_id": "rust-narrow-router-cf5c9d06-4",
+ "run_id": 53238359834,
+ "source_revision": "cf5c9d066d0694561065327da29e0f18b02db0dc"
+}
