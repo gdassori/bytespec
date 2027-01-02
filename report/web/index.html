@@ -35,6 +35,7 @@
     <div id="chart"></div>
     <div id="detail" aria-live="polite"></div>
     <p class="hint" id="hint"></p>
+    <p class="hint">These numbers compare ByteSpec only with itself. <a href="#llama">llama.cpp on the processor</a> is faster today.</p>
   </section>
   </div>
 
@@ -55,20 +56,24 @@
   <div class="intro"><div><h1>Against llama.cpp</h1>
     <p class="sub">What we can compare today, what we cannot, and what each program has.</p></div></div>
   <section class="card" id="engines"><h2>Speed</h2>
-    <p class="sub">We mean the llama.cpp version made for this model. Both programs ran on this laptop with the same model files. llama.cpp was measured once, on 30 December, with an older version. We are preparing a test of its current version with its best settings.</p>
-    <h3>Comparable: no draft model on either side</h3>
+    <p class="sub"><b>On this laptop, llama.cpp on the processor is faster than ByteSpec in every test on this page.</b> On the GPU, ByteSpec with the draft model generates faster than llama.cpp with Vulkan, but llama.cpp reads prompts more than four times as fast.</p>
     <div class="plots" id="engine-bars"></div>
-    <p class="hint">Not identical even here: llama.cpp was fed random tokens, ByteSpec its own text, and the arithmetic differs (see the <a href="#features">table below</a>). A difference this small between ByteSpec and Vulkan does not show which one is faster.</p>
-    <h3>Not comparable yet</h3>
-    <p class="sub">A row compares two programs only if both have a number.</p>
-    <div class="scroll" id="engine-gaps"></div>
-    <p class="hint"><b>Reading prompts is our weak point.</b> The lengths differ, so we cannot give an exact ratio, but llama.cpp on Vulkan is at least twice as fast at both lengths we measured.</p>
+    <h3>Without the draft model</h3>
+    <div class="scroll" id="engine-serial"></div>
+    <h3>How we measured</h3>
+    <ul>
+      <li>We mean the llama.cpp version made for this model. Both programs used the same laptop, the same two model files, the same input tokens and the same number of output tokens.</li>
+      <li>A search of about an hour chose the best llama.cpp settings. <span id="engine-settings"></span> The charts show the median of six trials. The row without the draft model has two trials.</li>
+      <li>The programs ran in different sessions. The ByteSpec long test is older than its latest version. A session with more sizes and a chat is next.</li>
+      <li><b>The arithmetic differs.</b> llama.cpp rounds part of its values to 8 bits, and ByteSpec does not. With that rounding turned off, llama.cpp on Vulkan fell to about 6 tok/s. We have not measured how the rounding affects quality.</li>
+      <li><b>The answers differ.</b> After the long prompt, the first 37 tokens from the processor and the first 7 from Vulkan match those of ByteSpec. A different answer is not necessarily a worse one.</li>
+    </ul>
   </section>
 
   <section class="card" id="features"><h2>What each program has</h2>
     <p class="sub">The ✗ marks in the ByteSpec column are practically our list of things to do.</p>
     <div class="scroll" id="engine-features"></div>
-    <p class="hint">✓ yes, ✗ no. For llama.cpp this describes the version we are about to test, from its source code and documentation. We have not tried every item. In speed tests we turn its prompt cache off, so both programs read the whole prompt every time.</p></section>
+    <p class="hint">✓ yes, ✗ no. For llama.cpp this describes the version we tested, from its source code and documentation. We have not tried every item. In speed tests we turn its prompt cache off, so both programs read the whole prompt every time.</p></section>
   </div>
 
   <div data-page id="details" hidden>
@@ -137,7 +142,7 @@
     <ul>
       <li>Battery power, other laptops, several requests at once, or contexts above 1,256 tokens.</li>
       <li>Answer quality on a standard test set.</li>
-      <li>Other inference programs under the same conditions. The <a href="#engines">llama.cpp numbers</a> here come from a different test, so they do not show which program is faster.</li>
+      <li>Other inference programs, except <a href="#engines">llama.cpp</a>.</li>
     </ul></section>
 
   <section class="card method" id="reading"><h2>How to read these numbers</h2>
