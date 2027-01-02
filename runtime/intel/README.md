@@ -634,9 +634,16 @@ distinct matrices and on a set that fits in the 8 MiB cache. The results show
 whether the allocation causes the slow first read of small matrices, and how
 much of the expert time is arithmetic.
 
-It allocates about 1.9 GB, writes JSON to standard output and exits with an
+It allocates about 2.0 GB, writes JSON to standard output and exits with an
 error if an output is missing or differs between allocations. The synthetic
 sets are smaller than the real model, so the times are not decode throughput.
+
+Three more cases project 48 positions through eight 2048 by 2048 U27_1
+matrices: `wide_b3` runs `dense3` in sixteen windows of three positions,
+`wide_w8` and `wide_w16` run the wide prompt kernels once per matrix. All
+three must write the same bits. Each list holds 1.61e9 multiply-adds and
+21.5 MB of distinct weights, or 2.7 MB in the cached case, so the cached
+times give the arithmetic rate of each kernel with the weights out of the way.
 
 ## Overlapped feed-forward schedule
 
@@ -696,6 +703,29 @@ while they wait for loads. No device has run it. A split of a row by
 column blocks is not implemented: the scales must be applied in block
 order by one thread, and handing it the block sums of the other threads
 moves more bytes through shared local memory than the row has weights.
+
+## Wide prompt projections
+
+A prompt window reads every dense matrix once for three positions.
+`dense_w8` and `dense_w16` are the first kernels for wider windows. No list
+uses them yet, and `target.c` has no operation number for them.
+
+One SIMD16 subgroup owns one U27_1 row for 8 or 16 consecutive positions.
+X and Y select the row as in `dense3`, and Z selects the group of positions,
+so a window of `p[4]` positions needs `p[4]/8` or `p[4]/16` Z groups. The
+window must be a multiple of that count, at most 256. The codes of a block
+are decoded once and the codes of the next block are loaded before the
+arithmetic. Each position reads its 128 activations with one subgroup block
+read and keeps its own accumulator.
+
+For every position the multiply, the seven multiply-adds, the scale and the
+reduction follow the order of `mat66`, the serial projection. The result of
+a position therefore does not depend on the window width or on its place in
+the window. `tests/test_intel_wide.py` compares both kernels on the CPU with
+the serial projection, `dense3` and `triple`, checks wrong shapes and runs
+them between inaccessible pages. No device has compiled or run them, so the
+register count and the timing are unknown. The hosted build reports their
+loads and spills, and the memory probe times them against `dense3`.
 
 ## Long contexts
 
