@@ -199,6 +199,18 @@ pub fn copy_record(trial: usize, order: usize, run: &Run) -> String {
     out + "\n"
 }
 
+/// One checked trial on the attention list: both clocks of `records`, the
+/// queue time of the prefill and that of the decode blocks of three. Its
+/// blocks must equal those of the control, so the queue times compare alike.
+pub fn attention_record(trial: usize, position: usize, run: &Run) -> String {
+    let wall = run.elapsed_ns + run.warm_ns - run.first_token_ns;
+    let blocks = || run.steps.iter().filter(|s| s.batch == 3);
+    format!("attention trial={trial} position={position} prefill_wall_ns={} prefill_queue_ns={} prefill_tok_s={:.5} \
+             decode_wall_ns={wall} decode_tok_s={:.5} blocks={} block_queue_ns={}\n",
+            run.first_token_ns, run.prefill_queue_ns, rate(PROMPT, run.first_token_ns), rate(DECODE, wall),
+            blocks().count(), blocks().map(|s| s.verify_ns).sum::<u64>())
+}
+
 /// The 257 generated token IDs, so that the text can be read after the run.
 /// Every checked trial returns the same ones.
 pub fn output_record(run: &Run) -> String {
@@ -272,6 +284,13 @@ mod tests {
         // The serial tail is not a block, copied or not.
         r.steps.last_mut().unwrap().copied = true;
         assert!(copy_record(1, 5, &r).contains(" copied_blocks=43 "));
+    }
+
+    #[test]
+    fn attention_record_counts_blocks_of_three() {
+        assert_eq!(attention_record(1, 0, &run(&[3])),
+                   "attention trial=1 position=0 prefill_wall_ns=5000000000 prefill_queue_ns=4000000000 \
+                    prefill_tok_s=200.00000 decode_wall_ns=2000000100 decode_tok_s=127.99999 blocks=85 block_queue_ns=595\n");
     }
 
     #[test]
