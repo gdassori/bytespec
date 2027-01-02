@@ -1,25 +1,34 @@
 // Compare weight allocation strategies with the production B3 kernels.
 // All weights are synthetic. Every allocation arm holds the same bytes, and
 // each kernel runs once over distinct matrices and once over a cached set.
+// The last three kernels project the same 48 positions through the same
+// matrices: dense3 in sixteen windows, then dense_w8 and dense_w16 in one
+// launch per matrix. Their outputs must agree bit for bit.
 #include "device.h"
 #include <math.h>
 
 typedef uint32_t U;
 enum { MIXERS = 40, PASSES = 14, EXPERTS = 256, LOW = 182, HIGH = EXPERTS-LOW,
-       SLOTS = 24, PICKS = 16, HOT = 4, PARAMS = 32, ALLOCS = 4, KERNELS = 4,
+       SLOTS = 24, PICKS = 16, HOT = 4, PARAMS = 32, ALLOCS = 4, KERNELS = 7,
        CASES = 2*ALLOCS, ROUNDS = 32, WARMUP = 2, MIB2 = 2u*1024*1024,
-       INPUT = 3*8192, OUTPUT = 2*1024*1024 };
-enum { UP, DOWN, EXPERT_GU, EXPERT_DOWN };
+       WIDE = 48, SQUARE = 2048, SQUARES = 8, LAUNCHES = SQUARES*WIDE/3,
+       INPUT = WIDE*SQUARE, OUTPUT = 2*1024*1024 };
+enum { UP, DOWN, EXPERT_GU, EXPERT_DOWN, WIDE_B3, WIDE_W8, WIDE_W16 };
 static const char *const kernel_names[KERNELS] =
-    {"tile3_planes_block", "dense3", "reuse_gu2", "reuse_down4"};
-static const char *const labels[KERNELS] = {"mixer_up", "mixer_down", "expert_gate_up", "expert_down"};
+    {"tile3_planes_block", "dense3", "reuse_gu2", "reuse_down4", "dense3", "dense_w8", "dense_w16"};
+static const char *const labels[KERNELS] = {"mixer_up", "mixer_down", "expert_gate_up", "expert_down",
+                                            "wide_b3", "wide_w8", "wide_w16"};
+_Static_assert(INPUT >= 3*8192 && WIDE % 48 == 0 && LAUNCHES >= MIXERS &&
+               SQUARES*WIDE*SQUARE <= OUTPUT, "Invalid wide probe geometry");
 static const char *const alloc_names[ALLOCS] =
     {"shared_separate", "shared_pool", "device_separate", "device_pool"};
 extern const unsigned char _binary_target_bin_start[], _binary_target_bin_end[];
 
-// Mixer matrices first, then the five expert tensors. Sizes follow pack.h.
-enum { GATE_LO = 2*MIXERS, GATE_HI, UP_LO, UP_HI, DOWN_ALL, TENSORS };
+// Mixer matrices first, then the five expert tensors and the square U27
+// matrices of the wide kernels. Sizes follow pack.h.
+enum { GATE_LO = 2*MIXERS, GATE_HI, UP_LO, UP_HI, DOWN_ALL, SQUARE0, TENSORS = SQUARE0+SQUARES };
 static size_t tensor_bytes(U i) {
+    if (i >= SQUARE0) return (size_t)SQUARE*(SQUARE/128)*82;
     if (i < MIXERS) return 8192u*2*82;
     if (i < 2*MIXERS) return 260u*64*82;
     if (i == GATE_LO || i == UP_LO) return (size_t)LOW*512*528;
@@ -47,6 +56,9 @@ static void fill(U id, unsigned char *out) {
         halves(out + 80u*8192*2, 8192u*2);
     } else if (id < 2*MIXERS) {
         for (U r=0; r<260; ++r) halves(out + r*5248u + 80*64, 64);
+    } else if (id >= SQUARE0) {
+        const size_t stride = SQUARE/128*82;
+        for (U r=0; r<SQUARE; ++r) halves(out + r*stride + SQUARE/128*80, SQUARE/128);
     } else {
         const int low = id == GATE_LO || id == UP_LO;
         const size_t stride = low ? 528 : id == DOWN_ALL ? 200 : 800;
@@ -163,11 +175,13 @@ int main(void) {
         ZE(zeKernelSetGroupSize(kernels[k], k == UP ? 32 : 16, 1, 1));
         bind(kernels[k], 0, arena);
     }
-    U *params = allocate(&g, sizeof(U)*PARAMS*KERNELS*CASES*MIXERS, 64, 0);
-    memset(params, 0, sizeof(U)*PARAMS*KERNELS*CASES*MIXERS);
-    const U outputs[KERNELS] = {3*8192, 3*260, 2*SLOTS*512, SLOTS*2048};
-    const U counts[KERNELS] = {MIXERS, MIXERS, PASSES, PASSES};
-    const ze_group_count_t grids[KERNELS] = {{2048,1,1}, {260,1,1}, {256,1,12}, {512,1,12}};
+    U *params = allocate(&g, sizeof(U)*PARAMS*KERNELS*CASES*LAUNCHES, 64, 0);
+    memset(params, 0, sizeof(U)*PARAMS*KERNELS*CASES*LAUNCHES);
+    const U outputs[KERNELS] = {3*8192, 3*260, 2*SLOTS*512, SLOTS*2048,
+                                3*SQUARE, WIDE*SQUARE, WIDE*SQUARE};
+    const U counts[KERNELS] = {MIXERS, MIXERS, PASSES, PASSES, LAUNCHES, SQUARES, SQUARES};
+    const ze_group_count_t grids[KERNELS] = {{2048,1,1}, {260,1,1}, {256,1,12}, {512,1,12},
+                                             {SQUARE,1,1}, {SQUARE,1,WIDE/8}, {SQUARE,1,WIDE/16}};
     ze_command_list_handle_t lists[KERNELS][CASES];
     for (U k=0; k<KERNELS; ++k) for (U c=0; c<CASES; ++c) {
         const U a = c/2, hot = c & 1u;
@@ -175,12 +189,23 @@ int main(void) {
         if (counts[k]*outputs[k] > OUTPUT) fail("Output area too small");
         lists[k][c] = new_list(&g);
         for (U i=0; i<counts[k]; ++i) {
-            U *p = params + PARAMS*((k*CASES+c)*MIXERS+i);
+            U *p = params + PARAMS*((k*CASES+c)*LAUNCHES+i);
             const U out = INPUT + i*outputs[k];
             bind(kernels[k], 1, p);
             p[1] = out;
             p[4] = 3;
-            if (k == UP || k == DOWN) {
+            if (k >= WIDE_B3) {
+                // Window i%16 of matrix i/16 for dense3, all positions otherwise.
+                const U windows = k == WIDE_B3 ? WIDE/3 : 1;
+                p[0] = k == WIDE_B3 ? (i % windows)*3*SQUARE : 0;
+                p[2] = p[3] = SQUARE;
+                p[4] = k == WIDE_B3 ? 3 : WIDE;
+                p[5] = 66;
+                p[6] = SQUARE/128*82;
+                p[11] = 1;
+                p[12] = 256;
+                bind(kernels[k], 2, w[SQUARE0 + (hot ? 0 : i/windows)]);
+            } else if (k == UP || k == DOWN) {
                 p[2] = k == UP ? 256 : 8192;
                 p[3] = k == UP ? 8192 : 260;
                 p[5] = 66;
@@ -225,19 +250,21 @@ int main(void) {
         ZE(zeCommandQueueExecuteCommandLists(g.queue, 1, &lists[k][c], NULL));
         const uint64_t elapsed = now_ns()-start;
         if (round >= WARMUP) wall[k][c][round-WARMUP] = elapsed;
-        float **want = &expected[k][c & 1u];
+        // The three wide kernels share one reference.
+        float **want = &expected[k > WIDE_B3 ? WIDE_B3 : k][c & 1u];
         if (!*want) {
             for (size_t i=0; i<count; ++i) if (!isfinite(out[i])) fail("Missing or invalid kernel output");
             *want = malloc(count*sizeof(float));
             if (!*want) fail("No reference memory");
             memcpy(*want, out, count*sizeof(float));
-        } else if (memcmp(*want, out, count*sizeof(float))) fail("Output differs between allocations");
+        } else if (memcmp(*want, out, count*sizeof(float))) fail("Output differs between allocations or kernels");
     }
 
-    printf("{\"kind\":\"bytespec-memory-probe\",\"version\":1,\"unit\":\"ns_per_list\",\"bytes_per_arm\":%zu,\"results\":[", total);
+    printf("{\"kind\":\"bytespec-memory-probe\",\"version\":2,\"unit\":\"ns_per_list\",\"bytes_per_arm\":%zu,\"results\":[", total);
     for (U k=0; k<KERNELS; ++k) for (U c=0; c<CASES; ++c) {
-        printf("%s\n{\"kernel\":\"%s\",\"allocation\":\"%s\",\"weights\":\"%s\",\"dispatches\":%u,\"wall_ns\":[",
-               k || c ? "," : "", labels[k], alloc_names[c/2], c & 1u ? "cached" : "distinct", counts[k]);
+        printf("%s\n{\"kernel\":\"%s\",\"allocation\":\"%s\",\"weights\":\"%s\",\"dispatches\":%u,"
+               "\"positions\":%u,\"wall_ns\":[", k || c ? "," : "", labels[k], alloc_names[c/2],
+               c & 1u ? "cached" : "distinct", counts[k], k >= WIDE_B3 ? (U)WIDE : 3u);
         for (U r=0; r<ROUNDS; ++r) printf("%s%" PRIu64, r ? "," : "", wall[k][c][r]);
         printf("]}");
     }
