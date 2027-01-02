@@ -8,9 +8,37 @@ const time = d => new Date(d).toLocaleTimeString("en-GB", {hour: "2-digit", minu
 const pr = v => v.pr ? "#" + v.pr : "Run";
 const trials = v => v.samples.length ? `${v.samples.length} ${v.samples.length === 1 ? "trial" : "trials"}` : "";
 const PHASES = {verify: "GPU verification", draft: "MTP proposals", serial: "Final serial steps", cache: "MTP cache update", input: "Input preparation", other: "Other"};
-let data = [], range = "all", selected = 0;
+// ByteSpec, llama.cpp on Vulkan, llama.cpp on the processor.
+const FEATURES = [
+  ["This model on this laptop"],
+  ["Runs this ternary model", 1, 1, 1],
+  ["Computes on this laptop's GPU", 1, 1, 0],
+  ["Uses the GPU's matrix units (XMX) on this laptop", 0, 0, 0],
+  ["Can use the model's draft head (MTP)", 1, 1, 1],
+  ["Keeps full 32-bit values in all products with ternary weights", 1, 0, 0],
+  ["Can store its attention cache in 16 bits", 1, 1, 1],
+  ["Long prompts"],
+  ["Reads more than 3 prompt tokens at a time", 0, 1, 1],
+  ["Keeps a prompt it has read, so the next request can skip it", 0, 1, 1],
+  ["Saves that prompt cache to disk", 0, 1, 1],
+  ["Contexts longer than 2,048 tokens", 0, 1, 1],
+  ["Everyday use"],
+  ["Takes text and returns text, from a command line", 0, 1, 1],
+  ["Server with an OpenAI-compatible API", 0, 1, 1],
+  ["Stops when the answer is finished", 0, 1, 1],
+  ["Random sampling", 0, 1, 1],
+  ["Chat templates and tool calls", 0, 1, 1],
+  ["Output that follows a grammar or a JSON schema", 0, 1, 1],
+  ["Several requests at the same time", 0, 1, 1],
+  ["Other models and systems"],
+  ["Runs other models", 0, 1, 1],
+  ["Runs on other GPUs", 0, 1, 0],
+  ["Runs on Windows and macOS", 0, 1, 1]];
+let data = [], longRuns = [], range = "all", selected = 0;
 
-const table = (head, rows, left = []) => `<table><thead><tr>${head.map((h, i) => `<th scope="col"${left.includes(i) ? ' class="left"' : ""}>${h}</th>`).join("")}</tr></thead><tbody>${rows.join("")}</tbody></table>`;
+// A missing value is always shown as a dash, never as an empty cell.
+const NONE = '<span class="none">–</span>';
+const table = (head, rows, left = []) => `<table><thead><tr>${head.map((h, i) => `<th scope="col"${left.includes(i) ? ' class="left"' : ""}>${h}</th>`).join("")}</tr></thead><tbody>${rows.join("").replaceAll("<td></td>", `<td>${NONE}</td>`).replaceAll('<td class="left"></td>', `<td class="left">${NONE}</td>`)}</tbody></table>`;
 const bar = share => `<td class="bar" aria-hidden="true"><i style="width:${Math.max(1, share * 100).toFixed(1)}%"></i></td>`;
 
 function controlText(v) {
@@ -21,11 +49,11 @@ function controlText(v) {
 }
 
 function stats() {
-  const last = data.at(-1), best = data.reduce((a, b) => b.tok_s > a.tok_s ? b : a);
-  const items = [["Latest version", fix(last.tok_s), "tok/s", `${pr(last)}, ${trials(last)}`],
-    ["Best median", fix(best.tok_s), "tok/s", best === last ? "Set by the latest version" : `${pr(best)}, ${day(best.date)}`],
-    ["Time per token", fix(1000 / last.tok_s), "ms", "Complete generation"]];
-  if (last.verify_ms) items.push(["GPU verification", fix(last.verify_ms), "ms", "Per verification block"]);
+  const last = data.at(-1), best = data.reduce((a, b) => b.tok_s > a.tok_s ? b : a), long = longRuns.at(-1);
+  const items = [["Short test, latest version", fix(last.tok_s), "tok/s", `${pr(last)}, ${trials(last)}`],
+    ["Short test, best median", fix(best.tok_s), "tok/s", best === last ? "Set by the latest version" : `${pr(best)}, ${day(best.date)}`]];
+  if (long) items.push(["Long test, generation", fix(mid(long.decode_tok_s)), "tok/s", `#${long.pr}, after a long prompt`],
+    ["Long test, prompt reading", fix(mid(long.prefill_tok_s), 1), "tok/s", `${fix(mid(long.first_token_s), 1)} s before the first token`]);
   $("#stats").innerHTML = items.map(([a, b, u, c]) => `<div><span>${a}</span><b>${b}</b><em>${u}</em><small>${esc(c)}</small></div>`).join("");
   $("#period").textContent = `${day(data[0].date)} to ${day(last.date)}`;
 }
@@ -162,44 +190,68 @@ function comparisons() {
   comparison(usable[0]);
 }
 
-function trends() {
-  const sets = [["GPU verification", "ms per block", v => v.verify_ms, 1],
-    ["MTP proposals", "ms per block", v => v.phases_ms && v.speculation?.blocks ? v.phases_ms.draft / v.speculation.blocks : null, 1],
-    ["Peak system memory", "GB", v => v.memory_bytes?.peak_use ? v.memory_bytes.peak_use / 1e9 : null, 1]];
-  $("#trends").innerHTML = sets.map(([name, unit]) => `<figure><figcaption><b>${name}</b> <span>${unit}</span></figcaption><div></div></figure>`).join("");
+// Small line charts by version, from zero. A point is [value, lowest trial, highest trial] or null.
+function lines(target, sets, versions) {
+  target.innerHTML = sets.map(([name, unit]) => `<figure><figcaption><b>${name}</b> <span>${unit}</span></figcaption><div></div></figure>`).join("");
   const tip = $("#tip");
   sets.forEach(([name, unit, get, digits], k) => {
-    const view = $$("#trends figure > div")[k], points = data.map(v => [v, get(v)]).filter(p => p[1]);
+    const view = target.querySelectorAll("figure > div")[k], points = versions.map(v => [v, get(v)]).filter(p => p[1]);
     if (!points.length) { view.textContent = "Not measured"; return; }
-    const W = view.clientWidth || 320, H = 170, left = 30, right = 40, high = Math.max(...points.map(p => p[1])), step = niceStep(high), max = Math.ceil(high / step) * step;
-    const X = i => left + i * (W - left - right) / Math.max(1, points.length - 1), Y = y => 140 - y / max * 125;
+    const few = points.length <= 6, last = points.length - 1, side = few ? 44 : 0;
+    const W = view.clientWidth || 320, H = 170, left = 30, right = few ? 0 : 40, high = Math.max(...points.map(p => p[1][2])), step = niceStep(high), max = Math.ceil(high / step) * step;
+    const X = i => last ? left + side + i * (W - left - right - 2 * side) / last : (left + W - right) / 2, Y = y => 140 - y / max * 125, value = i => points[i][1][0];
     let s = "";
     for (let t = 0; t <= max + step / 100; t += step) s += `<line class="grid" x1="${left}" x2="${W - right}" y1="${Y(t)}" y2="${Y(t)}"/><text x="${left - 6}" y="${Y(t) + 4}" text-anchor="end">${fix(t, 0)}</text>`;
-    const last = points.length - 1;
-    s += `<polyline class="line gpu" points="${points.map((p, i) => `${X(i)},${Y(p[1])}`).join(" ")}"/><circle class="dot gpu" r="4.5" cx="${X(last)}" cy="${Y(points[last][1])}"/>
-      <text class="value" x="${X(last) + 8}" y="${Y(points[last][1]) + 5}">${fix(points[last][1], digits)}</text><text x="${left}" y="162">${pr(points[0][0])}</text><text x="${X(last)}" y="162" text-anchor="end">${pr(points[last][0])}</text><circle class="dot gpu mark" r="5" visibility="hidden"/>`;
-    view.innerHTML = `<svg viewBox="0 0 ${W} ${H}" height="${H}" role="img" aria-label="${name}, ${unit}: from ${fix(points[0][1], digits)} in ${pr(points[0][0])} to ${fix(points[last][1], digits)} in ${pr(points[last][0])}">${s}</svg>`;
+    s += `<polyline class="line gpu" points="${points.map((p, i) => `${X(i)},${Y(value(i))}`).join(" ")}"/>`;
+    // With few versions, every point has its value and name.
+    points.forEach(([v, [, low, top]], i) => {
+      if (!few && i !== last) return;
+      s += `<line class="whisker gpu" x1="${X(i)}" x2="${X(i)}" y1="${Y(top)}" y2="${Y(low)}"/><circle class="dot gpu" r="4.5" cx="${X(i)}" cy="${Y(value(i))}"/>` +
+        (few ? `<text class="value" x="${X(i)}" y="${Y(value(i)) + 22}" text-anchor="middle">${fix(value(i), digits)}</text>` : `<text class="value" x="${X(i) + 8}" y="${Y(value(i)) + 5}">${fix(value(i), digits)}</text>`);
+    });
+    (few ? points.map((_, i) => i) : [0, last]).forEach(i => { s += `<text x="${X(i)}" y="162" text-anchor="${few ? "middle" : i ? "end" : "start"}">${pr(points[i][0])}</text>`; });
+    s += '<circle class="dot gpu mark" r="5" visibility="hidden"/>';
+    view.innerHTML = `<svg viewBox="0 0 ${W} ${H}" height="${H}" role="img" aria-label="${name}, ${unit}: from ${fix(value(0), digits)} in ${pr(points[0][0])} to ${fix(value(last), digits)} in ${pr(points[last][0])}">${s}</svg>`;
     const mark = view.querySelector(".mark");
     view.onpointermove = e => {
-      const box = view.getBoundingClientRect(), i = Math.max(0, Math.min(last, Math.round((e.clientX - box.left - left) / ((W - left - right) / Math.max(1, last)))));
-      mark.setAttribute("cx", X(i)); mark.setAttribute("cy", Y(points[i][1])); mark.setAttribute("visibility", "visible");
-      tip.innerHTML = `<b>${fix(points[i][1], digits)} ${unit}</b>${pr(points[i][0])}, ${esc(points[i][0].title)}`; tip.hidden = false;
+      const box = view.getBoundingClientRect(), i = Math.max(0, Math.min(last, Math.round((e.clientX - box.left - X(0)) / (last ? X(1) - X(0) : 1)))), [v, [y, low, top]] = points[i];
+      mark.setAttribute("cx", X(i)); mark.setAttribute("cy", Y(y)); mark.setAttribute("visibility", "visible");
+      tip.innerHTML = `<b>${fix(y, digits)} ${unit.split(",")[0]}</b>${pr(v)}${v.title ? `, ${esc(v.title)}` : ""}${top > low ? `<br>Range ${fix(low, digits)} to ${fix(top, digits)}` : ""}`; tip.hidden = false;
       tip.style.left = Math.max(8, Math.min(innerWidth - tip.offsetWidth - 8, box.left + X(i) - tip.offsetWidth / 2)) + "px";
-      tip.style.top = box.top + Y(points[i][1]) + 16 + "px";
+      tip.style.top = box.top + Y(y) + 16 + "px";
     };
     view.onpointerleave = () => { tip.hidden = true; mark.setAttribute("visibility", "hidden"); };
   });
+}
+
+function trends() {
+  const one = y => y ? [y, y, y] : null, all = a => [mid(a), Math.min(...a), Math.max(...a)];
+  lines($("#trends"), [["GPU verification", "ms per block", v => one(v.verify_ms), 1],
+    ["MTP proposals", "ms per block", v => one(v.phases_ms && v.speculation?.blocks ? v.phases_ms.draft / v.speculation.blocks : 0), 1],
+    ["Peak system memory", "GB", v => one(v.memory_bytes?.peak_use / 1e9), 1]], data);
+  if (longRuns.length) lines($("#long-lines"), [["Generating 256 tokens", "tok/s, higher is better", r => all(r.decode_tok_s), 2],
+    ["Reading the prompt", "tok/s, higher is better", r => all(r.prefill_tok_s), 1],
+    ["Wait for the first token", "seconds, lower is better", r => all(r.first_token_s), 1],
+    ["Whole test", "seconds, lower is better", r => all(r.total_s), 1]], longRuns);
 }
 
 function engines(others, runs) {
   const long = runs.at(-1), short = data.at(-1), serial = data.filter(v => v.arm === "fp16" && !v.speculation).at(-1);
   $("#engines").hidden = !others.length || !long;
   if ($("#engines").hidden) return;
-  const old = (key, text) => others.map(o => ({label: `<a href="${o.url}">${esc(o.name)}</a>${text(o)}`, value: o[key], old: true}));
-  $("#engine-bars").innerHTML = bars("Generating 64 tokens", "tok/s, higher is better", [
-    {label: `ByteSpec ${pr(short)}, with draft model`, value: short.tok_s}, ...(serial ? [{label: `ByteSpec ${pr(serial)}, without draft model`, value: serial.tok_s}] : []),
-    ...old("generation_tok_s", () => ", without draft model")]) +
-    bars("Reading a prompt", "tok/s, higher is better", [{label: `ByteSpec #${long.pr}, ${fix(long.prompt_tokens, 0)} tokens`, value: mid(long.prefill_tok_s)}, ...old("prompt_tok_s", o => `, ${o.prompt_tokens} tokens`)]);
+  const link = o => `<a href="${o.url}">${esc(o.name)}</a>`;
+  $("#engine-bars").innerHTML = bars("Generating 64 tokens, one at a time", "tok/s, higher is better", [
+    ...(serial ? [{label: `ByteSpec ${pr(serial)}`, value: serial.tok_s}] : []), ...others.map(o => ({label: link(o), value: o.generation_tok_s, old: true}))]);
+  const row = (name, own, get) => `<tr><td>${name}</td>${[own, ...others.map(get)].map(x => `<td>${x ? fix(x, 1) : '<span class="none">not measured</span>'}</td>`).join("")}</tr>`;
+  $("#engine-gaps").innerHTML = table(["tok/s", "ByteSpec", ...others.map(link)], [
+    row(`Generating 64 tokens with the draft model (${pr(short)})`, short.tok_s, () => 0),
+    row(`Generating ${long.decode_tokens} tokens after a long prompt, with the draft model (#${long.pr})`, mid(long.decode_tok_s), () => 0),
+    row(`Reading a prompt of ${fix(long.prompt_tokens, 0)} tokens (#${long.pr})`, mid(long.prefill_tok_s), () => 0),
+    row(`Reading a prompt of ${others[0].prompt_tokens} tokens`, 0, o => o.prompt_tok_s),
+    row("Reading a prompt of 64 tokens", 0, o => o.short_prompt_tok_s)]);
+  const mark = x => x ? `<td class="yes"><span aria-hidden="true">✓</span><span class="sr">yes</span></td>` : `<td class="no"><span aria-hidden="true">✗</span><span class="sr">no</span></td>`;
+  $("#engine-features").innerHTML = table(["Feature", "ByteSpec", "llama.cpp, Vulkan", "llama.cpp, processor"],
+    FEATURES.map(([name, ...has]) => !has.length ? `<tr class="group"><th colspan="4" scope="colgroup">${name}</th></tr>` : `<tr><td>${name}</td>${has.map(mark).join("")}</tr>`));
 }
 
 function costs() {
@@ -209,14 +261,14 @@ function costs() {
   $("#cost-note").textContent = `Mean of the two central trials by duration. ${pr(v)} accepted ${s.accepted} of ${s.proposals} proposals in ${s.blocks} blocks.` + (old ? ` ${pr(old)} comes from a different session, so GPU frequency also affects the difference.` : "");
   const keys = Object.keys(PHASES).sort((a, b) => v.phases_ms[b] - v.phases_ms[a]);
   const row = (n, p, q, c = "") => `<tr class="${c}"><td>${n}</td>${old ? `<td>${fix(q)}</td>` : ""}<td>${fix(p)}</td><td>${fix(p / 64, 3)}</td><td>${fix(p / total * 100, 1)}%</td>${bar(p / total)}</tr>`;
-  $("#phases").innerHTML = table(["Phase", ...(old ? [`${pr(old)}, ms`] : []), `${pr(v)}, ms`, "ms per token", "Share", ""],
-    [...keys.map(k => row(PHASES[k], v.phases_ms[k], old?.phases_ms[k])), row("Total", total, old && sum(old.phases_ms), "chosen")]);
+  $("#phases").innerHTML = table(["Phase", ...(old ? [`${pr(old)}, ms`] : []), `${pr(v)}, ms`, "ms per token", "Share of total", "Share, as a bar"],
+    [...keys.map(k => row(PHASES[k], v.phases_ms[k], old?.phases_ms[k])), row("Total", total, old && sum(old.phases_ms), "chosen")], [old ? 5 : 4]);
   const k = v.kernels_ms, before = old?.kernels_ms?.forward;
   if (!k?.forward) { $("#kernels").textContent = "No kernel profile was recorded for this version."; return; }
   const names = Object.keys(k.forward).sort((a, b) => k.forward[b] - k.forward[a]), top = k.forward[names[0]];
-  const head = ["Kernel", ...(before ? [`${pr(old)}, ms`] : []), `${pr(v)}, ms`, ...(k.reverse ? ["Reverse order, ms"] : []), ""];
+  const head = ["Kernel", ...(before ? [`${pr(old)}, ms`] : []), `${pr(v)}, ms`, ...(k.reverse ? ["Reverse order, ms"] : []), "Compared with the slowest"];
   const line = n => `<tr><td><code>${esc(n)}</code></td>${before ? `<td>${n in before ? fix(before[n], 3) : ""}</td>` : ""}<td>${fix(k.forward[n], 3)}</td>${k.reverse ? `<td>${n in k.reverse ? fix(k.reverse[n], 3) : ""}</td>` : ""}${bar(k.forward[n] / top)}</tr>`;
-  $("#kernels").innerHTML = table(head, names.slice(0, 10).map(line)) + (names.length > 10 ? `<details><summary>${names.length - 10} more kernels</summary>${table(head, names.slice(10).map(line))}</details>` : "");
+  $("#kernels").innerHTML = table(head, names.slice(0, 10).map(line), [head.length - 1]) + (names.length > 10 ? `<details><summary>${names.length - 10} more kernels</summary>${table(head, names.slice(10).map(line), [head.length - 1])}</details>` : "");
 }
 
 function memory() {
@@ -228,25 +280,22 @@ function memory() {
   $("#memory-note").textContent = `From the session for ${pr(v)}.${newest} The first rows are the sizes of the packed weights. Peak system use is measured separately: it is the largest drop in available system memory during the session, so it also covers model state, buffers, the host process and anything else that ran at the time.`;
   const top = Math.max(m.peak_use, ...parts.map(p => p[1]));
   const row = (n, b, c = "") => `<tr class="${c}"><td>${n}</td><td>${fix(b / 1e9)}</td>${bar(b / top)}</tr>`;
-  $("#memory-table").innerHTML = table(["Item", "GB", ""], [...parts.map(p => row(...p)), row("Peak system use", m.peak_use, "chosen")]);
+  $("#memory-table").innerHTML = table(["Item", "GB", "Compared with peak use"], [...parts.map(p => row(...p)), row("Peak system use", m.peak_use, "chosen")], [2]);
 }
 
 function log() {
   const rows = data.map((v, i) => `<tr data-milestone="${!!v.milestone}"><td>${day(v.date)}<br><span class="sub">${time(v.date)}</span></td><td class="left">${v.code ? `<a href="${v.code}">${pr(v)}</a>` : ""}</td>
     <td class="text"><button type="button" data-jump="${i}">${esc(v.title)}</button>${v.reviewed ? "" : '<span class="tag">Not reviewed</span>'}<small>${esc(v.note)}${controlText(v)}</small></td>
-    <td><b>${fix(v.tok_s)}</b></td><td>${v.memory_bytes?.peak_use ? fix(v.memory_bytes.peak_use / 1e9, 1) : ""}</td><td class="left">${esc(v.protocol)}${trials(v) ? ", " + trials(v) : ""}<br>${v.runs.map(r => `<a href="${r.url}">${r.id}</a>`).join("<br>")}</td></tr>`).reverse();
-  $("#log").innerHTML = table(["Date, UTC", "PR", "Change", "tok/s", "Peak GB", "Measurement"], rows, [1, 2, 5]);
+    <td><b>${fix(v.tok_s)}</b></td><td>${v.memory_bytes?.peak_use ? fix(v.memory_bytes.peak_use / 1e9, 1) : ""}</td><td class="left">${esc(v.protocol)}${trials(v) ? ", " + trials(v) : ""}<br>${v.runs.map(r => `<a href="${r.url}">${r.id}</a>${r.private ? " (private)" : ""}`).join("<br>")}</td></tr>`).reverse();
+  $("#log").innerHTML = table(["Date, UTC", "PR", "Change", "tok/s", "Peak memory, GB", "Test and run"], rows, [1, 2, 5]);
 }
 
 function longTests(runs) {
   $("#long-test").hidden = !runs.length;
   if (!runs.length) return;
-  const set = (title, hint, key, digits) => bars(title, hint, runs.map((r, i) => ({label: `#${r.pr}`, value: mid(r[key]), samples: r[key], old: i < runs.length - 1})), digits);
-  $("#long-bars").innerHTML = set("Reading the prompt", "tok/s, higher is better", "prefill_tok_s") + set("Wait for the first token", "seconds, lower is better", "first_token_s") +
-    set("Generating 256 tokens", "tok/s, higher is better", "decode_tok_s") + set("Whole test", "seconds, lower is better", "total_s");
   const top = Math.max(...runs.flatMap(r => r.section_tok_s));
   $("#long-parts").innerHTML = `<div class="columns">${[0, 1, 2, 3].map(k => `<div><div class="pair">${runs.map((r, i) => `<span><b>${fix(r.section_tok_s[k], 1)}</b><i class="${i < runs.length - 1 ? "old" : ""}" style="height:${(r.section_tok_s[k] / top * 120).toFixed(1)}px"></i><small>#${r.pr}</small></span>`).join("")}</div><p>Part ${k + 1}</p></div>`).join("")}</div>`;
-  $("#long").innerHTML = table(["Date", "PR", "Configuration", "Prompt, tok/s", "Wait for first token, s", "Generation, tok/s", "Whole test, s", "Proposals accepted", "Trials", "Run"], runs.map(r => `<tr><td>${day(r.date)}</td><td class="left"><a href="${r.code}">#${r.pr}</a></td><td class="left"><code>${esc(r.configuration)}</code></td>
+  $("#long").innerHTML = table(["Date", "PR", "Configuration", "Prompt, tok/s", "Wait for first token, s", "Generation, tok/s", "Whole test, s", "Proposals accepted", "Trials", "Log"], runs.map(r => `<tr><td>${day(r.date)}</td><td class="left"><a href="${r.code}">#${r.pr}</a></td><td class="left"><code>${esc(r.configuration)}</code></td>
     <td>${fix(mid(r.prefill_tok_s), 1)}</td><td><b>${fix(mid(r.first_token_s), 1)}</b></td><td><b>${fix(mid(r.decode_tok_s))}</b></td><td>${fix(mid(r.total_s), 1)}</td><td>${r.accepted} of ${r.proposals}</td><td>${r.decode_tok_s.length}</td><td><a href="${r.url}">Private</a></td></tr>`), [1, 2]);
 }
 
@@ -263,6 +312,18 @@ function setRange(value) {
   chart();
 }
 
+// Each page is a [data-page] element. The address holds the id of a page, or of something inside it.
+function route() {
+  const pages = $$("[data-page]"), target = document.getElementById(location.hash.slice(1)), page = target?.closest("[data-page]") || pages[0];
+  pages.forEach(p => { p.hidden = p !== page; });
+  $$("nav a").forEach(a => a.hash === "#" + page.id ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current"));
+  document.title = `${page.querySelector("h1").textContent} | ByteSpec`;
+  $("#tip").hidden = true;
+  // Charts need the width of a visible page.
+  chart(); trends();
+  if (target && target !== page) target.scrollIntoView(); else scrollTo(0, 0);
+}
+
 function exportCSV() {
   const rows = [["PR", "Date", "tok/s", "ms/token", "Peak memory, bytes", "Change", "Note", "Protocol", "Trials", "Reviewed", "Runs"],
     ...data.map(v => [v.pr ?? "", v.date, v.tok_s, 1000 / v.tok_s, v.memory_bytes?.peak_use ?? "", v.title, v.note, v.protocol, v.samples.join(" "), v.reviewed, v.runs.map(r => r.url).join(" ")])];
@@ -272,16 +333,19 @@ function exportCSV() {
 }
 
 fetch("data.json").then(r => { if (!r.ok) throw Error(r.status); return r.json(); }).then(json => {
-  data = json.versions; selected = data.length - 1;
+  data = json.versions; longRuns = json.long_runs; selected = data.length - 1;
   $("#report").hidden = false;
-  stats(); comparisons(); costs(); memory(); longTests(json.long_runs); engines(json.other_engines, json.long_runs); milestones(); log(); chart(); trends();
-  $$("[data-jump]").forEach(b => b.onclick = () => { selected = +b.dataset.jump; setRange("all"); $("#progress").scrollIntoView(); });
+  stats(); comparisons(); costs(); memory(); longTests(json.long_runs); engines(json.other_engines, json.long_runs); milestones(); log();
+  $$("[data-jump]").forEach(b => b.onclick = () => { selected = +b.dataset.jump; setRange("all"); if (location.hash === "#progress") route(); else location.hash = "progress"; });
   $$("[data-range]").forEach(b => b.onclick = () => setRange(b.dataset.range));
   $$("[data-log]").forEach(b => b.onclick = () => {
     $$("[data-log]").forEach(o => o.setAttribute("aria-pressed", o === b));
     $$("#log tbody tr").forEach(r => r.hidden = b.dataset.log === "milestones" && r.dataset.milestone !== "true");
   });
   $("#export").onclick = exportCSV;
-  let width = $("#chart").clientWidth;
-  new ResizeObserver(() => { const w = $("#chart").clientWidth; if (w !== width) { width = w; chart(); trends(); } }).observe($("#chart"));
+  addEventListener("hashchange", route);
+  route();
+  $$(".scroll").forEach(e => { e.tabIndex = 0; e.setAttribute("role", "region"); e.setAttribute("aria-label", `Table: ${e.closest(".card").querySelector("h2").textContent}`); });
+  let width = $("#report").clientWidth;
+  new ResizeObserver(() => { const w = $("#report").clientWidth; if (w !== width) { width = w; chart(); trends(); } }).observe($("#report"));
 }).catch(() => { $("#error").hidden = false; });

@@ -6,7 +6,11 @@ use std::fmt::Write as _;
 
 pub const PROMPT: usize = 1000;
 /// Tokens after the first prediction, which belongs to the prefill.
+/// Context tokens that must repeat before a block copies what followed them.
+pub const COPY: usize = 5;
 pub const DECODE: usize = 256;
+/// Shorter prompts: the first tokens of the same prompt, with no decoding.
+pub const LENGTHS: [usize; 2] = [64, 512];
 const SECTION: usize = 64;
 
 type Checked<T> = Result<T, &'static str>;
@@ -42,6 +46,12 @@ fn same_trace(a: &Run, b: &Run) -> bool {
         })
 }
 
+fn prefill_intervals(run: &Run) -> bool {
+    run.first_token_ns > 0 && run.first_token_ns <= run.warm_ns
+        && u128::from(run.draft_ns) + u128::from(run.prefill_queue_ns) <= run.first_token_ns
+        && u128::from(run.late_draft_ns) <= run.warm_ns - run.first_token_ns
+}
+
 /// Accept a trial only if it repeats the serial reference and, after the
 /// first trial, the same blocks. `limit` bounds the visible positions.
 pub fn check(run: &Run, reference: &[u32], earlier: Option<&Run>, limit: usize) -> Checked<()> {
@@ -63,16 +73,23 @@ pub fn check(run: &Run, reference: &[u32], earlier: Option<&Run>, limit: usize) 
     }
     require(cursor == DECODE, "blocks do not cover the decoded tokens")?;
     require(visible(PROMPT, &run.steps) <= limit, "visible positions exceed the dense attention limit")?;
-    require(run.first_token_ns > 0 && run.first_token_ns <= run.warm_ns && run.elapsed_ns > 0
-            && u128::from(run.draft_ns) + u128::from(run.prefill_queue_ns) <= run.first_token_ns
-            && u128::from(run.late_draft_ns) <= run.warm_ns - run.first_token_ns,
-            "inconsistent intervals")?;
+    require(run.elapsed_ns > 0 && prefill_intervals(run), "inconsistent intervals")?;
     require(earlier.map_or(true, |first| same_trace(first, run)), "trials differ")
+}
+
+/// Accept a shorter prompt only if it predicts the same first token as the
+/// serial reference after `tokens` inputs. `winners` holds one per input.
+pub fn check_length(run: &Run, tokens: usize, winners: &[u32]) -> Checked<()> {
+    require(LENGTHS.contains(&tokens) && winners.len() == PROMPT + DECODE, "unexpected prompt length")?;
+    require(run.tokens.is_empty() && run.steps.is_empty(), "a shorter prompt decoded tokens")?;
+    require(run.first < VOCAB && run.first == winners[tokens - 1],
+            "the first token differs from the serial reference")?;
+    require(prefill_intervals(run), "inconsistent intervals")
 }
 
 pub fn header(prompt_sha256: &str, capacity: u32, top_k: u32) -> String {
     format!("milestone prompt_sha256={prompt_sha256} prompt_tokens={PROMPT} decode_tokens={DECODE} \
-             capacity={capacity} top_k={top_k} arm=overlap\n")
+             capacity={capacity} top_k={top_k} arm=narrow_mtp\n")
 }
 
 fn rate(tokens: usize, ns: u128) -> f64 {
@@ -107,11 +124,46 @@ pub fn records(trial: usize, run: &Run, output_sha256: &str, peak_rss_bytes: u64
     out
 }
 
+/// A trial with copied proposals passes the checks of any other trial. Its
+/// blocks can differ from those of the control, but its tokens cannot.
+pub fn check_copy(run: &Run, reference: &[u32], control: &Run, limit: usize) -> Checked<()> {
+    check(run, reference, None, limit)?;
+    require(run.first == control.first && run.tokens == control.tokens, "copying changed the output")
+}
+
+/// One checked trial with copied proposals: its decode speed on the clock of
+/// `records`, and the blocks of three that copied or drafted their proposals.
+pub fn copy_record(trial: usize, order: usize, run: &Run) -> String {
+    let wall = run.elapsed_ns + run.warm_ns - run.first_token_ns;
+    let mut out = format!("copy trial={trial} order={order} decode_wall_ns={wall} decode_tok_s={:.5}", rate(DECODE, wall));
+    for (name, copied) in [("copied", true), ("drafted", false)] {
+        let blocks = || run.steps.iter().filter(move |s| s.batch == 3 && s.copied == copied);
+        let accepted: usize = blocks().map(|s| s.committed - 1).sum();
+        let draft: u64 = blocks().map(|s| s.draft_wall_ns).sum();
+        write!(out, " {name}_blocks={} {name}_accepted={accepted} {name}_draft_ns={draft}", blocks().count()).unwrap();
+    }
+    out + "\n"
+}
+
 /// The 257 generated token IDs, so that the text can be read after the run.
 /// Every checked trial returns the same ones.
 pub fn output_record(run: &Run) -> String {
     let ids: Vec<_> = std::iter::once(run.first).chain(run.tokens.iter().copied()).map(|id| id.to_string()).collect();
     format!("output tokens={} ids={}\n", ids.len(), ids.join(","))
+}
+
+/// The prefill of one checked shorter prompt, timed like the long one.
+pub fn length_record(trial: usize, tokens: usize, run: &Run) -> String {
+    let wall = run.first_token_ns;
+    format!("prompt_length trial={trial} tokens={tokens} wall_ns={wall} queue_ns={} draft_ns={} tok_s={:.5}\n",
+            run.prefill_queue_ns, run.draft_ns, rate(tokens, wall))
+}
+
+/// The largest drop in available system memory since before the model load.
+pub fn memory_record(before_kib: u64, samples_kib: &[u64]) -> Option<String> {
+    let lowest = *samples_kib.iter().min()?;
+    Some(format!("memory samples={} before_kib={before_kib} lowest_kib={lowest} peak_use_bytes={}\n",
+                 samples_kib.len(), before_kib.saturating_sub(lowest) * 1024))
 }
 
 #[cfg(test)]
@@ -151,6 +203,33 @@ mod tests {
         assert!(prompt(&bytes[..3996]).is_err() && prompt(&bytes[..3999]).is_err());
         bytes.extend([0; 4]);
         assert!(prompt(&bytes).is_err() && prompt(&[]).is_err());
+    }
+
+    #[test]
+    fn copied_blocks_are_counted_apart() {
+        let mut r = run(&[3, 1, 2]);
+        for s in &mut r.steps { s.draft_wall_ns = 10; }
+        for s in r.steps.iter_mut().step_by(3) { (s.copied, s.draft_wall_ns) = (true, 2); }
+        // 127 blocks of three commit 3, 1 and 2 tokens in turn. Every third one copied.
+        let text = copy_record(1, 5, &r);
+        assert!(text.starts_with("copy trial=1 order=5 decode_wall_ns="), "{text}");
+        assert!(text.ends_with(" copied_blocks=43 copied_accepted=86 copied_draft_ns=86 \
+                                drafted_blocks=84 drafted_accepted=42 drafted_draft_ns=840\n"), "{text}");
+        // The serial tail is not a block, copied or not.
+        r.steps.last_mut().unwrap().copied = true;
+        assert!(copy_record(1, 5, &r).contains(" copied_blocks=43 "));
+    }
+
+    #[test]
+    fn copying_may_change_blocks_but_not_tokens() {
+        let (control, other) = (run(&[3]), run(&[3, 1, 2]));
+        let reference = [&[control.first], &control.tokens[..]].concat();
+        assert!(check(&other, &reference, Some(&control), 4096).is_err());
+        check_copy(&other, &reference, &control, 4096).unwrap();
+        let mut wrong = run(&[3]);
+        wrong.tokens[7] += 1;
+        assert!(check_copy(&other, &reference, &wrong, 4096).is_err());
+        assert!(check_copy(&wrong, &reference, &control, 4096).is_err());
     }
 
     #[test]
@@ -205,9 +284,38 @@ mod tests {
     }
 
     #[test]
+    fn shorter_prompts_must_match_the_serial_reference() {
+        // The serial winner after n inputs is 2000+n.
+        let winners: Vec<u32> = (1..=(PROMPT + DECODE) as u32).map(|n| 2000 + n).collect();
+        let short = |first| Run { first, tokens: vec![], steps: vec![], ..run(&[3]) };
+        for tokens in LENGTHS {
+            assert_eq!(check_length(&short(2000 + tokens as u32), tokens, &winners), Ok(()));
+            assert!(check_length(&short(2001 + tokens as u32), tokens, &winners).is_err());
+        }
+        let good = short(2064);
+        // A prompt of another length, or a reference with a missing winner.
+        assert!(check_length(&good, 512, &winners).is_err());
+        assert!(check_length(&short(2063), 63, &winners).is_err());
+        assert!(check_length(&good, 64, &winners[1..]).is_err());
+        assert!(check_length(&Run { first: 2064, ..run(&[3]) }, 64, &winners).is_err());
+        assert!(check_length(&Run { first_token_ns: 0, ..short(2064) }, 64, &winners).is_err());
+        assert!(check_length(&Run { draft_ns: 1_000_000_001, ..short(2064) }, 64, &winners).is_err());
+        assert_eq!(length_record(1, 64, &good), "prompt_length trial=1 tokens=64 wall_ns=5000000000 \
+                                                 queue_ns=4000000000 draft_ns=600 tok_s=12.80000\n");
+    }
+
+    #[test]
+    fn memory_use_is_the_largest_drop() {
+        assert_eq!(memory_record(3000, &[2900, 1000, 2000]).unwrap(),
+                   "memory samples=3 before_kib=3000 lowest_kib=1000 peak_use_bytes=2048000\n");
+        assert!(memory_record(3000, &[3100]).unwrap().ends_with(" peak_use_bytes=0\n"));
+        assert_eq!(memory_record(3000, &[]), None);
+    }
+
+    #[test]
     fn records_split_blocks_by_their_first_token() {
         assert_eq!(header("ab", 1256, 2048), "milestone prompt_sha256=ab prompt_tokens=1000 decode_tokens=256 \
-                                              capacity=1256 top_k=2048 arm=overlap\n");
+                                              capacity=1256 top_k=2048 arm=narrow_mtp\n");
         assert_eq!(output(&run(&[3])).len(), 4 * 257);
         assert_eq!(output(&run(&[3]))[..8], [231, 3, 0, 0, 232, 3, 0, 0]);
         // Blocks of three start at 0, 3, ..., 63. The block at 63 belongs to

@@ -3,6 +3,7 @@ import contextlib
 import hashlib
 import io
 import json
+import re
 import tempfile
 import unittest
 import zipfile
@@ -206,8 +207,16 @@ class LongRunTest(unittest.TestCase):
             self.assertIn(str(source["run"]), curated["excluded"])
             self.assertNotIn(source["run"], short)
             self.assertGreater(engine["prompt_tokens"], 0)
+            self.assertGreater(engine["short_prompt_tok_s"], 0)
             self.assertIn(str(source["run"]), engine["url"])
         self.assertEqual(build.other_engines({}), [])
+
+    def test_page_ids_are_unique_and_links_resolve(self):
+        page = (build.ROOT / "web" / "index.html").read_text(encoding="utf-8")
+        ids = re.findall(r' id="([^"]+)"', page)
+        self.assertEqual(len(ids), len(set(ids)))
+        for link in re.findall(r'href="#([^"]*)"', page):
+            self.assertIn(link, ids)
 
 
 if __name__ == "__main__":

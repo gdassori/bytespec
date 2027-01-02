@@ -723,9 +723,39 @@ reduction follow the order of `mat66`, the serial projection. The result of
 a position therefore does not depend on the window width or on its place in
 the window. `tests/test_intel_wide.py` compares both kernels on the CPU with
 the serial projection, `dense3` and `triple`, checks wrong shapes and runs
-them between inaccessible pages. No device has compiled or run them, so the
-register count and the timing are unknown. The hosted build reports their
-loads and spills, and the memory probe times them against `dense3`.
+them between inaccessible pages. The hosted build
+compiles both for the target GPU with 128 registers and no spill. No device
+has run them, so the timing is unknown. The memory probe times them against
+`dense3`.
+
+## Prefetch of the next fixed matrix
+
+The graph fixes the order of the mixer matrices. Mixer down reads 1.36 MB
+in 260 rows and leaves memory bandwidth unused, and the mixer up matrix of
+1,343,488 bytes is always the next projection. Mixer up cannot start
+earlier, because it consumes the result of mixer down. Its weights can.
+
+The opt-in `prefetch` list (91) is the `narrow_block` list with one more
+launch beside each of the 81 mixer down projections, with no barrier
+between them. `prefetch_lines` loads one byte of every 64-byte line of the
+mixer up matrix in the pool, in 165 SIMD16 subgroups with eight loads per
+lane. It adds the bytes and stores the sums in a private sink of 128 KiB,
+so the compiler keeps the loads. It reads no activation and writes nothing
+in the arena, so every result is bitwise identical by construction.
+`tests/test_intel_prefetch.py` checks on the CPU that each line of the
+matrix is loaded, that no load or store leaves its buffer, and that a
+mixer pair gives the same arena with and without the prefetch.
+`tests/prefetch_record.c` records the list with driver stubs: it is the
+narrow list, with the same barriers, plus the 81 launches.
+
+No device has run this list, so there is no timing. A gain needs three
+things that only the device can show: the loaded lines must stay in the L3
+cache across the barriers before mixer up, the extra launch must cost less
+than the read time it saves, and mixer down must not slow down. The driver
+programs each barrier to flush the HDC pipeline and the untyped data port,
+and does not request an L3 flush. The size of the L3 cache is not recorded
+here. The driver reads it from the kernel at run time, and
+`zeDeviceGetCacheProperties` reports it.
 
 ## Long contexts
 
@@ -754,17 +784,18 @@ the next prompt token. Decoding continues as in TG64 from the last prompt
 position. Prefill runs one verifier list per three prompt tokens.
 
 Only the prediction after the last prompt token is used. Sessions above 65
-positions therefore record a second, headless list with the `overlap` list:
+positions therefore record a second, headless list with the narrow list (`narrow_mtp`):
 the same commands up to the last decoder layer, without the output mixer,
 the vocabulary projections and the winner selection. `bs_prefill` runs it
 when the caller passes no array for the predictions. `Session::generate` does
-so on the `overlap` arm for every full window before the one that holds the
+so on that arm for every full window before the one that holds the
 last prompt token. That window, the first `bs_step` and single positions run
 complete lists. The head writes only scratch and the winner slots, and the
 headless call never reads those slots. `schedule.rs` accepts only the exact
 head layout, and the skipped commands still pass all recording checks.
 The list has no number of its own in the ABI. TG64 sessions do not record it.
-No device has run it yet, so there is no timing.
+That arm also uses the pooled draft weights. They are packed before the clock starts.
+The device ran this path with the `overlap` list. The narrow list has not run with a prompt yet.
 
 ## Milestone benchmark
 
@@ -772,8 +803,8 @@ No device has run it yet, so there is no timing.
 long-context benchmark. Without these arguments the worker runs TG64 as
 before. The prompt file must hold exactly 4000 bytes: 1,000 little-endian
 u32 token IDs below the vocabulary size. `prompts/` holds source texts and
-the recipe to tokenize them. No long run has been made on a
-device yet, so there are no results.
+the recipe to tokenize them. The results are on the report page.
+Runs up to #219 used the `overlap` arm with separate draft allocations.
 
 The run uses 1256 context positions: 1,000 for the prompt and 256 for the
 inputs of the decoded tokens. The last decoded token reads position 1255.
@@ -783,7 +814,8 @@ and the loader and each trial reject a model whose
 `attention.indexer.top_k` is smaller.
 
 The order is: model load, the two 65-token TG64 controls, a serial
-reference, then three trials on the `overlap` arm. The reference feeds the
+reference, three trials on the `narrow_mtp` arm, then the shorter prompts
+described below. The reference feeds the
 prompt and then its own output through the one-position FP16 list, 1256
 steps in all. At the roughly 71 ms per serial step seen on the device this
 takes about 90 s, plus about 9 s for the two controls. Every trial must
@@ -801,6 +833,8 @@ Each record is one line of `key=value` pairs after its name:
     decode    trial section start_token tokens wall_ns queue_ns accepted proposed tok_s
     total     trial decode_wall_ns decode_tok_s output_sha256 peak_rss_bytes
     output    tokens ids
+    prompt_length trial tokens wall_ns queue_ns draft_ns tok_s
+    memory    samples before_kib lowest_kib peak_use_bytes
 
 - The prefill clock starts after both engines are reset and stops when the
   host knows the first token after the prompt. `wall_ns` is that interval
@@ -826,5 +860,17 @@ Each record is one line of `key=value` pairs after its name:
   reference are outside all intervals.
 - `output` appears once, after the trials. `ids` holds the 257 generated
   token IDs separated by commas, so the text can be decoded and read.
+- `prompt_length` reports prompts of 64 and 512 tokens, three trials each:
+  the first tokens of the same prompt, on the same arm and in the same
+  1256-position session, with no decoding. The fields have the same meaning
+  as in `prefill`. The first token must equal the winner of the serial
+  reference after as many inputs, so no extra serial run is needed. The
+  512-token prompt ends with a single position instead of a full window.
+- `memory` reports the largest drop in `MemAvailable` of the whole system,
+  from after the file checks and before the model load to the lowest sample.
+  The benchmark report uses the same definition for `peak_use`. Samples are
+  taken after the model load, after the reference and after each trial,
+  never inside a timed interval. A short peak during the load or inside a
+  run can be missed, and other programs also change the value.
 
 The power and runtime guard still stops the worker 1200 s after admission.

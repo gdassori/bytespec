@@ -1,5 +1,5 @@
 //! Own a synchronous pair of target.c engines for the fixed delta/mixer arm.
-use super::{decode, gguf::Directory, schedule::head, Error, Frame, Gather, Row, Run, Trial, MAX_CONTEXT, SLOTS};
+use super::{decode, gguf::Directory, schedule::head, Error, Frame, Gather, Past, Row, Run, Trial, MAX_CONTEXT, SLOTS};
 use std::{ffi::c_void, fs::File, io, mem::size_of, os::fd::AsRawFd, ptr::NonNull};
 
 const TUNED: u32 = 2;
@@ -16,6 +16,8 @@ pub enum Qkv {
     Overlap = 85,
     NarrowBlock = 88,
     NarrowSplit = 90,
+    /// The narrow list with a prefetch of mixer up beside every mixer down.
+    Prefetch = 91,
     OverlapOnce = 86,
 }
 
@@ -33,7 +35,8 @@ pub struct Command {
 const POOL_ROUTER: u32 = 87;
 const NARROW_ROUTER: u32 = 89;
 /// Base of the headless prefill list, recorded for long contexts only.
-const PREFILL: u32 = Qkv::Overlap as u32;
+/// It is the fastest verifier list, and `generate` pairs it with the pooled draft.
+const PREFILL: u32 = Qkv::NarrowBlock as u32;
 
 /// TG64 verifier schedules with the same pooled draft and command count.
 #[derive(Clone, Copy)]
@@ -43,6 +46,7 @@ pub enum PooledVerifier {
     Narrow,
     NarrowRouter,
     NarrowSplit,
+    Prefetch,
 }
 
 extern "C" {
@@ -108,6 +112,9 @@ pub struct Session<'a> {
     mtp_initial: &'a [f32],
     pub device: [u64; 5],
     capacity: u32,
+    /// Context tokens that must repeat before `generate` copies what
+    /// followed them in place of a draft. Zero, the default, never copies.
+    pub copy: usize,
 }
 
 impl<'a> Session<'a> {
@@ -165,6 +172,7 @@ impl<'a> Session<'a> {
                                    (Qkv::PoolSsm as u32, verifier), (Qkv::Overlap as u32, overlapped[0]),
                                    (Qkv::NarrowBlock as u32, overlapped[0]),
                                    (Qkv::NarrowSplit as u32, overlapped[0]),
+                                   (Qkv::Prefetch as u32, overlapped[0]),
                                    (Qkv::OverlapOnce as u32, overlapped[1])] {
             let (raw, count) = (target.0.as_ptr(), program.len() as u32);
             let fused = if keep != 0 && variant == PREFILL {
@@ -189,7 +197,7 @@ impl<'a> Session<'a> {
                 return Err(invalid());
             }
         }
-        Ok(Self { target, draft, initial: main.initial, mtp_initial: mtp.initial, device, capacity })
+        Ok(Self { target, draft, initial: main.initial, mtp_initial: mtp.initial, device, capacity, copy: 0 })
     }
 
     pub fn trial<G: Gather>(&mut self, gather: &mut G) -> Result<Trial, Error<G::Error>> {
@@ -232,6 +240,7 @@ impl<'a> Session<'a> {
             PooledVerifier::Narrow => Qkv::NarrowBlock as u32,
             PooledVerifier::NarrowRouter => NARROW_ROUTER,
             PooledVerifier::NarrowSplit => Qkv::NarrowSplit as u32,
+            PooledVerifier::Prefetch => Qkv::Prefetch as u32,
         };
         self.prepare_mtp_pool();
         self.run_variant(gather, variant, 2)
@@ -239,7 +248,8 @@ impl<'a> Session<'a> {
 
     /// Prefill `prompt` through the verifier lists, then decode `count`
     /// tokens after the first prediction. Both must fit the capacity. Full
-    /// windows before the last one skip the output head on the PREFILL arm.
+    /// windows before the last one skip the output head on the PREFILL arm,
+    /// which also uses the pooled draft weights.
     pub fn generate<G: Gather>(&mut self, gather: &mut G, mode: Qkv, prompt: &[u32], count: usize)
         -> Result<Run, Error<G::Error>>
     {
@@ -248,18 +258,60 @@ impl<'a> Session<'a> {
         }
         let target = self.target.0.as_ptr();
         let draft = self.draft.0.as_ptr();
+        let best = self.capacity != SLOTS && mode as u32 == PREFILL;
+        // Allocated on the first use, outside the timed interval.
+        if best && self.prepare_mtp_pool() == 0 { return Err(Error::InvalidPrompt); }
         let begin = std::time::Instant::now();
         unsafe {
             bs_reset(target, self.initial.as_ptr(), self.initial.len(), mode as u32);
-            bs_mtp_reset_mode(draft, self.mtp_initial.as_ptr(), self.mtp_initial.len(), 1);
+            bs_mtp_reset_mode(draft, self.mtp_initial.as_ptr(), self.mtp_initial.len(), if best { 2 } else { 1 });
             let frames = bs_frames(target, size_of::<[Frame; 3]>() as u32).cast::<[Frame; 3]>();
             let row = bs_frames(draft, size_of::<Row>() as u32).cast::<Row>();
             assert!(!frames.is_null() && !row.is_null());
             let reset_ns = begin.elapsed().as_nanos();
-            let run = super::generate(target, draft, &mut *frames, &mut *row, gather, prompt, count,
-                                      self.capacity != SLOTS && mode as u32 == PREFILL)?;
+            let run = super::generate_copying(target, draft, &mut *frames, &mut *row, gather, prompt, count,
+                                              best, self.copy)?;
             Ok(Run { reset_ns, ..run })
         }
+    }
+
+    /// A conversation on the fastest lists. Each round adds its tokens, then
+    /// `count` tokens follow the first prediction. The engines are reset once,
+    /// so a round reads only what is new. Returns the runs and the transcript.
+    pub fn chat<G: Gather>(&mut self, gather: &mut G, rounds: &[Vec<u32>], count: usize)
+        -> Result<(Vec<Run>, Vec<u32>), Error<G::Error>>
+    {
+        let total = rounds.iter().try_fold(0usize, |sum, r| sum.checked_add(r.len())?.checked_add(count)?.checked_add(1))
+            .unwrap_or(usize::MAX);
+        // The last token of the last reply is never read.
+        if self.capacity == SLOTS || count == 0 || rounds.iter().any(Vec::is_empty)
+            || !(1..=self.capacity as usize + 1).contains(&total) || self.prepare_mtp_pool() == 0
+        {
+            return Err(Error::InvalidPrompt);
+        }
+        let target = self.target.0.as_ptr();
+        let draft = self.draft.0.as_ptr();
+        let (mut history, mut runs, mut past) = (Vec::new(), Vec::new(), Past::default());
+        for (i, round) in rounds.iter().enumerate() {
+            let begin = std::time::Instant::now();
+            history.extend_from_slice(round);
+            unsafe {
+                if i == 0 {
+                    bs_reset(target, self.initial.as_ptr(), self.initial.len(), PREFILL);
+                    bs_mtp_reset_mode(draft, self.mtp_initial.as_ptr(), self.mtp_initial.len(), 2);
+                }
+                let frames = bs_frames(target, size_of::<[Frame; 3]>() as u32).cast::<[Frame; 3]>();
+                let row = bs_frames(draft, size_of::<Row>() as u32).cast::<Row>();
+                assert!(!frames.is_null() && !row.is_null());
+                let reset_ns = begin.elapsed().as_nanos();
+                let run = super::resume(target, draft, &mut *frames, &mut *row, gather, &history, count,
+                                        true, &mut past)?;
+                history.push(run.first);
+                history.extend_from_slice(&run.tokens);
+                runs.push(Run { reset_ns, ..run });
+            }
+        }
+        Ok((runs, history))
     }
 
     /// Serial greedy reference for a prompted run, outside any timing: the
@@ -269,12 +321,22 @@ impl<'a> Session<'a> {
     pub fn reference<G: Gather>(&mut self, gather: &mut G, prompt: &[u32], count: usize)
         -> Result<Vec<u32>, Error<G::Error>>
     {
+        let mut winners = self.serial_winners(gather, prompt, count)?;
+        Ok(winners.split_off(prompt.len() - 1))
+    }
+
+    /// The same serial run with the winner after every input, so entry `n-1`
+    /// is the first prediction for the first `n` prompt tokens.
+    pub fn serial_winners<G: Gather>(&mut self, gather: &mut G, prompt: &[u32], count: usize)
+        -> Result<Vec<u32>, Error<G::Error>>
+    {
         if prompt.is_empty() || prompt.len().saturating_add(count) > self.capacity as usize {
             return Err(Error::InvalidPrompt);
         }
         let target = self.target.0.as_ptr();
         let base = prompt.len() - 1;
         let mut inputs = prompt.to_vec();
+        let mut winners = Vec::with_capacity(prompt.len() + count);
         let mut frame = [0; 3456];
         unsafe { bs_reset(target, self.initial.as_ptr(), self.initial.len(), KV16); }
         for i in 0..=base + count {
@@ -284,9 +346,10 @@ impl<'a> Session<'a> {
                 super::bs_step(target, 1, u32::MAX, frame.as_ptr(), &mut next, std::ptr::null_mut());
             }
             if next >= super::VOCAB { return Err(Error::InvalidToken); }
+            winners.push(next);
             if i >= base { inputs.push(next); }
         }
-        Ok(inputs.split_off(base + 1))
+        Ok(winners)
     }
 
     fn run_variant<G: Gather>(&mut self, gather: &mut G, variant: u32, draft_mode: u32) -> Result<Trial, Error<G::Error>> {
