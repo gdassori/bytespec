@@ -31,6 +31,14 @@ pub struct Command {
 
 const POOL_ROUTER: u32 = 87;
 
+/// TG64 verifier schedules with the same pooled draft and command count.
+#[derive(Clone, Copy)]
+pub enum PooledVerifier {
+    Overlap,
+    Router,
+    Narrow,
+}
+
 extern "C" {
     fn bs_create(hidden: u32, winners: u32, info: *mut u64) -> *mut c_void;
     fn bs_destroy(engine: *mut c_void);
@@ -195,8 +203,21 @@ impl<'a> Session<'a> {
 
     /// Identical target schedule to Overlap. Only the draft bindings differ.
     pub fn pooled_mtp_trial<G: Gather>(&mut self, gather: &mut G) -> Result<Trial, Error<G::Error>> {
+        self.pooled_trial(gather, PooledVerifier::Overlap)
+    }
+
+    /// Change only the verifier. The router list is recorded for TG64 only.
+    pub fn pooled_trial<G: Gather>(&mut self, gather: &mut G, verifier: PooledVerifier)
+        -> Result<Trial, Error<G::Error>>
+    {
+        if self.capacity != SLOTS { return Err(Error::InvalidPrompt); }
+        let variant = match verifier {
+            PooledVerifier::Overlap => Qkv::Overlap as u32,
+            PooledVerifier::Router => POOL_ROUTER,
+            PooledVerifier::Narrow => Qkv::NarrowBlock as u32,
+        };
         self.prepare_mtp_pool();
-        self.run_variant(gather, Qkv::Overlap as u32, 2)
+        self.run_variant(gather, variant, 2)
     }
 
     /// Prefill `prompt` through the verifier lists, then decode `count`

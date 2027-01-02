@@ -336,6 +336,15 @@ fn session_records_both_widths_resets_and_releases() {
     assert_eq!(modes(), (88, 1));
     assert!(narrow.matches_replay(&control));
     assert!(router.matches_replay(&control));
+    use engine::PooledVerifier::{Narrow, Overlap, Router};
+    for (mode, target) in [(Router, 87), (Narrow, 88), (Overlap, 85), (Router, 87)] {
+        let run = session.pooled_trial(&mut Source, mode).unwrap();
+        assert_eq!(modes(), (target, 2));
+        assert!(run.matches_replay(&control));
+    }
+    let restored = session.qkv_trial(&mut Source, engine::Qkv::Overlap).unwrap();
+    assert_eq!(modes(), (85, 1));
+    assert!(restored.matches_replay(&control));
     let mut snapshot = Vec::new();
     assert!(session.state_matches(&[(2, 4)], &mut snapshot).unwrap());
     assert_eq!(snapshot, vec![42; 16]);
@@ -377,6 +386,7 @@ fn session_records_both_widths_resets_and_releases() {
     assert!(CONTEXT.lock().unwrap().is_empty());
     let mut session = long(131, 7).unwrap();
     assert!(matches!(session.router_trial(&mut Source), Err(Error::InvalidPrompt)));
+    assert!(matches!(session.pooled_trial(&mut Source, Router), Err(Error::InvalidPrompt)));
     assert_eq!(*CONTEXT.lock().unwrap(), [(131, 7), (131, 0)]);
     assert_eq!(*SPANS.lock().unwrap(), [(2, 131 * 512), (2, 131 * 512), (4, 131 * 256), (4, 131 * 256)]);
     let run = session.generate(&mut Source, engine::Qkv::Control, &PROMPT, 9).unwrap();

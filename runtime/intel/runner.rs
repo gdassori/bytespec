@@ -6,13 +6,12 @@ pub mod record;
 use b3::{draft::Draft, engine::{Graph, Session, Qkv}, model::Model, overlap::overlap, prism::Basis, target::Target};
 use std::{env, io, process::ExitCode};
 
-#[derive(Clone, Copy)]
-enum Arm { NarrowBlock, Overlap, PoolMtp }
-use Arm::{NarrowBlock as C, Overlap as F, PoolMtp as B};
+use b3::engine::PooledVerifier as Arm;
+use Arm::{Narrow as C, Router as F, Overlap as B};
 // Every ordering exactly once to balance position and drift.
 const ORDER: [Arm; 18] = [C,F,B, B,F,C, F,B,C, C,B,F, B,C,F, F,C,B];
 fn label(mode: Arm) -> &'static str {
-    match mode { C => "narrow_block", F => "overlap", B => "pool_mtp" }
+    match mode { C => "narrow_mtp", F => "router_mtp", B => "pool_mtp" }
 }
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "failed B3 validation")
@@ -147,17 +146,12 @@ fn run() -> io::Result<()> {
     let mut state = Vec::new();
     if !session.state_matches(target.arena.states(), &mut state)? { return Err(invalid()); }
     eprintln!("draft_pool_bytes={}", session.prepare_mtp_pool());
-    let mut run_arm = |session: &mut Session<'_>, mode| match mode {
-        C => session.qkv_trial(&mut model.gather, Qkv::NarrowBlock),
-        F => session.qkv_trial(&mut model.gather, Qkv::Overlap),
-        B => session.pooled_mtp_trial(&mut model.gather),
-    };
     let mut trials = Vec::new();
     let mut cpu_ns = Vec::new();
     for mode in ORDER {
         let wall_start = std::time::Instant::now();
         let before = thread_clock()?;
-        let trial = run_arm(&mut session, mode).map_err(|_| invalid())?;
+        let trial = session.pooled_trial(&mut model.gather, mode).map_err(|_| invalid())?;
         let used=thread_clock()?.checked_sub(before).ok_or_else(invalid)?;
         cpu_ns.push((used, wall_start.elapsed().as_nanos()));
         if !trial.matches_replay(&replay) || trial.elapsed_ns==0 { return Err(invalid()); }
@@ -165,7 +159,7 @@ fn run() -> io::Result<()> {
     }
     eprintln!("checking final replay and state spans");
     for mode in [C,F,B] {
-        let candidate = run_arm(&mut session, mode).map_err(|_| invalid())?;
+        let candidate = session.pooled_trial(&mut model.gather, mode).map_err(|_| invalid())?;
         if !candidate.matches_replay(&replay) || !session.state_matches(target.arena.states(), &mut state)? {
             return Err(invalid());
         }
