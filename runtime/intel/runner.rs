@@ -107,6 +107,10 @@ fn milestone(root: &std::path::Path, prompt: &[u32], prompt_sha256: &str) -> io:
     check_reference(&session.greedy(&mut model.gather,true).map_err(|_|invalid())?,FP16,"FP16 control")?;
     eprintln!("serial reference: {} one-position steps", PROMPT + DECODE);
     let winners = session.serial_winners(&mut model.gather, prompt, DECODE).map_err(|_| invalid())?;
+    #[cfg(verify8)]
+    if b3::WINDOW == 8 {
+        return session.probe_eight(&mut model.gather, prompt, &winners).map_err(|_| invalid());
+    }
     let reference = &winners[PROMPT - 1..];
     memory.push(guard::available_kib()?);
     let mut text = milestone::header(prompt_sha256, capacity, target.top_k);
