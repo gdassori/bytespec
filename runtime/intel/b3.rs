@@ -48,6 +48,17 @@ pub trait Gather {
     type Error;
     fn frame(&mut self, history: &[u32], dst: &mut Frame) -> Result<(), Self::Error>;
     fn row(&mut self, token: u32, dst: &mut Row) -> Result<(), Self::Error>;
+
+    /// Return the row of an accepted input from its already gathered frame.
+    /// The caller guarantees that `frame` was gathered for `token` in the
+    /// current block and that the verifier accepted that input. Gatherers
+    /// without an embedded token row retain the ordinary positional read.
+    fn verified_row<'a>(&mut self, token: u32, _frame: &'a Frame, scratch: &'a mut Row)
+        -> Result<&'a Row, Self::Error>
+    {
+        self.row(token, scratch)?;
+        Ok(scratch)
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -396,8 +407,11 @@ unsafe fn run_inner<G: Gather>(
         let before_prime = monotonic_ns();
         step.verify_wall_ns = before_prime - after_gather;
         for j in 1..expected {
-            gather.row(step.winners[j - 1], row).map_err(Error::Gather)?;
-            step.prime_ns[j - 1] = bs_mtp_step(draft, (at + j) as u32, 1, row.as_ptr(),
+            // Accepted proposal j-1 is the input token of frame j, not
+            // the winner produced by that frame. Its bytes are still live.
+            let accepted_row = gather.verified_row(step.winners[j - 1], &frames[j], row)
+                .map_err(Error::Gather)?;
+            step.prime_ns[j - 1] = bs_mtp_step(draft, (at + j) as u32, 1, accepted_row.as_ptr(),
                                                history[j - 1].as_ptr(), ptr::null_mut(), ptr::null_mut());
         }
         step.prime_wall_ns = monotonic_ns() - before_prime;
