@@ -105,3 +105,20 @@ fn rejects_overlapping_trials_and_changed_discarded_winners() {
     reference.teacher = None;
     assert!(check_trial(&stale, &reference, 9000).is_ok());
 }
+
+#[test]
+fn reports_each_verifier_length() {
+    let (first, reference) = fixture(10_000);
+    let trials = [first, fixture(75_000).0];
+    let path = std::env::temp_dir().join(format!("b3-counts-{}.json", std::process::id()));
+    let write = |calls: &[Dispatches]| write_per_trial(&path, "synthetic", &["control","short"],
+        &trials, calls, &reference, 9000);
+    assert!(write(&[CALLS]).is_err());
+    assert!(write(&[CALLS, Dispatches { verify: 0, ..CALLS }]).is_err());
+    write(&[CALLS, Dispatches { verify: 1480, ..CALLS }]).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    for (line, verify) in text.lines().skip(1).take(2).zip([1600, 1480]) {
+        assert!(line.contains(&format!("\"dispatches\": {},", 32 * verify + 1585)));
+    }
+}

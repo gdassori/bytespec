@@ -221,6 +221,7 @@ impl Target {
             else { return Err(bad()); };
         let context = dim("context_length",1<<24)?;
         let top = dim("attention.indexer.top_k",context.into())?;
+        eprintln!("qwen4exp.attention.indexer.top_k={top} context_length={context}");
         let ratios = dir.array("qwen4exp.attention.compress_ratios",41)?;
         if raw.len()!=53 || raw[..4]!=7u32.to_le_bytes() || raw[4..12]!=41u64.to_le_bytes()
             || raw[12..].iter().any(|&v| v>1) || raw[52]!=0 || ple>=40 || raw[12+ple as usize]!=1
