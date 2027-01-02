@@ -47,8 +47,14 @@ class IntelKV(unittest.TestCase):
         cls.execute = ct.CDLL(str(lib)).execute
         cls.execute.argtypes = [ct.c_uint32]*3 + [ct.c_void_p]*2
         cls.execute.restype = None
+        cls.execute_kv_prime = ct.CDLL(str(lib)).execute_kv_prime
+        cls.execute_kv_prime.argtypes = [ct.c_uint32, ct.c_void_p, ct.c_void_p]
+        cls.execute_kv_prime.restype = None
+        cls.attention65 = ct.CDLL(str(lib)).attention65
+        cls.attention65.argtypes = [ct.c_uint32]*2 + [ct.c_void_p]*2
+        cls.attention65.restype = None
 
-    def check_attention(self, pos, batch):
+    def check_attention(self, pos, batch, slots=65):
         rng = random.Random(41 + pos)
         d, heads, kv = 256, 4, 2
         stride = kv*d
@@ -68,10 +74,12 @@ class IntelKV(unittest.TestCase):
         y = alloc(batch*width, False)
         prefix = [array("f", (rng.uniform(-1, 1) for _ in range(pos*stride))) for _ in range(2)]
         cached = []
+        # The kernel forms the FP32 angle pos*frequency, so its rounding grows with pos.
+        angle = 2e-5 * max(1, pos / 64)
         for compact in (0, 1):
             with self.subTest(compact=compact, pos=pos, batch=batch):
                 a = arena[:]
-                size = 65*stride*(2 if compact else 4)
+                size = slots*stride*(2 if compact else 4)
                 caches = []
                 for history in prefix:
                     a.extend([12345.]*9)
@@ -92,7 +100,7 @@ class IntelKV(unittest.TestCase):
                         i = q + (t*heads+h)*2*d
                         start = rotated_q + (t*heads+h)*d
                         target = rotated(arena[i:i+d], arena[qg:qg+d], pos+t)
-                        self.assertLess(max(abs(x-z) for x, z in zip(a[start:start+d], target)), 2e-5)
+                        self.assertLess(max(abs(x-z) for x, z in zip(a[start:start+d], target)), angle)
 
                 # Compare every cache byte with the independently rounded
                 # FP32 path. Check all padding, previous and future slots.
@@ -104,7 +112,7 @@ class IntelKV(unittest.TestCase):
                     for i in range(batch*kv):
                         start = k + i*d
                         target = rotated(arena[start:start+d], arena[kg:kg+d], pos+i//kv)
-                        self.assertLess(max(abs(x-z) for x, z in zip(key[i*d:(i+1)*d], target)), 2e-5)
+                        self.assertLess(max(abs(x-z) for x, z in zip(key[i*d:(i+1)*d], target)), angle)
                     cached = [key, arena[v:v+batch*stride]]
                 histories = []
                 for base, new in zip(caches, cached):
@@ -114,7 +122,14 @@ class IntelKV(unittest.TestCase):
                     fmt = "e" if compact else "f"
                     histories.append(struct.unpack_from(f"<{(pos+batch)*stride}{fmt}", expected, 4*base))
                 self.assertTrue(a.tobytes() == expected, "Unexpected cache bytes or overwritten guard")
+                if pos+batch <= 128:
+                    # One lane per position: the 65-slot kernel must agree bit for bit.
+                    old = a[:]
+                    p = (ct.c_uint32 * 32)(rotated_q, q, kc, vc, y, d, heads, kv, compact)
+                    self.attention65(heads, batch, old.buffer_info()[0], p)
                 run(12, heads, rotated_q, q, kc, vc, y, d, heads, kv, compact)
+                if pos+batch <= 128:
+                    self.assertTrue(a.tobytes() == old.tobytes(), "Changed 65-slot attention bits")
                 expected[4*y:4*(y+batch*width)] = a.tobytes()[4*y:4*(y+batch*width)]
                 self.assertTrue(a.tobytes() == expected, "Attention changed data outside its output")
                 keys, values = histories
@@ -134,6 +149,63 @@ class IntelKV(unittest.TestCase):
                             gate = arena[q+2*start+d+j]
                             self.assertAlmostEqual(a[y+start+j], value/(1+math.exp(-gate)), delta=2e-6)
 
+    def test_query_free_draft_prime_preserves_cache_and_only_cache(self):
+        # The production draft has 16 query heads, two KV heads and 256
+        # channels per head. Check rollback at several visible positions.
+        d, heads, kv, slots = 256, 16, 2, 65
+        stride = kv*d
+        for pos in (0, 1, 31, 63):
+            for compact in (0, 1):
+                with self.subTest(pos=pos, compact=compact):
+                    rng = random.Random(400 + pos)
+                    a = array("f", [pos, 0])
+
+                    def alloc(n):
+                        start = len(a)
+                        a.extend(rng.uniform(-1, 1) for _ in range(n))
+                        return start
+
+                    q, k, v = alloc(2*heads*d), alloc(stride), alloc(stride)
+                    qg, kg, rot = alloc(d), alloc(d), alloc(heads*d)
+                    kc, vc = alloc(slots*stride), alloc(slots*stride)
+                    alloc(17)
+                    p = (ct.c_uint32 * 32)(q, k, v, qg, kg, rot, kc, vc,
+                        d, heads, kv, 64, bits(1e7), bits(1e-6), compact)
+                    control = a[:]
+                    self.execute(11, heads+kv, 1, control.buffer_info()[0], p)
+
+                    # Omitted query data may be stale or uninitialized after
+                    # rollback. The repair must never consume or alter it.
+                    for start, n in ((q, 2*heads*d), (qg, d), (rot, heads*d)):
+                        a[start:start+n] = array("f", [float("nan")])*n
+                    before = a.tobytes()
+                    self.execute_kv_prime(kv, a.buffer_info()[0], p)
+                    expected = bytearray(before)
+                    control_bytes = control.tobytes()
+                    row_bytes = stride*(2 if compact else 4)
+                    for cache in (kc, vc):
+                        start = 4*cache + pos*row_bytes
+                        end = start + row_bytes
+                        expected[start:end] = control_bytes[start:end]
+                        self.assertNotEqual(before[start:end], control_bytes[start:end])
+                    self.assertEqual(a.tobytes(), expected,
+                                     "KV repair differs or overwrites non-KV data")
+
     def test_first_position_and_final_pair(self):
         for pos, batch in ((0, 1), (63, 2)):
             self.check_attention(pos, batch)
+
+    def test_triples_match_the_65_slot_kernel(self):
+        for pos in (1, 31, 62):
+            self.check_attention(pos, 3)
+
+    def test_lane_stripes_beyond_128_positions(self):
+        # The last 128-position window, the first striped one and a full
+        # 1280-slot context with an uneven final stripe.
+        for pos, batch, slots in ((125, 3, 129), (126, 3, 129), (1277, 3, 1280)):
+            self.check_attention(pos, batch, slots)
+
+    def test_kernel_and_host_share_the_context_limit(self):
+        root = Path(__file__).resolve().parents[1] / "runtime/intel"
+        self.assertTrue("#define BS_CONTEXT 2048\n" in (root / "ops.cl").read_text())
+        self.assertTrue("MAX_CONTEXT = 2048," in (root / "target.c").read_text())

@@ -36,6 +36,12 @@ to `report/versions.json`:
 
 List a run under `excluded`, with a reason, to leave it out of the report.
 
+## Long prompt tests
+
+`long_runs` in `report/versions.json` holds the 1,000 + 256 token tests. They are
+entered by hand from a verified session, with every trial. They appear in their own
+table and never in the chart. Run IDs there are also listed under `excluded`.
+
 ## Access
 
 The repository secret `BYTESPEC_BENCH_READ_TOKEN` holds a fine-grained token

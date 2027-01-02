@@ -38,7 +38,7 @@ impl Recorder<'_> {
         if expected != [p.width, p.rows, p.depth].map(u64::from)
             || !matches!(t.kind, 0 | 1 | 8 | 64 | 66 | 67 | 68)
             || t.bytes > u32::MAX as u64 || expected.contains(&0)
-            || !(1..=4).contains(&self.batch)
+            || !((1..=4).contains(&self.batch) || self.batch as usize == super::WINDOW)
         {
             return Err(bad());
         }

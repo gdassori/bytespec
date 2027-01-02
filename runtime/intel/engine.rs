@@ -1,5 +1,5 @@
 //! Own a synchronous pair of target.c engines for the fixed delta/mixer arm.
-use super::{decode, gguf::Directory, Error, Frame, Gather, Row, Trial};
+use super::{decode, gguf::Directory, schedule::head, Error, Frame, Gather, Past, Row, Run, Trial, MAX_CONTEXT, SLOTS};
 use std::{ffi::c_void, fs::File, io, mem::size_of, os::fd::AsRawFd, ptr::NonNull};
 
 const TUNED: u32 = 2;
@@ -11,9 +11,17 @@ const TRIPLE_GU_WG32: u32 = 68;
 #[repr(u32)]
 pub enum Qkv {
     Control = TRIPLE_DELTA_MIXER,
-    PoolShared = 83,
     PoolBoth = 82,
     PoolSsm = 84,
+    Overlap = 85,
+    NarrowBlock = 88,
+    NarrowSplit = 90,
+    /// The narrow list with a prefetch of mixer up beside every mixer down.
+    Prefetch = 91,
+    /// The narrow list with the long-context attention kernels in the place
+    /// of op12. Same caches and output bits. It has its own headless twin.
+    LongAttention = 92,
+    OverlapOnce = 86,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -27,16 +35,48 @@ pub struct Command {
     pub params: [u32; 32],
 }
 
+const POOL_ROUTER: u32 = 87;
+const NARROW_ROUTER: u32 = 89;
+/// Base of the headless prefill list, recorded for long contexts only.
+/// It is the fastest verifier list, and `generate` pairs it with the pooled draft.
+const PREFILL: u32 = Qkv::NarrowBlock as u32;
+/// The opt-in attention list prefills the same way, on a twin of its own.
+const ATTENTION: u32 = Qkv::LongAttention as u32;
+
+/// TG64 verifier schedules with the same pooled draft and command count.
+#[derive(Clone, Copy)]
+pub enum PooledVerifier {
+    Overlap,
+    Router,
+    Narrow,
+    NarrowRouter,
+    NarrowSplit,
+    Prefetch,
+}
+
 extern "C" {
     fn bs_create(hidden: u32, winners: u32, info: *mut u64) -> *mut c_void;
     fn bs_destroy(engine: *mut c_void);
     fn bs_weight(engine: *mut c_void, fd: i32, offset: u64, bytes: u64,
                  kind: u32, width: u32, rows: u32, depth: u32) -> u64;
     fn bs_record(engine: *mut c_void, variant: u32, count: u32, program: *const Command) -> u32;
+    fn bs_record_prefill(engine: *mut c_void, variant: u32, keep: u32, count: u32, program: *const Command) -> u32;
+    fn bs_record_wide(engine: *mut c_void, hidden: u32, count: u32, program: *const Command) -> u32;
     fn bs_mtp_record_both(engine: *mut c_void, prime: u32, count: u32, program: *const Command) -> u32;
     fn bs_reset(engine: *mut c_void, initial: *const f32, count: usize, variant: u32);
+    fn bs_mtp_prepare_pool(engine: *mut c_void) -> usize;
+    fn bs_mtp_prepare_kv_prime(engine: *mut c_void) -> u32;
+    fn bs_mtp_record_rows(engine: *mut c_void) -> u32;
+    fn bs_wide_profile(engine: *mut c_void, on: u32);
+    fn bs_wide_profile_read(engine: *mut c_void, ticks: *mut u64, launches: *mut u32) -> u32;
+    fn bs_block_profile(engine: *mut c_void, mode: u32);
+    fn bs_block_profile_read(engine: *mut c_void, blocks: *mut u32, queue: *mut u64, ticks: *mut u64,
+                             levels: *mut u32, launches: *mut u32) -> u32;
+    fn bs_launch_cost(engine: *mut c_void, samples: u32, wall: *mut u64, barriers: *mut u32) -> u32;
+    fn bs_mtp_cache(engine: *mut c_void, plane: u32, rows: u32) -> *const u8;
     fn bs_mtp_reset_mode(engine: *mut c_void, initial: *const f32, count: usize, quad: u32);
     fn bs_frames(engine: *mut c_void, bytes: u32) -> *mut u8;
+    fn bs_context(engine: *mut c_void, rows: u32, extra: u32);
 }
 
 pub struct Graph<'a> {
@@ -80,12 +120,63 @@ impl Engine {
     }
 }
 
+/// Where the wide windows of one pass spent their time, by operation class:
+/// dense projections, routers, routed experts, attention, recurrent state
+/// and the small operations. `ticks` are GPU timestamp ticks summed over
+/// `windows`, `launches` the launches of each class in one window, and
+/// `queue_ns` the queue time of those windows with their timestamps.
+pub struct WideProfile {
+    pub windows: u32,
+    pub queue_ns: u64,
+    pub ticks: [u64; 6],
+    pub launches: [u32; 6],
+}
+
+/// Where the verified blocks of three of one decode spent their time
+/// (GUI-165). A level is what the list launches between two barriers, and
+/// takes the class of its heaviest launch: small operations, recurrence and
+/// state, other dense projections, router with the shared gate and up,
+/// mixer, QKV, attention, expert down, expert gate/up with the shared down,
+/// and the output head. `ticks` are GPU timestamp ticks summed over
+/// `blocks[0]` blocks on the twin list, `levels` and `launches` count one
+/// block. `queue_ns` is the queue time of those blocks and of the
+/// `blocks[1]` blocks of the same decode on the plain list.
+pub struct BlockProfile {
+    pub blocks: [u32; 2],
+    pub queue_ns: [u64; 2],
+    pub ticks: [u64; 10],
+    pub levels: [u32; 10],
+    pub launches: [u32; 10],
+}
+
+/// Queue times of two lists that launch a kernel of one thread as often as
+/// a decode block launches any kernel: `wall_ns[0]` with the barriers of
+/// the block, `wall_ns[1]` with one barrier at the end.
+pub struct LaunchCost {
+    pub launches: u32,
+    pub barriers: u32,
+    pub wall_ns: [Vec<u64>; 2],
+}
+
 pub struct Session<'a> {
     target: Engine,
     draft: Engine,
     initial: &'a [f32],
     mtp_initial: &'a [f32],
     pub device: [u64; 5],
+    capacity: u32,
+    /// Context tokens that must repeat before `generate` copies what
+    /// followed them in place of a draft. Zero, the default, never copies.
+    pub copy: usize,
+    /// Read prompts in windows of 16 positions on the PREFILL and
+    /// ATTENTION arms. Off by
+    /// default, and only after `record_wide`.
+    pub wide: bool,
+    recorded_wide: bool,
+    /// With `wide`, prime the draft rows of a window of 16 positions by one
+    /// submission. Off by default. The rows do not change.
+    pub rows: bool,
+    recorded_rows: bool,
 }
 
 impl<'a> Session<'a> {
@@ -94,31 +185,74 @@ impl<'a> Session<'a> {
     /// matrix order and offsets for this immutable core. Both target lists
     /// must share the target matrix index and the draft must use quad ingress MTP.
     pub unsafe fn prepare(file: &File, dir: &Directory, main: Graph<'a>, mtp: Graph<'a>,
-                          verifier: &[Command], fused_layers: u32)
+                          verifier: &[Command], overlapped: [&[Command]; 2], fused_layers: u32)
         -> io::Result<Self>
     {
-        if !(2..=4096).contains(&verifier.len()) || !(2..=4096).contains(&main.program.len()) || mtp.program.len() != 41
+        Self::prepare_context(file, dir, main, mtp, verifier, overlapped, fused_layers, SLOTS, 0)
+    }
+
+    /// Hold `capacity` context positions. `extra` counts the target arena
+    /// floats above the base arena, as reported by its `Arena::extra`.
+    ///
+    /// # Safety
+    /// As for `prepare`, with all graphs recorded for the same capacity.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn prepare_context(file: &File, dir: &Directory, main: Graph<'a>, mtp: Graph<'a>,
+                                  verifier: &[Command], overlapped: [&[Command]; 2],
+                                  fused_layers: u32, capacity: u32, extra: usize)
+        -> io::Result<Self>
+    {
+        if !(SLOTS..=MAX_CONTEXT).contains(&capacity) || (capacity == SLOTS && extra != 0) {
+            return Err(invalid());
+        }
+        let extra = u32::try_from(extra).map_err(|_| invalid())?;
+        if [verifier, overlapped[0], overlapped[1]].iter().any(|p| !(2..=4096).contains(&p.len())) || !(2..=4096).contains(&main.program.len()) || mtp.program.len() != 41
             || mtp.weights.len() != 20 || main.weights.len() > 1024
         {
             return Err(invalid());
         }
+        // Zero records no headless list. TG64 has no prompt to prefill.
+        let keep = if capacity == SLOTS { 0 } else { head(overlapped[0], main.weights)? as u32 };
         let (target, device) = Engine::load(file, dir, &main, false)?;
         let (draft, other) = Engine::load(file, dir, &mtp, true)?;
         if device != other { return Err(invalid()); }
+        // TG64 keeps the engine defaults and needs no context call.
+        if capacity != SLOTS {
+            bs_context(target.0.as_ptr(), capacity, extra);
+            bs_context(draft.0.as_ptr(), capacity, 0);
+        }
+        let span = capacity * 512;
         let mut fp32 = main.program.to_vec();
         for cmd in &mut fp32 {
             match cmd.op {
-                11 => { cmd.params[7] = cmd.params[6] + 33280; cmd.params[14] = 0; }
-                12 => { cmd.params[3] = cmd.params[2] + 33280; cmd.params[8] = 0; }
+                11 => { cmd.params[7] = cmd.params[6] + span; cmd.params[14] = 0; }
+                12 => { cmd.params[3] = cmd.params[2] + span; cmd.params[8] = 0; }
                 _ => {}
             }
         }
         for (variant, program) in [(TUNED,fp32.as_slice()),(KV16,main.program),(TRIPLE_DELTA_MIXER,verifier),(TRIPLE_GU_WG32,verifier),
-                                   (Qkv::PoolShared as u32, verifier), (Qkv::PoolBoth as u32, verifier),
-                                   (Qkv::PoolSsm as u32, verifier)] {
-            if bs_record(target.0.as_ptr(), variant, program.len() as u32,
-                         program.as_ptr()) != fused_layers {
-                return Err(invalid());
+                                   (Qkv::PoolSsm as u32, verifier), (Qkv::Overlap as u32, overlapped[0]),
+                                   (Qkv::NarrowBlock as u32, overlapped[0]),
+                                   (Qkv::NarrowSplit as u32, overlapped[0]),
+                                   (Qkv::Prefetch as u32, overlapped[0]),
+                                   (ATTENTION, overlapped[0]),
+                                   (Qkv::OverlapOnce as u32, overlapped[1])] {
+            let (raw, count) = (target.0.as_ptr(), program.len() as u32);
+            let fused = if keep != 0 && (variant == PREFILL || variant == ATTENTION) {
+                bs_record_prefill(raw, variant, keep, count, program.as_ptr())
+            } else {
+                bs_record(raw, variant, count, program.as_ptr())
+            };
+            if fused != fused_layers { return Err(invalid()); }
+        }
+        // Keep the long-prompt session free of the extra 40 MiB allocation.
+        if capacity == SLOTS {
+            let program = overlapped[0];
+            for variant in [POOL_ROUTER, NARROW_ROUTER] {
+                if bs_record(target.0.as_ptr(), variant, program.len() as u32,
+                             program.as_ptr()) != fused_layers {
+                    return Err(invalid());
+                }
             }
         }
         for (prime, count) in [(0, 41), (1, 12)] {
@@ -126,7 +260,34 @@ impl<'a> Session<'a> {
                 return Err(invalid());
             }
         }
-        Ok(Self { target, draft, initial: main.initial, mtp_initial: mtp.initial, device })
+        Ok(Self { target, draft, initial: main.initial, mtp_initial: mtp.initial, device, capacity, copy: 0,
+                  wide: false, recorded_wide: false, rows: false, recorded_rows: false })
+    }
+
+    /// Record the opt-in headless list for prompt windows of 16 positions:
+    /// `program` is `Target::schedule` for 16 positions of a target from
+    /// `Target::load_wide`, and `hidden` its `wide_hidden`. Long contexts only.
+    ///
+    /// # Safety
+    /// As for `prepare`, with the weights and the arena of this session.
+    pub unsafe fn record_wide(&mut self, hidden: u32, program: &[Command]) -> io::Result<()> {
+        if self.capacity == SLOTS || self.recorded_wide || !(2..=4096).contains(&program.len())
+            || bs_record_wide(self.target.0.as_ptr(), hidden, program.len() as u32, program.as_ptr()) != 40
+        {
+            return Err(invalid());
+        }
+        self.recorded_wide = true;
+        Ok(())
+    }
+
+    /// Whether this run batches the draft rows. Records their list on the
+    /// first use, after the pooled draft lists and outside the timed interval.
+    fn batch_rows(&mut self) -> bool {
+        if !(self.wide && self.rows) { return false; }
+        if !self.recorded_rows {
+            self.recorded_rows = unsafe { bs_mtp_record_rows(self.draft.0.as_ptr()) } == 12 * super::WINDOW as u32;
+        }
+        self.recorded_rows
     }
 
     pub fn trial<G: Gather>(&mut self, gather: &mut G) -> Result<Trial, Error<G::Error>> {
@@ -135,21 +296,284 @@ impl<'a> Session<'a> {
 
     pub fn paired_trial<G: Gather>(&mut self, gather: &mut G, wg32: bool) -> Result<Trial, Error<G::Error>> {
         let variant = if wg32 { TRIPLE_GU_WG32 } else { TRIPLE_DELTA_MIXER };
-        self.run_variant(gather, variant)
+        self.run_variant(gather, variant, 1)
+    }
+
+    /// TG64 control with only the FP16 router bindings changed.
+    pub fn router_trial<G: Gather>(&mut self, gather: &mut G) -> Result<Trial, Error<G::Error>> {
+        if self.capacity != SLOTS { return Err(Error::InvalidPrompt); }
+        self.run_variant(gather, POOL_ROUTER, 1)
     }
 
     pub fn qkv_trial<G: Gather>(&mut self, gather: &mut G, mode: Qkv) -> Result<Trial, Error<G::Error>> {
-        self.run_variant(gather, mode as u32)
+        self.run_variant(gather, mode as u32, 1)
     }
 
-    fn run_variant<G: Gather>(&mut self, gather: &mut G, variant: u32) -> Result<Trial, Error<G::Error>> {
+    /// Materialize both pooled draft lists outside the timing interval.
+    pub fn prepare_mtp_pool(&mut self) -> usize {
+        unsafe { bs_mtp_prepare_pool(self.draft.0.as_ptr()) }
+    }
+
+    /// Identical target schedule to Overlap. Only the draft bindings differ.
+    pub fn pooled_mtp_trial<G: Gather>(&mut self, gather: &mut G) -> Result<Trial, Error<G::Error>> {
+        self.pooled_trial(gather, PooledVerifier::Overlap)
+    }
+
+    /// Change only the verifier. The router list is recorded for TG64 only.
+    pub fn pooled_trial<G: Gather>(&mut self, gather: &mut G, verifier: PooledVerifier)
+        -> Result<Trial, Error<G::Error>>
+    {
+        self.pooled_trial_mode(gather, verifier, false)
+    }
+
+    /// Keep the pooled full prediction and target schedule; omit unused Q
+    /// work only during draft KV repair.
+    pub fn pooled_kv_prime_trial<G: Gather>(&mut self, gather: &mut G, verifier: PooledVerifier)
+        -> Result<Trial, Error<G::Error>>
+    {
+        self.pooled_trial_mode(gather, verifier, true)
+    }
+
+    /// Prepare the experimental list before entering any timed trial.
+    pub fn prepare_mtp_kv_prime(&mut self) -> io::Result<()> {
+        self.prepare_mtp_pool();
+        if unsafe { bs_mtp_prepare_kv_prime(self.draft.0.as_ptr()) } != 10 {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    /// Compare the committed draft K/V prefix outside the timed interval.
+    /// The serial tail does not advance the draft. Rejected rows are excluded.
+    pub fn draft_cache_matches(&self, trial: &Trial, expected: &mut Vec<u8>) -> io::Result<bool> {
+        if self.capacity != SLOTS { return Err(invalid()); }
+        let last = trial.steps.iter().rev().find(|step| step.batch == 3).ok_or_else(invalid)?;
+        if !(1..=3).contains(&last.committed) { return Err(invalid()); }
+        let rows = last.cursor.checked_add(last.committed).ok_or_else(invalid)?;
+        if rows == 0 || rows >= SLOTS as usize { return Err(invalid()); }
+        let bytes = rows * 512 * 4;
+        let capture = expected.is_empty();
+        if !capture && expected.len() != bytes * 2 { return Ok(false); }
+        for plane in 0..2 {
+            let ptr = unsafe { bs_mtp_cache(self.draft.0.as_ptr(), plane, rows as u32) };
+            if ptr.is_null() { return Err(invalid()); }
+            let data = unsafe { std::slice::from_raw_parts(ptr, bytes) };
+            if capture { expected.extend_from_slice(data); }
+            else if expected[plane as usize * bytes..(plane as usize + 1) * bytes] != *data {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn pooled_trial_mode<G: Gather>(&mut self, gather: &mut G, verifier: PooledVerifier, kv_prime: bool)
+        -> Result<Trial, Error<G::Error>>
+    {
+        if self.capacity != SLOTS { return Err(Error::InvalidPrompt); }
+        let variant = match verifier {
+            PooledVerifier::Overlap => Qkv::Overlap as u32,
+            PooledVerifier::Router => POOL_ROUTER,
+            PooledVerifier::Narrow => Qkv::NarrowBlock as u32,
+            PooledVerifier::NarrowRouter => NARROW_ROUTER,
+            PooledVerifier::NarrowSplit => Qkv::NarrowSplit as u32,
+            PooledVerifier::Prefetch => Qkv::Prefetch as u32,
+        };
+        self.prepare_mtp_pool();
+        if kv_prime {
+            if unsafe { bs_mtp_prepare_kv_prime(self.draft.0.as_ptr()) } != 10 {
+                return Err(Error::InvalidPrefix);
+            }
+        }
+        self.run_variant(gather, variant, if kv_prime { 3 } else { 2 })
+    }
+
+    /// Prefill `prompt` through the verifier lists, then decode `count`
+    /// tokens after the first prediction. Both must fit the capacity. Full
+    /// windows before the last one skip the output head on the PREFILL arm
+    /// and on `Qkv::LongAttention`, which also use the pooled draft weights.
+    pub fn generate<G: Gather>(&mut self, gather: &mut G, mode: Qkv, prompt: &[u32], count: usize)
+        -> Result<Run, Error<G::Error>>
+    {
+        if prompt.is_empty() || prompt.len().saturating_add(count) > self.capacity as usize {
+            return Err(Error::InvalidPrompt);
+        }
+        let target = self.target.0.as_ptr();
+        let draft = self.draft.0.as_ptr();
+        let best = self.capacity != SLOTS && matches!(mode as u32, PREFILL | ATTENTION);
+        if self.wide && !(self.recorded_wide && best) { return Err(Error::InvalidPrompt); }
+        // Allocated on the first use, outside the timed interval.
+        if best && self.prepare_mtp_pool() == 0 { return Err(Error::InvalidPrompt); }
+        let rows = self.batch_rows();
+        if self.wide && self.rows && !rows { return Err(Error::InvalidPrompt); }
+        let begin = std::time::Instant::now();
+        unsafe {
+            bs_reset(target, self.initial.as_ptr(), self.initial.len(), mode as u32);
+            bs_mtp_reset_mode(draft, self.mtp_initial.as_ptr(), self.mtp_initial.len(), if best { 2 } else { 1 });
+            let frames = bs_frames(target, size_of::<[Frame; 3]>() as u32).cast::<[Frame; 3]>();
+            let row = bs_frames(draft, size_of::<Row>() as u32).cast::<Row>();
+            assert!(!frames.is_null() && !row.is_null());
+            let reset_ns = begin.elapsed().as_nanos();
+            let run = if self.wide {
+                super::generate_wide(target, draft, &mut *frames, &mut *row, gather, prompt, count, self.copy, rows)?
+            } else {
+                super::generate_copying(target, draft, &mut *frames, &mut *row, gather, prompt, count,
+                                        best, self.copy)?
+            };
+            Ok(Run { reset_ns, ..run })
+        }
+    }
+
+    /// Read `prompt` once as `generate` does with `wide`, on a twin of the
+    /// wide list with a GPU timestamp before every command (GUI-248), and
+    /// decode nothing. The timestamps and their barriers slow the windows,
+    /// so this is a profile and never a timed run. The first token is that
+    /// of `generate`.
+    pub fn profile_wide<G: Gather>(&mut self, gather: &mut G, mode: Qkv, prompt: &[u32])
+        -> Result<(Run, WideProfile), Error<G::Error>>
+    {
+        if !self.recorded_wide { return Err(Error::InvalidPrompt); }
+        let target = self.target.0.as_ptr();
+        let before = (self.wide, self.rows);
+        (self.wide, self.rows) = (true, false);
+        unsafe { bs_wide_profile(target, 1) };
+        let run = self.generate(gather, mode, prompt, 0);
+        let (mut sums, mut launches) = ([0u64; 7], [0u32; 6]);
+        let windows = unsafe { bs_wide_profile_read(target, sums.as_mut_ptr(), launches.as_mut_ptr()) };
+        unsafe { bs_wide_profile(target, 0) };
+        (self.wide, self.rows) = before;
+        let mut ticks = [0; 6];
+        ticks.copy_from_slice(&sums[..6]);
+        Ok((run?, WideProfile { windows, queue_ns: sums[6], ticks, launches }))
+    }
+
+    /// Decode as `generate` does on `Qkv::LongAttention`, twice: first with
+    /// the queue time of every verified block of three summed, then with
+    /// those blocks on a twin list with a GPU timestamp before each level
+    /// (GUI-165). The twin keeps the joined launches of a level together
+    /// and computes the same values, but its timestamps and barriers slow
+    /// it, so this is a profile and never a timed run.
+    pub fn profile_block<G: Gather>(&mut self, gather: &mut G, prompt: &[u32], count: usize)
+        -> Result<([Run; 2], BlockProfile), Error<G::Error>>
+    {
+        let target = self.target.0.as_ptr();
+        let mut p = BlockProfile { blocks: [0; 2], queue_ns: [0; 2], ticks: [0; 10], levels: [0; 10], launches: [0; 10] };
+        let mut pass = |session: &mut Self, mode: u32| {
+            unsafe { bs_block_profile(target, mode) };
+            let run = session.generate(gather, Qkv::LongAttention, prompt, count);
+            let (mut blocks, mut queue) = ([0u32; 2], [0u64; 2]);
+            unsafe {
+                bs_block_profile_read(target, blocks.as_mut_ptr(), queue.as_mut_ptr(), p.ticks.as_mut_ptr(),
+                                      p.levels.as_mut_ptr(), p.launches.as_mut_ptr());
+                bs_block_profile(target, 0);
+            }
+            let at = mode as usize - 1;
+            (p.blocks[at], p.queue_ns[at]) = (blocks[at], queue[at]);
+            run
+        };
+        let plain = pass(self, 2)?;
+        let traced = pass(self, 1)?;
+        Ok(([plain, traced], p))
+    }
+
+    /// Time the launch control of a decode block, after the last model step.
+    pub fn launch_cost(&mut self) -> LaunchCost {
+        const SAMPLES: usize = 11;
+        let (mut wall, mut barriers) = ([0u64; 2 * SAMPLES], 0);
+        let launches = unsafe {
+            bs_launch_cost(self.target.0.as_ptr(), SAMPLES as u32, wall.as_mut_ptr(), &mut barriers)
+        };
+        LaunchCost { launches, barriers, wall_ns: [wall[..SAMPLES].to_vec(), wall[SAMPLES..].to_vec()] }
+    }
+
+    /// A conversation on the lists of `mode`, which is `Qkv::NarrowBlock` or
+    /// `Qkv::LongAttention`. `copy` and `wide` apply as in `generate`. Each round adds its tokens, then
+    /// `count` tokens follow the first prediction. The engines are reset once,
+    /// so a round reads only what is new. Returns the runs and the transcript.
+    pub fn chat<G: Gather>(&mut self, gather: &mut G, mode: Qkv, rounds: &[Vec<u32>], count: usize)
+        -> Result<(Vec<Run>, Vec<u32>), Error<G::Error>>
+    {
+        let total = rounds.iter().try_fold(0usize, |sum, r| sum.checked_add(r.len())?.checked_add(count)?.checked_add(1))
+            .unwrap_or(usize::MAX);
+        // The last token of the last reply is never read.
+        if self.capacity == SLOTS || !matches!(mode as u32, PREFILL | ATTENTION)
+            || (self.wide && !self.recorded_wide) || count == 0 || rounds.iter().any(Vec::is_empty)
+            || !(1..=self.capacity as usize + 1).contains(&total) || self.prepare_mtp_pool() == 0
+        {
+            return Err(Error::InvalidPrompt);
+        }
+        let rows = self.batch_rows();
+        if self.wide && self.rows && !rows { return Err(Error::InvalidPrompt); }
+        let target = self.target.0.as_ptr();
+        let draft = self.draft.0.as_ptr();
+        let (mut history, mut runs, mut past) = (Vec::new(), Vec::new(), Past::default());
+        for (i, round) in rounds.iter().enumerate() {
+            let begin = std::time::Instant::now();
+            history.extend_from_slice(round);
+            unsafe {
+                if i == 0 {
+                    bs_reset(target, self.initial.as_ptr(), self.initial.len(), mode as u32);
+                    bs_mtp_reset_mode(draft, self.mtp_initial.as_ptr(), self.mtp_initial.len(), 2);
+                }
+                let frames = bs_frames(target, size_of::<[Frame; 3]>() as u32).cast::<[Frame; 3]>();
+                let row = bs_frames(draft, size_of::<Row>() as u32).cast::<Row>();
+                assert!(!frames.is_null() && !row.is_null());
+                let reset_ns = begin.elapsed().as_nanos();
+                let run = super::resume(target, draft, &mut *frames, &mut *row, gather, &history, count,
+                                        true, &mut past, self.copy, self.wide, rows)?;
+                history.push(run.first);
+                history.extend_from_slice(&run.tokens);
+                runs.push(Run { reset_ns, ..run });
+            }
+        }
+        Ok((runs, history))
+    }
+
+    /// Serial greedy reference for a prompted run, outside any timing: the
+    /// first prediction and `count` more tokens from the one-position FP16
+    /// list. It checks the prefill and the speculative path against the
+    /// serial path of this runtime, not against another implementation.
+    pub fn reference<G: Gather>(&mut self, gather: &mut G, prompt: &[u32], count: usize)
+        -> Result<Vec<u32>, Error<G::Error>>
+    {
+        let mut winners = self.serial_winners(gather, prompt, count)?;
+        Ok(winners.split_off(prompt.len() - 1))
+    }
+
+    /// The same serial run with the winner after every input, so entry `n-1`
+    /// is the first prediction for the first `n` prompt tokens.
+    pub fn serial_winners<G: Gather>(&mut self, gather: &mut G, prompt: &[u32], count: usize)
+        -> Result<Vec<u32>, Error<G::Error>>
+    {
+        if prompt.is_empty() || prompt.len().saturating_add(count) > self.capacity as usize {
+            return Err(Error::InvalidPrompt);
+        }
+        let target = self.target.0.as_ptr();
+        let base = prompt.len() - 1;
+        let mut inputs = prompt.to_vec();
+        let mut winners = Vec::with_capacity(prompt.len() + count);
+        let mut frame = [0; 3456];
+        unsafe { bs_reset(target, self.initial.as_ptr(), self.initial.len(), KV16); }
+        for i in 0..=base + count {
+            gather.frame(&inputs[..=i], &mut frame).map_err(Error::Gather)?;
+            let mut next = u32::MAX;
+            unsafe {
+                super::bs_step(target, 1, u32::MAX, frame.as_ptr(), &mut next, std::ptr::null_mut());
+            }
+            if next >= super::VOCAB { return Err(Error::InvalidToken); }
+            winners.push(next);
+            if i >= base { inputs.push(next); }
+        }
+        Ok(winners)
+    }
+
+    fn run_variant<G: Gather>(&mut self, gather: &mut G, variant: u32, draft_mode: u32) -> Result<Trial, Error<G::Error>> {
         let target = self.target.0.as_ptr();
         let draft = self.draft.0.as_ptr();
         // The two distinct synchronous engines own their ingress buffers.
         // The exclusive session borrow keeps both alive until decode returns.
         unsafe {
             bs_reset(target, self.initial.as_ptr(), self.initial.len(), variant);
-            bs_mtp_reset_mode(draft, self.mtp_initial.as_ptr(), self.mtp_initial.len(), 1);
+            bs_mtp_reset_mode(draft, self.mtp_initial.as_ptr(), self.mtp_initial.len(), draft_mode);
             let frames = bs_frames(target, size_of::<[Frame; 3]>() as u32).cast::<[Frame; 3]>();
             let row = bs_frames(draft, size_of::<Row>() as u32).cast::<Row>();
             assert!(!frames.is_null() && !row.is_null());
@@ -344,3 +768,7 @@ impl Session<'_> {
         unsafe { bs_wait_mode(self.target.0.as_ptr(), mode as u32); }
     }
 }
+
+#[cfg(verify8)]
+#[path = "verify8.rs"]
+mod verify8;

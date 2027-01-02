@@ -3,6 +3,7 @@ import contextlib
 import hashlib
 import io
 import json
+import re
 import tempfile
 import unittest
 import zipfile
@@ -180,6 +181,61 @@ class BuildTest(unittest.TestCase):
                 self.assertLessEqual(set(note), build.FIELDS)
                 self.assertIn(note["backend"], ("cpu", "gpu"))
                 self.assertTrue("tok_s" in note or {"panel", "arm"} <= set(note))
+
+
+class LongRunTest(unittest.TestCase):
+    def test_long_runs_stay_out_of_the_short_series(self):
+        curated = json.loads((build.ROOT / "versions.json").read_text(encoding="utf-8"))
+        runs = build.long_runs(curated)
+        self.assertEqual(len(runs), len(curated["long_runs"]))
+        short = {run for version in curated["versions"] for run in version["runs"]}
+        for source, run in zip(curated["long_runs"], runs):
+            self.assertIn(str(source["run"]), curated["excluded"])
+            self.assertNotIn(source["run"], short)
+            self.assertNotIn("run", run)
+            self.assertEqual(len(run["decode_tok_s"]), len(run["first_token_s"]))
+            self.assertEqual(len(run["decode_tok_s"]), len(run["total_s"]))
+            self.assertLessEqual(run["accepted"], run["proposals"])
+            for first, rate, total in zip(run["first_token_s"], run["decode_tok_s"], run["total_s"]):
+                self.assertAlmostEqual(first + run["decode_tokens"] / rate, total, delta=0.01)
+        self.assertEqual(build.long_runs({}), [])
+
+    def test_other_engines_stay_out_of_the_version_series(self):
+        curated = json.loads((build.ROOT / "versions.json").read_text(encoding="utf-8"))
+        short = {run for version in curated["versions"] for run in version["runs"]}
+        for source, engine in zip(curated["other_engines"], build.other_engines(curated)):
+            self.assertIn(str(source["run"]), curated["excluded"])
+            self.assertNotIn(source["run"], short)
+            for key in ("serial_tok_s", "decode_tok_s", "long_decode_tok_s"):
+                self.assertGreater(engine[key], 0)
+            # The long test has the same size in both programs.
+            self.assertEqual([(r["prompt_tokens"], r["decode_tokens"]) for r in curated["long_runs"]],
+                             [(engine["prompt_tokens"], engine["decode_tokens"])] * len(curated["long_runs"]))
+            self.assertAlmostEqual(engine["prompt_tokens"] / engine["long_prompt_tok_s"], engine["first_token_s"], delta=0.01)
+            self.assertIn(str(source["run"]), engine["url"])
+        self.assertEqual(build.other_engines({}), [])
+
+    def test_engine_sizes_are_complete(self):
+        curated = json.loads((build.ROOT / "versions.json").read_text(encoding="utf-8"))
+        sizes = build.engine_sizes(curated)
+        self.assertIn(str(curated["engine_sizes"]["run"]), curated["excluded"])
+        self.assertIn(str(curated["engine_sizes"]["run"]), sizes["url"])
+        self.assertIn(str(curated["engine_sizes"]["bytespec_run"]), sizes["bytespec_url"])
+        self.assertEqual(sizes["bytespec_pr"], 239)
+        self.assertNotIn("run", sizes)
+        for row in sizes["rows"]:
+            for side in ("bytespec", "processor", "vulkan"):
+                self.assertTrue(row.get(side) is None or len(row[side]) == 3)
+        for answer in sizes["agreement"]:
+            self.assertLessEqual(answer["same"], answer["of"])
+        self.assertIsNone(build.engine_sizes({}))
+
+    def test_page_ids_are_unique_and_links_resolve(self):
+        page = (build.ROOT / "web" / "index.html").read_text(encoding="utf-8")
+        ids = re.findall(r' id="([^"]+)"', page)
+        self.assertEqual(len(ids), len(set(ids)))
+        for link in re.findall(r'href="#([^"]*)"', page):
+            self.assertIn(link, ids)
 
 
 if __name__ == "__main__":

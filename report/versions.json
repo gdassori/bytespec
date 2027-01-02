@@ -1,8 +1,233 @@
 {
   "excluded": {
+    "53242426651": "Search for the best llama.cpp settings, shown on the llama.cpp page",
     "52949097747": "Repeat of the KV comparison, already covered by PR 129",
     "52955960900": "Ideal-input verification, repeated by run 52956911310",
-    "52959845146": "Known-token replay of expert reuse"
+    "52959845146": "Known-token replay of expert reuse",
+    "53233809494": "Long prompt test, listed under long_runs",
+    "53237359186": "Long prompt test, listed under long_runs",
+    "52802251841": "llama.cpp, listed under other_engines",
+    "53263507484": "Long prompt test, listed under long_runs",
+    "53252864085": "llama.cpp, listed under engine_sizes",
+    "53274454819": "Long prompt test, listed under long_runs",
+    "53276693850": "Long prompt test, repeated by run 53278944178",
+    "53278944178": "Long prompt test, listed under long_runs"
+  },
+  "long_runs": [
+    {
+      "pr": 217,
+      "run": 53233809494,
+      "date": "2027-01-02",
+      "configuration": "overlap",
+      "prompt_tokens": 1000,
+      "decode_tokens": 256,
+      "prefill_tok_s": [
+        44.16344,
+        44.2257,
+        44.14272
+      ],
+      "first_token_s": [
+        22.679,
+        22.64,
+        22.67
+      ],
+      "decode_tok_s": [
+        28.1151,
+        28.28407,
+        28.50198
+      ],
+      "total_s": [
+        31.785,
+        31.691,
+        31.652
+      ],
+      "section_tok_s": [
+        26.36964,
+        29.70342,
+        28.13096,
+        28.98924
+      ],
+      "proposals": 202,
+      "accepted": 153
+    },
+    {
+      "pr": 219,
+      "run": 53237359186,
+      "date": "2027-01-02",
+      "configuration": "overlap",
+      "prompt_tokens": 1000,
+      "decode_tokens": 256,
+      "prefill_tok_s": [
+        49.86537,
+        49.3711,
+        49.39713
+      ],
+      "first_token_s": [
+        20.088,
+        20.283,
+        20.26
+      ],
+      "decode_tok_s": [
+        28.2565,
+        29.06871,
+        28.90945
+      ],
+      "total_s": [
+        29.148,
+        29.09,
+        29.115
+      ],
+      "section_tok_s": [
+        27.27044,
+        29.92213,
+        28.84918,
+        29.84425
+      ],
+      "proposals": 202,
+      "accepted": 153
+    },
+    {
+      "pr": 230,
+      "run": 53263507484,
+      "date": "2027-01-02",
+      "configuration": "narrow_mtp",
+      "prompt_tokens": 1000,
+      "decode_tokens": 256,
+      "prefill_tok_s": [
+        43.22969,
+        49.14202,
+        49.30838
+      ],
+      "first_token_s": [
+        23.219,
+        20.365,
+        20.297
+      ],
+      "decode_tok_s": [
+        27.5581,
+        28.41062,
+        28.6126
+      ],
+      "total_s": [
+        32.508,
+        29.376,
+        29.244
+      ],
+      "section_tok_s": [
+        26.96443,
+        29.08444,
+        28.86726,
+        28.85773
+      ],
+      "proposals": 202,
+      "accepted": 153
+    },
+    {
+      "pr": 236,
+      "run": 53274454819,
+      "date": "2027-01-02",
+      "configuration": "narrow_mtp, new attention",
+      "prompt_tokens": 1000,
+      "decode_tokens": 256,
+      "prefill_tok_s": [
+        54.50419,
+        54.25367,
+        54.18826
+      ],
+      "first_token_s": [
+        18.347,
+        18.432,
+        18.454
+      ],
+      "decode_tok_s": [
+        32.99782,
+        32.70285,
+        32.88139
+      ],
+      "total_s": [
+        26.105,
+        26.26,
+        26.24
+      ],
+      "proposals": 202,
+      "accepted": 153
+    },
+    {
+      "pr": 239,
+      "run": 53278944178,
+      "date": "2027-01-02",
+      "configuration": "narrow_mtp, all opt-in paths",
+      "prompt_tokens": 1000,
+      "decode_tokens": 256,
+      "prefill_tok_s": [
+        91.60971,
+        92.71009,
+        91.81446
+      ],
+      "first_token_s": [
+        10.916,
+        10.786,
+        10.892
+      ],
+      "decode_tok_s": [
+        35.17378,
+        35.1634,
+        34.80424
+      ],
+      "total_s": [
+        18.194,
+        18.067,
+        18.247
+      ],
+      "proposals": 202,
+      "accepted": 153
+    }
+  ],
+  "other_engines": [
+    {
+      "name": "llama.cpp, processor",
+      "run": 53242426651,
+      "settings": "6 threads, 2 draft tokens",
+      "serial_tok_s": 30.12548,
+      "decode_tok_s": 38.78351,
+      "long_decode_tok_s": 39.03057,
+      "long_prompt_tok_s": 160.82864,
+      "first_token_s": 6.21781,
+      "prompt_tokens": 1000,
+      "decode_tokens": 256
+    },
+    {
+      "name": "llama.cpp, Vulkan",
+      "run": 53242426651,
+      "settings": "2 draft tokens, short draft head, sampling on the GPU, graphics queue, graph order as built",
+      "serial_tok_s": 13.95204,
+      "decode_tok_s": 23.67348,
+      "long_decode_tok_s": 22.70183,
+      "long_prompt_tok_s": 214.26433,
+      "first_token_s": 4.66713,
+      "prompt_tokens": 1000,
+      "decode_tokens": 256
+    }
+  ],
+  "engine_sizes": {
+    "run": 53252864085,
+    "bytespec_run": 53278944178,
+    "trials": 3,
+    "rows": [
+      {"test": "Short test: 64 tokens, no prompt", "processor": [null, null, 37.4], "vulkan": [null, null, 24.2]},
+      {"test": "64 token prompt", "bytespec": [54.8, 1.17, null], "processor": [124.7, 0.51, null], "vulkan": [60.8, 1.05, null]},
+      {"test": "512 token prompt", "bytespec": [52.4, 9.77, null], "processor": [162.8, 3.14, null], "vulkan": [183.0, 2.80, null]},
+      {"test": "Long test: 1,000 token prompt, 256 tokens", "bytespec": [91.8, 10.9, 35.2], "processor": [158.9, 6.30, 38.9], "vulkan": [212.9, 4.70, 23.6]},
+      {"test": "10,000 token prompt, 1,000 tokens", "processor": null, "vulkan": [177.2, 56.4, 22.2]},
+      {"test": "Chat, first message: 443 tokens", "bytespec": [null, 5.04, null], "processor": [null, 2.79, null], "vulkan": [null, 2.67, null]},
+      {"test": "Chat, next three messages: 48 or 49 tokens each", "bytespec": [null, 0.70, null], "processor": [null, 0.47, null], "vulkan": [null, 1.42, null]},
+      {"test": "Chat, all four answers: 128 tokens each", "bytespec": [null, null, 29.4], "processor": [null, null, 35.8], "vulkan": [null, null, 22.8]}
+    ],
+    "agreement": [
+      {"name": "llama.cpp, Vulkan, in 32-bit arithmetic", "same": 256, "of": 257},
+      {"name": "llama.cpp, Vulkan, best settings", "same": 253, "of": 257},
+      {"name": "llama.cpp, processor, best settings", "same": 249, "of": 257}
+    ]
   },
   "versions": [
     {
@@ -568,6 +793,153 @@
       "protocol": "B3",
       "panel": "mtp",
       "arm": "qkv2_s3072"
+    },
+    {
+      "pr": 200,
+      "runs": [
+        53214821156,
+        53215264257
+      ],
+      "title": "Independent projections without barriers",
+      "milestone": "No barriers",
+      "note": "Projections that read the same input and write separate outputs can now overlap. Removing 90 barriers won 10 of 12 paired comparisons and saved about 1.5 ms per verification block.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp",
+      "arm": "join_all"
+    },
+    {
+      "pr": 203,
+      "runs": [
+        53217865354,
+        53218313144
+      ],
+      "title": "Mixer weights in one allocation",
+      "milestone": "Weight pool",
+      "note": "The weights of both mixers sit in one 2 MiB aligned allocation instead of one allocation per matrix. This won all 12 paired comparisons and saved about 4.7 ms per verification block.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp",
+      "arm": "pool_both"
+    },
+    {
+      "pr": 204,
+      "runs": [
+        53219935313,
+        53220368891
+      ],
+      "title": "Shared expert and SSM output weights in the pool",
+      "note": "The shared expert and the SSM output projection now use the same allocation as the mixers. Together they won all 12 paired comparisons and saved about 2.7 ms per verification block. Most of the gain comes from the shared expert.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp",
+      "arm": "pool_ssm"
+    },
+    {
+      "pr": 206,
+      "runs": [
+        53223829595,
+        53224272380
+      ],
+      "title": "Shared and routed experts run together",
+      "milestone": "Parallel experts",
+      "note": "The shared expert now overlaps with the router and the routed experts, which removes 240 more barriers per verification block. It won all 12 paired comparisons. Sharing identical input transforms as well gave no consistent further gain.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp",
+      "arm": "overlap"
+    },
+    {
+      "pr": 210,
+      "runs": [
+        53225232150
+      ],
+      "title": "Longer contexts, same speed",
+      "note": "The program can now hold up to 2,048 positions instead of 65. This run repeats the 64-token test with the new code and shows no visible slowdown.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp",
+      "arm": "overlap"
+    },
+    {
+      "pr": 212,
+      "runs": [
+        53228846260,
+        53228886432
+      ],
+      "title": "Draft model weights in one allocation",
+      "milestone": "Draft pool",
+      "note": "The 20 matrices of the draft model now share one allocation too. This won 11 of 12 paired comparisons and saved about 1.5 ms of draft time per verification block. The separate copy takes 941 MiB more memory in this test.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp",
+      "arm": "pool_mtp"
+    },
+    {
+      "pr": 213,
+      "runs": [
+        53231937957,
+        53231973901
+      ],
+      "title": "Router weights in one allocation",
+      "note": "The 40 small matrices that choose the experts now share one allocation. This won 10 of 12 paired comparisons and saved about 1.2 ms of checking per verification block, for 40 MiB more memory. This comparison used the original draft allocations.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp",
+      "arm": "pool_router"
+    },
+    {
+      "pr": 215,
+      "runs": [
+        53232663998,
+        53232721900
+      ],
+      "title": "Block reads for the small matrices",
+      "milestone": "Narrow block reads",
+      "note": "The mixer output, the shared expert inputs and the router now read their weights in whole blocks, one step ahead of the calculation. This won 11 of 12 paired comparisons and saved about 1.9 ms per verification block. This comparison used the original router and draft allocations.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp",
+      "arm": "narrow_block"
+    },
+    {
+      "pr": 216,
+      "runs": [
+        53234919864,
+        53234960299
+      ],
+      "title": "Block reads with the draft weight pool",
+      "note": "All three configurations in this test use the draft weight pool. Adding the block reads won 10 of 12 paired comparisons and saved about 2.3 ms per verification block. Adding the router pool instead won all 12 and saved about 1.6 ms. Block reads and the router pool have not been tested together.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp",
+      "arm": "narrow_mtp"
+    },
+    {
+      "pr": 220,
+      "runs": [
+        53238270440,
+        53238359834
+      ],
+      "title": "Block reads and router pool together",
+      "note": "First test of the two changes together, over two sessions. The combination won only 6 of 12 paired comparisons against block reads alone, so it shows no clear gain. The version with block reads alone stays our reference.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp",
+      "arm": "narrow_router_mtp"
+    },
+    {
+      "pr": 218,
+      "runs": [
+        53240972512,
+        53241015428
+      ],
+      "title": "Mixer rows split by position",
+      "note": "Each of the three checked positions runs in its own GPU thread for one group of matrices. It won only 6 of 12 paired comparisons against the reference, so it shows no gain and stays off. The reference is block reads alone.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp",
+      "arm": "narrow_split_mtp"
     }
   ]
 }

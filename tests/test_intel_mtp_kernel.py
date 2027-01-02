@@ -46,7 +46,8 @@ class MtpKernels(unittest.TestCase):
                         "-I", str(path), str(root / "tests/mtp_kernel_host.c"), "-lm", "-o", str(lib)],
                        check=True, timeout=30)
         cls.lib = ct.CDLL(str(lib))
-        for fn, args in ((cls.lib.ingress, [ct.c_void_p]), (cls.lib.embeddings, [ct.c_char_p, ct.c_uint32]),
+        for fn, args in ((cls.lib.ingress, [ct.c_void_p]), (cls.lib.stage, [ct.c_void_p]),
+                         (cls.lib.embeddings, [ct.c_char_p, ct.c_uint32]),
                          (cls.lib.select_tokens, [ct.c_uint32])):
             fn.restype = None
             fn.argtypes = [ct.c_void_p]*2 + args
@@ -88,6 +89,25 @@ class MtpKernels(unittest.TestCase):
                     self.assertTrue(all(map(math.isfinite, actual)))
                     error = max(abs(v/rms*gains[start+j] - actual[j]) for j, v in enumerate(x))
                     self.assertLess(error, 2e-6)
+
+    def test_stage_uploads_one_row_of_a_window(self):
+        # mtp_stage must leave the arena as the upload of bs_mtp_step does:
+        # the position, a zero update and the bits of that row's state.
+        rng = Random(2480)
+        edges = [0.0, -0.0, 2**-149, -2**-126, 3.4e38, -1.0]
+        states = array("f", (rng.choice(edges) if rng.randrange(8) == 0 else rng.uniform(-9, 9)
+                             for _ in range(16 * 8192)))
+        hidden = 11
+        clean = array("f", [-13.0]) * (hidden + 8192 + 9)
+        for row, position in ((0, 0), (5, 1234), (15, 16777215)):
+            a = array("f", clean)
+            p = (ct.c_uint32 * 32)(hidden, row, position)
+            self.lib.stage(a.buffer_info()[0], p, states.buffer_info()[0])
+            expected = array("f", clean)
+            expected[0], expected[1] = float(position), 0.0
+            expected[hidden:hidden+8192] = states[row*8192:(row+1)*8192]
+            self.assertEqual(a.tobytes(), expected.tobytes())
+            self.assertEqual(int(a[0]), position)
 
     def test_corrected_pair_running_mean_and_reset(self):
         rng = Random(271)

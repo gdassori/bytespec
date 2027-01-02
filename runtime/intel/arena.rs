@@ -2,7 +2,7 @@
 //! recycled between residuals, but its historical low watermark is reserved.
 use std::{collections::BTreeMap, io};
 
-const LIMIT: usize = 66 * 1024 * 1024;
+const LIMIT: usize = (if cfg!(verify8) { 132 } else { 66 }) * 1024 * 1024;
 
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid Intel arena allocation")
@@ -14,6 +14,7 @@ pub struct Arena {
     floor: usize,
     slots: BTreeMap<String, (u32, usize, bool)>,
     states: Vec<(u32, usize)>,
+    extra: usize,
 }
 
 impl Default for Arena {
@@ -24,6 +25,7 @@ impl Default for Arena {
             floor: LIMIT,
             slots: BTreeMap::new(),
             states: Vec::new(),
+            extra: 0,
         }
     }
 }
@@ -56,6 +58,14 @@ impl Arena {
         Ok(base)
     }
 
+    /// Take scratch below every address used so far. It cannot alias the
+    /// recycled temporaries, which stay above the previous watermark.
+    pub fn private(&mut self, n: usize) -> io::Result<u32> {
+        if n == 0 || n > self.floor - self.initial.len() { return Err(invalid()); }
+        self.floor -= n;
+        Ok(self.floor as u32)
+    }
+
     pub fn recycle(&mut self) { self.top = LIMIT; }
 
     pub fn state(&mut self, name: &str, n: usize) -> io::Result<u32> {
@@ -66,6 +76,22 @@ impl Arena {
         self.slots.insert(name.into(), (offset, n, true));
         self.states.push((offset, n));
         Ok(offset)
+    }
+
+    /// Floats above LIMIT that the engine must add to its arena.
+    pub fn extra(&self) -> usize { self.extra }
+
+    /// Position rows of a long context. They live above LIMIT and start at
+    /// zero, outside `initial` and `states`. The base arena keeps its size.
+    pub fn high(&mut self, name: &str, n: usize) -> io::Result<u32> {
+        if let Some(&(offset, size, state)) = self.slots.get(name) {
+            return if state && n == size && offset as usize >= LIMIT { Ok(offset) } else { Err(invalid()) };
+        }
+        let start = LIMIT + self.extra;
+        if n == 0 || n > u32::MAX as usize - start { return Err(invalid()); }
+        self.extra += n;
+        self.slots.insert(name.into(), (start as u32, n, true));
+        Ok(start as u32)
     }
 
     pub fn constant(&mut self, name: &str, values: &[f32]) -> io::Result<u32> {
@@ -96,4 +122,23 @@ fn scratch_reuse_preserves_old_programs() {
     assert_eq!(arena.constant("scale", &[1., 2.]).unwrap(), 6);
     assert!(arena.scratch(usize::MAX, 3, 2).is_err());
     assert_eq!(arena.scratch(2, 3, 2).unwrap() as usize, LIMIT - 12);
+    let used = arena.initial().len();
+    assert_eq!(arena.high("rows", 5).unwrap() as usize, LIMIT);
+    assert_eq!(arena.high("more", 3).unwrap() as usize, LIMIT + 5);
+    assert_eq!(arena.high("rows", 5).unwrap() as usize, LIMIT);
+    assert!(arena.high("rows", 6).is_err());
+    assert!(arena.high("kv", 4).is_err());
+    assert!(arena.high("huge", u32::MAX as usize - LIMIT - 7).is_err());
+    assert_eq!((arena.extra(), arena.initial().len(), arena.states().len()), (8, used, 1));
+}
+
+#[test]
+fn private_scratch_stays_below_recycled_temporaries() {
+    let mut arena = Arena::default();
+    assert_eq!(arena.scratch(100, 1, 1).unwrap() as usize, LIMIT - 100);
+    arena.recycle();
+    assert_eq!(arena.private(40).unwrap() as usize, LIMIT - 140);
+    assert!(arena.private(0).is_err());
+    assert!(arena.private(LIMIT - 141).is_err());
+    assert_eq!(arena.private(LIMIT - 142).unwrap(), 2);
 }

@@ -9,7 +9,12 @@
 #include <time.h>
 
 typedef uint32_t U;
-enum { ARENA = 66u*1024*1024, FRAME = 3456, HIDDEN = 8192, VOCAB = 248320,
+#ifdef BS_VERIFY8
+enum { ROLLBACK = 8, WINDOW = 8, ARENA = 132u*1024*1024 };
+#else
+enum { ROLLBACK = 4, WINDOW = 16, ARENA = 66u*1024*1024 };
+#endif
+enum { FRAME = 3456, HIDDEN = 8192, VOCAB = 248320,
        MAX_MAT = 1024, MAX_OP = 4096, PARAMS = 32, ROUTE_GU = 89,
        DENSE66 = 90, WIDE66 = 91, QUAD_MAT = 92, GROUP = 93,
        GROUP_DOWN = 94, GROUP_GU = 95, MTP_PAIR = 96,
@@ -18,10 +23,20 @@ enum { ARENA = 66u*1024*1024, FRAME = 3456, HIDDEN = 8192, VOCAB = 248320,
        GROUP_GU2 = 106, TILE3_BLOCK = 107, TILE3_QKV = 108, TILE3_MIXER = 109,
        GROUP_DOWN4 = 110, GROUP_GU2_BLOCK = 111, MAT8_QUAD = 112,
        DELTA16_B3 = 113, TILE3_PLANES_BLOCK = 114, GROUP_GU_WG32 = 115, QKV4_ADJACENT = 116, QKV4_STRIPED = 117,
-       QKV2_S3072 = 118, QKV2_S6144 = 119, MIX_S2048 = 120, MIX_S4096 = 121, GROUP_GU_S256 = 122, KERNELS = GROUP_GU_S256,
+       QKV2_S3072 = 118, QKV2_S6144 = 119, MIX_S2048 = 120, MIX_S4096 = 121, GROUP_GU_S256 = 122,
+       DENSE3_BLOCK = 123, ROUTER3_BLOCK = 124, DENSE3_SPLIT = 125, PREFETCH_LINES = 126, MTP_KV_PRIME_KERNEL = 127,
+       ATTENTION_SCORES = 128, ATTENTION_VALUES = 129, DENSE_W8 = 130, DENSE_W16 = 131,
+       EXPERT_ITEMS = 132, WIDE_GU = 133, WIDE_DOWN = 134, DELTA16_WIDE = 135, ROUTER_WIDE = 136,
+       ATTENTION_SCORES_WIDE = 137, ATTENTION_VALUES_WIDE = 138, MTP_STAGE = 139, DENSE_R2W8 = 140, KERNELS = DENSE_R2W8,
        SIGNED_LIMIT = 1536u*1024*1024,
        LAYERS = 40, ROUTE_WORDS = 64*LAYERS,
-       EMBED = 17, WINNER = 18, CONTROL = 19, MAT_BASE = 20 };
+       SLOTS = 65, MAX_CONTEXT = 2048, ROW_FLOATS = HIDDEN + 2*512*LAYERS,
+       ATTENTION_LAYERS = 10, ATTENTION_SCRATCH = 144*MAX_CONTEXT,
+       WIDE_ATTENTION_SCRATCH = 768*MAX_CONTEXT,
+       EMBED = 17, WINNER = 18, CONTROL = 19, MAT_BASE = 20,
+       // A wide prompt window: positions, Z groups of its experts and the
+       // four item words of each of its slots.
+       WINDOW_Z = 32, ITEM_WORDS = 4*8*WINDOW };
 // Timestamped replays have their own lists. The throughput lists contain
 // no instrumentation. Paired verification stays separate from greedy trials.
 enum { BASELINE, PAIRED, TUNED, HALF_INPUT, KV16, RESTORE_SHARED, RESTORE_MIXER, RESTORE_BOTH,
@@ -43,11 +58,21 @@ enum { BASELINE, PAIRED, TUNED, HALF_INPUT, KV16, RESTORE_SHARED, RESTORE_MIXER,
        TRIPLE_DM_QKV_FIXED, TRIPLE_DM_QKV_BLOCK, TRIPLE_QKV4_ADJACENT, TRIPLE_QKV4_STRIPED,
        TRIPLE_QKV2_S3072, TRIPLE_QKV2_S6144, TRIPLE_MIX_S2048, TRIPLE_MIX_S4096,
        TRIPLE_QGU_BLOCK, TRIPLE_QGU_S256, TRIPLE_JOIN_SHARED, TRIPLE_JOIN_ALL,
-       TRIPLE_POOL_UP, TRIPLE_POOL_BOTH, TRIPLE_POOL_SHARED, TRIPLE_POOL_SSM, LISTS,
-       MTP_FULL = LISTS, MTP_PRIME, MTP_QUAD_FULL, MTP_QUAD_PRIME, ALL_LISTS };
+       TRIPLE_POOL_UP, TRIPLE_POOL_BOTH, TRIPLE_POOL_SHARED, TRIPLE_POOL_SSM,
+       TRIPLE_OVERLAP, TRIPLE_OVERLAP_ONCE, TRIPLE_POOL_ROUTER, TRIPLE_NARROW_BLOCK, TRIPLE_NARROW_ROUTER,
+       TRIPLE_NARROW_SPLIT, TRIPLE_PREFETCH, TRIPLE_ATTENTION, LISTS,
+       MTP_FULL = LISTS, MTP_PRIME, MTP_QUAD_FULL, MTP_QUAD_PRIME, MTP_POOL_FULL, MTP_POOL_PRIME,
+       MTP_POOL_KV_PRIME, HEADLESS, HEADLESS_ATTENTION, WIDE16, MTP_PRIME_ROWS, WIDE16_TRACE, BLOCK_TRACE, ALL_LISTS };
+// Operation classes of the wide profile (GUI-248), and the queue time after them.
+enum { WIDE_DENSE, WIDE_ROUTER, WIDE_EXPERTS, WIDE_ATTENTION, WIDE_STATE, WIDE_SMALL, WIDE_CLASSES };
+// Level classes of the block profile (GUI-165), in rising precedence: a
+// level of joined launches takes the highest class among them. The router
+// level holds the shared gate and up, the expert gate/up level the shared down.
+enum { BLOCK_SMALL, BLOCK_STATE, BLOCK_DENSE, BLOCK_ROUTER, BLOCK_MIXER, BLOCK_QKV, BLOCK_ATTENTION,
+       BLOCK_EXPERT_DOWN, BLOCK_EXPERT_GU, BLOCK_HEAD, BLOCK_CLASSES };
 enum { MTP_PREFIX = 12, MTP_COMMANDS = 41, MTP_ROW = 1280, MTP_ROWS = 40960,
        MTP_HC_BYTES = HIDDEN*sizeof(float), MTP_FRAME_BYTES = MTP_ROW+3*MTP_HC_BYTES };
-_Static_assert(MTP_FRAME_BYTES >= 4*FRAME && MTP_ROW % 64 == 0 && sizeof(float) == 4,
+_Static_assert(MTP_FRAME_BYTES >= WINDOW*FRAME && MTP_ROW % 64 == 0 && sizeof(float) == 4,
                "Invalid shared frame layout");
 
 static int is_quad_trace(U variant) {
@@ -76,12 +101,12 @@ static int is_triple_trace(U variant) {
 
 static int is_triple(U variant) {
     return (variant >= TRIPLE_BASE && variant <= TRACE_TRIPLE_BOTH) ||
-           (variant >= TRIPLE_GU2 && variant <= TRIPLE_POOL_SSM);
+           (variant >= TRIPLE_GU2 && variant <= TRIPLE_ATTENTION);
 }
 
 static int is_down4(U variant) {
     return variant == TRIPLE_DOWN4 || variant == TRACE_DOWN4 ||
-           (variant >= TRIPLE_SELECTIVE4 && variant <= TRIPLE_POOL_SSM);
+           (variant >= TRIPLE_SELECTIVE4 && variant <= TRIPLE_ATTENTION);
 }
 
 static int is_fixed(U variant) {
@@ -89,13 +114,13 @@ static int is_fixed(U variant) {
 }
 
 static int is_selective(U variant) {
-    return variant >= TRIPLE_SELECTIVE && variant <= TRIPLE_POOL_SSM;
+    return variant >= TRIPLE_SELECTIVE && variant <= TRIPLE_ATTENTION;
 }
 
 static int uses_fixed_delta(U variant) {
     return variant == TRIPLE_QKV_DELTA || variant == TRACE_QKV_DELTA ||
            variant == TRIPLE_DELTA_MIXER || variant == TRACE_DELTA_MIXER ||
-           variant == TRIPLE_GU_WG32 || (variant >= TRIPLE_DM_QKV_FIXED && variant <= TRIPLE_POOL_SSM);
+           variant == TRIPLE_GU_WG32 || (variant >= TRIPLE_DM_QKV_FIXED && variant <= TRIPLE_ATTENTION);
 }
 
 static int is_block_gate_up(U variant) {
@@ -150,11 +175,32 @@ typedef struct {
     ze_kernel_handle_t kernels[KERNELS+1];
     Matrix matrices[MAX_MAT];
     void *signed_weights[MAX_MAT];
-    unsigned char *mix_pool, *extra_pool;
+    unsigned char *mix_pool, *extra_pool, *router_pool;
+    U *prefetch_sink;
+    float *attention, *wide_attention;
     void *pooled[MAX_MAT];
     U count, ordinal, hidden, winners, cursor, chosen, last_target, verifying, dispatches[ALL_LISTS];
     U mtp_perm, mtp_scores, mtp_updates, mtp_last_update, mtp_quad;
-    Command mtp_prefix[MTP_PREFIX];
+    U context, extra, headless_base, wide_hidden;
+    U *wide_params, *items;
+    // The profile of the wide list: on or off, the class of each command,
+    // and the ticks, launches and queue time summed over `wide_windows`.
+    U wide_profile, wide_windows, wide_launches[WIDE_CLASSES];
+    unsigned char wide_class[MAX_OP];
+    uint64_t wide_ticks[WIDE_CLASSES+1];
+    // The profile of the decode list: 1 runs the twin with timestamps, 2
+    // only adds the queue time of the plain list. Then the class and the
+    // launches of each level, and the sums over `block_count[mode-1]` blocks.
+    U block_mode, block_now, block_levels, block_count[2];
+    unsigned char block_class[MAX_OP], block_launches[MAX_OP];
+    uint64_t block_ticks[BLOCK_CLASSES], block_queue[2];
+    Command mtp_prefix[MTP_PREFIX], mtp_program[MTP_COMMANDS];
+    unsigned char *mtp_pool;
+    size_t mtp_pool_bytes;
+    // Inputs of MTP_PRIME_ROWS: WINDOW token rows, states and stage parameters.
+    unsigned char *prime_rows;
+    float *prime_states;
+    U *prime_params, prime_pooled;
     uint64_t *timestamps;
     U *params, *routes;
     unsigned char *frames;
@@ -173,6 +219,16 @@ static void *shared_aligned(Engine *e, size_t bytes, size_t alignment) {
 
 static void *shared(Engine *e, size_t bytes) {
     return shared_aligned(e, bytes, 64);
+}
+
+// Zero selects the 65 slots of TG64. A long context keeps its position
+// rows in extra floats above ARENA, so every other bound stays unchanged.
+static U context_rows(const Engine *e) {
+    return e->context ? e->context : SLOTS;
+}
+
+static size_t arena_floats(const Engine *e) {
+    return (size_t)ARENA + e->extra;
 }
 
 Engine *bs_create(U hidden, U winners, uint64_t *info) {
@@ -198,12 +254,27 @@ Engine *bs_create(U hidden, U winners, uint64_t *info) {
     ZE(zeCommandQueueCreate(e->ctx, e->dev, &qd, &e->queue));
     e->arena = shared(e, sizeof(float)*ARENA);
     e->frames = shared(e, MTP_FRAME_BYTES);
-    e->params = shared(e, ALL_LISTS*MAX_OP*PARAMS*sizeof(U));
+    // The headless list binds the parameters of its base list.
+    e->params = shared(e, HEADLESS*MAX_OP*PARAMS*sizeof(U));
     e->routes = shared(e, ROUTE_WORDS*sizeof(U));
     e->timestamps = shared(e, (MAX_OP+1)*sizeof(uint64_t));
     e->hidden = hidden;
     e->winners = winners;
     return e;
+}
+
+// Call once, before recording any list. Attention op12 scores at most
+// MAX_CONTEXT positions, which must match BS_CONTEXT in ops.cl.
+void bs_context(Engine *e, U rows, U extra) {
+    if (!e || !e->arena || e->context || e->extra || rows < SLOTS || rows > MAX_CONTEXT ||
+        extra > rows*ROW_FLOATS) fail("Invalid context capacity");
+    for (U i=0; i<ALL_LISTS; ++i) if (e->lists[i]) fail("Context set after recording");
+    if (extra) {
+        ZE(zeMemFree(e->ctx, e->arena));
+        e->arena = shared(e, sizeof(float)*((size_t)ARENA + extra));
+    }
+    e->context = rows;
+    e->extra = extra;
 }
 
 // Read at most 8 MiB at a time. In particular, never materialize a second
@@ -297,12 +368,29 @@ static ze_kernel_handle_t get_kernel(Engine *e, U op) {
         else if (op == TILE3_BLOCK) strcpy(name, "tile3_block");
         else if (op == MTP_PAIR) strcpy(name, "mtp_pair");
         else if (op == MAT8_QUAD) strcpy(name, "mat8_quad");
+        else if (op == DENSE3_BLOCK) strcpy(name, "dense3_block");
+        else if (op == ROUTER3_BLOCK) strcpy(name, "router3_block");
+        else if (op == DENSE3_SPLIT) strcpy(name, "dense3_split");
+        else if (op == PREFETCH_LINES) strcpy(name, "prefetch_lines");
+        else if (op == MTP_KV_PRIME_KERNEL) strcpy(name, "mtp_kv_prime");
+        else if (op == MTP_STAGE) strcpy(name, "mtp_stage");
+        else if (op == ATTENTION_SCORES) strcpy(name, "attention_scores");
+        else if (op == ATTENTION_VALUES) strcpy(name, "attention_values");
+        else if (op == DENSE_W8) strcpy(name, "dense_w8");
+        else if (op == DENSE_R2W8) strcpy(name, "dense_r2w8");
+        else if (op == EXPERT_ITEMS) strcpy(name, "expert_items");
+        else if (op == WIDE_GU) strcpy(name, "wide_gu");
+        else if (op == WIDE_DOWN) strcpy(name, "wide_down");
+        else if (op == DELTA16_WIDE) strcpy(name, "delta16_wide");
+        else if (op == ROUTER_WIDE) strcpy(name, "router_wide");
+        else if (op == ATTENTION_SCORES_WIDE) strcpy(name, "attention_scores_wide");
+        else if (op == ATTENTION_VALUES_WIDE) strcpy(name, "attention_values_wide");
         else if (op >= MAT_BASE) snprintf(name, sizeof(name), "mat%u", op-MAT_BASE);
         else snprintf(name, sizeof(name), "op%u", op);
         ze_kernel_desc_t desc = {.stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName=name};
         ZE(zeKernelCreate(e->module, &desc, &e->kernels[op]));
         U size = op == WINNER ? 1 : (op == GROUP || op == GROUP_GU_WG32 || tiled_triple(op) || op == TILE4) ? 32 :
-                 op == WIDE66 || op == MTP_PAIR || op < CONTROL ? 128 : 16;
+                 op == WIDE66 || op == MTP_PAIR || op == MTP_KV_PRIME_KERNEL || op == MTP_STAGE || op < CONTROL ? 128 : 16;
         ZE(zeKernelSetGroupSize(e->kernels[op], size, 1, 1));
         ZE(zeKernelSetArgumentValue(e->kernels[op], 0, sizeof(e->arena), &e->arena));
     }
@@ -326,7 +414,8 @@ static ze_kernel_handle_t bind_gate_up(Engine *e, const Command *cmd, U *p, U ba
     if (block_input && (!paired || !members)) fail("Invalid block gate/up binding");
     if (wg32 && (!paired || block_input || !members)) fail("Invalid gate/up WG32 mode");
     if (striped && (!paired || block_input || !members || wg32)) fail("Invalid striped gate/up mode");
-    const U op = striped ? GROUP_GU_S256 : wg32 ? GROUP_GU_WG32 : paired ? (block_input ? GROUP_GU2_BLOCK : GROUP_GU2) :
+    // The recorder of a wide window sets tag 2: `members` are its items.
+    const U op = p[20] == 2 ? WIDE_GU : striped ? GROUP_GU_S256 : wg32 ? GROUP_GU_WG32 : paired ? (block_input ? GROUP_GU2_BLOCK : GROUP_GU2) :
                          members ? GROUP_GU : ROUTE_GU;
     ze_kernel_handle_t kernel = bind_kernel(e, op, p, NULL);
     for (U j=0; j<4; j++) {
@@ -419,7 +508,7 @@ static void check_mtp(const Engine *e, const Command *c, U count) {
         case 11:
             ok = span(p[0], 8192) && span(p[1], 512) && span(p[2], 512) &&
                  span(p[3], 256) && span(p[4], 256) && span(p[5], 4096) &&
-                 span(p[6], 2*65*512) && p[11] == 64 && p[13] == c[0].p[4];
+                 span(p[6], 2*context_rows(e)*512) && p[11] == 64 && p[13] == c[0].p[4];
             break;
         case 12:
             ok = p[0] == c[11].p[5] && p[1] == c[11].p[0] &&
@@ -450,12 +539,12 @@ static U delta16_width(U variant) {
 // Alpha and beta are either separate or interleaved at a 64-float stride.
 static void check_delta16(const Command *cmd, U width) {
     const U *p = cmd->p;
-    if ((width != 3 && width != 4) || cmd->op != 9 ||
+    if ((width != 3 && width != 4 && width != WINDOW) || cmd->op != 9 ||
         cmd->x != 4096 || cmd->y != 1 || cmd->z != 1 ||
         p[8] != 128 || p[9] != 16 || p[10] != 32 || p[11] != width ||
         (p[3] != 32 && p[3] != 64) || !span(p[0], width*8192) ||
         !span(p[1], (width-1)*p[3]+32) || !span(p[2], (width-1)*p[3]+32) ||
-        !span(p[4], 32) || !span(p[5], 32) || !span(p[6], 4*4096*128) ||
+        !span(p[4], 32) || !span(p[5], 32) || !span(p[6], ROLLBACK*4096*128) ||
         !span(p[7], width*4096)) fail("Invalid SIMD16 delta geometry");
 }
 
@@ -471,7 +560,7 @@ static int ssm_qkv(U width, U rows) {
 static U selective_tile(U variant, U width, U rows) {
     const int mixer_reads = variant == TRIPLE_MIXER_READS || variant == TRACE_MIXER_READS ||
                             variant == TRIPLE_DELTA_MIXER || variant == TRACE_DELTA_MIXER ||
-           variant == TRIPLE_GU_WG32 || (variant >= TRIPLE_DM_QKV_FIXED && variant <= TRIPLE_POOL_SSM);
+           variant == TRIPLE_GU_WG32 || (variant >= TRIPLE_DM_QKV_FIXED && variant <= TRIPLE_ATTENTION);
     if (mixer_up(width, rows)) {
         if (variant == TRIPLE_MIX_S2048) return MIX_S2048;
         if (variant == TRIPLE_MIX_S4096) return MIX_S4096;
@@ -480,7 +569,7 @@ static U selective_tile(U variant, U width, U rows) {
     if (ssm_qkv(width, rows)) {
         if (variant == TRIPLE_QKV2_S3072 || variant == TRIPLE_MIX_S2048 || variant == TRIPLE_MIX_S4096 ||
             variant == TRIPLE_QGU_BLOCK || variant == TRIPLE_QGU_S256 ||
-            (variant >= TRIPLE_JOIN_SHARED && variant <= TRIPLE_POOL_SSM)) return QKV2_S3072;
+            (variant >= TRIPLE_JOIN_SHARED && variant <= TRIPLE_ATTENTION)) return QKV2_S3072;
         if (variant == TRIPLE_QKV2_S6144) return QKV2_S6144;
         if (variant == TRIPLE_QKV4_ADJACENT) return QKV4_ADJACENT;
         if (variant == TRIPLE_QKV4_STRIPED) return QKV4_STRIPED;
@@ -638,6 +727,87 @@ static int mixer_down(Matrix m) {
     return m.width == 8192 && (m.rows == 260 || m.rows == 256);
 }
 
+// The narrow list is the overlap list with block loads in the mixer down,
+// shared gate/up and binary16 router kernels. Grids and weights stay.
+// `shared` is the recorder tag of the shared expert projections.
+static int uses_narrow(U variant) {
+    return variant == TRIPLE_NARROW_BLOCK || variant == TRIPLE_NARROW_ROUTER ||
+           variant == TRIPLE_NARROW_SPLIT || variant == TRIPLE_PREFETCH ||
+           variant == TRIPLE_ATTENTION;
+}
+
+// The attention list is the narrow list with two launches in the place of
+// every op12: attention_scores on one subgroup per 16 context positions,
+// position of the block and KV head, then attention_values on the grid of
+// op12. Both take the parameters of op12 and a scratch outside the arena.
+// The list has its own headless twin, so both can prefill in one session.
+static U headless_list(U variant) {
+    return variant == TRIPLE_ATTENTION ? HEADLESS_ATTENTION : HEADLESS;
+}
+
+static ze_group_count_t attention_grid(const Engine *e, U batch) {
+    return (ze_group_count_t){(context_rows(e)+15)/16, batch, 2};
+}
+
+static int uses_router_pool(U variant) {
+    return variant == TRIPLE_POOL_ROUTER || variant == TRIPLE_NARROW_ROUTER;
+}
+
+// The split list is the narrow list with one subgroup per position of
+// each mixer down row. Only that projection launches alone.
+static U narrow_block(U variant, U op, Matrix m, int shared) {
+    if (!uses_narrow(variant)) return op;
+    if (op == ROUTER3 && m.kind == 1) return ROUTER3_BLOCK;
+    if (op == DENSE3 && mixer_down(m))
+        return variant == TRIPLE_NARROW_SPLIT ? DENSE3_SPLIT : DENSE3_BLOCK;
+    if (op == DENSE3 && shared && m.width == 2048 && m.rows == 512) return DENSE3_BLOCK;
+    return op;
+}
+
+// The prefetch list is the narrow list with one more launch beside every
+// mixer down. That launch loads one byte of each 64-byte line of the mixer
+// up matrix that follows, while mixer down leaves memory bandwidth unused.
+// It writes only to its own sink, so it depends on no other command.
+enum { PREFETCH_LINE = 64, PREFETCH_LOADS = 8, PREFETCH_GROUPS = 2048,
+       PREFETCH_BYTES = 16u*1024*1024 };
+
+// One SIMD16 subgroup per group, PREFETCH_LOADS loads per lane. The load
+// after the last line start is the last byte of the matrix.
+static U prefetch_groups(size_t bytes) {
+    if (!bytes || bytes > PREFETCH_BYTES) fail("Invalid prefetch size");
+    const U loads = (U)((bytes-1)/PREFETCH_LINE) + 2, group = 16*PREFETCH_LOADS;
+    return (loads + group-1) / group;
+}
+
+// The mixer up projection to prefetch beside command `i`, or NULL. Between
+// a mixer down and its mixer up the graph has only the input transform.
+static const Command *prefetch_target(const Engine *e, U variant, U count,
+                                      const Command *commands, U i) {
+    const Command *c = commands+i;
+    if (variant != TRIPLE_PREFETCH || c->op != 16 || c->weight >= e->count ||
+        e->matrices[c->weight].kind != 66 || !mixer_down(e->matrices[c->weight])) return NULL;
+    if (count < 4 || i >= count-3 || c[1].op != 1 || c[2].op != 4 || c[3].op != 16 ||
+        c[3].weight >= e->count) fail("Missing prefetch target");
+    const Matrix m = e->matrices[c[3].weight];
+    if (m.kind != 66 || !mixer_up(m.width, m.rows) || m.depth != 1 ||
+        m.stride != packed_row_bytes(66, m.width) || !e->pooled[c[3].weight])
+        fail("Invalid prefetch target");
+    return c+3;
+}
+
+// Parameters of prefetch `index`: the size of the matrix and the launch
+// grid. They use the rows above the program, which no command owns.
+static U *prefetch_params(Engine *e, U variant, U count, U index, const Command *target) {
+    if (index >= MAX_OP || count > MAX_OP-1-index) fail("No room for prefetch parameters");
+    const Matrix m = e->matrices[target->weight];
+    U *q = e->params + (variant*MAX_OP + MAX_OP-1-index)*PARAMS;
+    memset(q, 0, PARAMS*sizeof(U));
+    q[0] = m.rows*m.stride;
+    q[1] = prefetch_groups((size_t)m.rows*m.stride);
+    if (q[1] > PREFETCH_GROUPS) fail("Invalid prefetch size");
+    return q;
+}
+
 static void prepare_mix_pool(Engine *e, U n, const Command *commands) {
     if (e->mix_pool) return;
     size_t total = 0, offsets[MAX_MAT] = {0};
@@ -678,6 +848,37 @@ static int extra_shape(U tag, Matrix m) {
 }
 
 // Keep the original mixer addresses identical across the three arms.
+// The overlap graph contains one FP16 expert router per layer. The
+// scalar FP32 shared gates also use ROUTER3 and keep their own bindings.
+static void prepare_router_pool(Engine *e, U n, const Command *commands) {
+    const size_t bytes = 2048u * 256u * sizeof(uint16_t);
+    U ids[LAYERS], used = 0;
+    unsigned char seen[MAX_MAT] = {0};
+    for (U i=0; i<n; ++i) {
+        if (commands[i].op != 16) continue;
+        const U id = commands[i].weight;
+        if (id >= e->count || id >= MAX_MAT) fail("Invalid router index");
+        const Matrix m = e->matrices[id];
+        if (m.kind != 1) continue;
+        if (used >= LAYERS || seen[id] || !m.data ||
+            e->pooled[id] != (e->router_pool ? e->router_pool + bytes*used : NULL) ||
+            m.width != 2048 || m.rows != 256 || m.depth != 1 ||
+            m.stride != 2048u * sizeof(uint16_t)) fail("Invalid router pool layout");
+        seen[id] = 1;
+        ids[used++] = id;
+    }
+    if (used != LAYERS) fail("Invalid router pool graph");
+    // Both variants use the same immutable matrices in the same order.
+    if (e->router_pool) return;
+    e->router_pool = shared_aligned(e, bytes * used, 2u*1024*1024);
+    for (U i=0; i<used; ++i) {
+        const U id = ids[i];
+        e->pooled[id] = e->router_pool + bytes*i;
+        memcpy(e->pooled[id], e->matrices[id].data, bytes);
+    }
+    fprintf(stderr, "router_pool_bytes=%zu routers=%u\n", bytes*used, used);
+}
+
 static void prepare_extra_pool(Engine *e, U n, const Command *commands) {
     if (e->extra_pool) return;
     size_t total = 0, offsets[MAX_MAT] = {0};
@@ -705,9 +906,111 @@ static void prepare_extra_pool(Engine *e, U n, const Command *commands) {
     fprintf(stderr, "extra_pool_bytes=%zu shared=%u ssm=%u\n", total, counts[1], counts[2]);
 }
 
-static U record_list(Engine *e, U variant, U count, const Command *commands) {
+typedef struct { U start, length; } Span;
+typedef struct { Span reads[6], writes[3]; } Access;
+
+// Arena spans of the B3 commands that may overlap. Zero lengths are unused.
+// Routing tables live outside the arena, so they get addresses above it.
+static int command_access(const Command *c, Access *a) {
+    const U *p = c->p;
+    *a = (Access){0};
+    if (c->op == 4) {
+        const U n = p[2]*c->y;
+        *a = (Access){.reads={{p[0], n}, {p[4], p[4] ? p[2] : 0}}, .writes={{p[1], n}}};
+    } else if (c->op == 5) {
+        *a = (Access){.reads={{p[0], 3*p[3]}}, .writes={{p[1], 3*p[4]}, {p[2], 3*p[4]}}};
+    } else if (c->op == 6) {
+        *a = (Access){.reads={{p[0], c->y*p[4]}, {p[1], c->y*p[4]}}, .writes={{p[2], c->y*p[3]}}};
+    } else if (c->op == GROUP) {
+        *a = (Access){.reads={{p[0], p[2]}}, .writes={{ARENA+64*p[1], 64}}};
+    } else if (c->op == ROUTE_GU) {
+        *a = (Access){.reads={{p[0], 3*p[2]}, {p[8], 24}, {p[9], 256}, {p[13], 256},
+                              {ARENA, ROUTE_WORDS}},
+                      .writes={{p[1], 24*p[3]}, {p[16], 24*p[3]}}};
+    } else if (c->op == 16 && p[4] == 3 && !p[7]) {
+        *a = (Access){.reads={{p[0], 3*p[2]}}, .writes={{p[1], 3*p[3]}}};
+    } else return 0;
+    return 1;
+}
+
+static int spans_meet(Span a, Span b) {
+    return a.length && b.length && a.start < b.start+b.length && b.start < a.start+a.length;
+}
+
+static int accesses_conflict(const Access *a, const Access *b) {
+    for (U i=0; i<3; ++i) {
+        for (U j=0; j<3; ++j) if (spans_meet(a->writes[i], b->writes[j])) return 1;
+        for (U j=0; j<6; ++j)
+            if (spans_meet(a->writes[i], b->reads[j]) || spans_meet(b->writes[i], a->reads[j])) return 1;
+    }
+    return 0;
+}
+
+// A command may skip its barrier only if it is independent of everything
+// launched since the last one. An unsafe request is a schedule error.
+enum { LEVEL = 8 };
+static int join_level(U variant, const Command *commands, U i, U *first) {
+    const Command *c = commands+i;
+    if (variant < TRIPLE_OVERLAP || variant > TRIPLE_ATTENTION || !i ||
+        (!c->p[29] && !c->p[31])) {
+        *first = i;
+        return 0;
+    }
+    Access mine, other;
+    if (i-*first >= LEVEL || !command_access(c, &mine)) fail("Unsupported overlapped command");
+    for (U j=*first; j<i; ++j)
+        if (!command_access(commands+j, &other) || accesses_conflict(&mine, &other))
+            fail("Dependent commands cannot overlap");
+    return 1;
+}
+
+// Keys and values hold one row per context position. FP16 packs both
+// into the span of the FP32 keys.
+static void check_kv(const Engine *e, const Command *cmd, U batch, U compact) {
+    const U *p = cmd->p, op = cmd->op;
+    const U key = op == 11 ? 6 : 2;
+    const U dim = op == 11 ? 8 : 5;
+    const U stride = (context_rows(e) * 512u) >> compact;
+    if (p[op == 11 ? 14 : 8] != compact || p[dim] != 256 ||
+        p[dim+1] != 16 || p[dim+2] != 2 || cmd->y != batch ||
+        cmd->x != (op == 11 ? 18u : 16u) || cmd->z != 1 ||
+        p[key] > arena_floats(e) - 2u*stride || p[key+1] != p[key]+stride)
+        fail("Invalid KV storage layout");
+}
+
+// Query scratch must not alias anything consumed or persisted by the prime.
+static int mtp_prime_layout(const Engine *e, const Command *c) {
+    const U *q = c[8].p, *k = c[9].p, *v = c[10].p, *rope = c[11].p;
+    const U cache = context_rows(e)*512;
+    if (q[1] != rope[0] || k[1] != rope[1] || v[1] != rope[2] ||
+        q[0] != k[0] || q[0] != v[0] || rope[14]) return 0;
+    const U scratch[][2] = {{q[1], 8192}, {rope[5], 4096}};
+    const U live[][2] = {{k[0], 2048}, {k[1], 512}, {v[1], 512},
+        {rope[4], 256}, {rope[6], cache}, {rope[7], cache},
+        {e->hidden, HIDDEN}, {e->winners, 2}};
+    for (U i=0; i<sizeof(scratch)/sizeof(scratch[0]); ++i) {
+        if (!span(scratch[i][0], scratch[i][1])) return 0;
+        for (U j=0; j<sizeof(live)/sizeof(live[0]); ++j) {
+            if (!span(live[j][0], live[j][1])) return 0;
+            if (scratch[i][0] < live[j][0]+live[j][1] &&
+                live[j][0] < scratch[i][0]+scratch[i][1]) return 0;
+        }
+    }
+    return 1;
+}
+
+// A nonzero `keep` also records the first `keep` commands as the headless
+// list. Every command still passes all binding and count checks.
+static U record_list(Engine *e, U variant, U keep, U count, const Command *commands) {
     const int mtp = variant >= LISTS;
-    const int quad_ingress = variant == MTP_QUAD_FULL || variant == MTP_QUAD_PRIME;
+    const int kv_prime = variant == MTP_POOL_KV_PRIME;
+    // One list primes WINDOW rows: the commands of the quad or pooled prime
+    // once per row, each time after the stage of that row.
+    const U rounds = variant == MTP_PRIME_ROWS ? WINDOW : 1;
+    const U slot = rounds > 1 ? (e->prime_pooled ? MTP_POOL_PRIME : MTP_QUAD_PRIME) : variant;
+    const int quad_ingress = (variant >= MTP_QUAD_FULL && variant <= MTP_POOL_KV_PRIME) || rounds > 1;
+    if (kv_prime && (count != MTP_PREFIX || keep || !mtp_prime_layout(e, commands)))
+        fail("Invalid query-free MTP prime");
     const U width = verification_width(variant);
     const U batch = width ? width : variant == PAIRED ? 2 : 1;
     U tracing = is_trace(variant);
@@ -727,26 +1030,44 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
     const int folded = (specialized && mode != TRIPLE_BASE) || quad_tiled;
     const U expected_tiles = folded ? 123u : 0u;
     U delta_count = 0, dense_count = 0, tile_count = 0, routers[2] = {0};
-    U joined = 0;
+    U joined = 0, level = 0, narrowed = 0, split = 0, prefetched = 0, attention = 0;
     U qkv_count = 0, mixer_count = 0, block_count = 0;
     U fused = 0, grouped = 0, projected = 0, selection = 0;
     U *members = NULL;
     ze_command_list_desc_t desc = {.stype=ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC,
                                    .commandQueueGroupOrdinal=e->ordinal};
-    ze_command_list_handle_t list;
+    ze_command_list_handle_t list, headless = NULL;
     ZE(zeCommandListCreate(e->ctx, e->dev, &desc, &list));
-    for (U i=0; i<count; i++) {
+    if (keep) ZE(zeCommandListCreate(e->ctx, e->dev, &desc, &headless));
+    // The decode list has a twin with one timestamp per level (GUI-165).
+    ze_command_list_handle_t twin = NULL;
+    U head = count;
+    if (variant == TRIPLE_ATTENTION) {
+        ZE(zeCommandListCreate(e->ctx, e->dev, &desc, &twin));
+        // Only the output head follows the last injection.
+        while (head && commands[head-1].op != 3) --head;
+        e->block_levels = 0;
+    }
+    for (U round=0; round<rounds; ++round) for (U i=0; i<count; i++) {
+        if (rounds > 1 && !i) {
+            const ze_group_count_t all = {HIDDEN/128, 1, 1};
+            ze_kernel_handle_t stage = bind_kernel(e, MTP_STAGE, e->prime_params + round*PARAMS, e->prime_states);
+            ZE(zeCommandListAppendBarrier(list, NULL, 0, NULL));
+            ZE(zeCommandListAppendLaunchKernel(list, stage, &all, NULL, 0, NULL));
+        }
         if (quad_ingress && i == 2) continue;
         const Command *cmd = commands+i;
-        U *p = e->params + (variant*MAX_OP+i)*PARAMS;
+        // The rows list shares the parameters of the prime it repeats.
+        U *p = e->params + (slot*MAX_OP+i)*PARAMS;
         memcpy(p, cmd->p, PARAMS*sizeof(U));
         U op = cmd->op;
         if (op == 16 && width == 3) p[30] = p[31] = 0; // Never expose recorder hints to kernels.
+        if (width == 3) p[29] = 0;
         void *data = NULL;
         ze_group_count_t groups = {cmd->x, cmd->y, cmd->z};
         ze_kernel_handle_t kernel = NULL;
         if (mtp && op == MTP_PAIR) {
-            data = e->frames;
+            data = rounds > 1 ? e->prime_rows + round*MTP_ROW : e->frames;
         } else if (delta_width && op == 9) {
             check_delta16(cmd, delta_width);
             op = uses_fixed_delta(variant) ? DELTA16_B3 : DELTA16;
@@ -834,15 +1155,24 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
                     fail("Missing half input producer");
             }
             data = op == DENSE3_SIGNED || planar_tile3(op) ? e->signed_weights[cmd->weight] : m.data;
-            if ((variant >= TRIPLE_POOL_UP && variant <= TRIPLE_POOL_SSM) && m.kind == 66 &&
+            if ((variant >= TRIPLE_POOL_UP && variant <= TRIPLE_ATTENTION) && m.kind == 66 &&
                 (mixer_up(m.width, m.rows) || (variant >= TRIPLE_POOL_BOTH && mixer_down(m))))
                 data = e->pooled[cmd->weight];
-            if ((variant == TRIPLE_POOL_SHARED || variant == TRIPLE_POOL_SSM) &&
-                (cmd->p[30] == 1 || (variant == TRIPLE_POOL_SSM && cmd->p[30] == 2))) {
+            if ((variant >= TRIPLE_POOL_SHARED && variant <= TRIPLE_ATTENTION) &&
+                (cmd->p[30] == 1 || (variant >= TRIPLE_POOL_SSM && cmd->p[30] == 2))) {
                 if (!extra_shape(cmd->p[30], m) || op != DENSE3) fail("Unexpected pool binding");
                 data = e->pooled[cmd->weight];
             }
+            if (uses_router_pool(variant) && op == ROUTER3 && m.kind == 1)
+                data = e->pooled[cmd->weight];
+            if (variant == MTP_POOL_FULL || variant == MTP_POOL_PRIME || kv_prime ||
+                (rounds > 1 && e->prime_pooled))
+                data = e->pooled[cmd->weight];
             if (!data) fail("Missing projection data");
+            const U narrow_op = narrow_block(variant, op, m, cmd->p[30] == 1);
+            narrowed += narrow_op != op;
+            split += narrow_op == DENSE3_SPLIT;
+            op = narrow_op;
             p[6] = m.stride;
             p[11] = m.depth;
             p[12] = 256;
@@ -852,19 +1182,22 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
                 groups = (ze_group_count_t){12288/8, 1, 1};
             else if (tiled_triple(op) || op == TILE4) groups = tile_grid(m.rows);
             if (op == GROUP_DOWN2 || op == GROUP_DOWN4) multirow_down_grid(&groups, batch, m, op);
+            if (op == DENSE3_SPLIT) groups.groupCountZ = 3;
         } else if (op == 4 && p[7]) {
             if (variant != HALF_INPUT || p[7] != 1 || i+1 >= count ||
                 (cmd[1].op != DENSE66 && cmd[1].op != WIDE66) || !cmd[1].p[13])
                 fail("Invalid half scratch consumer");
         } else if (op == 11 || op == 12) {
-            const U key = op == 11 ? 6 : 2;
-            const U dim = op == 11 ? 8 : 5;
-            const U stride = (65u * 512u) >> compact;
-            if (p[op == 11 ? 14 : 8] != compact || p[dim] != 256 ||
-                p[dim+1] != 16 || p[dim+2] != 2 || cmd->y != batch ||
-                cmd->x != (op == 11 ? 18u : 16u) || cmd->z != 1 ||
-                p[key] > ARENA - 2u*stride || p[key+1] != p[key]+stride)
-                fail("Invalid KV storage layout");
+            check_kv(e, cmd, batch, compact);
+            if (variant == TRIPLE_ATTENTION && op == 12) {
+                op = ATTENTION_VALUES;
+                data = e->attention;
+                ++attention;
+            }
+            if (kv_prime && i == MTP_PREFIX-1) {
+                op = MTP_KV_PRIME_KERNEL;
+                groups.groupCountX = p[10];
+            }
         } else if (op == EMBED || op == WINNER) {
             if (cmd->y != batch || cmd->z != 1 || cmd->x != (op == EMBED ? 16u : 1u) ||
                 p[0] != (op == EMBED ? e->hidden : e->winners)) fail("Invalid frame geometry");
@@ -873,21 +1206,83 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
         if (!groups.groupCountX || groups.groupCountX > 65535 ||
             !groups.groupCountY || groups.groupCountY > 65535 ||
             !groups.groupCountZ || groups.groupCountZ > 8*batch) fail("Invalid dispatch");
+        // All original matrix binding checks still run for the omitted Q.
+        if (kv_prime && i == 8) continue;
         if (!kernel) kernel = bind_kernel(e, op, p, data);
         if (op == GROUP_DOWN || op == GROUP_DOWN2 || op == GROUP_DOWN4)
             ZE(zeKernelSetArgumentValue(kernel, 3, sizeof(members), &members));
-        if (!tracing && join_projection(variant, commands, i)) ++joined;
+        const int independent = join_level(variant, commands, i, &level);
+        const int join = !tracing && (independent || join_projection(variant, commands, i));
+        if (join) ++joined;
         else ZE(zeCommandListAppendBarrier(list, NULL, 0, NULL));
+        if (twin) {
+            if (!join) {
+                ZE(zeCommandListAppendBarrier(twin, NULL, 0, NULL));
+                ZE(zeCommandListAppendWriteGlobalTimestamp(twin, e->timestamps+e->block_levels, NULL, 0, NULL));
+                ZE(zeCommandListAppendBarrier(twin, NULL, 0, NULL));
+                e->block_class[e->block_levels] = BLOCK_SMALL;
+                e->block_launches[e->block_levels++] = 0;
+            }
+            const U width = cmd->p[2], rows = cmd->p[3];
+            const U class = i >= head ? BLOCK_HEAD :
+                cmd->op == ROUTE_GU ? BLOCK_EXPERT_GU : cmd->op == 11 || cmd->op == 12 ? BLOCK_ATTENTION :
+                cmd->op == 8 || cmd->op == 9 || cmd->op == 13 || cmd->op == 14 ? BLOCK_STATE :
+                cmd->op != 16 ? BLOCK_SMALL : cmd->p[7] ? BLOCK_EXPERT_DOWN :
+                cmd->p[5] != 66 ? BLOCK_ROUTER : ssm_qkv(width, rows) ? BLOCK_QKV :
+                mixer_up(width, rows) || (width == 8192 && rows <= 260) ? BLOCK_MIXER : BLOCK_DENSE;
+            unsigned char *level = e->block_class + e->block_levels-1;
+            if (class > *level) *level = (unsigned char)class;
+            e->block_launches[e->block_levels-1] += 1 + (op == ATTENTION_VALUES);
+        }
         if (tracing) {
             ZE(zeCommandListAppendWriteGlobalTimestamp(list, e->timestamps+i, NULL, 0, NULL));
             ZE(zeCommandListAppendBarrier(list, NULL, 0, NULL));
         }
+        // The scores are complete before any value subgroup reads them.
+        ze_kernel_handle_t scores = NULL;
+        ze_group_count_t grid = attention_grid(e, batch);
+        if (op == ATTENTION_VALUES) {
+            if (join) fail("Attention cannot overlap");
+            scores = bind_kernel(e, ATTENTION_SCORES, p, e->attention);
+            ZE(zeCommandListAppendLaunchKernel(list, scores, &grid, NULL, 0, NULL));
+            ZE(zeCommandListAppendBarrier(list, NULL, 0, NULL));
+            ZE(zeCommandListAppendLaunchKernel(twin, scores, &grid, NULL, 0, NULL));
+            ZE(zeCommandListAppendBarrier(twin, NULL, 0, NULL));
+        }
         ZE(zeCommandListAppendLaunchKernel(list, kernel, &groups, NULL, 0, NULL));
+        if (twin) ZE(zeCommandListAppendLaunchKernel(twin, kernel, &groups, NULL, 0, NULL));
+        if (i < keep) {
+            if (!join) ZE(zeCommandListAppendBarrier(headless, NULL, 0, NULL));
+            if (scores) {
+                ZE(zeCommandListAppendLaunchKernel(headless, scores, &grid, NULL, 0, NULL));
+                ZE(zeCommandListAppendBarrier(headless, NULL, 0, NULL));
+            }
+            ZE(zeCommandListAppendLaunchKernel(headless, kernel, &groups, NULL, 0, NULL));
+        }
+        const Command *target = prefetch_target(e, variant, count, commands, i);
+        if (target) {
+            // No barrier: the prefetch runs in the level of mixer down.
+            U *q = prefetch_params(e, variant, count, prefetched++, target);
+            kernel = bind_kernel(e, PREFETCH_LINES, q, e->pooled[target->weight]);
+            ZE(zeKernelSetArgumentValue(kernel, 0, sizeof(e->prefetch_sink), &e->prefetch_sink));
+            groups = (ze_group_count_t){q[1], 1, 1};
+            ZE(zeCommandListAppendLaunchKernel(list, kernel, &groups, NULL, 0, NULL));
+        }
     }
-    if (variant >= TRIPLE_JOIN_SHARED && variant <= TRIPLE_POOL_SSM) {
+    if (variant >= TRIPLE_JOIN_SHARED && variant <= TRIPLE_ATTENTION) {
         if (!joined) fail("Empty sibling experiment");
         fprintf(stderr, "variant=%u joined_barriers=%u\n", variant, joined);
     }
+    // Each layer has a router, two mixers and a shared gate and up.
+    // The output head adds one mixer.
+    if (narrowed != (uses_narrow(variant) ? 5u*LAYERS+1 : 0u) ||
+        split != (variant == TRIPLE_NARROW_SPLIT ? 2u*LAYERS+1 : 0u))
+        fail("Incomplete narrow schedule");
+    // Every mixer down has its mixer up as the next projection.
+    if (prefetched != (variant == TRIPLE_PREFETCH ? 2u*LAYERS+1 : 0u))
+        fail("Incomplete prefetch schedule");
+    if (attention != (variant == TRIPLE_ATTENTION ? (U)ATTENTION_LAYERS : 0u))
+        fail("Incomplete attention schedule");
     if (reuse && projected != LAYERS) fail("Incomplete grouped expert schedule");
     if (delta_width && delta_count != 30) fail("Incomplete SIMD16 recurrence schedule");
     if (specialized && (dense_count != 415 || tile_count != expected_tiles ||
@@ -904,7 +1299,21 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
     if (tracing) ZE(zeCommandListAppendWriteGlobalTimestamp(list, e->timestamps+count, NULL, 0, NULL));
     ZE(zeCommandListClose(list));
     e->lists[variant] = list;
-    e->dispatches[variant] = count - (U)quad_ingress;
+    if (twin) {
+        ZE(zeCommandListAppendBarrier(twin, NULL, 0, NULL));
+        ZE(zeCommandListAppendWriteGlobalTimestamp(twin, e->timestamps+e->block_levels, NULL, 0, NULL));
+        ZE(zeCommandListClose(twin));
+        e->lists[BLOCK_TRACE] = twin;
+    }
+    e->dispatches[variant] = rounds*(count - (U)quad_ingress - (U)kv_prime + (rounds > 1));
+    if (keep) {
+        ZE(zeCommandListAppendBarrier(headless, NULL, 0, NULL));
+        ZE(zeCommandListClose(headless));
+        e->lists[headless_list(variant)] = headless;
+        e->dispatches[headless_list(variant)] = keep;
+        if (headless_list(variant) == HEADLESS) e->headless_base = variant;
+        fprintf(stderr, "headless_base=%u commands=%u skipped=%u\n", variant, keep, count-keep);
+    }
     return fused;
 }
 
@@ -921,16 +1330,235 @@ static void cache_projections(Engine *e, U variant, U count, const Command *comm
     }
 }
 
-U bs_record(Engine *e, U variant, U count, const Command *commands) {
-    if (!e || !commands || variant >= LISTS || count < 2 || count > MAX_OP ||
-        commands[0].op != EMBED || commands[count-1].op != WINNER ||
+static U record_target(Engine *e, U variant, U keep, U count, const Command *commands) {
+    if (!e || !commands || variant >= LISTS ||
+        count < 2 || count > MAX_OP || commands[0].op != EMBED || commands[count-1].op != WINNER ||
         e->lists[variant] || e->lists[MTP_FULL] || e->lists[MTP_PRIME]) fail("Invalid graph");
     cache_projections(e, variant, count, commands);
-    if (variant >= TRIPLE_POOL_UP && variant <= TRIPLE_POOL_SSM)
+    if (variant >= TRIPLE_POOL_UP && variant <= TRIPLE_ATTENTION)
         prepare_mix_pool(e, count, commands);
-    if (variant == TRIPLE_POOL_SHARED || variant == TRIPLE_POOL_SSM)
+    if (variant >= TRIPLE_POOL_SHARED && variant <= TRIPLE_ATTENTION)
         prepare_extra_pool(e, count, commands);
-    return record_list(e, variant, count, commands);
+    if (uses_router_pool(variant)) prepare_router_pool(e, count, commands);
+    if (variant == TRIPLE_PREFETCH && !e->prefetch_sink)
+        e->prefetch_sink = shared(e, PREFETCH_GROUPS*16*sizeof(U));
+    if (variant == TRIPLE_ATTENTION && !e->attention)
+        e->attention = shared(e, ATTENTION_SCRATCH*sizeof(float));
+    return record_list(e, variant, keep, count, commands);
+}
+
+U bs_record(Engine *e, U variant, U count, const Command *commands) {
+    return record_target(e, variant, 0, count, commands);
+}
+
+// As bs_record, with a headless twin for prompt windows whose predictions
+// are not needed. Only the output head may follow the last injection (op3):
+// it reads the hidden state and writes scratch and winners. Long contexts only.
+U bs_record_prefill(Engine *e, U variant, U keep, U count, const Command *commands) {
+    if (!e || !commands || !is_triple(variant) || is_trace(variant) || context_rows(e) == SLOTS ||
+        e->lists[headless_list(variant)] || count > MAX_OP || keep < 2 || keep >= count ||
+        commands[keep-1].op != 3 || commands[keep-1].p[0] != e->hidden) fail("Invalid headless graph");
+    for (U i=keep; i<count; ++i) {
+        const U op = commands[i].op;
+        if (op != 0 && op != 1 && op != 2 && op != 4 && op != 15 && op != 16 && op != WINNER)
+            fail("Only the output head can be skipped");
+    }
+    return record_target(e, variant, keep, count, commands);
+}
+
+// A dense U27_1 projection of a wide window: FP32 inputs and outputs of
+// WINDOW positions each, apart from each other, in the original layout.
+static void check_wide_dense(const Command *cmd, Matrix m) {
+    const U *p = cmd->p;
+    if (m.depth != 1 || cmd->z != 1 || (m.rows > 32768 && !(WINDOW == 8 && m.rows == VOCAB-MTP_ROWS && m.width == 2048)) || m.stride != packed_row_bytes(66, m.width) ||
+        (m.width != 256 && m.width != 512 && m.width != 2048 && m.width != 4096 && m.width != 8192) ||
+        !span(p[0], WINDOW*m.width) || !span(p[1], WINDOW*m.rows) ||
+        (p[0] < p[1]+WINDOW*m.rows && p[1] < p[0]+WINDOW*m.width)) fail("Invalid wide projection");
+}
+
+// Opt-in headless list for prompt windows of WINDOW positions, all of them
+// known and committed. `commands` are the decoder layers of a program
+// lowered for WINDOW positions, up to the last injection, with `hidden` for
+// its WINDOW hidden rows. The list shares every state with the B3 lists and
+// reads the original weights, or a pooled copy in the same layout. Every
+// launch has its own barrier. As in the attention list, two launches stand
+// in the place of every op12, here on a scratch for WINDOW positions.
+// Long contexts only. A twin list for the profile holds the same launches
+// with a global timestamp before every command, between two barriers.
+U bs_record_wide(Engine *e, U hidden, U count, const Command *commands) {
+    if (!e || !commands || context_rows(e) == SLOTS || e->lists[WIDE16] || e->lists[MTP_FULL] ||
+        e->lists[MTP_PRIME] || count < 2 || count > MAX_OP || commands[0].op != EMBED ||
+        commands[count-1].op != (WINDOW == 8 ? WINNER : 3) ||
+        commands[count-1].p[0] != (WINDOW == 8 ? e->winners : hidden) ||
+        !span(hidden, WINDOW*HIDDEN)) fail("Invalid wide graph");
+    e->wide_params = shared(e, (count+1)*PARAMS*sizeof(U));
+    e->items = shared(e, LAYERS*ITEM_WORDS*sizeof(U));
+    memset(e->items, 0, LAYERS*ITEM_WORDS*sizeof(U));
+    e->wide_attention = shared(e, WIDE_ATTENTION_SCRATCH*sizeof(float));
+    U attention = 0, deltas = 0, fused = 0, grouped = 0, projected = 0, selection = 0;
+    U *items = NULL;
+    ze_command_list_desc_t desc = {.stype=ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC,
+                                   .commandQueueGroupOrdinal=e->ordinal};
+    ze_command_list_handle_t list, trace;
+    ZE(zeCommandListCreate(e->ctx, e->dev, &desc, &list));
+    ZE(zeCommandListCreate(e->ctx, e->dev, &desc, &trace));
+    for (U i=0; i<count; i++) {
+        const Command *cmd = commands+i;
+        U *p = e->wide_params + i*PARAMS;
+        memcpy(p, cmd->p, PARAMS*sizeof(U));
+        p[29] = p[30] = p[31] = 0; // Never expose recorder hints to kernels.
+        U op = cmd->op;
+        void *data = NULL;
+        ze_group_count_t groups = {cmd->x, cmd->y, cmd->z};
+        ze_kernel_handle_t kernel = NULL;
+        if (op == EMBED) {
+            if (i || cmd->x != 16 || cmd->y != WINDOW || cmd->z != 1 || p[0] != hidden ||
+                !span(p[1], WINDOW*2048)) fail("Invalid wide frame geometry");
+            data = e->frames;
+        } else if (op == 9) {
+            check_delta16(cmd, WINDOW);
+            op = DELTA16_WIDE;
+            deltas++;
+        } else if (op == GROUP) {
+            if (cmd[-1].op != 5 || cmd[-1].y != WINDOW || cmd[-1].p[3] != 256 || cmd[-1].p[4] != 8 ||
+                cmd[-1].p[1] != p[0] || p[2] != 8*WINDOW || !span(p[0], p[2]) || cmd->x != 1 ||
+                cmd->y != 1 || cmd->z != 1 || p[1] != grouped || grouped >= LAYERS ||
+                grouped != projected || grouped != fused || p[20]) fail("Invalid wide route grouping");
+            p[20] = 2;
+            items = e->items + ITEM_WORDS*grouped++;
+            data = items;
+            selection = p[0];
+            op = EXPERT_ITEMS;
+            groups.groupCountX = 8*WINDOW/16;
+        } else if (op == ROUTE_GU) {
+            if (grouped != fused+1 || p[8] != selection || p[2] != 2048 || p[3] != 512 || p[20])
+                fail("Missing wide gate/up items");
+            p[20] = 2;
+            kernel = bind_gate_up(e, cmd, p, WINDOW, items, 0, 0, 0, 0);
+            if (p[6] != 528 || p[14] != 800) fail("Invalid wide gate/up planes");
+            groups.groupCountZ = WINDOW_Z;
+            fused++;
+        } else if (op == 16) {
+            if (cmd->weight >= e->count) fail("Missing matrix");
+            const Matrix m = e->matrices[cmd->weight];
+            if (m.width != p[2] || m.rows != p[3] || p[4] != WINDOW || m.kind != p[5] || p[13] ||
+                cmd->x != m.rows || cmd->y != 1) fail("Invalid wide projection binding");
+            data = m.data;
+            if (p[7]) {
+                if (p[7] != 8 || cmd->z != 8*WINDOW || m.kind != 64 || p[10] != 1 || m.depth != 256 ||
+                    m.width != 512 || m.rows != 2048 || m.stride != 200 || grouped != projected+1 ||
+                    grouped != fused || p[8] != selection || p[20]) fail("Missing wide down items");
+                p[20] = 2;
+                op = WIDE_DOWN;
+                groups.groupCountZ = WINDOW_Z;
+                projected++;
+            } else if (m.kind == 66) {
+                check_wide_dense(cmd, m);
+                if (WINDOW == 8) {
+                    // The build that times eight-position verification.
+                    op = DENSE_W8;
+                    groups.groupCountZ = 1;
+                    if (m.rows > 32768) {
+                        groups.groupCountX = 32768;
+                        groups.groupCountY = (m.rows+32767)/32768;
+                    }
+                } else {
+                    // One subgroup owns two rows for 8 positions, so every
+                    // activation read feeds both: half the row groups, rounded
+                    // up, and two groups of positions.
+                    op = DENSE_R2W8;
+                    groups.groupCountX = (m.rows+1)/2;
+                    groups.groupCountZ = WINDOW/8;
+                }
+                // The pooled mixer up is in the signed layout of the B3 lists.
+                if (e->pooled[cmd->weight] && !mixer_up(m.width, m.rows)) data = e->pooled[cmd->weight];
+            } else if ((m.kind == 0 || m.kind == 1) && m.width == 2048 && m.depth == 1 &&
+                       cmd->z == 1 && m.rows == (m.kind ? 256u : 1u) && !p[10] &&
+                       span(p[0], WINDOW*2048) && span(p[1], WINDOW*m.rows)) {
+                op = ROUTER_WIDE;
+                groups.groupCountZ = WINDOW;
+            } else if (WINDOW == 8 && m.kind == 68 && m.width == 2048 && m.rows == MTP_ROWS &&
+                       m.depth == 1 && cmd->z == 1 && !p[10] && i+4 == count &&
+                       span(p[0], 8*2048) && span(p[1], 8*MTP_ROWS)) {
+                // The high tier has a different packing. Use two exact quad
+                // launches, both inside the measured command list.
+                op = QUAD_MAT;
+                p[4] = 4;
+            } else fail("Unsupported wide projection");
+            p[6] = m.stride;
+            p[11] = m.depth;
+            p[12] = 256;
+        } else if (op == 11 || op == 12) {
+            check_kv(e, cmd, WINDOW, 1);
+            if (op == 12) {
+                op = ATTENTION_VALUES_WIDE;
+                data = e->wide_attention;
+                ++attention;
+            }
+        } else if (op == 8) {
+            if (cmd->y != 1 || cmd->z != 1 || p[9] != WINDOW) fail("Invalid wide history");
+        } else if (WINDOW == 8 && op == 15) {
+            if (i+2 != count || cmd->x != 256 || cmd->y != 8 || cmd->z != 1 ||
+                !span(p[0], 8*MTP_ROWS) || !span(p[1], 8*(VOCAB-MTP_ROWS)) ||
+                !span(p[2], VOCAB) || !span(p[3], 8*512) || p[3] != e->winners ||
+                p[4] != VOCAB || p[5] != MTP_ROWS || p[6]) fail("Invalid wide logits");
+        } else if (WINDOW == 8 && op == WINNER) {
+            if (i+1 != count || cmd->x != 1 || cmd->y != 8 || cmd->z != 1 ||
+                cmd[-1].op != 15 || p[0] != e->winners) fail("Invalid wide winners");
+        } else if (op > 14 || cmd->z != 1 ||
+                   (cmd->y != WINDOW && !((op == 4 || op == 6) && cmd->y == 8*WINDOW))) {
+            fail("Invalid wide operation");
+        }
+        if (!groups.groupCountX || groups.groupCountX > 65535 || !groups.groupCountY ||
+            groups.groupCountY > 65535 || !groups.groupCountZ || groups.groupCountZ > 8*WINDOW)
+            fail("Invalid wide dispatch");
+        if (!kernel) kernel = bind_kernel(e, op, p, data);
+        if (op == WIDE_DOWN) ZE(zeKernelSetArgumentValue(kernel, 3, sizeof(items), &items));
+        const U class = op == DENSE_R2W8 || op == DENSE_W8 || op == QUAD_MAT ? WIDE_DENSE : op == ROUTER_WIDE ? WIDE_ROUTER :
+            op == EXPERT_ITEMS || op == ROUTE_GU || op == WIDE_DOWN ? WIDE_EXPERTS :
+            op == 11 || op == ATTENTION_VALUES_WIDE ? WIDE_ATTENTION :
+            op == 8 || op == DELTA16_WIDE || op == 13 || op == 14 ? WIDE_STATE : WIDE_SMALL;
+        e->wide_class[i] = (unsigned char)class;
+        e->wide_launches[class] += 1 + (op == ATTENTION_VALUES_WIDE);
+        ZE(zeCommandListAppendBarrier(list, NULL, 0, NULL));
+        ZE(zeCommandListAppendBarrier(trace, NULL, 0, NULL));
+        ZE(zeCommandListAppendWriteGlobalTimestamp(trace, e->timestamps+i, NULL, 0, NULL));
+        ZE(zeCommandListAppendBarrier(trace, NULL, 0, NULL));
+        if (op == ATTENTION_VALUES_WIDE) {
+            // The scores are complete before any value subgroup reads them.
+            const ze_group_count_t grid = attention_grid(e, WINDOW);
+            ze_kernel_handle_t scores = bind_kernel(e, ATTENTION_SCORES_WIDE, p, e->wide_attention);
+            ZE(zeCommandListAppendLaunchKernel(list, scores, &grid, NULL, 0, NULL));
+            ZE(zeCommandListAppendBarrier(list, NULL, 0, NULL));
+            ZE(zeCommandListAppendLaunchKernel(trace, scores, &grid, NULL, 0, NULL));
+            ZE(zeCommandListAppendBarrier(trace, NULL, 0, NULL));
+        }
+        ZE(zeCommandListAppendLaunchKernel(list, kernel, &groups, NULL, 0, NULL));
+        ZE(zeCommandListAppendLaunchKernel(trace, kernel, &groups, NULL, 0, NULL));
+        if (op == QUAD_MAT) {
+            U *other = e->wide_params + count*PARAMS;
+            memcpy(other, p, PARAMS*sizeof(U));
+            other[0] += 4*2048;
+            other[1] += 4*MTP_ROWS;
+            kernel = bind_kernel(e, op, other, data);
+            ZE(zeCommandListAppendLaunchKernel(list, kernel, &groups, NULL, 0, NULL));
+            ZE(zeCommandListAppendLaunchKernel(trace, kernel, &groups, NULL, 0, NULL));
+            ++e->wide_launches[class];
+        }
+    }
+    if (grouped != LAYERS || fused != LAYERS || projected != LAYERS || deltas != 30 ||
+        attention != ATTENTION_LAYERS)
+        fail("Incomplete wide schedule");
+    ZE(zeCommandListAppendBarrier(list, NULL, 0, NULL));
+    ZE(zeCommandListClose(list));
+    ZE(zeCommandListAppendBarrier(trace, NULL, 0, NULL));
+    ZE(zeCommandListAppendWriteGlobalTimestamp(trace, e->timestamps+count, NULL, 0, NULL));
+    ZE(zeCommandListClose(trace));
+    e->lists[WIDE16_TRACE] = trace;
+    e->lists[WIDE16] = list;
+    e->dispatches[WIDE16] = count;
+    e->wide_hidden = hidden;
+    return fused;
 }
 
 static U mtp_record(Engine *e, U prime, U count, const Command *commands, int both) {
@@ -945,12 +1573,13 @@ static U mtp_record(Engine *e, U prime, U count, const Command *commands, int bo
         memcpy(e->mtp_prefix, commands, sizeof(e->mtp_prefix));
     }
     if (!prime) {
+        memcpy(e->mtp_program, commands, sizeof(e->mtp_program));
         e->mtp_perm = commands[count-2].p[2];
         e->mtp_scores = commands[count-2].p[0];
     }
-    record_list(e, MTP_FULL+prime, count, commands);
+    record_list(e, MTP_FULL+prime, 0, count, commands);
     if (both) {
-        record_list(e, MTP_QUAD_FULL+prime, count, commands);
+        record_list(e, MTP_QUAD_FULL+prime, 0, count, commands);
         return e->dispatches[MTP_QUAD_FULL+prime];
     }
     return count;
@@ -970,7 +1599,7 @@ static void reset_state(Engine *e, const float *initial, size_t n, U variant) {
     e->chosen = variant;
     e->last_target = ALL_LISTS;
     if (n) memcpy(e->arena, initial, n*sizeof(float));
-    memset(e->arena+n, 0, (ARENA-n)*sizeof(float));
+    memset(e->arena+n, 0, (arena_floats(e)-n)*sizeof(float));
     e->cursor = 0;
     e->verifying = 0;
     e->mtp_updates = e->mtp_last_update = 0;
@@ -983,8 +1612,77 @@ void bs_reset(Engine *e, const float *initial, size_t n, U variant) {
     reset_state(e, initial, n, variant);
 }
 
+// Keep the original lists and allocations live for interleaved trials.
+size_t bs_mtp_prepare_pool(Engine *e) {
+    if (!e || !e->lists[MTP_QUAD_FULL] || !e->lists[MTP_QUAD_PRIME] || e->count != 20)
+        fail("Incomplete MTP pool graph");
+    if (e->mtp_pool) return e->mtp_pool_bytes;
+    size_t offsets[20], total = 0;
+    for (U i=0; i<20; ++i) {
+        const Matrix m = e->matrices[i];
+        // bs_weight bounds each packed matrix to INT32_MAX bytes.
+        const size_t bytes = (size_t)m.rows*m.depth*m.stride;
+        if (!m.data || !bytes || bytes > INT32_MAX || m.stride != packed_row_bytes(m.kind, m.width))
+            fail("Invalid MTP pool layout");
+        const size_t span = (bytes + 4095) & ~(size_t)4095;
+        if (total > SIZE_MAX - span) fail("MTP pool overflow");
+        offsets[i] = total;
+        total += span;
+    }
+    e->mtp_pool = shared_aligned(e, total, 2u*1024*1024);
+    e->mtp_pool_bytes = total;
+    for (U i=0; i<20; ++i) {
+        const Matrix m = e->matrices[i];
+        e->pooled[i] = e->mtp_pool + offsets[i];
+        memcpy(e->pooled[i], m.data, (size_t)m.rows*m.depth*m.stride);
+    }
+    record_list(e, MTP_POOL_FULL, 0, MTP_COMMANDS, e->mtp_program);
+    record_list(e, MTP_POOL_PRIME, 0, MTP_PREFIX, e->mtp_program);
+    for (U i=0; i<2; ++i)
+        if (e->dispatches[MTP_POOL_FULL+i] != e->dispatches[MTP_QUAD_FULL+i])
+            fail("MTP pool dispatch mismatch");
+    return total;
+}
+
+// Record the extra list only for an explicitly selected experiment.
+U bs_mtp_prepare_kv_prime(Engine *e) {
+    if (!e || !e->mtp_pool || !e->lists[MTP_POOL_FULL] || !e->lists[MTP_POOL_PRIME])
+        fail("Missing pooled MTP control");
+    if (!e->lists[MTP_POOL_KV_PRIME]) {
+        check_mtp(e, e->mtp_program, MTP_PREFIX);
+        check_mtp_quad(e, e->mtp_program);
+        record_list(e, MTP_POOL_KV_PRIME, 0, MTP_PREFIX, e->mtp_program);
+    }
+    if (e->dispatches[MTP_POOL_KV_PRIME]+1 != e->dispatches[MTP_POOL_PRIME])
+        fail("Unexpected query-free MTP dispatch count");
+    return e->dispatches[MTP_POOL_KV_PRIME];
+}
+
+// Opt-in (GUI-248): record one list that primes WINDOW consecutive draft
+// rows. It repeats the launches of the quad ingress prime, with the pooled
+// weights if the pool exists, so every row gets the bits of bs_mtp_step.
+U bs_mtp_record_rows(Engine *e) {
+    if (!e || !e->lists[MTP_QUAD_PRIME] || e->lists[MTP_PRIME_ROWS] ||
+        (e->mtp_pool && !e->lists[MTP_POOL_PRIME])) fail("Invalid MTP rows recording");
+    e->prime_pooled = e->mtp_pool != NULL;
+    e->prime_rows = shared(e, WINDOW*MTP_ROW);
+    e->prime_states = shared(e, WINDOW*MTP_HC_BYTES);
+    e->prime_params = shared(e, WINDOW*PARAMS*sizeof(U));
+    memset(e->prime_params, 0, WINDOW*PARAMS*sizeof(U));
+    for (U j=0; j<WINDOW; ++j) {
+        e->prime_params[j*PARAMS] = e->hidden;
+        e->prime_params[j*PARAMS+1] = j;
+    }
+    check_mtp(e, e->mtp_program, MTP_PREFIX);
+    check_mtp_quad(e, e->mtp_program);
+    record_list(e, MTP_PRIME_ROWS, 0, MTP_PREFIX, e->mtp_program);
+    return e->dispatches[MTP_PRIME_ROWS];
+}
+
 void bs_mtp_reset_mode(Engine *e, const float *initial, size_t n, U quad) {
-    if (!e || !initial || quad > 1 || !e->lists[MTP_FULL] || !e->lists[MTP_PRIME] ||
+    if (!e || !initial || quad > 3 ||
+        (quad == 3 && !e->lists[MTP_POOL_KV_PRIME]) ||
+        (quad >= 2 && (!e->lists[MTP_POOL_FULL] || !e->lists[MTP_POOL_PRIME])) || !e->lists[MTP_FULL] || !e->lists[MTP_PRIME] ||
         (quad && (!e->lists[MTP_QUAD_FULL] || !e->lists[MTP_QUAD_PRIME])) ||
         n < e->mtp_perm+VOCAB || n > ARENA) fail("Invalid MTP initial state");
     reset_state(e, initial, n, MTP_FULL);
@@ -1056,30 +1754,50 @@ static U winner_id(const float *winner) {
 static int final_pair(const Engine *e, U batch) {
     return (e->chosen == TRIPLE_BOTH || e->chosen == TRIPLE_SIBLINGS ||
             e->chosen == TRIPLE_FIXED || e->chosen == TRIPLE_DOWN4) &&
-           e->verifying && batch == 2 && e->cursor == 65-2;
+           e->verifying && batch == 2 && e->cursor == context_rows(e)-2;
+}
+
+static uint64_t consume(Engine *e, U selected, U batch, const unsigned char *raw) {
+    if (!raw || !e->lists[selected]) fail("Invalid decode request");
+    if (raw == e->frames) (void)bs_frames(e, direct_frame_bytes(e->chosen));
+    else memcpy(e->frames, raw, batch*FRAME);
+    e->arena[0] = (float)e->cursor;
+    e->arena[1] = (float)(e->cursor % ROLLBACK);
+    const U mode = e->block_now;
+    e->block_now = 0;
+    uint64_t elapsed = submit(e, mode == 1 ? BLOCK_TRACE : selected);
+    if (mode) {
+        // A profiled decode block: the twin computes the same values.
+        const uint64_t mask = UINT64_MAX >> (64-e->props.timestampValidBits);
+        if (mode == 1) for (U i=0; i<e->block_levels; ++i)
+            e->block_ticks[e->block_class[i]] += (e->timestamps[i+1]-e->timestamps[i]) & mask;
+        e->block_queue[mode-1] += elapsed;
+        ++e->block_count[mode-1];
+    }
+    e->last_target = selected;
+    return elapsed;
 }
 
 static uint64_t predict(Engine *e, U batch, const unsigned char *raw, U *ids) {
     U selected = verification_width(e->chosen) && batch == 1 ? KV16 :
                  e->chosen == PAIRED && batch == 1 ? BASELINE :
                  final_pair(e, batch) ? REUSE_PAIR : e->chosen;
-    if (!raw || !ids || selected >= LISTS || !e->lists[selected]) fail("Invalid decode request");
-    if (raw == e->frames) (void)bs_frames(e, direct_frame_bytes(e->chosen));
-    else memcpy(e->frames, raw, batch*FRAME);
-    e->arena[0] = (float)e->cursor;
-    e->arena[1] = (float)(e->cursor % 4);
-    uint64_t elapsed = submit(e, selected);
-    e->last_target = selected;
+    if (!ids || selected >= LISTS) fail("Invalid decode request");
+    uint64_t elapsed = consume(e, selected, batch, raw);
     for (U i=0; i<batch; i++) ids[i] = winner_id(e->arena + e->winners + i*512);
     return elapsed;
 }
 
-static void commit(Engine *e, U committed, float *hidden) {
-    const float *state = e->arena + e->hidden;
+static void commit_from(Engine *e, U offset, U committed, float *hidden) {
+    const float *state = e->arena + offset;
     for (U i=0; i<committed*HIDDEN; ++i)
         if (!isfinite(state[i])) fail("Nonfinite GPU hidden state");
     if (hidden) memcpy(hidden, state, committed*HIDDEN*sizeof(float));
     e->cursor += committed;
+}
+
+static void commit(Engine *e, U committed, float *hidden) {
+    commit_from(e, e->hidden, committed, hidden);
 }
 
 // Position is the number of already valid token/HC pairs. A rollback
@@ -1087,10 +1805,11 @@ static void commit(Engine *e, U committed, float *hidden) {
 static uint64_t mtp_step(Engine *e, U position, U prime, const unsigned char *token_row,
                          const float *hc, U *id, float *out, float update) {
     if (!e || !e->arena || !e->frames || e->chosen != MTP_FULL || prime > 1 ||
-        position > e->cursor || position >= 64 || !token_row || !hc ||
+        position > e->cursor || position >= context_rows(e)-1 || !token_row || !hc ||
         (prime ? id != NULL || out != NULL : !id || !out))
         fail("Invalid MTP step");
-    const U selected = (e->mtp_quad ? MTP_QUAD_FULL : MTP_FULL)+prime;
+    const U selected = e->mtp_quad == 3 && prime ? MTP_POOL_KV_PRIME :
+        (e->mtp_quad >= 2 ? MTP_POOL_FULL : e->mtp_quad ? MTP_QUAD_FULL : MTP_FULL)+prime;
     if (!e->lists[selected]) fail("Missing MTP command list");
     for (U i=0; i<HIDDEN; ++i) if (!isfinite(hc[i])) fail("Invalid MTP input residual");
     if (token_row != e->frames) memcpy(e->frames, token_row, MTP_ROW);
@@ -1113,6 +1832,27 @@ static uint64_t mtp_step(Engine *e, U position, U prime, const unsigned char *to
     return elapsed;
 }
 
+// Prime the rows `position` to `position+WINDOW-1` with one submission:
+// the same launches, in the same order, as WINDOW calls of bs_mtp_step with
+// prime set. `rows` holds WINDOW token rows and `hc` WINDOW verified states.
+uint64_t bs_mtp_prime_rows(Engine *e, U position, const unsigned char *rows, const float *hc) {
+    if (!e || !e->arena || !e->frames || e->chosen != MTP_FULL || !e->lists[MTP_PRIME_ROWS] ||
+        (e->mtp_quad != 1 && e->mtp_quad != 2) || (e->mtp_quad == 2) != e->prime_pooled ||
+        position > e->cursor || context_rows(e) < WINDOW+1 || position > context_rows(e)-1-WINDOW ||
+        !rows || !hc || rows == e->frames) fail("Invalid MTP rows step");
+    for (U i=0; i<WINDOW*HIDDEN; ++i) if (!isfinite(hc[i])) fail("Invalid MTP input residual");
+    memcpy(e->prime_rows, rows, WINDOW*MTP_ROW);
+    memcpy(e->prime_states, hc, WINDOW*MTP_HC_BYTES);
+    for (U j=0; j<WINDOW; ++j) e->prime_params[j*PARAMS+2] = position+j;
+    e->cursor = position;
+    uint64_t elapsed = submit(e, MTP_PRIME_ROWS);
+    // As after the last bs_mtp_step: its token row, position and cursor.
+    memcpy(e->frames, rows + (WINDOW-1)*MTP_ROW, MTP_ROW);
+    e->last_target = MTP_PRIME;
+    e->cursor = position+WINDOW;
+    return elapsed;
+}
+
 uint64_t bs_mtp_step(Engine *e, U position, U prime, const unsigned char *token_row,
                      const float *hc, U *id, float *out) {
     return mtp_step(e, position, prime, token_row, hc, id, out, 0.0f);
@@ -1125,7 +1865,7 @@ uint64_t bs_mtp_corrected(Engine *e, U position, const unsigned char *token_row,
                           const float *verified, const float *predicted) {
     if (!e || !e->arena || !e->frames || !token_row || !hc || !id || !out ||
         !verified || !predicted || e->chosen != MTP_FULL || e->last_target != MTP_FULL ||
-        position < 2 || position >= 64 || position != e->cursor || position <= e->mtp_last_update ||
+        position < 2 || position >= context_rows(e)-1 || position != e->cursor || position <= e->mtp_last_update ||
         e->arena[0] != (float)(position-1) || e->arena[1] != 0.0f ||
         memcmp(hc, e->arena+e->hidden, MTP_HC_BYTES))
         fail("Invalid MTP correction step");
@@ -1151,7 +1891,7 @@ static U mtp_physical_row(float value) {
 // submission reuses its scratch. Zero means the target was never scored.
 U bs_mtp_rank(Engine *e, U position, U proposal, U target) {
     if (!e || !e->arena || e->chosen != MTP_FULL || e->last_target != MTP_FULL ||
-        !e->lists[MTP_FULL] || position >= 64 || e->cursor != position+1 ||
+        !e->lists[MTP_FULL] || position >= context_rows(e)-1 || e->cursor != position+1 ||
         e->arena[0] != (float)position || proposal >= VOCAB || target >= VOCAB ||
         !span(e->mtp_perm, VOCAB) || !span(e->mtp_scores, MTP_ROWS) || !span(e->winners, 2))
         fail("Invalid MTP rank request");
@@ -1186,7 +1926,7 @@ U bs_mtp_rank(Engine *e, U position, U proposal, U target) {
 uint64_t bs_step(Engine *e, U batch, U draft, const unsigned char *raw, U *ids, float *hidden) {
     // Legacy oracle replays accept complete quartets. Causal traces must
     // advance through bs_verify4 after seeding, including rejected prefixes.
-    if (!e || e->verifying || (batch != 1 && batch != 2 && batch != 4) || e->cursor > 65-batch ||
+    if (!e || e->verifying || (batch != 1 && batch != 2 && batch != 4) || e->cursor > context_rows(e)-batch ||
         (e->cursor && verification_width(e->chosen) &&
          (!is_quad(e->chosen) || is_quad_trace(e->chosen))) ||
         (is_quad(e->chosen) ? batch != (e->cursor ? 4u : 1u) : batch == 4) ||
@@ -1205,13 +1945,15 @@ uint64_t bs_verify4(Engine *e, U batch, const U *drafts, const unsigned char *ra
     if (!width || (is_trace(e->chosen) && !is_verification_trace(e->chosen)) || !e->cursor ||
         (!e->verifying && e->cursor != 1) ||
         (batch != 1 && batch != width && !final_pair(e, batch)) ||
-        e->cursor > 65-batch || (batch == 1 ? drafts != NULL : drafts == NULL) ||
+        e->cursor > context_rows(e)-batch || (batch == 1 ? drafts != NULL : drafts == NULL) ||
         !accepted) fail("Invalid verification request");
     U proposals[3];
     for (U i=0; i+1<batch; ++i) {
         if (drafts[i] >= VOCAB) fail("Invalid proposal ID");
         proposals[i] = drafts[i];
     }
+    // Only full decode blocks of the attention list are profiled.
+    e->block_now = batch == 3 && e->chosen == TRIPLE_ATTENTION ? e->block_mode : 0;
     uint64_t elapsed = predict(e, batch, raw, ids);
     U committed = 1;
     while (committed < batch && ids[committed-1] == proposals[committed-1]) ++committed;
@@ -1221,12 +1963,193 @@ uint64_t bs_verify4(Engine *e, U batch, const U *drafts, const unsigned char *ra
     return elapsed;
 }
 
+#ifdef BS_VERIFY8
+// Seven proposals follow one committed input. All eight winners are
+// materialized before the cursor advances to the first mismatch.
+uint64_t bs_verify8(Engine *e, const U *drafts, const unsigned char *raw, U *ids, U *accepted) {
+    if (!e || e->chosen != TRIPLE_ATTENTION || !e->verifying || !e->cursor ||
+        e->cursor > context_rows(e)-8 || !drafts || !ids || !accepted || !raw || raw == e->frames)
+        fail("Invalid eight-position verification");
+    for (U i=0; i<7; ++i) if (drafts[i] >= VOCAB) fail("Invalid proposal ID");
+    uint64_t elapsed = consume(e, WIDE16, 8, raw);
+    for (U i=0; i<8; ++i) ids[i] = winner_id(e->arena + e->winners + i*512);
+    U keep = 1;
+    while (keep < 8 && ids[keep-1] == drafts[keep-1]) ++keep;
+    commit_from(e, e->wide_hidden, keep, NULL);
+    *accepted = keep;
+    return elapsed;
+}
+#endif
+
+// Prompt inputs are all known, so commit the whole window without comparing
+// predictions. Seed with bs_step(1) as for verification. Only the last
+// prediction of a prompt is a generated token. NULL ids ask for the headless
+// list: a full window without predictions, whose winner slots stay stale.
+uint64_t bs_prefill(Engine *e, U batch, const unsigned char *raw, U *ids, float *hidden) {
+    const U width = e ? verification_width(e->chosen) : 0;
+    if (width != 3 || is_trace(e->chosen) || !e->cursor || (!e->verifying && e->cursor != 1) ||
+        (batch != 1 && batch != width) || e->cursor > context_rows(e)-batch)
+        fail("Invalid prefill request");
+    const U headless = headless_list(e->chosen);
+    if (!ids && (batch != width || !e->lists[headless] ||
+                 (headless == HEADLESS && e->headless_base != e->chosen)))
+        fail("Missing headless list");
+    uint64_t elapsed = ids ? predict(e, batch, raw, ids) : consume(e, headless, batch, raw);
+    commit(e, batch, hidden);
+    e->verifying = 1;
+    return elapsed;
+}
+
+// One headless window of WINDOW known prompt positions on the wide list,
+// between the windows of the chosen B3 list. `raw` holds WINDOW frames of
+// the caller, `hidden` receives the WINDOW committed rows.
+uint64_t bs_prefill_wide(Engine *e, const unsigned char *raw, float *hidden) {
+    if (!e || verification_width(e->chosen) != 3 || is_trace(e->chosen) || !e->lists[WIDE16] ||
+        !e->cursor || (!e->verifying && e->cursor != 1) || e->cursor > context_rows(e)-WINDOW ||
+        !raw || raw == e->frames) fail("Invalid wide prefill request");
+    memcpy(e->frames, raw, WINDOW*FRAME);
+    e->arena[0] = (float)e->cursor;
+    e->arena[1] = (float)(e->cursor % ROLLBACK);
+    uint64_t elapsed = submit(e, e->wide_profile ? WIDE16_TRACE : WIDE16);
+    if (e->wide_profile) {
+        // The interval after a timestamp belongs to the command it precedes.
+        const uint64_t mask = UINT64_MAX >> (64-e->props.timestampValidBits);
+        for (U i=0; i<e->dispatches[WIDE16]; ++i)
+            e->wide_ticks[e->wide_class[i]] += (e->timestamps[i+1]-e->timestamps[i]) & mask;
+        e->wide_ticks[WIDE_CLASSES] += elapsed;
+        ++e->wide_windows;
+    }
+    e->last_target = WIDE16;
+    commit_from(e, e->wide_hidden, WINDOW, hidden);
+    e->verifying = 1;
+    return elapsed;
+}
+
+// Opt-in profile (GUI-248), never for a timed run: while it is on, every
+// wide window runs its twin list with timestamps and adds to the sums.
+// Turning it on clears them. The windows compute and commit the same rows.
+void bs_wide_profile(Engine *e, U on) {
+    const U bits = e ? e->props.timestampValidBits : 0;
+    if (!e || on > 1 || !e->lists[WIDE16_TRACE] || !bits || bits > 64) fail("Invalid wide profile");
+    e->wide_profile = on;
+    if (!on) return;
+    e->wide_windows = 0;
+    memset(e->wide_ticks, 0, sizeof(e->wide_ticks));
+}
+
+// The profiled windows so far. `ticks` receives the timestamp ticks of each
+// class, then the queue time of those windows in nanoseconds, and
+// `launches` the launches of each class in one window.
+U bs_wide_profile_read(Engine *e, uint64_t *ticks, U *launches) {
+    if (!e || !ticks || !launches || !e->lists[WIDE16_TRACE]) fail("Invalid wide profile read");
+    memcpy(ticks, e->wide_ticks, sizeof(e->wide_ticks));
+    memcpy(launches, e->wide_launches, sizeof(e->wide_launches));
+    return e->wide_windows;
+}
+
+// Opt-in profile of the decode list (GUI-165), never for a timed run. With
+// `mode` 1 every verified block of three on the attention list runs the
+// twin with a timestamp per level, with 2 it runs the plain list and only
+// its queue time is added. Either one clears the sums; 0 turns it off.
+void bs_block_profile(Engine *e, U mode) {
+    const U bits = e ? e->props.timestampValidBits : 0;
+    if (!e || mode > 2 || !e->lists[BLOCK_TRACE] || !bits || bits > 64) fail("Invalid block profile");
+    e->block_mode = mode;
+    if (!mode) return;
+    memset(e->block_count, 0, sizeof(e->block_count));
+    memset(e->block_queue, 0, sizeof(e->block_queue));
+    memset(e->block_ticks, 0, sizeof(e->block_ticks));
+}
+
+// `blocks` and `queue` receive the traced and then the plain blocks and
+// their queue time in nanoseconds, `ticks` the timestamp ticks of each
+// level class over the traced blocks, `levels` and `launches` the levels
+// and launches of each class in one block. Returns the levels of a block.
+U bs_block_profile_read(Engine *e, U *blocks, uint64_t *queue, uint64_t *ticks, U *levels, U *launches) {
+    if (!e || !blocks || !queue || !ticks || !levels || !launches || !e->lists[BLOCK_TRACE])
+        fail("Invalid block profile read");
+    memcpy(blocks, e->block_count, sizeof(e->block_count));
+    memcpy(queue, e->block_queue, sizeof(e->block_queue));
+    memcpy(ticks, e->block_ticks, sizeof(e->block_ticks));
+    memset(levels, 0, BLOCK_CLASSES*sizeof(U));
+    memset(launches, 0, BLOCK_CLASSES*sizeof(U));
+    for (U i=0; i<e->block_levels; ++i) {
+        ++levels[e->block_class[i]];
+        launches[e->block_class[i]] += e->block_launches[i];
+    }
+    return e->block_levels;
+}
+
+// The fixed cost of the launches and barriers of a decode block (GUI-165).
+// Two lists launch a kernel of one thread as often as the block launches
+// any kernel: one with the barriers of the block at the same places, one
+// with a single barrier at its end. They alternate, and `wall` receives
+// `samples` queue times of the first and then of the second, in
+// nanoseconds. Every launch counts in a word of its own. Returns the
+// launches and stores the barriers of the first list.
+U bs_launch_cost(Engine *e, U samples, uint64_t *wall, U *barriers) {
+    if (!e || !samples || samples > 64 || !wall || !barriers || !e->lists[BLOCK_TRACE])
+        fail("Invalid launch cost");
+    U launches = 0;
+    for (U i=0; i<e->block_levels; ++i) launches += e->block_launches[i];
+    ze_kernel_desc_t kd = {.stype=ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName="dispatch_marker"};
+    ze_kernel_handle_t kernel;
+    ZE(zeKernelCreate(e->module, &kd, &kernel));
+    ZE(zeKernelSetGroupSize(kernel, 1, 1, 1));
+    U *counter = shared(e, launches*sizeof(U));
+    memset(counter, 0, launches*sizeof(U));
+    ze_command_list_desc_t desc = {.stype=ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC,
+                                   .commandQueueGroupOrdinal=e->ordinal};
+    ze_command_list_handle_t lists[2];
+    const ze_group_count_t one = {1,1,1};
+    *barriers = 1;
+    for (U joined=0; joined<2; ++joined) {
+        ZE(zeCommandListCreate(e->ctx, e->dev, &desc, &lists[joined]));
+        U *word = counter;
+        for (U i=0; i<e->block_levels; ++i) for (U j=0; j<e->block_launches[i]; ++j, ++word) {
+            // The attention values wait for their scores inside a level.
+            const int inner = j && e->block_class[i] == BLOCK_ATTENTION;
+            if (!joined && (!j || inner)) {
+                ZE(zeCommandListAppendBarrier(lists[joined], NULL, 0, NULL));
+                ++*barriers;
+            }
+            ZE(zeKernelSetArgumentValue(kernel, 0, sizeof(word), &word));
+            ZE(zeCommandListAppendLaunchKernel(lists[joined], kernel, &one, NULL, 0, NULL));
+        }
+        ZE(zeCommandListAppendBarrier(lists[joined], NULL, 0, NULL));
+        ZE(zeCommandListClose(lists[joined]));
+    }
+    for (U i=0; i<2*(samples+2); ++i) {
+        const uint64_t start = now_ns();
+        ZE(zeCommandQueueExecuteCommandLists(e->queue, 1, &lists[i & 1u], NULL));
+        if (i >= 4) wall[(i & 1u)*samples + i/2-2] = now_ns()-start;
+    }
+    for (U i=0; i<launches; ++i) if (counter[i] != 2*(samples+2)) fail("Lost launch");
+    for (U joined=0; joined<2; ++joined) ZE(zeCommandListDestroy(lists[joined]));
+    ZE(zeKernelDestroy(kernel));
+    ZE(zeMemFree(e->ctx, counter));
+    return launches;
+}
+
 // Read only completed, synchronous validation replays. The worker hashes
 // the logical state spans while the engine is alive and before any reset.
+// Untimed comparison of only the committed draft prefix. Discarded
+// speculative rows must not participate in this comparison.
+const float *bs_mtp_cache(Engine *e, U plane, U rows) {
+    if (!e || !e->arena || e->chosen != MTP_FULL || !e->lists[MTP_FULL] ||
+        plane > 1 || !rows || rows > e->cursor || rows >= context_rows(e))
+        return NULL;
+    const Command *rope = &e->mtp_program[MTP_PREFIX-1];
+    const U count = rows*512;
+    if (rope->op != 11 || rope->p[14] || !span(rope->p[6+plane], count))
+        return NULL;
+    return e->arena + rope->p[6+plane];
+}
+
 const float *bs_state(Engine *e, U offset, U count) {
     if (!e || (e->chosen != TRACE_KV16 &&
                !(verification_width(e->chosen) && (is_trace(e->chosen) || e->verifying))) ||
-        e->cursor != 65 ||
+        e->cursor != context_rows(e) ||
         !count || count > ARENA || offset < 2 || offset > ARENA-count)
         fail("Invalid oracle state range");
     return e->arena + offset;
@@ -1259,8 +2182,18 @@ void bs_destroy(Engine *e) {
         if (e->signed_weights[i]) ZE(zeMemFree(e->ctx, e->signed_weights[i]));
         ZE(zeMemFree(e->ctx, e->matrices[i].data));
     }
+    if (e->router_pool) ZE(zeMemFree(e->ctx, e->router_pool));
+    if (e->mtp_pool) ZE(zeMemFree(e->ctx, e->mtp_pool));
     if (e->extra_pool) ZE(zeMemFree(e->ctx, e->extra_pool));
     if (e->mix_pool) ZE(zeMemFree(e->ctx, e->mix_pool));
+    if (e->prefetch_sink) ZE(zeMemFree(e->ctx, e->prefetch_sink));
+    if (e->attention) ZE(zeMemFree(e->ctx, e->attention));
+    if (e->wide_attention) ZE(zeMemFree(e->ctx, e->wide_attention));
+    if (e->wide_params) ZE(zeMemFree(e->ctx, e->wide_params));
+    if (e->items) ZE(zeMemFree(e->ctx, e->items));
+    if (e->prime_rows) ZE(zeMemFree(e->ctx, e->prime_rows));
+    if (e->prime_states) ZE(zeMemFree(e->ctx, e->prime_states));
+    if (e->prime_params) ZE(zeMemFree(e->ctx, e->prime_params));
     ZE(zeMemFree(e->ctx, e->arena));
     ZE(zeMemFree(e->ctx, e->frames));
     ZE(zeMemFree(e->ctx, e->params));

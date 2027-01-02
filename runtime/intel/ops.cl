@@ -169,10 +169,17 @@ BS_OP op7(global float *a, global const uint *p) {
 // Keep taps-1 rows of committed history plus up to three rejected rows.
 // Each lane owns its channels and writes history in chronological order.
 // Read same-batch inputs directly from the QKV projection.
+// The first input always commits. Keep taps-1 preceding inputs even
+// after the remaining R-1 speculative writes have been rejected.
+#ifdef BS_VERIFY8
+#define BS_ROLLBACK 8u
+#else
+#define BS_ROLLBACK 4u
+#endif
 BS_OP op8(global float *a, global const uint *p) {
     local float s[128];
     uint d = p[5], groups = p[6], taps = p[8], channels = (2 * groups + p[7]) * d;
-    uint start = (uint)a[0], ring = taps + 2u;
+    uint start = (uint)a[0], ring = taps + BS_ROLLBACK - 2u;
     for (uint step = 0; step < p[9]; ++step) {
         uint pos = start + step;
         float v[2] = {0.0f, 0.0f};
@@ -228,7 +235,7 @@ BS_OP op9(global float *a, global const uint *p) {
         state[1] += residual * key[1];
         float value = bs_sum(s, state[0] * query[0] + state[1] * query[1]) * rsqrt((float)d);
         if (BS_LANE == 0) a[p[7] + step * inner + BS_GROUP] = value;
-        uint next = (previous + step + 1u) % 4u;
+        uint next = (previous + step + 1u) % BS_ROLLBACK;
         for (uint j = BS_LANE; j < d; j += 128)
             a[row + next * inner * d + j] = state[j / 128];
     }
@@ -258,10 +265,11 @@ static inline float bs_delta_dot(const float *state, const float *x) {
 #pragma OPENCL FP_CONTRACT ON
 #endif
 
-static inline __attribute__((always_inline)) void bs_delta16(global float *a, global const uint *p, uint steps) {
+static inline __attribute__((always_inline)) void bs_delta16(global float *a, global const uint *p, uint steps,
+                                                            const uint limit) {
     const uint d = p[8], groups = p[9], inner = p[10] * d, channel = BS_GROUP;
     const uint stride = p[3];
-    if (d != 128 || groups != 16 || p[10] != 32 || (steps != 3 && steps != 4) ||
+    if (d != 128 || groups != 16 || p[10] != 32 || steps < 3 || steps > limit ||
         (stride != 32 && stride != 64) || channel >= inner || BS_TOKEN || get_group_id(2)) return;
     const uint head = channel / d, group = head % groups;
     const uint previous = (uint)a[1], row = p[6] + channel * d + BS_LANE;
@@ -289,7 +297,7 @@ static inline __attribute__((always_inline)) void bs_delta16(global float *a, gl
         if (BS_LANE == 0) a[p[7] + step * inner + channel] = value;
         // The fourth step replaces the initial snapshot. At least one
         // step commits, so only the four new snapshots can be resumed.
-        const uint next = (previous + step + 1u) % 4u;
+        const uint next = (previous + step + 1u) % BS_ROLLBACK;
         for (uint i = 0; i < 8; ++i)
             a[row + next * inner * d + 16*i] = state[i];
     }
@@ -297,14 +305,22 @@ static inline __attribute__((always_inline)) void bs_delta16(global float *a, gl
 
 __attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(16, 1, 1)))
 kernel void delta16(global float *a, global const uint *p) {
-    bs_delta16(a, p, p[11]);
+    bs_delta16(a, p, p[11], 4);
 }
 
 // Keep the variable-width control available for a matched crossover.
 __attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(16, 1, 1)))
 kernel void delta16_b3(global float *a, global const uint *p) {
     if (p[11] != 3) return;
-    bs_delta16(a, p, 3);
+    bs_delta16(a, p, 3, 4);
+}
+
+// Opt-in candidate for a prompt window of up to 16 positions, which all
+// commit. The steps run in order and rotate through the four slots, so the
+// slots end with the last four states, as after narrower windows.
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(16, 1, 1)))
+kernel void delta16_wide(global float *a, global const uint *p) {
+    bs_delta16(a, p, p[11], 16);
 }
 
 BS_OP op10(global float *a, global const uint *p) {
@@ -329,10 +345,9 @@ static inline float bs_kv_load(global const float *base, uint i, uint compact) {
 }
 
 // Split-half text RoPE and KV append. Each Q projection includes its gate.
-BS_OP op11(global float *a, global const uint *p) {
-    local float s[128];
+static inline void bs_rope_append(global float *a, global const uint *p, local float *s, uint g) {
     uint d = p[8], heads = p[9], kv = p[10], pairs = p[11] / 2;
-    uint pos = (uint)a[0] + BS_TOKEN, g = BS_GROUP;
+    uint pos = (uint)a[0] + BS_TOKEN;
     bool query = g < heads;
     uint src = query ? p[0] + (BS_TOKEN * heads + g) * 2 * d
                      : p[1] + (BS_TOKEN * kv + g - heads) * d;
@@ -358,35 +373,54 @@ BS_OP op11(global float *a, global const uint *p) {
     }
 }
 
-// One lane scores one visible position. The host limits context to 65 slots,
-// so all eligible positions fit within the selection and workgroup budgets.
+BS_OP op11(global float *a, global const uint *p) {
+    local float s[128];
+    bs_rope_append(a, p, s, BS_GROUP);
+}
+
+// Repair only the persisted draft keys and values, using the same arithmetic.
+BS_OP mtp_kv_prime(global float *a, global const uint *p) {
+    local float s[128];
+    if (BS_GROUP >= p[10]) return;
+    bs_rope_append(a, p, s, BS_GROUP + p[9]);
+}
+
+// Lanes stripe the visible positions. Up to 128 positions each lane owns
+// at most one, which keeps the 65-slot summation order bit for bit. The host
+// limits context to BS_CONTEXT slots, and dense attention needs no selection.
+#define BS_CONTEXT 2048
 BS_OP op12(global float *a, global const uint *p) {
-    local float s[257];
+    local float s[129 + BS_CONTEXT];
     uint d = p[5], heads = p[6], kv = p[7];
     uint group = BS_GROUP / (heads / kv), count = (uint)a[0] + BS_TOKEN + 1u;
     uint start = (BS_TOKEN * heads + BS_GROUP) * d;
-    if (BS_LANE < count) {
-        uint k = (BS_LANE * kv + group) * d;
+    if (count > BS_CONTEXT) return;
+    for (uint i = BS_LANE; i < count; i += 128) {
+        uint k = (i * kv + group) * d;
         float score = 0.0f;
         for (uint j = 0; j < d; ++j)
             score += a[p[0] + start + j] * bs_kv_load(a + p[2], k + j, p[8]);
-        s[128 + BS_LANE] = score * rsqrt((float)d);
+        s[129 + i] = score * rsqrt((float)d);
     }
     barrier(CLK_LOCAL_MEM_FENCE);
     if (BS_LANE == 0) {
-        float peak = s[128];
-        for (uint j = 1; j < count; ++j) peak = fmax(peak, s[128 + j]);
-        s[256] = peak;
+        float peak = s[129];
+        for (uint j = 1; j < count; ++j) peak = fmax(peak, s[129 + j]);
+        s[128] = peak;
     }
     barrier(CLK_LOCAL_MEM_FENCE);
-    float weight = BS_LANE < count ? exp(s[128 + BS_LANE] - s[256]) : 0.0f;
+    float weight = 0.0f;
+    for (uint i = BS_LANE; i < count; i += 128) {
+        s[129 + i] = exp(s[129 + i] - s[128]);
+        weight += s[129 + i];
+    }
     float mass = bs_sum(s, weight);
-    if (BS_LANE < count) s[128 + BS_LANE] = weight / mass;
+    for (uint i = BS_LANE; i < count; i += 128) s[129 + i] /= mass;
     barrier(CLK_LOCAL_MEM_FENCE);
     for (uint j = BS_LANE; j < d; j += 128) {
         float value = 0.0f;
         for (uint i = 0; i < count; ++i)
-            value += s[128 + i] * bs_kv_load(a + p[3], (i * kv + group) * d + j, p[8]);
+            value += s[129 + i] * bs_kv_load(a + p[3], (i * kv + group) * d + j, p[8]);
         a[p[4] + start + j] = value * bs_sigmoid(a[p[1] + 2 * start + d + j]);
     }
 }
@@ -450,6 +484,7 @@ BS_OP op15(global float *a, global const uint *p) {
     }
 }
 
+#undef BS_CONTEXT
 #undef BS_INDEX
 #undef BS_TOKEN
 #undef BS_GROUP

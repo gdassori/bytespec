@@ -2,6 +2,7 @@
 // -Wl,--gc-sections. The driver stubs record bindings without launching a GPU.
 // The fixture models the B3 specialization counts and command-list length.
 #include <assert.h>
+#include <sys/wait.h>
 #include "../target.c"
 
 static Engine engine;
@@ -9,6 +10,9 @@ static U params[ALL_LISTS*MAX_OP*PARAMS], routes[ROUTE_WORDS];
 static uint64_t ticks[MAX_OP+1];
 static unsigned char raw[4*FRAME];
 static U recording, dispatch, barriers, stamps;
+// The headless twin gets its own handle and counters.
+enum { TWIN = 0x1000 };
+static U open_lists, twin_barriers, twin_launches, twin_closed;
 static U tiles, deltas, sel, ups, downs, dense, routers, changes;
 _Static_assert(TRIPLE_DOWN2 == 25 && TRIPLE_BOTH == 27 &&
                TRACE_DOWN2 == 29 && TRACE_TRIPLE_BOTH == 31, "B3 ABI");
@@ -76,6 +80,12 @@ ze_result_t zeKernelSetArgumentValue(ze_kernel_handle_t handle, U i, size_t size
 ze_result_t zeCommandListCreate(ze_context_handle_t ctx, ze_device_handle_t dev,
                                 const ze_command_list_desc_t *desc, ze_command_list_handle_t *list) {
     assert(!ctx && !dev && desc->commandQueueGroupOrdinal == engine.ordinal);
+    if (open_lists++) {
+        assert(open_lists == 2 && !dispatch);
+        twin_barriers = twin_launches = twin_closed = 0;
+        *list = (ze_command_list_handle_t)(uintptr_t)(recording+TWIN);
+        return ZE_RESULT_SUCCESS;
+    }
     dispatch = barriers = stamps = 0;
     tiles = deltas = sel = ups = downs = dense = routers = changes = 0;
     *list = (ze_command_list_handle_t)(uintptr_t)recording;
@@ -84,7 +94,12 @@ ze_result_t zeCommandListCreate(ze_context_handle_t ctx, ze_device_handle_t dev,
 
 ze_result_t zeCommandListAppendBarrier(ze_command_list_handle_t list, ze_event_handle_t event,
                                       U count, ze_event_handle_t *wait) {
-    assert((uintptr_t)list == recording && !event && !count && !wait);
+    assert(!event && !count && !wait);
+    if ((uintptr_t)list == recording+TWIN) {
+        ++twin_barriers;
+        return ZE_RESULT_SUCCESS;
+    }
+    assert((uintptr_t)list == recording);
     ++barriers;
     return ZE_RESULT_SUCCESS;
 }
@@ -108,10 +123,24 @@ ze_result_t zeCommandListAppendWriteGlobalTimestamp(ze_command_list_handle_t lis
 
 ze_result_t zeCommandListAppendLaunchKernel(ze_command_list_handle_t list, ze_kernel_handle_t handle,
                   const ze_group_count_t *groups, ze_event_handle_t event, U count, ze_event_handle_t *wait) {
-    assert((uintptr_t)list == recording && !event && !count && !wait);
-    assert(barriers == (dispatch+1)*(traced() ? 2 : 1) && stamps == (traced() ? dispatch+1 : 0));
-    assert(dispatch < DISPATCHES);
+    static Kernel last;
+    static ze_group_count_t grid;
+    assert(!event && !count && !wait);
     Kernel *k = (Kernel *)handle;
+    // The twin repeats the launch that the base list has just recorded.
+    if ((uintptr_t)list == recording+TWIN) {
+        assert(++twin_launches == dispatch);
+        assert(!memcmp(k, &last, sizeof(last)) && !memcmp(groups, &grid, sizeof(grid)));
+        return ZE_RESULT_SUCCESS;
+    }
+    last = *k;
+    grid = *groups;
+    assert((uintptr_t)list == recording && dispatch < DISPATCHES);
+    if (recording == TRIPLE_OVERLAP) {
+        ++dispatch;
+        return ZE_RESULT_SUCCESS;
+    }
+    assert(barriers == (dispatch+1)*(traced() ? 2 : 1) && stamps == (traced() ? dispatch+1 : 0));
     const Command *c = commands+dispatch;
     U *p = params+(recording*MAX_OP+dispatch)*PARAMS;
     assert(k->args[0] == engine.arena && k->args[1] == p);
@@ -213,7 +242,13 @@ ze_result_t zeCommandListAppendLaunchKernel(ze_command_list_handle_t list, ze_ke
 }
 
 ze_result_t zeCommandListClose(ze_command_list_handle_t list) {
+    if ((uintptr_t)list == recording+TWIN) {
+        ++twin_closed;
+        return ZE_RESULT_SUCCESS;
+    }
     assert((uintptr_t)list == recording && dispatch == DISPATCHES);
+    open_lists = 0;
+    if (recording == TRIPLE_OVERLAP) return ZE_RESULT_SUCCESS;
     assert(stamps == (traced() ? DISPATCHES+1 : 0));
     assert(barriers == (traced() ? DISPATCHES*2+1 : DISPATCHES+1));
     assert(tiles == 123 && dense == 292 && routers == 80 && deltas == 30);
@@ -306,6 +341,75 @@ static void selective_binding(void) {
     }
 }
 
+#define MUST_FAIL(...) do { \
+    pid_t child = fork(); \
+    assert(child >= 0); \
+    if (!child) { \
+        assert(freopen("/dev/null", "w", stderr)); \
+        __VA_ARGS__; \
+        _Exit(0); \
+    } \
+    int status; \
+    assert(waitpid(child, &status, 0) == child); \
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == EXIT_FAILURE); \
+} while (0)
+
+// Skip a tail that holds one mixer and one vocabulary tile. Both still
+// count in the schedule guards, and the base list does not change.
+static void headless_recording(void) {
+    const U keep = DISPATCHES-9;
+    #define RECORD(v, n) (recording = (v), bs_record_prefill(&engine, recording, (n), DISPATCHES, commands))
+    commands[keep-1] = (Command){3, 64, 3, 1, 0, {2}};
+    const Command idle = commands[keep];
+    commands[keep+2] = commands[31+110];
+    commands[keep+5] = commands[31+122];
+    commands[31+110] = commands[31+122] = idle;
+    expected = selective_cases;
+    engine.context = 131;
+    engine.lists[TRIPLE_QKV_PLANES] = NULL;
+    MUST_FAIL(engine.context = 0; RECORD(TRIPLE_QKV_PLANES, keep));
+    MUST_FAIL(engine.context = SLOTS; RECORD(TRIPLE_QKV_PLANES, keep));
+    MUST_FAIL(RECORD(TRIPLE_QKV_PLANES, 0));
+    MUST_FAIL(RECORD(TRIPLE_QKV_PLANES, keep-1));
+    MUST_FAIL(RECORD(TRIPLE_QKV_PLANES, keep+1));
+    MUST_FAIL(RECORD(TRIPLE_QKV_PLANES, DISPATCHES));
+    MUST_FAIL(engine.hidden++; RECORD(TRIPLE_QKV_PLANES, keep));
+    MUST_FAIL(engine.lists[TRACE_QKV_PLANES] = NULL; RECORD(TRACE_QKV_PLANES, keep));
+    MUST_FAIL(RECORD(KV16, keep));
+    // Stateful operations and injections cannot be skipped.
+    const U ops[] = {3, 5, 7, 8, 9, 11, 12, 13, 14, EMBED, GROUP, ROUTE_GU};
+    for (U i=0; i<sizeof(ops)/sizeof(*ops); ++i)
+        MUST_FAIL(commands[keep+1].op = ops[i]; RECORD(TRIPLE_QKV_PLANES, keep));
+    // The guards still cover the commands that are not launched.
+    MUST_FAIL(commands[keep+2] = idle; RECORD(TRIPLE_QKV_PLANES, keep));
+    MUST_FAIL(commands[keep+5] = idle; RECORD(TRIPLE_QKV_PLANES, keep));
+    MUST_FAIL(commands[keep+2].weight = engine.count; RECORD(TRIPLE_QKV_PLANES, keep));
+    MUST_FAIL(commands[DISPATCHES-1].p[0]++; RECORD(TRIPLE_QKV_PLANES, keep));
+    // The reference snapshot, then the same binding checks with a twin.
+    recording = TRIPLE_QKV_PLANES;
+    assert(bs_record(&engine, recording, DISPATCHES, commands) == LAYERS && !engine.lists[HEADLESS]);
+    expected = selective_cases+3;
+    engine.lists[TRIPLE_DELTA_MIXER] = NULL;
+    assert(RECORD(TRIPLE_DELTA_MIXER, keep) == LAYERS);
+    assert(twin_launches == keep && twin_barriers == keep+1 && twin_closed == 1);
+    assert(engine.dispatches[HEADLESS] == keep && engine.headless_base == TRIPLE_DELTA_MIXER);
+    assert(engine.dispatches[TRIPLE_DELTA_MIXER] == DISPATCHES);
+    assert((uintptr_t)engine.lists[HEADLESS] == TRIPLE_DELTA_MIXER+TWIN);
+    MUST_FAIL(RECORD(TRIPLE_OVERLAP, keep)); // One headless list only.
+    // The overlap list of the milestone also keeps its joined barriers.
+    engine.lists[HEADLESS] = NULL;
+    engine.mix_pool = engine.extra_pool = source_weights[0];
+    engine.pooled[0] = source_weights[0];
+    commands[31+200].p[1] = 20000;
+    commands[31+201].p[1] = 30000;
+    commands[31+201].p[29] = 1;
+    assert(RECORD(TRIPLE_OVERLAP, keep) == LAYERS);
+    assert(dispatch == DISPATCHES && barriers == DISPATCHES);
+    assert(twin_launches == keep && twin_barriers == keep && twin_closed == 1);
+    printf("Headless list: %u of %u dispatches\n", twin_launches, dispatch);
+    #undef RECORD
+}
+
 int main(void) {
     prepare();
     for (U i=0; i<sizeof(cases)/sizeof(cases[0]); ++i) {
@@ -320,5 +424,6 @@ int main(void) {
         }
     }
     selective_binding();
+    headless_recording();
     return 0;
 }

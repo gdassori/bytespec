@@ -6,7 +6,10 @@
 
 _Static_assert(ARENA == 66u*1024*1024, "Four recurrent state slots must fit");
 _Static_assert(GROUP_DOWN4 == 110 && GROUP_GU2_BLOCK == 111, "Expert kernel ABI changed");
-_Static_assert(MAT8_QUAD == 112 && DELTA16_B3 == 113 && TILE3_PLANES_BLOCK == 114 && GROUP_GU_WG32 == 115 && QKV4_ADJACENT == 116 && QKV4_STRIPED == 117 && QKV2_S3072 == 118 && QKV2_S6144 == 119 && MIX_S2048 == 120 && MIX_S4096 == 121 && GROUP_GU_S256 == 122 && KERNELS == GROUP_GU_S256, "Draft kernel ABI changed");
+_Static_assert(MAT8_QUAD == 112 && DELTA16_B3 == 113 && TILE3_PLANES_BLOCK == 114 && GROUP_GU_WG32 == 115 && QKV4_ADJACENT == 116 && QKV4_STRIPED == 117 && QKV2_S3072 == 118 && QKV2_S6144 == 119 && MIX_S2048 == 120 && MIX_S4096 == 121 && GROUP_GU_S256 == 122 && DENSE3_BLOCK == 123 && ROUTER3_BLOCK == 124 && DENSE3_SPLIT == 125 && PREFETCH_LINES == 126 && MTP_KV_PRIME_KERNEL == 127 && ATTENTION_SCORES == 128 && ATTENTION_VALUES == 129, "Draft kernel ABI changed");
+_Static_assert(DENSE_W8 == 130 && DENSE_W16 == 131 && EXPERT_ITEMS == 132 && WIDE_GU == 133 && WIDE_DOWN == 134 &&
+               DELTA16_WIDE == 135 && ROUTER_WIDE == 136 && ATTENTION_SCORES_WIDE == 137 &&
+               ATTENTION_VALUES_WIDE == 138 && MTP_STAGE == 139 && DENSE_R2W8 == 140 && KERNELS == DENSE_R2W8, "Wide kernel ABI changed");
 _Static_assert(TILE3_QKV == 108 && TILE3_MIXER == 109, "Fixed kernel ABI changed");
 _Static_assert(REUSE_TRIPLE == 22 && REUSE_PAIR == 23, "Verification ABI changed");
 _Static_assert(TRIPLE_BASE == 24 && TRIPLE_DOWN2 == 25 && TRIPLE_SIGNED == 26 &&
@@ -29,9 +32,10 @@ _Static_assert(QUAD_DELTA == 32 && QUAD_BOTH == 33 && TRACE_QUAD_BOTH == 34 &&
                TRIPLE_MIXER_READS == 64 && TRACE_MIXER_READS == 65 &&
                TRIPLE_DELTA_MIXER == 66 && TRACE_DELTA_MIXER == 67 &&
                TRIPLE_GU_WG32 == 68 && TRIPLE_DM_QKV_FIXED == 69 && TRIPLE_DM_QKV_BLOCK == 70 &&
-               TRIPLE_QKV4_ADJACENT == 71 && TRIPLE_QKV4_STRIPED == 72 && TRIPLE_QKV2_S3072 == 73 && TRIPLE_QKV2_S6144 == 74 && TRIPLE_MIX_S2048 == 75 && TRIPLE_MIX_S4096 == 76 && TRIPLE_QGU_BLOCK == 77 && TRIPLE_QGU_S256 == 78 && TRIPLE_JOIN_SHARED == 79 && TRIPLE_JOIN_ALL == 80 && TRIPLE_POOL_UP == 81 && TRIPLE_POOL_BOTH == 82 && TRIPLE_POOL_SHARED == 83 && TRIPLE_POOL_SSM == 84 && LISTS == 85 && MTP_FULL == LISTS &&
+               TRIPLE_QKV4_ADJACENT == 71 && TRIPLE_QKV4_STRIPED == 72 && TRIPLE_QKV2_S3072 == 73 && TRIPLE_QKV2_S6144 == 74 && TRIPLE_MIX_S2048 == 75 && TRIPLE_MIX_S4096 == 76 && TRIPLE_QGU_BLOCK == 77 && TRIPLE_QGU_S256 == 78 && TRIPLE_JOIN_SHARED == 79 && TRIPLE_JOIN_ALL == 80 && TRIPLE_POOL_UP == 81 && TRIPLE_POOL_BOTH == 82 && TRIPLE_POOL_SHARED == 83 && TRIPLE_POOL_SSM == 84 && TRIPLE_OVERLAP == 85 && TRIPLE_OVERLAP_ONCE == 86 && TRIPLE_POOL_ROUTER == 87 && TRIPLE_NARROW_BLOCK == 88 && TRIPLE_NARROW_ROUTER == 89 && TRIPLE_NARROW_SPLIT == 90 && TRIPLE_PREFETCH == 91 && TRIPLE_ATTENTION == 92 && LISTS == 93 && MTP_FULL == LISTS &&
                MTP_PRIME == LISTS+1 && MTP_QUAD_FULL == LISTS+2 &&
-               MTP_QUAD_PRIME == LISTS+3 && ALL_LISTS == LISTS+4, "Quad and draft lists overlap");
+               MTP_QUAD_PRIME == LISTS+3 && MTP_POOL_FULL == LISTS+4 &&
+               MTP_POOL_PRIME == LISTS+5 && MTP_POOL_KV_PRIME == LISTS+6 && HEADLESS == LISTS+7 && HEADLESS_ATTENTION == LISTS+8 && WIDE16 == LISTS+9 && MTP_PRIME_ROWS == LISTS+10 && WIDE16_TRACE == LISTS+11 && BLOCK_TRACE == LISTS+12 && ALL_LISTS == LISTS+13, "Quad and draft lists overlap");
 
 static Engine engine;
 static float arena[ARENA], hidden[4*HIDDEN+1];
@@ -58,7 +62,8 @@ ze_result_t zeCommandQueueExecuteCommandLists(ze_command_queue_handle_t queue, U
     if (batch < 4) assert(frames[batch*FRAME] == 0xff);
     for (U i=0; i<batch; ++i) {
         float *winner = arena + engine.winners + i*512;
-        winner[0] = 0.5f;
+        // The headless list leaves old winners, here invalid ones.
+        winner[0] = selected == HEADLESS || selected == HEADLESS_ATTENTION ? NAN : 0.5f;
         winner[1] = (float)(700+position+i);
         for (U j=0; j<HIDDEN; ++j)
             arena[engine.hidden+i*HIDDEN+j] = i < keep ? (float)((position+i)*HIDDEN+j) : NAN;
@@ -96,7 +101,7 @@ static const unsigned char *upload(void) {
     if (engine.chosen == QUAD_BOTH || engine.chosen == TRACE_QUAD_BOTH ||
         engine.chosen == TRACE_QUAD_DELTA) bytes = 4*FRAME;
     else if ((engine.chosen >= TRIPLE_BASE && engine.chosen <= TRACE_TRIPLE_BOTH) ||
-             (engine.chosen >= TRIPLE_GU2 && engine.chosen <= TRIPLE_POOL_SSM)) bytes = 3*FRAME;
+             (engine.chosen >= TRIPLE_GU2 && engine.chosen <= TRIPLE_ATTENTION)) bytes = 3*FRAME;
     else return raw;
     unsigned char *direct = bs_frames(&engine, bytes);
     assert(direct == frames);
@@ -180,11 +185,31 @@ static _Alignas(64) unsigned char mixer_dst[8192*SIGNED_STRIDE];
 static _Alignas(64) unsigned char qkv_dst[12288*1312];
 static U allocations, plane_allocations, mixer_allocations, qkv_allocations;
 
+enum { ROUTER_BYTES = 2048*256*2 };
+static unsigned char router_src[LAYERS][ROUTER_BYTES];
+static _Alignas(2097152) unsigned char router_dst[LAYERS*ROUTER_BYTES];
+static float grown;
+static void *freed;
+
+ze_result_t zeMemFree(ze_context_handle_t ctx, void *ptr) {
+    assert(!ctx && !freed);
+    freed = ptr;
+    return ZE_RESULT_SUCCESS;
+}
+
 ze_result_t zeMemAllocShared(ze_context_handle_t ctx, const ze_device_mem_alloc_desc_t *device,
                              const ze_host_mem_alloc_desc_t *host, size_t bytes, size_t alignment,
                              ze_device_handle_t dev, void **ptr) {
-    assert(!ctx && !dev && device && host && alignment == 64);
-    if (bytes == sizeof(qkv_dst)) {
+    assert(!ctx && !dev && device && host);
+    if (bytes == sizeof(router_dst)) {
+        assert(alignment == 2097152);
+        *ptr = router_dst;
+        return ZE_RESULT_SUCCESS;
+    }
+    assert(alignment == 64);
+    if (bytes == sizeof(float)*((size_t)ARENA+7)) {
+        *ptr = &grown;
+    } else if (bytes == sizeof(qkv_dst)) {
         assert(!qkv_allocations++);
         *ptr = qkv_dst;
     } else if (bytes == sizeof(mixer_dst)) {
@@ -375,7 +400,7 @@ static void qkv_cache(void) {
             cache_projections(&test, v, 1, &c);
             if (v == TRIPLE_SIBLINGS || v == TRACE_SIBLINGS ||
                 v == TRIPLE_QKV_PLANES || v == TRACE_QKV_PLANES || v == TRIPLE_QKV_READS ||
-                v == TRIPLE_DELTA_MIXER || v == TRACE_DELTA_MIXER || v == TRIPLE_GU_WG32 || (v >= TRIPLE_DM_QKV_FIXED && v <= TRIPLE_POOL_SSM)) packed = 1;
+                v == TRIPLE_DELTA_MIXER || v == TRACE_DELTA_MIXER || v == TRIPLE_GU_WG32 || (v >= TRIPLE_DM_QKV_FIXED && v <= TRIPLE_ATTENTION)) packed = 1;
             assert(qkv_allocations == packed && bs_signed_bytes(&test) == packed*sizeof(src));
             assert(test.signed_weights[0] == (packed ? qkv_dst : NULL));
             assert(test.matrices[0].data == src);
@@ -527,10 +552,10 @@ static void selective_geometry(void) {
         U p[PARAMS] = {2, ARENA-3*m.rows, m.width, m.rows, 3, m.kind};
         U op = shapes[i].op;
         assert(triple_projection(TRIPLE_FUSED3, m, p) == (op == TILE3_PLANES ? TILE3_BLOCK : op));
-        for (U v=TRIPLE_SELECTIVE; v<= TRIPLE_POOL_SSM; ++v) {
+        for (U v=TRIPLE_SELECTIVE; v<= TRIPLE_ATTENTION; ++v) {
             U expected = op;
             const int mixer = v == TRIPLE_MIXER_READS || v == TRACE_MIXER_READS ||
-                              v == TRIPLE_DELTA_MIXER || v == TRACE_DELTA_MIXER || v == TRIPLE_GU_WG32 || (v >= TRIPLE_DM_QKV_FIXED && v <= TRIPLE_POOL_SSM);
+                              v == TRIPLE_DELTA_MIXER || v == TRACE_DELTA_MIXER || v == TRIPLE_GU_WG32 || (v >= TRIPLE_DM_QKV_FIXED && v <= TRIPLE_ATTENTION);
             if (mixer && op == TILE3_PLANES) expected = TILE3_PLANES_BLOCK;
             if (m.width == 256 && m.rows == 8192) {
                 if (v == TRIPLE_MIX_S2048) expected = MIX_S2048;
@@ -542,7 +567,7 @@ static void selective_geometry(void) {
                     v == TRIPLE_GU2_BLOCK || v == TRACE_GU2_BLOCK) expected = TILE3_PLANES;
                 if (mixer) expected = TILE3_PLANES;
                 if (v == TRIPLE_QKV2_S3072 || v == TRIPLE_MIX_S2048 || v == TRIPLE_MIX_S4096 ||
-                    v == TRIPLE_QGU_BLOCK || v == TRIPLE_QGU_S256 || (v >= TRIPLE_JOIN_SHARED && v <= TRIPLE_POOL_SSM)) expected = QKV2_S3072;
+                    v == TRIPLE_QGU_BLOCK || v == TRIPLE_QGU_S256 || (v >= TRIPLE_JOIN_SHARED && v <= TRIPLE_ATTENTION)) expected = QKV2_S3072;
                 if (v == TRIPLE_QKV2_S6144) expected = QKV2_S6144;
                 if (v == TRIPLE_QKV4_ADJACENT) expected = QKV4_ADJACENT;
                 if (v == TRIPLE_QKV4_STRIPED) expected = QKV4_STRIPED;
@@ -861,8 +886,360 @@ static void mixed_rejections(U variant, U width) {
     assert(bs_state(&engine, ARENA-1, 1) == arena+ARENA-1);
 }
 
+// Each pair shares no written span unless one field is changed on purpose.
+static void overlap_rules(void) {
+    const U v = TRIPLE_OVERLAP;
+    Command c[3] = {
+        {.op=16, .p={1000, 20000, 2048, 256, 3, 1}},
+        {.op=16, .p={1000, 30000, 2048, 512, 3, 66, [29]=1}},
+        {.op=16, .p={1000, 40000, 2048, 512, 3, 66, [31]=1}},
+    };
+    U first = 0;
+    assert(!join_level(v, c, 0, &first) && !first);
+    assert(join_level(v, c, 1, &first) && join_level(v, c, 2, &first) && !first);
+    // Other lists ignore the hint and keep their barriers.
+    assert(!join_level(TRIPLE_POOL_SHARED, c, 1, &first) && first == 1);
+    first = 0;
+    Command x[2] = {c[0], c[1]};
+    x[1].p[1] = 20000+3*256-1; // Write after write.
+    MUST_FAIL(join_level(v, x, 1, &first));
+    x[1].p[1] = 20000+3*256;   // Adjacent spans do not overlap.
+    assert(join_level(v, x, 1, &first));
+    x[1].p[0] = 20000-6143;    // Read after write.
+    MUST_FAIL(join_level(v, x, 1, &first));
+    x[1] = c[1];
+    x[1].p[1] = 1000;          // Write after read.
+    MUST_FAIL(join_level(v, x, 1, &first));
+    x[1] = c[1];
+    x[1].p[7] = 8;             // Routed experts need their own barrier.
+    MUST_FAIL(join_level(v, x, 1, &first));
+    x[1] = (Command){.op=9, .p={[29]=1}};
+    MUST_FAIL(join_level(v, x, 1, &first));
+    // A dependency on an earlier command of the level is also rejected.
+    Command far[3] = {c[0], c[1], c[2]};
+    far[2].p[0] = 20000;
+    assert(join_level(v, far, 1, &first));
+    MUST_FAIL(join_level(v, far, 2, &first));
+    // Grouping writes the routing table that gate/up reads.
+    Command route[2] = {{.op=GROUP, .p={500, 3, 24}},
+                        {.op=ROUTE_GU, .p={1000, 50000, 2048, 512, 3, 67, 0, 8, 500, 600, 0, 182, 256,
+                                           900, 0, 74, 70000, [29]=1}}};
+    MUST_FAIL(join_level(v, route, 1, &first));
+    Access a;
+    assert(command_access(&route[1], &a) && a.writes[1].start == 70000 && a.writes[1].length == 24*512);
+}
+
+static void prefill(U width) {
+    prepare(width == 1 ? KV16 : engine.chosen, width, width);
+    bs_prefill(&engine, width, upload(), ids, hidden);
+    check(1);
+}
+
+// The hidden states and the cursor advance as in a full window. The mock
+// leaves invalid winners, so reading one would exit.
+static void headless_prefill(void) {
+    const U twin = engine.chosen == TRIPLE_ATTENTION ? HEADLESS_ATTENTION : HEADLESS;
+    prepare(twin, 3, 3);
+    bs_prefill(&engine, 3, upload(), NULL, hidden);
+    assert(launches == 1 && engine.cursor == position+3 && engine.verifying);
+    assert(engine.last_target == twin);
+    for (U i=0; i<3; ++i) assert(ids[i] == UINT32_MAX);
+    for (U i=0; i<=4*HIDDEN; ++i)
+        assert(hidden[i] == (i<3*HIDDEN ? (float)(position*HIDDEN+i) : -1.f));
+    position += 3;
+}
+
+static void headless_windows(void) {
+    engine.context = 131;
+    seed(TRIPLE_OVERLAP);
+    MUST_FAIL(headless_prefill()); // Not recorded.
+    engine.lists[HEADLESS] = (ze_command_list_handle_t)(uintptr_t)(HEADLESS+1);
+    engine.headless_base = TRIPLE_OVERLAP;
+    MUST_FAIL(engine.headless_base = TRIPLE_NARROW_BLOCK; headless_prefill());
+    MUST_FAIL(engine.chosen = TRIPLE_NARROW_BLOCK; headless_prefill());
+    MUST_FAIL(engine.cursor = 0; bs_prefill(&engine, 3, raw, NULL, hidden));
+    MUST_FAIL(bs_prefill(&engine, 1, raw, NULL, hidden));
+    MUST_FAIL(bs_prefill(&engine, 2, raw, NULL, hidden));
+    MUST_FAIL(bs_prefill(&engine, 3, NULL, NULL, hidden));
+    MUST_FAIL(fault = BAD_HIDDEN; headless_prefill());
+    MUST_FAIL(bs_reset(&engine, NULL, 0, HEADLESS));
+    U drafts[] = {1, 2};
+    MUST_FAIL(bs_verify4(&engine, 3, drafts, raw, NULL, hidden, &accepted));
+    headless_prefill();
+    headless_prefill();
+    prefill(3);
+    headless_prefill();
+    prefill(1);
+    verify(3, 2);
+    while (position <= 131-3) headless_prefill();
+    MUST_FAIL(headless_prefill());
+    // The attention list runs its own twin and never the other one.
+    seed(TRIPLE_ATTENTION);
+    MUST_FAIL(headless_prefill());
+    engine.lists[HEADLESS_ATTENTION] = (ze_command_list_handle_t)(uintptr_t)(HEADLESS_ATTENTION+1);
+    MUST_FAIL(bs_reset(&engine, NULL, 0, HEADLESS_ATTENTION));
+    headless_prefill();
+    prefill(3);
+    headless_prefill();
+    engine.lists[HEADLESS] = NULL;
+    headless_prefill();
+    seed(TRIPLE_OVERLAP);
+    MUST_FAIL(headless_prefill());
+    engine.lists[HEADLESS_ATTENTION] = NULL;
+    engine.context = 0;
+}
+
+// A 131-slot context. Prompt windows commit whole, verification continues
+// to the last slot, and every 65-slot guard moves with the capacity.
+static void long_context(void) {
+    Engine fresh = {.arena = arena};
+    MUST_FAIL(bs_context(NULL, 131, 0));
+    MUST_FAIL(bs_context(&fresh, SLOTS-1, 0));
+    MUST_FAIL(bs_context(&fresh, MAX_CONTEXT+1, 0));
+    MUST_FAIL(bs_context(&fresh, 131, 131*ROW_FLOATS+1));
+    MUST_FAIL(bs_context(&engine, 131, 0)); // Lists are already recorded.
+    assert(context_rows(&fresh) == SLOTS);
+    bs_context(&fresh, 131, 0);
+    assert(context_rows(&fresh) == 131 && arena_floats(&fresh) == ARENA);
+    MUST_FAIL(bs_context(&fresh, 131, 0));
+    // Extra position rows replace the arena once, before any recording.
+    Engine wide = {.arena = arena, .props.maxMemAllocSize = sizeof(float)*((size_t)ARENA+7)};
+    MUST_FAIL(wide.props.maxMemAllocSize--; bs_context(&wide, 131, 7));
+    bs_context(&wide, 131, 7);
+    assert(freed == arena && wide.arena == &grown && arena_floats(&wide) == (size_t)ARENA+7);
+
+    // K/V spans follow the capacity and may use the extra floats.
+    for (U compact=0; compact<2; ++compact) {
+        const U tg64 = 33280u >> compact, span = (131u*512u) >> compact;
+        Command rotate = {.op=11, .x=18, .y=3, .z=1,
+                          .p={[6]=ARENA-2*tg64, [7]=ARENA-tg64, [8]=256, 16, 2, [14]=compact}};
+        Command attend = {.op=12, .x=16, .y=3, .z=1,
+                          .p={[2]=ARENA-2*tg64, [3]=ARENA-tg64, [5]=256, 16, 2, [8]=compact}};
+        fresh.context = fresh.extra = 0;
+        check_kv(&fresh, &rotate, 3, compact);
+        check_kv(&fresh, &attend, 3, compact);
+        MUST_FAIL(check_kv(&fresh, &rotate, 1, compact));
+        MUST_FAIL(check_kv(&fresh, &rotate, 3, !compact));
+        MUST_FAIL(rotate.p[6]++; rotate.p[7]++; check_kv(&fresh, &rotate, 3, compact));
+        MUST_FAIL(fresh.context = 131; check_kv(&fresh, &rotate, 3, compact));
+        MUST_FAIL(fresh.context = 131; check_kv(&fresh, &attend, 3, compact));
+        fresh.context = 131;
+        fresh.extra = 2*span;
+        rotate.p[6] = attend.p[2] = ARENA;
+        rotate.p[7] = attend.p[3] = ARENA+span;
+        check_kv(&fresh, &rotate, 3, compact);
+        check_kv(&fresh, &attend, 3, compact);
+        MUST_FAIL(fresh.extra--; check_kv(&fresh, &rotate, 3, compact));
+        MUST_FAIL(fresh.extra--; check_kv(&fresh, &attend, 3, compact));
+        MUST_FAIL(rotate.p[7] = ARENA+tg64; check_kv(&fresh, &rotate, 3, compact));
+        MUST_FAIL(fresh.context = 0; check_kv(&fresh, &attend, 3, compact));
+    }
+
+    engine.context = 131;
+    bs_reset(&engine, NULL, 0, TRIPLE_DELTA_MIXER);
+    MUST_FAIL(bs_prefill(&engine, 1, raw, ids, hidden)); // Not seeded.
+    seed(TRIPLE_DELTA_MIXER);
+    MUST_FAIL(bs_prefill(NULL, 3, raw, ids, hidden));
+    MUST_FAIL(bs_prefill(&engine, 2, raw, ids, hidden));
+    MUST_FAIL(bs_prefill(&engine, 4, raw, ids, hidden));
+    MUST_FAIL(bs_prefill(&engine, 3, NULL, ids, hidden));
+    MUST_FAIL(bs_prefill(&engine, 3, raw, NULL, hidden));
+    MUST_FAIL(engine.chosen = KV16; bs_prefill(&engine, 1, raw, ids, hidden));
+    MUST_FAIL(engine.chosen = QUAD_BOTH; bs_prefill(&engine, 1, raw, ids, hidden));
+    MUST_FAIL(engine.chosen = TRACE_DELTA_MIXER; bs_prefill(&engine, 3, raw, ids, hidden));
+    MUST_FAIL(fault = BAD_HIDDEN; prefill(3));
+    for (U i=0; i<20; ++i) prefill(3);
+    prefill(1);
+    assert(position == 62 && engine.verifying);
+    prefill(3);
+    // The next window ends past the 65 slots of TG64.
+    MUST_FAIL(engine.context = 0; prefill(3));
+    MUST_FAIL(engine.context = 0; verify(3, 1));
+    prefill(3);
+    while (position < 131-3) verify(3, 1+position%3);
+    assert(position == 128);
+    verify(3, 2);
+    MUST_FAIL(verify(3, 1));
+    MUST_FAIL(prefill(3));
+    MUST_FAIL(bs_state(&engine, 2, 1));
+    prefill(1);
+    assert(position == 131 && bs_state(&engine, 2, 1) == arena+2);
+    MUST_FAIL(prefill(1));
+    MUST_FAIL(verify(1, 1));
+    MUST_FAIL(engine.context = 0; bs_state(&engine, 2, 1));
+    engine.context = 0;
+}
+
+static void router_pool_layout(void) {
+    static Engine test;
+    test.count = LAYERS + 1;
+    test.props.maxMemAllocSize = sizeof(router_dst);
+    Command commands[LAYERS+1] = {0};
+    // Reverse the index order so the test also checks the binding map.
+    for (U i=0; i<LAYERS; ++i) {
+        memset(router_src[i], i+1, ROUTER_BYTES);
+        test.matrices[i] = (Matrix){router_src[i], 1, 2048, 256, 1, 4096};
+        commands[i] = (Command){.op=16, .weight=LAYERS-1-i};
+    }
+    test.matrices[LAYERS] = (Matrix){router_src[0], 0, 2048, 1, 1, 8192};
+    commands[LAYERS] = (Command){.op=16, .weight=LAYERS};
+    MUST_FAIL(prepare_router_pool(&test, LAYERS-1, commands));
+    MUST_FAIL(commands[1].weight = commands[0].weight; prepare_router_pool(&test, LAYERS, commands));
+    MUST_FAIL(commands[0].weight = test.count; prepare_router_pool(&test, LAYERS, commands));
+    MUST_FAIL(test.matrices[0].depth++; prepare_router_pool(&test, LAYERS, commands));
+    MUST_FAIL(test.matrices[0].stride--; prepare_router_pool(&test, LAYERS, commands));
+    MUST_FAIL(test.props.maxMemAllocSize--; prepare_router_pool(&test, LAYERS, commands));
+    prepare_router_pool(&test, LAYERS+1, commands);
+    assert(test.router_pool == router_dst && !test.pooled[LAYERS]);
+    for (U i=0; i<LAYERS; ++i) {
+        assert(test.matrices[i].data == router_src[i]);
+        assert(test.pooled[i] == router_dst + (LAYERS-1-i)*ROUTER_BYTES);
+        assert(!memcmp(test.pooled[i], router_src[i], ROUTER_BYTES));
+    }
+    test.props.maxMemAllocSize = 0;
+    prepare_router_pool(&test, LAYERS, commands);
+    MUST_FAIL(test.pooled[0] = NULL; prepare_router_pool(&test, LAYERS, commands));
+    MUST_FAIL(commands[0].weight = LAYERS-2; commands[1].weight = LAYERS-1;
+              prepare_router_pool(&test, LAYERS, commands));
+}
+
+// The prefetch beside a mixer down names the mixer up that follows it,
+// stays inside that matrix and uses parameter rows above the program.
+static void prefetch_rules(void) {
+    static Engine test;
+    static U rows[ALL_LISTS*MAX_OP*PARAMS];
+    static unsigned char up_data[8192*164];
+    const U v = TRIPLE_PREFETCH;
+    test.params = rows;
+    test.count = 4;
+    test.matrices[0] = (Matrix){up_data, 66, 8192, 260, 1, 5248};
+    test.matrices[1] = (Matrix){up_data, 66, 256, 8192, 1, 164};
+    test.matrices[2] = (Matrix){up_data, 66, 8192, 256, 1, 5248};
+    test.matrices[3] = (Matrix){up_data, 1, 2048, 256, 1, 4096};
+    test.pooled[1] = up_data;
+    Command c[6] = {{.op=0}, {.op=16, .weight=0}, {.op=1}, {.op=4}, {.op=16, .weight=1}, {.op=2}};
+    assert(prefetch_target(&test, v, 6, c, 1) == c+4);
+    c[1].weight = 2; // The output head has 256 rows.
+    assert(prefetch_target(&test, v, 6, c, 1) == c+4);
+    assert(prefetch_target(&test, v, 5, c, 1) == c+4);
+    // Only mixer down commands of the prefetch list get a target.
+    for (U i=0; i<6; ++i) if (i != 1) assert(!prefetch_target(&test, v, 6, c, i));
+    for (U other=0; other<LISTS; ++other)
+        if (other != v) assert(!prefetch_target(&test, other, 6, c, 1));
+    c[1].weight = 3;
+    assert(!prefetch_target(&test, v, 6, c, 1));
+    c[1].weight = 4;
+    assert(!prefetch_target(&test, v, 6, c, 1));
+    c[1].weight = 0;
+    // Anything else between the two mixers is a schedule error.
+    MUST_FAIL(prefetch_target(&test, v, 4, c, 1));
+    MUST_FAIL(c[2].op = 4; prefetch_target(&test, v, 6, c, 1));
+    MUST_FAIL(c[3].op = 1; prefetch_target(&test, v, 6, c, 1));
+    MUST_FAIL(c[4].op = 9; prefetch_target(&test, v, 6, c, 1));
+    MUST_FAIL(c[4].weight = 0; prefetch_target(&test, v, 6, c, 1));
+    MUST_FAIL(c[4].weight = 3; prefetch_target(&test, v, 6, c, 1));
+    MUST_FAIL(c[4].weight = 4; prefetch_target(&test, v, 6, c, 1));
+    MUST_FAIL(test.pooled[1] = NULL; prefetch_target(&test, v, 6, c, 1));
+    MUST_FAIL(test.matrices[1].stride++; prefetch_target(&test, v, 6, c, 1));
+    MUST_FAIL(test.matrices[1].depth++; prefetch_target(&test, v, 6, c, 1));
+    MUST_FAIL(test.matrices[1].kind = 68; prefetch_target(&test, v, 6, c, 1));
+
+    // Line starts 0, 64, ... and one more load for the last byte.
+    assert(prefetch_groups(1) == 1 && prefetch_groups(64) == 1 && prefetch_groups(64*126) == 1);
+    assert(prefetch_groups(64*126+1) == 1 && prefetch_groups(64*127) == 1);
+    assert(prefetch_groups(64*127+1) == 2 && prefetch_groups(sizeof(up_data)) == 165);
+    assert(prefetch_groups(PREFETCH_BYTES) == PREFETCH_GROUPS+1);
+    MUST_FAIL(prefetch_groups(0));
+    MUST_FAIL(prefetch_groups((size_t)PREFETCH_BYTES+1));
+
+    // 81 prefetches of a 1,535-command list take the top 81 rows.
+    for (U index=0; index<2*LAYERS+1; ++index) {
+        const U *q = prefetch_params(&test, v, 1535, index, c+4);
+        assert(q == rows + (v*MAX_OP + MAX_OP-1-index)*PARAMS);
+        assert(q[0] == sizeof(up_data) && q[1] == 165);
+        for (U j=2; j<PARAMS; ++j) assert(!q[j]);
+    }
+    assert(prefetch_params(&test, v, MAX_OP-1, 0, c+4));
+    MUST_FAIL(prefetch_params(&test, v, MAX_OP, 0, c+4));
+    MUST_FAIL(prefetch_params(&test, v, MAX_OP-1, 1, c+4));
+    MUST_FAIL(prefetch_params(&test, v, 2, MAX_OP, c+4));
+    // A matrix too large for the sink is rejected, not truncated.
+    MUST_FAIL(test.matrices[1].rows = PREFETCH_BYTES/164+1; prefetch_params(&test, v, 1535, 0, c+4));
+    MUST_FAIL(test.matrices[1].rows = PREFETCH_BYTES/164; prefetch_params(&test, v, 1535, 0, c+4));
+}
+
+static void prime_layout(void) {
+    Engine e = {.hidden=2, .winners=9000};
+    Command c[MTP_PREFIX] = {0};
+    c[8].p[0] = c[9].p[0] = c[10].p[0] = 10000;
+    c[8].p[1] = c[11].p[0] = 13000;
+    c[9].p[1] = c[11].p[1] = 22000;
+    c[10].p[1] = c[11].p[2] = 23000;
+    c[11].p[4] = 24000;
+    c[11].p[5] = 25000;
+    c[11].p[6] = 30000;
+    c[11].p[7] = 30000 + SLOTS*512;
+    assert(mtp_prime_layout(&e, c));
+    c[9].p[0] = c[10].p[0] = c[8].p[0] = 13000;
+    assert(!mtp_prime_layout(&e, c));
+    c[9].p[0] = c[10].p[0] = c[8].p[0] = 10000;
+    c[11].p[5] = c[11].p[6];
+    assert(!mtp_prime_layout(&e, c));
+    c[11].p[5] = 25000;
+    c[11].p[14] = 1;
+    assert(!mtp_prime_layout(&e, c));
+    c[11].p[14] = 0;
+    c[11].p[1]++;
+    assert(!mtp_prime_layout(&e, c));
+}
+
 int main(void) {
+    prime_layout();
+    router_pool_layout();
+    prefetch_rules();
+    overlap_rules();
     Matrix shared_gate = {.kind=66, .depth=1, .width=2048, .rows=512};
+    // Only the narrow list rebinds, and only these three projections.
+    const Matrix down = {.kind=66, .depth=1, .width=8192, .rows=260};
+    const Matrix router = {.kind=1, .depth=1, .width=2048, .rows=256};
+    const U narrow = TRIPLE_NARROW_BLOCK;
+    assert(narrow_block(narrow, DENSE3, down, 0) == DENSE3_BLOCK);
+    assert(narrow_block(narrow, DENSE3, shared_gate, 1) == DENSE3_BLOCK);
+    assert(narrow_block(narrow, ROUTER3, router, 0) == ROUTER3_BLOCK);
+    assert(narrow_block(narrow, DENSE3, shared_gate, 0) == DENSE3);
+    assert(narrow_block(narrow, DENSE3, (Matrix){.kind=66, .depth=1, .width=512, .rows=2048}, 1) == DENSE3);
+    assert(narrow_block(narrow, ROUTER3, (Matrix){.kind=0, .depth=1, .width=2048, .rows=1}, 0) == ROUTER3);
+    assert(narrow_block(narrow, TILE3_PLANES_BLOCK, down, 0) == TILE3_PLANES_BLOCK);
+    assert(uses_router_pool(TRIPLE_NARROW_ROUTER) && !uses_router_pool(narrow));
+    assert(narrow_block(TRIPLE_NARROW_ROUTER, ROUTER3, router, 0) == ROUTER3_BLOCK);
+    assert(narrow_block(TRIPLE_NARROW_ROUTER, DENSE3, down, 0) == DENSE3_BLOCK);
+    // The split list differs from it only in both mixer down shapes.
+    const U split = TRIPLE_NARROW_SPLIT;
+    assert(narrow_block(split, DENSE3, down, 0) == DENSE3_SPLIT);
+    assert(narrow_block(split, DENSE3, (Matrix){.kind=66, .depth=1, .width=8192, .rows=256}, 0) == DENSE3_SPLIT);
+    assert(narrow_block(split, DENSE3, shared_gate, 1) == DENSE3_BLOCK);
+    assert(narrow_block(split, DENSE3, shared_gate, 0) == DENSE3);
+    assert(narrow_block(split, ROUTER3, router, 0) == ROUTER3_BLOCK);
+    assert(narrow_block(split, TILE3_PLANES_BLOCK, down, 0) == TILE3_PLANES_BLOCK);
+    // The prefetch list keeps all three rebindings of the narrow list.
+    assert(narrow_block(TRIPLE_PREFETCH, DENSE3, down, 0) == DENSE3_BLOCK);
+    assert(narrow_block(TRIPLE_PREFETCH, DENSE3, shared_gate, 1) == DENSE3_BLOCK);
+    assert(narrow_block(TRIPLE_PREFETCH, ROUTER3, router, 0) == ROUTER3_BLOCK);
+    assert(narrow_block(TRIPLE_PREFETCH, DENSE3, shared_gate, 0) == DENSE3);
+    // So does the attention list, which only replaces op12.
+    assert(narrow_block(TRIPLE_ATTENTION, DENSE3, down, 0) == DENSE3_BLOCK);
+    assert(narrow_block(TRIPLE_ATTENTION, DENSE3, shared_gate, 1) == DENSE3_BLOCK);
+    assert(narrow_block(TRIPLE_ATTENTION, ROUTER3, router, 0) == ROUTER3_BLOCK);
+    assert(narrow_block(TRIPLE_ATTENTION, DENSE3, shared_gate, 0) == DENSE3);
+    for (U v=0; v<LISTS; ++v)
+        assert(headless_list(v) == (v == TRIPLE_ATTENTION ? HEADLESS_ATTENTION : HEADLESS));
+    for (U v=0; v<LISTS; ++v) if (!uses_narrow(v))
+        assert(narrow_block(v, DENSE3, down, 1) == DENSE3 && narrow_block(v, ROUTER3, router, 0) == ROUTER3);
+    U level = 0;
+    const Command joined[2] = {{.op=16, .p={1000, 20000, 2048, 256, 3, 1}},
+                               {.op=16, .p={1000, 30000, 2048, 512, 3, 66, [29]=1}}};
+    assert(join_level(narrow, joined, 1, &level) && !level);
+    assert(join_level(split, joined, 1, &level) && !level);
     assert(extra_shape(1, shared_gate) && !extra_shape(2, shared_gate));
     assert(extra_shape(2, (Matrix){.kind=66, .depth=1, .width=4096, .rows=2048}));
     assert(!extra_shape(3, shared_gate));
@@ -892,11 +1269,11 @@ int main(void) {
         U expected = (v == QUAD_DELTA || v == QUAD_BOTH ||
                       v == TRACE_QUAD_BOTH || v == TRACE_QUAD_DELTA) ? 4 :
                      (v >= TRIPLE_BASE && v <= TRACE_TRIPLE_BOTH) ||
-                     (v >= TRIPLE_GU2 && v <= TRIPLE_POOL_SSM) ? 3 : 0;
+                     (v >= TRIPLE_GU2 && v <= TRIPLE_ATTENTION) ? 3 : 0;
         assert(delta16_width(v) == expected);
         assert(uses_fixed_delta(v) == (v == TRIPLE_QKV_DELTA || v == TRACE_QKV_DELTA ||
-                                       v == TRIPLE_DELTA_MIXER || v == TRACE_DELTA_MIXER || v == TRIPLE_GU_WG32 || (v >= TRIPLE_DM_QKV_FIXED && v <= TRIPLE_POOL_SSM)));
-        int qkv = (v >= TRIPLE_QKV_READS && v <= TRIPLE_POOL_SSM) ||
+                                       v == TRIPLE_DELTA_MIXER || v == TRACE_DELTA_MIXER || v == TRIPLE_GU_WG32 || (v >= TRIPLE_DM_QKV_FIXED && v <= TRIPLE_ATTENTION)));
+        int qkv = (v >= TRIPLE_QKV_READS && v <= TRIPLE_ATTENTION) ||
                   uses_fixed_delta(v) || v == TRIPLE_QKV_PLANES || v == TRACE_QKV_PLANES ||
                   v == TRIPLE_QKV_TILE || v == TRACE_QKV_TILE ||
                   v == TRIPLE_GU2_BLOCK || v == TRACE_GU2_BLOCK;
@@ -947,7 +1324,7 @@ int main(void) {
         assert(is_trace(v) == (v == TRACE_SIBLINGS || v == TRACE_FIXED || v == TRACE_DOWN4));
         mixed_rejections(v, 3);
     }
-    for (U v=TRIPLE_SELECTIVE; v<= TRIPLE_POOL_SSM; ++v) {
+    for (U v=TRIPLE_SELECTIVE; v<= TRIPLE_ATTENTION; ++v) {
         assert(triple_mode(v) == TRIPLE_FUSED3 && !is_fixed(v));
         assert(is_trace(v) == (v == TRACE_SELECTIVE || v == TRACE_SELECTIVE4 ||
                                v == TRACE_QKV_PLANES || v == TRACE_QKV_TILE || v == TRACE_GU2_BLOCK ||
@@ -982,6 +1359,8 @@ int main(void) {
         bs_step(&engine, 2, n == 1 ? 0 : 700+position, raw, ids, hidden);
         check(1);
     }
+    long_context();
+    headless_windows();
     // Do not fork further guard checks after the parallel cache build.
     planar_cache();
     selective_cache();

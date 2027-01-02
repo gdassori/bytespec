@@ -2,8 +2,8 @@
 
 ## T-Qwen4 target and verification
 
-The hosted build concatenates mat.cl, router.cl, ops.cl and io.cl in
-that order, compiles offline for ARL-H B0 and embeds the IR-free ZeBin
+The hosted build concatenates mat.cl, router.cl, ops.cl, attention.cl and
+io.cl in that order, compiles offline for ARL-H B0 and embeds the IR-free ZeBin
 in bytespec-intel-target.so. The C11 launcher
 initializes Level Zero in GPU-only mode. Python records fixed programs
 for the pinned checkpoint. The active workload submits the single-position
@@ -634,9 +634,731 @@ distinct matrices and on a set that fits in the 8 MiB cache. The results show
 whether the allocation causes the slow first read of small matrices, and how
 much of the expert time is arithmetic.
 
-It allocates about 1.9 GB, writes JSON to standard output and exits with an
+It allocates about 2.0 GB, writes JSON to standard output and exits with an
 error if an output is missing or differs between allocations. The synthetic
 sets are smaller than the real model, so the times are not decode throughput.
+
+Three more cases project 48 positions through eight 2048 by 2048 U27_1
+matrices: `wide_b3` runs `dense3` in sixteen windows of three positions,
+`wide_w8` and `wide_w16` run the wide prompt kernels once per matrix. All
+three must write the same bits. Each list holds 1.61e9 multiply-adds and
+21.5 MB of distinct weights, or 2.7 MB in the cached case, so the cached
+times give the arithmetic rate of each kernel with the weights out of the way.
+
+Two further cases, `wide_r2w8` and `wide_r2w12`, run `dense_r2w8` and
+`dense_r2w12` over the same matrices and positions, with 1,024 row groups
+and 6 or 4 Z groups per launch. They are appended after `wide_w16` with the
+same fields and must write the same bits as the other three. The fields and
+the order of the earlier cases do not change.
+
+## Overlapped feed-forward schedule
+
+In each layer, the shared expert and the routed experts read the same hidden
+vector and meet only in the final reduction. `overlap.rs` reorders the lowered
+B3 program so that both branches run together, with 9 barriers per layer
+instead of 17. Two opt-in lists use it:
+
+- `overlap` gives every input transform its own buffer.
+- `overlap_once` also shares transforms that apply the same block size and
+  signs to the same input.
+
+The default schedule reuses one scratch address for all transforms, so
+reordering it directly would corrupt data. The recorder therefore checks the
+arena spans of every command that skips a barrier. It stops if the command
+depends on anything launched since the last one.
+
+## Block loads for matrices with few rows
+
+The mixer down projection has 260 rows and the router 256, so one SIMD16
+subgroup per row runs about two threads per execution unit, and a thread
+that waits for a load leaves its unit idle. The opt-in `narrow_block` list
+is the `overlap` list with two other kernels. Grids, weights, buffers and
+barriers stay the same:
+
+- `dense3_block` replaces `dense3` for mixer down and for the shared gate
+  and up. It reads the activations and the packed codes with subgroup block
+  reads, and loads the codes and scales of the next block pair before the
+  arithmetic of the current pair.
+- `router3_block` replaces `router3` for the binary16 router. One block
+  read supplies the 128 weights of a block, two blocks ahead of their use.
+
+Both keep every multiply-add, scale and reduction in the order of their
+control, so the outputs are bitwise identical. `tests/test_intel_narrow.py`
+checks that on the CPU. No device has run these kernels yet, so there is no
+timing. The hosted build prints the load messages of all four kernels. A
+gain needs fewer gathers than the control in the inner loop and no spills.
+
+### One subgroup per position for mixer down
+
+Mixer down is the only one of these projections that launches alone: the
+router and the shared gate and up already overlap each other and fill the
+hardware threads. The three positions of a row are separate outputs with
+separate sums, so they can run in different threads without any exchange
+of values. The opt-in `narrow_split` list is the `narrow_block` list with
+`dense3_split` on the 81 mixer down projections. Its grid has three Z
+layers, one per position, so 780 subgroups run instead of 260. Each one
+reads one input vector and repeats, for its position, the multiply-adds,
+scale order and reduction of `dense3`. The outputs are bitwise identical,
+and `tests/test_intel_narrow.py` also checks that seven injected faults
+are caught.
+
+The cost is that every subgroup unpacks the row again, so a launch
+requests each weight three times and decodes it three times. The kernel
+can only win if the 260 threads of the control leave execution units idle
+while they wait for loads. No device has run it. A split of a row by
+column blocks is not implemented: the scales must be applied in block
+order by one thread, and handing it the block sums of the other threads
+moves more bytes through shared local memory than the row has weights.
+
+## Wide prompt projections
+
+A prompt window reads every dense matrix once for three positions.
+`dense_w8` and `dense_w16` are the first kernels for wider windows. The
+opt-in wide prompt list below used them until `dense_r2w8` replaced both.
+They remain as the controls of the memory probe.
+
+One SIMD16 subgroup owns one U27_1 row for 8 or 16 consecutive positions.
+X and Y select the row as in `dense3`, and Z selects the group of positions,
+so a window of `p[4]` positions needs `p[4]/8` or `p[4]/16` Z groups. The
+window must be a multiple of that count, at most 256. The codes of a block
+are decoded once and the codes of the next block are loaded before the
+arithmetic. Each position reads its 128 activations with one subgroup block
+read and keeps its own accumulator.
+
+For every position the multiply, the seven multiply-adds, the scale and the
+reduction follow the order of `mat66`, the serial projection. The result of
+a position therefore does not depend on the window width or on its place in
+the window. `tests/test_intel_wide.py` compares both kernels on the CPU with
+the serial projection, `dense3` and `triple`, checks wrong shapes and runs
+them between inaccessible pages. The hosted build
+compiles both for the target GPU with 128 registers and no spill. No device
+has run them, so the timing is unknown. The memory probe times them against
+`dense3`.
+
+### Two rows per subgroup
+
+The probe of run 53272001099 gives `dense_w16` 2.82 to 2.85 ms and
+`dense_w8` 2.78 to 2.80 ms for 1.61e9 multiply-adds, with cached and
+distinct weights alike. That is 0.57e12 multiply-adds per second, about
+30 % of 1,024 FP32 lanes at 1.9 GHz. `dense_w8` decodes every weight twice
+as often per multiply-add as `dense_w16` and is not slower, so decoding and
+arithmetic do not set the time. What both share is one eight-word
+activation read per eight multiply-adds of a subgroup: 6.4 GB per list, or
+about 150 bytes per cycle and Xe-core. The 48 input vectors take 393 KB,
+and Intel documents 160 KB of L1 cache per Xe-core for this GPU family.
+Whether the reads are bound by their count, by their bytes or by L1 misses
+is not known.
+
+`dense_r2w8` and `dense_r2w12` (GUI-248) test this. One SIMD16 subgroup owns
+two adjacent rows for 8 or 12 consecutive positions. X and Y select the row
+pair, so a launch needs half of the row groups, rounded up, and Z selects
+the positions as before. Each activation read feeds both rows, which halves
+the reads per multiply-add, and each weight is still decoded once for all
+positions of the subgroup. The weight layout, the parameters and the guard
+are those of `dense_w8`. The two chains of a position advance together, and
+each keeps the multiply, the seven multiply-adds, the scale and the
+reduction of `mat66`. With an odd row count the last subgroup computes its
+row twice and stores it once.
+
+A subgroup holds `2*count` sums, 16 decoded weights, 8 activation words, 2
+partial sums and 4 code words of the next block as SIMD16 values of two
+registers each: 92 registers for 8 positions and 108 for 12, before
+addresses and counters, of 128. Three rows or 16 positions for two rows do
+not fit. The hosted build prints the register count, any spill and the
+instruction, MAD and load counts of all four wide kernels. A kernel that
+spills is not a candidate.
+
+`tests/test_intel_wide.py` compares both kernels with the serial
+projection, `dense3`, `dense_w8` and `dense_w16`, bit for bit, for the
+shapes of the wide list, odd row counts, one row and overflowing sums. It
+checks wrong shapes, the load counts and reads between inaccessible pages,
+and that eight injected faults are caught. No list selects the kernels and
+no device has run them. Limits set before the probe run, for the median of
+the cached case of one list (1.61e9 multiply-adds), against 2.8 ms today:
+
+- at most 2.1 ms for either kernel: the reads do set the time. Continue
+  with a selection in the wide list and with the same change for the
+  routed experts.
+- 2.5 ms or more for both: the reads do not set the time. Remove both.
+- in between: keep the kernels only if a timed prompt gains with them.
+
+By instruction count alone, with free reads, the estimate is 1.5 to 1.7 ms:
+decoding two rows costs as many instructions as six positions of
+multiply-adds. It is an estimate, not a measurement.
+
+The probe of run 53281328441 measured, per list of 1.61e9 multiply-adds:
+
+| Kernel | Cached weights, ms | Distinct weights, ms |
+| --- | --- | --- |
+| `dense_w16` | 2.81 to 2.92, both cases | |
+| `dense_w8` | 2.83 to 2.96, both cases | |
+| `dense_r2w8` | 2.06 to 2.14 | 2.12 to 2.22 |
+| `dense_r2w12` | 1.91 to 1.96 | 1.97 to 2.05 |
+
+Both meet the first limit, so the reads were part of the bound, but the
+gain is 26 and 33 %, less than the estimate, and the two-row kernels are
+the first whose time depends on the weights. The wide list now uses
+`dense_r2w8` for every dense U27_1 matrix: half of the row groups, rounded
+up, and two Z groups of 8 positions. That includes the matrices of at most
+512 rows, which ran `dense_w8` in two Z groups. Mixer down, with 260 rows,
+now starts 260 subgroups instead of 520 for about 1,000 hardware threads.
+The probe has 2,048 rows and does not cover that case, so only a timed
+prompt and the `dense` share of the profile below can tell whether those
+matrices gain. `dense_r2w12` needs a window that is a multiple of 12.
+
+## Wide prompt experts
+
+`expert_items`, `wide_gu` and `wide_down` are the routed experts of a window
+wider than four positions. Only the opt-in wide prompt list below uses them,
+and no device has run them.
+
+`expert_items` groups the `8*batch` slots of one layer, sixteen lanes per
+group. A slot leads an item if the number of earlier slots with its expert is
+a multiple of eight. Its four words then hold up to eight one-based slot
+numbers of that expert, sixteen bits each, in ascending order and zero
+padded. Every other slot gets zeros. An expert that serves more than eight
+positions therefore has several items, and each one decodes the weights again.
+
+`wide_gu` takes the parameters and buffers of `reuse_gu`, and `wide_down`
+those of `reuse_down`, with 1 to 256 positions in `p[4]`, the tag 2 in
+`p[20]` and the items in place of the membership words. X and Y select the
+row. A group with Z index z visits the slots z, z+G, z+2G and so on, where G
+is the number of Z groups of the launch, so the recorder chooses G freely and
+the grid does not depend on the routing. A kernel rejects an item unless its
+first member is the visited slot, the members belong to later positions in
+ascending order and all of them select the expert of the leader.
+
+One SIMD16 subgroup owns one row of one expert for all members of an item.
+It loads the codes of a block with block reads of sixteen bytes, one block
+ahead, and decodes each weight once. All members advance together through
+the eight multiply-adds of a block, and each reads its sixteen activations
+per step with one block read. Every member keeps the multiply, multiply-add,
+scale and reduction order of `route_gu` and `mat64` and stores at the address
+of its own slot, so the reduction over the slots is unchanged. The code exists
+for 1, 2, 4 and 8 members: an item of three runs the code for four, and five
+to seven the code for eight, with the spare chains repeating the leader and
+storing nothing.
+
+`tests/test_intel_expert_wide.py` compares the kernels on the CPU with the
+serial projections for windows of 1 to 64 positions, with every item size,
+experts split into several items, both tiers, overflowing sums and several
+values of G. It also checks the items against an independent grouping,
+malformed items, wrong shapes, load counts, and runs between inaccessible
+pages. The hosted build reports the load messages and registers of both
+projection kernels.
+
+The only routes of consecutive positions on record are the 64 positions of
+one greedy continuation in `reuse4.json`, which repeats a phrase. A layer
+there uses 16 distinct experts in a window of 3 (of 24 slots), 29 in 8,
+45 in 16, 65 in 32 and 95 in 64, which makes 48, 76 and 125 items for 16, 32
+and 64 positions. These counts are a single sample, not a property of prompts.
+
+## Wide prompt list
+
+A prompt is read in windows of three positions, 51 to 58 ms each. The
+opt-in wide list (`WIDE16` in `target.c`) reads 16 positions in one window.
+It is headless: the decoder layers up to the last injection, without the
+output head. `Session::generate` uses it only after `Session::record_wide`
+and with `Session::wide` set, on the `narrow_block` arm, for every full
+window of 16 that leaves at least one prompt position. The rest of the
+prompt, at most 16 positions, and the window with the first prediction stay
+on today's lists, so the tokens and the draft rows do not change. No
+default or existing list selects it. Only the milestone benchmark runs it.
+
+`Target::load_wide` records a third program for 16 positions. It shares
+every constant, state and position row with the other programs, which keep
+their offsets. Its 16 hidden and n-gram rows follow the last constant. Its
+scratch holds 16 positions of a layer. With the shapes of the checkpoint
+the recorder takes 856,400 floats of scratch for it, against 801,792 for
+the output head of three positions today, and 163,840 floats of rows. That
+leaves 1.72 million floats of the arena free at 1,256 positions. The shapes
+are those of the test fixtures, without basis transforms or tiered experts.
+The model was not loaded here. The loader fails with a message naming the
+list if the arena has no room. `Target::schedule` lowers it for 16 positions, and
+`bs_record_wide` records it with one barrier before every launch:
+
+| Operation | Window of 16 |
+| --- | --- |
+| `embed`, `op0` to `op7`, `op10` | same kernel, one Y group per position |
+| dense U27_1 | `dense_r2w8`: two rows per subgroup, half of the row groups and two Z groups of 8 positions |
+| router, FP32 and binary16 | new `router_wide`, one Z group per position |
+| routed experts | `expert_items`, `wide_gu`, `wide_down`, 32 Z groups |
+| `op8` history | same kernel, 16 steps: a step only reads rows that no later step has replaced |
+| `op9` memory | new `delta16_wide`: `delta16` with up to 16 steps through the four slots |
+| `op11`, `op13`, `op14` | same kernel: a position reads the rows that earlier positions of its window wrote |
+| `op12` attention | `attention_scores_wide`, a barrier, `attention_values_wide`: the kernels of the attention list for 16 positions |
+| frames | 16 frames of 3,456 bytes fit the shared input buffer of 99,584 bytes |
+| commit | `bs_prefill_wide` commits 16 rows and returns 16 hidden states for the draft rows |
+
+`delta16_wide` rotates through the four rollback slots, so they end with the
+last four states, as after narrower windows. The draft still gets one row
+per prompt position from the returned states. Mixer up reads the original
+weights, because its pooled copy is in the signed layout of the B3 lists.
+
+The two attention kernels share their code with `attention_scores` and
+`attention_values`, whose limit of three positions and scratch layout are
+constants of each kernel, so list 92 keeps its kernels. A wide window keeps
+48 rows of scores per position as well: 768 rows of 2,048 floats, 6 MiB
+outside the arena. `tests/test_intel_attention.py` compares both kernels
+with `op12` for every position of a window, bit for bit, in both cache
+layouts, from the first window to the last one of the context, with the
+scratch and the arena ending at inaccessible pages.
+
+`tests/test_intel_window.py` runs the operations that keep state on the CPU:
+the recurrent history and memory, the attention caches and the PLE rows. One
+window of 16 must leave the same bits as the same positions in windows of
+three and one, in the outputs of every position and in the state, from four
+different cursors, and two injected faults must be caught.
+`tests/test_intel_router.py` compares `router_wide` with the serial
+projection and `router3`. `tests/wide_record.c` records the list with driver
+stubs and runs its windows on a stub queue. No test runs a whole window of
+40 layers on the CPU: the stateless operations are covered only by their
+own kernel tests.
+
+The milestone benchmark loads the target with `Target::load_wide` and
+records the list before any timing. Each of its three trials then reads the
+prompt once more on this list, after the control and in the second trial
+before it. The first token, the 256 tokens and every block must equal those
+of the control. Each trial adds one line, `wide trial=... position=...`,
+with the wait for the first token, the queue time of the prefill and the
+speed. The other lines do not change: the memory record keeps its number of
+samples, and a wide run lowers the sample before it if it used more.
+
+### Draft rows of a window in one submission
+
+Every prompt position also primes one row of the draft cache: a row gather
+and the 12-command prime list of the draft, submitted and awaited alone.
+Run 53276693850 measures 1.09 to 1.10 s of `draft_ns` for 997 rows, 1.1 ms
+per position, on the wide list as on the others.
+
+A primed row depends on three inputs only: the token row of the next prompt
+token, the verified state of its position and the position. The prime
+commands normalize both, project them and append one key and one value row
+at that position. They read no other row and no state of an earlier
+prime, and with a zero update `mtp_pair` writes nothing that persists. The
+rows of a window are therefore independent, and only the shared input
+buffers force one submission each.
+
+`Session::rows` (GUI-248), off by default and used only with `Session::wide`,
+primes the 16 rows of a wide window with one submission.
+`bs_mtp_record_rows` records one more draft list, which repeats the
+launches of the prime list 16 times with the same kernels, parameters and
+weights. The token rows and states of the window are staged in their own
+buffers. Before the commands of each row the new kernel `mtp_stage` copies
+that row's state to the place where `bs_mtp_step` uploads it and writes its
+position and a zero update, and `mtp_pair` reads that row's token row.
+`bs_mtp_prime_rows` fills the buffers and submits the list. Afterwards the
+cursor, the token row in the frame buffer and the arena are as after 16
+calls of `bs_mtp_step`, so the rows, and a chat that continues, do not
+change. Rows outside a wide window, the seed and the tail keep today's path.
+
+The arithmetic and the launches of a row are unchanged, and each row gains
+one launch, so this saves only the 15 submissions and waits of a window
+and their host work. The shapes of the prime give 57e6 multiply-adds per
+row, about 0.1 ms at the measured dense rate (derived). How the remaining
+1.0 ms divides between the 11 launches with their barriers and the
+submission is not measured. The gain is a guess: 0.2 to 0.5 ms per
+position. If the launches dominate, it is near zero, and the next step is
+a prime program lowered for 16 rows, with one launch per command. Priming
+the rows after the first token would only move their cost to the decode
+clock, which needs them before its first block.
+
+`tests/mtp_host.c` records the list with driver stubs and checks every
+launch, the staged inputs and the engine state after a window.
+`tests/test_intel_mtp_kernel.py` runs `mtp_stage` on the CPU, and
+`b3_tests.rs` checks that a prompt and a chat make the same draft calls in
+the same order with and without it. The milestone benchmark reads the long
+prompt three more times on the wide list with batched rows, after all other
+trials. Each adds one line, `rows trial=... prefill_wall_ns=...
+prefill_queue_ns=... draft_ns=... prefill_tok_s=...`, with the fields of
+the `prefill` line. The tokens and every block must equal those of the
+control, which also compares the proposals that read the rows. Compare
+`draft_ns` with that of the `prefill` lines. No other line changes.
+
+### Profile of a wide window
+
+Run 53276693850 reads the long prompt at 9.7 ms of queue time per position
+on this list, 1 to 2 ms more than the budget below explains, and no part
+inside the queue is measured. `bs_record_wide` therefore records a twin of
+the list (GUI-248) with the same launches and a global GPU timestamp
+before every command and after the last one. No timed run submits it.
+`Session::profile_wide` reads a prompt once with every wide window on the
+twin and sums the ticks between consecutive timestamps by the class of
+the command that follows the first of them:
+
+| Class | Commands |
+| --- | --- |
+| `dense` | `dense_r2w8` |
+| `router` | `router_wide` |
+| `experts` | `expert_items`, `wide_gu`, `wide_down` |
+| `attention` | `op11`, and the two launches in the place of `op12` |
+| `state` | `op8`, `delta16_wide`, `op13`, `op14` |
+| `small` | `embed` and every other operation |
+
+The windows compute and commit the same rows, so the pass returns the
+first token of an ordinary one. The milestone benchmark runs it last, after
+every trial, and checks that token. It adds one line, `wide_profile
+windows=... positions=... queue_ns=...`, followed by `<class>_ticks=...`
+and `<class>_launches=...` for the six classes. `queue_ns` is the queue
+time of the profiled windows only, the ticks are sums over all of them in
+the unit of the GPU timestamp, and the launches are those of one window.
+No other line changes, and the memory record keeps its samples.
+
+Read the ticks as shares of their sum, not as times of the timed list.
+A timestamp is written when the commands before it have finished, so the
+twin has two barriers per command in the place of one and a store between
+them. Each interval thus holds one command with its launch and wait, and
+a class of many short launches looks larger than it is in the timed list.
+`queue_ns` per position against the 9.7 ms of the `wide` lines shows how
+much the timestamps add. Time outside the GPU, before the first timestamp
+and after the last, is in `queue_ns` but in no class. The counters wrap at
+the width the device reports, which the sums take into account.
+`tests/wide_record.c` checks the twin, the classes and the sums with driver
+stubs. No device has run it.
+
+### Profile of a decode block
+
+Full verification takes about 60 ms of queue time for a block of three
+positions (run 53282916932), and no part of it is measured on the list
+that decode uses: the attention list with the narrow kernels. That list
+joins sibling launches without a barrier, so a timestamp before every
+command would change it. The recorder therefore gives the attention list
+a twin (GUI-165) with the same launches and joins, where every barrier that
+opens a level becomes a barrier, a global GPU timestamp and a barrier. A
+level is what runs between two such barriers, and takes the class of its
+heaviest launch:
+
+| Class | Levels |
+| --- | --- |
+| `small` | transforms, selection, grouping, activations and every other operation |
+| `state` | `op8`, the recurrence, `op13`, `op14` |
+| `dense` | other U27_1 projections, such as the 4,096 by 2,048 ones and attention Q, K and V |
+| `router` | the router and the scalar gate, with the shared gate and up of their level |
+| `mixer` | mixer down and mixer up |
+| `qkv` | the 2,048 by 12,288 projections |
+| `attention` | `op11`, and the two launches in the place of `op12` |
+| `expert_down` | the routed down projections |
+| `expert_gu` | the routed gate and up, with the shared down of their level |
+| `head` | everything after the last injection |
+
+`Session::profile_block` decodes twice. The first pass runs the plain list
+and only sums the queue time of its verified blocks of three. The second
+runs those blocks on the twin and sums the ticks between consecutive
+timestamps by class. Prompt windows and serial steps are never traced.
+The milestone benchmark runs both after every trial and after the wide
+profile, on the long prompt, and checks their tokens like those of any
+trial. It adds the line `block_profile blocks=... queue_ns=...
+plain_blocks=... plain_queue_ns=...`, followed by `<class>_ticks=...`,
+`<class>_levels=...` and `<class>_launches=...` for the ten classes. The
+levels and launches are those of one block. The two queue times per block
+show what the timestamps add. Read the ticks as shares of their sum.
+
+`bs_launch_cost` then measures the fixed cost that the shares cannot
+separate. Two lists launch `dispatch_marker`, one thread that adds one to
+a word of its own, as often as a block launches any kernel: one with the
+barriers of the block at the same places, one with a single barrier at the
+end. They alternate for eleven samples each after two warm-up rounds. The
+line `launch_cost launches=... barriers=... barrier_list_ns=...
+free_list_ns=...` holds the samples, then the median of each list per
+launch. The second median is the cost of a launch, and the difference of
+the medians over the barriers is the cost of a barrier. Both are lower
+bounds for the decode list, whose launches bind more arguments and start
+thousands of threads.
+
+`tests/attention_record.c` checks with driver stubs that the attention
+list is unchanged launch by launch, that the twin repeats it with one
+timestamp per level, the classes, the sums and the control lists. No
+device has run any of this.
+
+No prompt has been timed on this list, so the numbers below are a budget,
+not a result. Per position of a 1,000-token prompt, from run 53263507484,
+the run of PR 219 and the memory probe of run 53272001099:
+
+| Part | ms per position | Source |
+| --- | --- | --- |
+| attention | 0.3 to 1.3 | guess: `op12` costs 2.3 at a mean context of 500, and the estimate for the attention list below saves 3 to 6 of its 7 ms per window of three |
+| draft rows and host | 1.0 | 20.2 s for the prompt minus 333 windows of 57.6 ms |
+| routed experts | 3.4 | guess: 4.9 today, 45 instead of 85 distinct experts per 16 positions |
+| dense projections | 3.5 | derived: the probe ran `dense_w16` at 2.8 to 2.9 ms per list of 8 matrices and 48 positions, `dense3` at 4.5 to 4.8 |
+| launches, barriers, small operations | 0.5 | guess |
+
+The table dates from the list with `dense_w16` and `dense_w8`. Run
+53276693850 then measured 10.8 ms per position, 9.7 of them queue time.
+With `dense_r2w8` the probe ratio of 2.1 to 2.85 ms would take 0.9 ms
+from the dense row (derived, not timed on a prompt).
+
+That is 8.7 to 9.7 ms per position, 103 to 115 tok/s, and about 3 % less with the seed
+and the tail on today's lists. The draft rows and the host do not shrink
+with the window. With `op12` in the place of the attention kernels it
+would be 10.7 ms. The list
+has a barrier before each of its about 1,600 launches, without the joined
+levels of the `overlap` schedule, and the
+Z grouping of the experts and of the narrow matrices is untuned.
+
+## Prefetch of the next fixed matrix
+
+The graph fixes the order of the mixer matrices. Mixer down reads 1.36 MB
+in 260 rows and leaves memory bandwidth unused, and the mixer up matrix of
+1,343,488 bytes is always the next projection. Mixer up cannot start
+earlier, because it consumes the result of mixer down. Its weights can.
+
+The opt-in `prefetch` list (91) is the `narrow_block` list with one more
+launch beside each of the 81 mixer down projections, with no barrier
+between them. `prefetch_lines` loads one byte of every 64-byte line of the
+mixer up matrix in the pool, in 165 SIMD16 subgroups with eight loads per
+lane. It adds the bytes and stores the sums in a private sink of 128 KiB,
+so the compiler keeps the loads. It reads no activation and writes nothing
+in the arena, so every result is bitwise identical by construction.
+`tests/test_intel_prefetch.py` checks on the CPU that each line of the
+matrix is loaded, that no load or store leaves its buffer, and that a
+mixer pair gives the same arena with and without the prefetch.
+`tests/prefetch_record.c` records the list with driver stubs: it is the
+narrow list, with the same barriers, plus the 81 launches.
+
+No device has run this list, so there is no timing. A gain needs three
+things that only the device can show: the loaded lines must stay in the L3
+cache across the barriers before mixer up, the extra launch must cost less
+than the read time it saves, and mixer down must not slow down. The driver
+programs each barrier to flush the HDC pipeline and the untyped data port,
+and does not request an L3 flush. The size of the L3 cache is not recorded
+here. The driver reads it from the kernel at run time, and
+`zeDeviceGetCacheProperties` reports it.
+
+## Long contexts
+
+TG64 holds 65 context positions. `Target::load_context`, `Draft::load_context`
+and `Session::prepare_context` take a capacity from 65 to 2048 instead. The
+default of 65 records the same arena offsets and lists as before. No long
+context has run on a device yet, so there is no timing.
+
+Only the PLE rows and the attention keys and values grow with the capacity.
+In a long context the target keeps them in extra floats above the 264 MiB
+base arena, which keeps its size, scratch offsets and bounds checks. Ten attention layers need
+`capacity * 18432` floats: 90 MiB at 1280 positions. The draft keeps its own
+`capacity * 1024` floats inside its base arena. `bs_context` sets the
+capacity and the extra floats once, before any list is recorded.
+
+Attention `op12` stripes the visible positions over its 128 lanes. Up to 128
+positions each lane still owns one, so the TG64 summation order is unchanged.
+Attention stays dense. That is exact only while the whole context fits the
+attention indexer, so the loader rejects a capacity above
+`attention.indexer.top_k`.
+
+`Session::generate` takes a prompt. `bs_prefill` commits every input of a
+three-position window without comparing predictions, since prompt tokens are
+known. Each verified prompt state then primes the draft cache together with
+the next prompt token. Decoding continues as in TG64 from the last prompt
+position. Prefill runs one verifier list per three prompt tokens.
+
+Only the prediction after the last prompt token is used. Sessions above 65
+positions therefore record a second, headless list with the narrow list (`narrow_mtp`):
+the same commands up to the last decoder layer, without the output mixer,
+the vocabulary projections and the winner selection. `bs_prefill` runs it
+when the caller passes no array for the predictions. `Session::generate` does
+so on that arm for every full window before the one that holds the
+last prompt token. That window, the first `bs_step` and single positions run
+complete lists. The head writes only scratch and the winner slots, and the
+headless call never reads those slots. `schedule.rs` accepts only the exact
+head layout, and the skipped commands still pass all recording checks.
+The list has no number of its own in the ABI. TG64 sessions do not record it.
+That arm also uses the pooled draft weights. They are packed before the clock starts.
+The device ran this path with the `overlap` list. The narrow list has not run with a prompt yet.
+
+## Shared memory rate
+
+`bytespec-shared-rate` (`shared_rate.c`) asks one question: how fast do the
+GPU and the processor read the same RAM when they run together? Splitting a
+verification between them can only pay if the sum is clearly above the GPU
+alone. The GPU reads 256 MiB with `stream_read`. Each of 1, 2, 4 or 6
+processor threads reads its own 128 MiB with AVX2, on the fastest processors
+first. The submitting thread has a processor of its own, the next
+one in that order. With six fast cores that is a slow one, in every case and
+in the GPU baseline too. The output lists the processors and their top clocks.
+
+Nine cases run in eight rounds with a rotating order: the GPU alone, the
+processor alone, and both. Every case lasts 250 ms, so the program takes
+about 25 s. Both sides check what they read. The output is one JSON object
+with `gpu_rate` and `cpu_rate` in GB/s for each round. It needs no model and
+no runtime list uses it. No device has run it.
+
+The rates are those of plain reading without arithmetic. They are an upper
+limit for a split, not its speed.
+
+## Milestone benchmark
+
+`bytespec-b3 <config> --milestone <prompt.u32> --decode 256` runs a manual
+long-context benchmark. Without these arguments the worker runs TG64 as
+before. The prompt file must hold exactly 4000 bytes: 1,000 little-endian
+u32 token IDs below the vocabulary size. `prompts/` holds source texts and
+the recipe to tokenize them. The results are on the report page.
+Runs up to #219 used the `overlap` arm with separate draft allocations.
+
+The run uses 1256 context positions: 1,000 for the prompt and 256 for the
+inputs of the decoded tokens. The last decoded token reads position 1255.
+The loop switches to single positions for the last two tokens, so no
+rejected proposal looks further. The capacity is therefore exactly 1256,
+and the loader and each trial reject a model whose
+`attention.indexer.top_k` is smaller.
+
+The order is: model load, the two 65-token TG64 controls, a serial
+reference, three trials on the `narrow_mtp` arm, then the shorter prompts and the
+chat described below. The reference feeds the
+prompt and then its own output through the one-position FP16 list, 1256
+steps in all. At the roughly 71 ms per serial step seen on the device this
+takes about 90 s, plus about 9 s for the two controls. Every trial must
+return the 257 reference tokens, and the three trials must propose and
+commit the same blocks. Otherwise the worker prints no record and fails.
+This proves the prefill and the speculative path against the serial path
+of this runtime. It does not compare with another implementation. Hidden
+states and caches are not compared: `bs_state` reads only the base arena
+of a full context, so it is not used here.
+
+Each record is one line of `key=value` pairs after its name:
+
+    milestone prompt_sha256 prompt_tokens decode_tokens capacity top_k arm
+    prefill   trial wall_ns queue_ns draft_ns tok_s first_token_ns
+    decode    trial section start_token tokens wall_ns queue_ns accepted proposed tok_s
+    total     trial decode_wall_ns decode_tok_s output_sha256 peak_rss_bytes
+    output    tokens ids
+    prompt_length trial tokens wall_ns queue_ns draft_ns tok_s
+    chat      trial message new_tokens context first_token_ns tokens decode_wall_ns decode_tok_s accepted proposed
+    best      trial position prefill_wall_ns prefill_tok_s decode_wall_ns decode_tok_s copied_blocks drafted_blocks
+    best_chat the fields of chat
+    memory    samples before_kib lowest_kib peak_use_bytes
+
+- `chat` is one line per message of a fixed conversation, run three times:
+  a document of 400 tokens with a question, then three short messages. Every
+  answer has 128 tokens after its first prediction, and an end-of-text token
+  does not stop it. The engines are reset once, so a message reads only
+  `new_tokens`: its own tokens and the last one of the previous answer.
+  `context` is the length of the conversation before the answer. After the
+  first chat, one serial pass reads the whole transcript, about 1,100 steps.
+  Every answer must match it, and the chats must use the same blocks. The
+  token IDs are in `prompts/chat-ids.txt`. The llama.cpp benchmark uses the
+  same user messages, but each program continues from its own answers.
+- `best` and `best_chat` repeat the long test and the chat with every opt-in
+  path at once: wide prompt windows, the attention kernels for long contexts
+  and copied proposals. Every token must equal the serial reference. Copying
+  can change the blocks, so those of `best_chat` are compared only among its
+  own trials. Each `best` run comes last in its trial, so a slowdown over
+  time counts against it. Both keep the number of memory samples.
+- The prefill clock starts after both engines are reset and stops when the
+  host knows the first token after the prompt. `wall_ns` is that interval
+  and `tok_s` divides the 1,000 prompt tokens by it. `queue_ns` is the part
+  spent in target lists. `draft_ns` is the wall time of the
+  draft cache preparation before the first token: one row gather and one
+  12-command draft list for each of the prompt tokens 2 to 998. These run
+  between the target windows, so `wall_ns - draft_ns` is a prefill without
+  the draft. `first_token_ns` adds the engine
+  reset to `wall_ns`. The first 332 of the 333 full windows use the headless
+  list, so their part of `queue_ns` has no output head.
+- The decode clock starts at the first token and stops after 256 more
+  committed tokens. The first token does not count. The prompt is
+  one token and 333 full windows, so its last two draft rows are prepared
+  after the first token. They count on the decode clock, not in `draft_ns`.
+- A block belongs to the section that holds its first token, so the four
+  sections hold about 64 tokens each and 256 in all. `queue_ns` is the
+  verifier queue time. `proposed` and `accepted` count draft tokens.
+  The section `wall_ns` values add up to slightly less than
+  `decode_wall_ns`.
+- `output_sha256` covers the 257 tokens as little-endian u32.
+  `peak_rss_bytes` is `VmHWM` after the trial. Model loading and the
+  reference are outside all intervals.
+- `output` appears once, after the trials. `ids` holds the 257 generated
+  token IDs separated by commas, so the text can be decoded and read.
+- `prompt_length` reports prompts of 64 and 512 tokens, three trials each:
+  the first tokens of the same prompt, on the same arm and in the same
+  1256-position session, with no decoding. The fields have the same meaning
+  as in `prefill`. The first token must equal the winner of the serial
+  reference after as many inputs, so no extra serial run is needed. The
+  512-token prompt ends with a single position instead of a full window.
+- `memory` reports the largest drop in `MemAvailable` of the whole system,
+  from after the file checks and before the model load to the lowest sample.
+  The benchmark report uses the same definition for `peak_use`. Samples are
+  taken after the model load, after the reference and after each trial,
+  never inside a timed interval. A short peak during the load or inside a
+  run can be missed, and other programs also change the value.
+
+The power and runtime guard still stops the worker 1200 s after admission.
+
+## Attention kernels for long contexts
+
+`op12` is the only kernel whose work grows with the context. `op13`
+writes one PLE row, `op14` reads a fixed number of taps and `op11` appends
+one row. On the host only the range check of the token prefix grows, one
+comparison per token and frame, outside the queue time. The draft runs
+`op12` too, on one layer and one position, and keeps it.
+
+An attention layer has 16 query heads, two KV heads and 256 channels per
+head. `op12` runs 16 workgroups of 128 lanes per position of a block, one
+per query head. For `n` visible positions a workgroup loads `256*n` key
+elements and `256*n` value elements, one element per lane and load, and
+one lane scans the `n` scores for the peak. Eight query heads share a KV
+head and the three positions of a block read almost the same rows, so a
+block loads every cached element 24 times. At 1,100 positions that is
+about 270 million element loads in ten layers, each with one multiply-add.
+The cache itself is small: ten layers hold 10,240 halves per position,
+20 KiB, so about 22 MB at 1,100 positions.
+
+The opt-in `attention` list (92) is the `narrow_block` list with two
+launches in the place of every `op12`, and a barrier between them. Both
+kernels are in attention.cl. They take the parameters of `op12`, read the
+same caches in the same layout and write the same output, so `op11`, the
+draft, the FP32 control and the one-position list do not change. A
+rejected position is overwritten as before: the kernels read no row past
+the positions that the block position may see. Scores live in a scratch of
+1.2 MiB outside the arena.
+
+- `attention_scores` runs one SIMD16 subgroup per 16 context positions,
+  position of the block and KV head. Its lanes are 16 consecutive
+  positions. A step of 16 columns gathers 16 key elements per lane and
+  reads the same columns of eight queries with eight block reads. Each key
+  element then feeds the serial sums of the eight query heads.
+- `attention_values` runs on the grid of `op12`: eight subgroups per KV
+  head and position of the block, 32 channels each. It repeats the softmax
+  from the scores and reads each value row once, 64 bytes in one block
+  read, for eight query heads. Four rows are in flight at a time.
+
+Every float keeps the operand order of `op12`. A score is a serial sum
+over the 256 columns. The peak is a serial `fmax` over the positions: the
+scratch also holds the scores by position, so that lane `h` follows head
+`h`. The mass adds the positions in the 128 stripes of `op12`, eight
+registers of 16 lanes, and folds them with the tree of `bs_sum`. A value
+component is a serial sum over the positions. Products and sums share one
+expression as in `op12`, so the compiler contracts both alike, and the
+score scale is computed from `p[5]` before any test of it.
+
+`tests/test_intel_attention.py` runs both kernels on the CPU beside `op12`
+and compares the whole arena bit for bit: contexts of 1, 16, 64, 65, 127,
+128, 129, 1,000, 1,256 and 2,048 positions at each of the three positions
+of a block, FP16 and FP32 caches, signed zeros, subnormal halves,
+infinities, and stale rows after the block. The arena ends at an
+inaccessible page behind the last cache row, and so does the scratch.
+`tests/attention_record.c` records the list and its headless twin with
+driver stubs. A session selects the list with `Qkv::LongAttention`:
+`Session::generate` then prefills on the twin with the pooled draft, as
+for `narrow_mtp`.
+
+No device has compiled or run these kernels, so there is no timing and
+the build itself is untested. The CPU test does not contract products and
+cannot show what the device compiler does. The estimate below rests on
+run 53263507484, where a window of three prompt positions took 51.2 ms
+after 64 tokens and 57.6 ms after 1,000: about 14 us per window for every
+context position. If that slope is all `op12`, a block spends about 0.9 ms
+there at 65 positions, 7 ms at 500 and 15 ms at 1,100. The new kernels
+issue about 13 times fewer loads and move about 5 times fewer bytes, and
+the longest chain of dependent loads in a thread falls from about `5*n`
+to about `n/2`. They add ten launches and ten barriers per block. The
+guess is a saving of -0.3 to 0.6 ms per block at 65 positions, 3 to 6 ms
+at 500 and 7 to 13 ms at 1,100. The engine stops at 2,048 positions, so
+nothing can be said for 10,000.
+
+The milestone benchmark repeats each of its three trials on
+`Qkv::LongAttention`, in alternating order with the control. The tokens must
+equal the serial reference, and every block must equal the one of the
+control, its proposals and rejected winners included. Each trial adds one
+line, `attention trial=...`, with both speeds and the queue time of the
+decode blocks. The other lines do not change.
 
 ## Signed digit layout for the B3 expert kernels
 

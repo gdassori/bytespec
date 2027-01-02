@@ -8,6 +8,7 @@ const VOCAB: u32 = 248320;
 const COUNT: usize = 64;
 
 /// Recorded commands per submission of each list.
+#[derive(Clone, Copy)]
 pub struct Dispatches {
     pub serial: u64,
     pub verify: u64,
@@ -154,19 +155,27 @@ pub fn write(path: &Path, method: &str, arm: &str, trials: &[Trial], calls: &Dis
 pub fn write_labeled(path: &Path, method: &str, arms: &[&str], trials: &[Trial], calls: &Dispatches,
                      reference: &Reference, previous_end: u128) -> io::Result<Stats>
 {
+    write_per_trial(path, method, arms, trials, &vec![*calls; trials.len()], reference, previous_end)
+}
+
+/// A reordered schedule may remove a different number of dispatches in each arm.
+pub fn write_per_trial(path: &Path, method: &str, arms: &[&str], trials: &[Trial], calls: &[Dispatches],
+                       reference: &Reference, previous_end: u128) -> io::Result<Stats>
+{
     let invalid = |message| io::Error::new(io::ErrorKind::InvalidData, message);
     let stats = check_session(trials, reference, previous_end).map_err(invalid)?;
     if !simple(method) || arms.len() != trials.len() || !arms.iter().all(|a| simple(a)) {
         return Err(invalid("invalid method or arm name"));
     }
-    if [calls.serial, calls.verify, calls.draft, calls.prime].iter().any(|n| !(1..=4096).contains(n)) {
+    if calls.len() != trials.len() || calls.iter().any(|d|
+        [d.serial, d.verify, d.draft, d.prime].iter().any(|n| !(1..=4096).contains(n))) {
         return Err(invalid("invalid dispatch counts"));
     }
     let mut text = format!("{{\"method\": \"{method}\", \"seed\": {SEED}, \
                             \"backend\": \"level_zero\", \"trials\": [");
     for (i, trial) in trials.iter().enumerate() {
         let separator = if i == 0 { "\n" } else { ",\n" };
-        write!(text, "{separator}{}", json(arms[i], trial, calls)).unwrap();
+        write!(text, "{separator}{}", json(arms[i], trial, &calls[i])).unwrap();
     }
     text.push_str("\n]}\n");
     let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
