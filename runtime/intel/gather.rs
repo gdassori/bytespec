@@ -72,6 +72,16 @@ impl Gather for Packed<'_> {
         self.core.read_exact_at(dst, offset)
     }
 
+    fn verified_row<'b>(&mut self, token: u32, frame: &'b Frame, _scratch: &'b mut Row)
+        -> io::Result<&'b Row>
+    {
+        if token >= VOCAB { return Err(invalid()); }
+        // Packed::frame starts with the exact bytes from Packed::row.
+        // Reuse only the accepted input frame of this block, not a cache
+        // that could survive a rollback or a subsequent frame gather.
+        frame[..size_of::<Row>()].try_into().map_err(|_| invalid())
+    }
+
     fn frame(&mut self, history: &[u32], dst: &mut Frame) -> io::Result<()> {
         if history.len() > self.limit || history.iter().any(|&t| t >= VOCAB) {
             return Err(invalid());
@@ -132,6 +142,12 @@ mod tests {
                     assert_eq!(chunk, [byte; 544]);
                 }
             }
+            let mut scratch = [0xA5; 1280];
+            let reused = reader.verified_row(3, &frame, &mut scratch)?;
+            assert_eq!(reused, &[99; 1280]);
+            assert_eq!(reused.as_ptr(), frame.as_ptr());
+            assert_eq!(scratch, [0xA5; 1280]);
+            assert!(reader.verified_row(VOCAB, &frame, &mut scratch).is_err());
             assert!(reader.frame(&[], &mut frame).is_err());
             assert!(reader.frame(&[3; 65], &mut frame).is_ok());
             assert!(reader.frame(&[3; 66], &mut frame).is_err());
