@@ -1,5 +1,5 @@
 //! Own a synchronous pair of target.c engines for the fixed delta/mixer arm.
-use super::{decode, gguf::Directory, Error, Frame, Gather, Row, Trial};
+use super::{decode, gguf::Directory, Error, Frame, Gather, Row, Run, Trial, MAX_CONTEXT, SLOTS};
 use std::{ffi::c_void, fs::File, io, mem::size_of, os::fd::AsRawFd, ptr::NonNull};
 
 const TUNED: u32 = 2;
@@ -38,6 +38,7 @@ extern "C" {
     fn bs_reset(engine: *mut c_void, initial: *const f32, count: usize, variant: u32);
     fn bs_mtp_reset_mode(engine: *mut c_void, initial: *const f32, count: usize, quad: u32);
     fn bs_frames(engine: *mut c_void, bytes: u32) -> *mut u8;
+    fn bs_context(engine: *mut c_void, rows: u32, extra: u32);
 }
 
 pub struct Graph<'a> {
@@ -87,6 +88,7 @@ pub struct Session<'a> {
     initial: &'a [f32],
     mtp_initial: &'a [f32],
     pub device: [u64; 5],
+    capacity: u32,
 }
 
 impl<'a> Session<'a> {
@@ -98,6 +100,24 @@ impl<'a> Session<'a> {
                           verifier: &[Command], overlapped: [&[Command]; 2], fused_layers: u32)
         -> io::Result<Self>
     {
+        Self::prepare_context(file, dir, main, mtp, verifier, overlapped, fused_layers, SLOTS, 0)
+    }
+
+    /// Hold `capacity` context positions. `extra` counts the target arena
+    /// floats above the base arena, as reported by its `Arena::extra`.
+    ///
+    /// # Safety
+    /// As for `prepare`, with all graphs recorded for the same capacity.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn prepare_context(file: &File, dir: &Directory, main: Graph<'a>, mtp: Graph<'a>,
+                                  verifier: &[Command], overlapped: [&[Command]; 2],
+                                  fused_layers: u32, capacity: u32, extra: usize)
+        -> io::Result<Self>
+    {
+        if !(SLOTS..=MAX_CONTEXT).contains(&capacity) || (capacity == SLOTS && extra != 0) {
+            return Err(invalid());
+        }
+        let extra = u32::try_from(extra).map_err(|_| invalid())?;
         if [verifier, overlapped[0], overlapped[1]].iter().any(|p| !(2..=4096).contains(&p.len())) || !(2..=4096).contains(&main.program.len()) || mtp.program.len() != 41
             || mtp.weights.len() != 20 || main.weights.len() > 1024
         {
@@ -106,11 +126,17 @@ impl<'a> Session<'a> {
         let (target, device) = Engine::load(file, dir, &main, false)?;
         let (draft, other) = Engine::load(file, dir, &mtp, true)?;
         if device != other { return Err(invalid()); }
+        // TG64 keeps the engine defaults and needs no context call.
+        if capacity != SLOTS {
+            bs_context(target.0.as_ptr(), capacity, extra);
+            bs_context(draft.0.as_ptr(), capacity, 0);
+        }
+        let span = capacity * 512;
         let mut fp32 = main.program.to_vec();
         for cmd in &mut fp32 {
             match cmd.op {
-                11 => { cmd.params[7] = cmd.params[6] + 33280; cmd.params[14] = 0; }
-                12 => { cmd.params[3] = cmd.params[2] + 33280; cmd.params[8] = 0; }
+                11 => { cmd.params[7] = cmd.params[6] + span; cmd.params[14] = 0; }
+                12 => { cmd.params[3] = cmd.params[2] + span; cmd.params[8] = 0; }
                 _ => {}
             }
         }
@@ -127,7 +153,7 @@ impl<'a> Session<'a> {
                 return Err(invalid());
             }
         }
-        Ok(Self { target, draft, initial: main.initial, mtp_initial: mtp.initial, device })
+        Ok(Self { target, draft, initial: main.initial, mtp_initial: mtp.initial, device, capacity })
     }
 
     pub fn trial<G: Gather>(&mut self, gather: &mut G) -> Result<Trial, Error<G::Error>> {
@@ -141,6 +167,26 @@ impl<'a> Session<'a> {
 
     pub fn qkv_trial<G: Gather>(&mut self, gather: &mut G, mode: Qkv) -> Result<Trial, Error<G::Error>> {
         self.run_variant(gather, mode as u32)
+    }
+
+    /// Prefill `prompt` through the verifier lists, then decode `count`
+    /// tokens after the first prediction. Both must fit the capacity.
+    pub fn generate<G: Gather>(&mut self, gather: &mut G, mode: Qkv, prompt: &[u32], count: usize)
+        -> Result<Run, Error<G::Error>>
+    {
+        if prompt.is_empty() || prompt.len().saturating_add(count) > self.capacity as usize {
+            return Err(Error::InvalidPrompt);
+        }
+        let target = self.target.0.as_ptr();
+        let draft = self.draft.0.as_ptr();
+        unsafe {
+            bs_reset(target, self.initial.as_ptr(), self.initial.len(), mode as u32);
+            bs_mtp_reset_mode(draft, self.mtp_initial.as_ptr(), self.mtp_initial.len(), 1);
+            let frames = bs_frames(target, size_of::<[Frame; 3]>() as u32).cast::<[Frame; 3]>();
+            let row = bs_frames(draft, size_of::<Row>() as u32).cast::<Row>();
+            assert!(!frames.is_null() && !row.is_null());
+            super::generate(target, draft, &mut *frames, &mut *row, gather, prompt, count)
+        }
     }
 
     fn run_variant<G: Gather>(&mut self, gather: &mut G, variant: u32) -> Result<Trial, Error<G::Error>> {

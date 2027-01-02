@@ -6,6 +6,24 @@ fn bad() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "unexpected Intel command schedule")
 }
 
+// Pack FP16 keys and values into the FP32 key span of `rows` positions.
+fn compact(c: &mut Command, prev: Option<&Command>, rows: u32) -> io::Result<()> {
+    let span = rows * 512;
+    if c.op == 11 {
+        if c.params[7] != c.params[6] + span { return Err(bad()); }
+        c.params[7] = c.params[6] + span / 2;
+        c.params[14] = 1;
+    } else {
+        let prev = prev.ok_or_else(bad)?;
+        if prev.op != 11 || c.params[2] != prev.params[6] || c.params[3] != c.params[2] + span {
+            return Err(bad());
+        }
+        c.params[3] = prev.params[7];
+        c.params[8] = 1;
+    }
+    Ok(())
+}
+
 fn fuse(ops: &[Command], names: &[String], dir: &Directory, layer: u32,
         batch: u32, out: &mut Vec<Command>) -> io::Result<usize> {
     let step = if ops.get(1).ok_or_else(bad)?.op == 4 { 2 } else { 1 };
@@ -113,18 +131,9 @@ impl Target {
                     layer+=1;
                     continue;
                 }
-                11=>{
-                    if c.params[7]!=c.params[6]+33280 {return Err(bad());}
-                    c.params[7]=c.params[6]+16640;
-                    c.params[14]=1;
-                }
+                11=>compact(&mut c,None,self.capacity)?,
                 12=>{
-                    let prev=out.last().ok_or_else(bad)?;
-                    if prev.op!=11 || c.params[2]!=prev.params[6] || c.params[3]!=c.params[2]+33280 {
-                        return Err(bad());
-                    }
-                    c.params[3]=prev.params[7];
-                    c.params[8]=1;
+                    compact(&mut c,out.last(),self.capacity)?;
                     pairs+=1;
                 }
                 16 if batch==1 && c.params[5]==66 && c.params[7..11]==[0;4]=>{
@@ -210,5 +219,23 @@ fn shared_transform_and_tier_indices() -> io::Result<()> {
     block[3].params[1] += 1;
     assert_eq!(siblings(&block,&names,&mut result),0);
     assert!(result.is_empty());
+    // FP16 K/V offsets follow the context capacity. TG64 keeps 33280/16640.
+    for (rows,full,half) in [(65,33280,16640),(1280,655360,327680)] {
+        let mut rotate=Command {op:11,..Command::default()};
+        rotate.params[6..8].copy_from_slice(&[900,900+full]);
+        let mut attend=Command {op:12,..Command::default()};
+        attend.params[2..4].copy_from_slice(&[900,900+full]);
+        compact(&mut rotate,None,rows)?;
+        compact(&mut attend,Some(&rotate),rows)?;
+        assert_eq!((rotate.params[7],rotate.params[14]),(900+half,1));
+        assert_eq!((attend.params[3],attend.params[8]),(900+half,1));
+        let mut wrong=Command {op:11,..Command::default()};
+        wrong.params[6..8].copy_from_slice(&[900,900+full+512]);
+        assert!(compact(&mut wrong,None,rows).is_err());
+        attend.params[3]=900+full;
+        assert!(compact(&mut attend.clone(),None,rows).is_err());
+        assert!(compact(&mut attend.clone(),Some(&attend),rows).is_err());
+        assert!(compact(&mut attend,Some(&rotate),rows+1).is_err());
+    }
     Ok(())
 }

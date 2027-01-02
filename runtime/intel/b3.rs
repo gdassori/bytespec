@@ -18,6 +18,10 @@ use std::{ffi::c_void, ptr, time::Instant};
 pub const SEED: u32 = 248044;
 const VOCAB: u32 = 248320;
 const COUNT: usize = 64;
+/// Context positions of TG64: the seed and 64 decoded tokens.
+pub const SLOTS: u32 = 65;
+/// Attention scores at most this many positions (BS_CONTEXT in ops.cl).
+pub const MAX_CONTEXT: u32 = 2048;
 type Hidden = [f32; 8192];
 type Frame = [u8; 3456];
 type Row = [u8; 1280];
@@ -27,6 +31,7 @@ extern "C" {
                ids: *mut u32, hidden: *mut f32) -> u64;
     fn bs_verify4(e: *mut c_void, batch: u32, drafts: *const u32, raw: *const u8,
                   ids: *mut u32, hidden: *mut f32, accepted: *mut u32) -> u64;
+    fn bs_prefill(e: *mut c_void, batch: u32, raw: *const u8, ids: *mut u32, hidden: *mut f32) -> u64;
     fn bs_mtp_step(e: *mut c_void, pos: u32, prime: u32, raw: *const u8,
                    hc: *const f32, id: *mut u32, out: *mut f32) -> u64;
 }
@@ -42,6 +47,7 @@ pub enum Error<E> {
     Gather(E),
     InvalidToken,
     InvalidPrefix,
+    InvalidPrompt,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -69,6 +75,29 @@ pub struct Trial {
     pub start_ns: u64,
 }
 
+/// A prompted run. `first` follows the last prompt token and `tokens` holds
+/// the `count` tokens decoded after it. `warm_ns` covers the whole prefill.
+pub struct Run {
+    pub first: u32,
+    pub tokens: Vec<u32>,
+    pub steps: Vec<Step>,
+    pub elapsed_ns: u128,
+    pub warm_ns: u128,
+    pub start_ns: u64,
+}
+
+/// Prefill `prompt`, then decode `count` tokens. The engines must hold at
+/// least `prompt.len() + count` context positions.
+///
+/// # Safety
+/// As for `decode`, with both engines recorded for that context capacity.
+pub unsafe fn generate<G: Gather>(
+    target: *mut c_void, draft: *mut c_void, frames: &mut [Frame; 3],
+    row: &mut Row, gather: &mut G, prompt: &[u32], count: usize,
+) -> Result<Run, Error<G::Error>> {
+    run_inner(target,draft,frames,row,gather,prompt,count,None)
+}
+
 /// Run one TG64 trial. Reset both engines before retrying any error.
 ///
 /// # Safety
@@ -84,34 +113,70 @@ pub unsafe fn decode<G: Gather>(
 
 unsafe fn decode_inner<G: Gather>(
     target: *mut c_void, draft: *mut c_void, frames: &mut [Frame; 3],
-    row: &mut Row, gather: &mut G, mut states: Option<&mut Vec<Hidden>>,
+    row: &mut Row, gather: &mut G, states: Option<&mut Vec<Hidden>>,
 ) -> Result<Trial, Error<G::Error>> {
+    let Run { first, tokens, steps, elapsed_ns, warm_ns, start_ns } =
+        run_inner(target,draft,frames,row,gather,&[SEED],COUNT,states)?;
+    Ok(Trial { first, tokens: tokens.try_into().unwrap(), steps, elapsed_ns, warm_ns, start_ns })
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn run_inner<G: Gather>(
+    target: *mut c_void, draft: *mut c_void, frames: &mut [Frame; 3],
+    row: &mut Row, gather: &mut G, prompt: &[u32], count: usize,
+    mut states: Option<&mut Vec<Hidden>>,
+) -> Result<Run, Error<G::Error>> {
+    // The last prompt token sits at context position `base`.
+    let base = prompt.len().checked_sub(1).ok_or(Error::InvalidPrompt)?;
     let mut history: [Hidden; 3] = [[0.; 8192]; 3];
     let mut tentative: [Hidden; 2] = [[0.; 8192]; 2];
-    let mut steps = Vec::with_capacity(COUNT);
-    let mut tokens = [0; COUNT];
+    let mut steps = Vec::with_capacity(count);
+    let mut tokens = vec![0; count];
     let mut first = u32::MAX;
     let warm = Instant::now();
-    let mut inputs = [SEED; COUNT + 1];
+    let mut inputs = vec![SEED; prompt.len() + count];
+    inputs[..=base].copy_from_slice(prompt);
     gather.frame(&inputs[..1], &mut frames[0]).map_err(Error::Gather)?;
     bs_step(target, 1, u32::MAX, frames.as_ptr().cast(), &mut first, history.as_mut_ptr().cast());
-    let warm_ns = warm.elapsed().as_nanos();
-    if first >= VOCAB {
-        return Err(Error::InvalidToken);
+    // Prompt inputs are known, so whole windows commit. Draft row q pairs
+    // the verified state of position q with prompt token q+1.
+    let (mut at, mut n) = (0, 1);
+    loop {
+        if first >= VOCAB {
+            return Err(Error::InvalidToken);
+        }
+        for (j, state) in history.iter().take(n).enumerate() {
+            if at + j < base {
+                gather.row(prompt[at + j + 1], row).map_err(Error::Gather)?;
+                bs_mtp_step(draft, (at + j) as u32, 1, row.as_ptr(), state.as_ptr(),
+                            ptr::null_mut(), ptr::null_mut());
+            }
+        }
+        if let Some(buf) = states.as_mut() { buf.extend_from_slice(&history[..n]); }
+        at += n;
+        if at > base { break; }
+        n = if base + 1 - at >= 3 { 3 } else { 1 };
+        for (j, frame) in frames.iter_mut().take(n).enumerate() {
+            gather.frame(&inputs[..at + 1 + j], frame).map_err(Error::Gather)?;
+        }
+        let mut ids = [u32::MAX; 3];
+        bs_prefill(target, n as u32, frames.as_ptr().cast(), ids.as_mut_ptr(), history.as_mut_ptr().cast());
+        first = ids[n - 1];
     }
-    if let Some(buf) = states.as_mut() { buf.push(history[0]); }
-    let (mut pos, mut token, mut last) = (0, first, 0);
+    let warm_ns = warm.elapsed().as_nanos();
+    let (mut pos, mut token, mut last) = (0, first, n - 1);
     let start_ns = monotonic_ns();
-    while pos < COUNT {
+    while pos < count {
         let before = monotonic_ns();
-        let batch = if COUNT - pos >= 3 { 3 } else { 1 };
+        let batch = if count - pos >= 3 { 3 } else { 1 };
         let mut step = Step { cursor: pos, batch, ..Step::default() };
         let mut candidate = token;
         let mut hc = history[last].as_ptr();
+        let at = base + pos;
         for (j, output) in tentative.iter_mut().take(batch - 1).enumerate() {
             gather.row(candidate, row).map_err(Error::Gather)?;
             candidate = u32::MAX;
-            step.predict_ns[j] = bs_mtp_step(draft, (pos + j) as u32, 0, row.as_ptr(),
+            step.predict_ns[j] = bs_mtp_step(draft, (at + j) as u32, 0, row.as_ptr(),
                                             hc, &mut candidate, output.as_mut_ptr());
             if candidate >= VOCAB {
                 return Err(Error::InvalidToken);
@@ -123,10 +188,10 @@ unsafe fn decode_inner<G: Gather>(
         step.draft_wall_ns = after_draft - before;
         // Overwrite rejected inputs at the committed cursor. Each frame sees
         // its causal prefix, including the seed and its own input token.
-        inputs[pos + 1] = token;
-        inputs[pos + 2..pos + 1 + batch].copy_from_slice(&step.proposals[..batch - 1]);
+        inputs[at + 1] = token;
+        inputs[at + 2..at + 1 + batch].copy_from_slice(&step.proposals[..batch - 1]);
         for (j, frame) in frames.iter_mut().take(batch).enumerate() {
-            gather.frame(&inputs[..pos + 2 + j], frame).map_err(Error::Gather)?;
+            gather.frame(&inputs[..at + 2 + j], frame).map_err(Error::Gather)?;
         }
         step.gather_ns = monotonic_ns() - after_draft;
         let proposals = if batch == 1 { ptr::null() } else { step.proposals.as_ptr() };
@@ -149,7 +214,7 @@ unsafe fn decode_inner<G: Gather>(
         let before_prime = monotonic_ns();
         for j in 1..expected {
             gather.row(step.winners[j - 1], row).map_err(Error::Gather)?;
-            step.prime_ns[j - 1] = bs_mtp_step(draft, (pos + j) as u32, 1, row.as_ptr(),
+            step.prime_ns[j - 1] = bs_mtp_step(draft, (at + j) as u32, 1, row.as_ptr(),
                                                history[j - 1].as_ptr(), ptr::null_mut(), ptr::null_mut());
         }
         step.prime_wall_ns = monotonic_ns() - before_prime;
@@ -160,7 +225,7 @@ unsafe fn decode_inner<G: Gather>(
         step.wall_ns = (monotonic_ns() - before) as u128;
         steps.push(step);
     }
-    Ok(Trial { first, tokens, steps, warm_ns, start_ns, elapsed_ns: (monotonic_ns() - start_ns) as u128 })
+    Ok(Run { first, tokens, steps, warm_ns, start_ns, elapsed_ns: (monotonic_ns() - start_ns) as u128 })
 }
 
 #[cfg(test)]

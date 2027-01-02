@@ -107,6 +107,44 @@ void execute(uint op, uint count, uint batch, float *a, const uint *p) {
     run_groups(stateful[op-8], count, batch, a, p);
 }
 
+// The 65-slot attention kernel before long contexts, kept as the bitwise
+// reference. One lane scores one visible position.
+static void op12_slots65(float *a, const uint *p) {
+    static float s[257];
+    const uint group_id = first_group + current_group;
+    uint d = p[5], heads = p[6], kv = p[7];
+    uint group = group_id / (heads / kv), count = (uint)a[0] + token + 1u;
+    uint start = (token * heads + group_id) * d;
+    if (lane < count) {
+        uint k = (lane * kv + group) * d;
+        float score = 0.0f;
+        for (uint j = 0; j < d; ++j)
+            score += a[p[0] + start + j] * bs_kv_load(a + p[2], k + j, p[8]);
+        s[128 + lane] = score * rsqrt((float)d);
+    }
+    sync_lanes();
+    if (lane == 0) {
+        float peak = s[128];
+        for (uint j = 1; j < count; ++j) peak = fmax(peak, s[128 + j]);
+        s[256] = peak;
+    }
+    sync_lanes();
+    float weight = lane < count ? exp(s[128 + lane] - s[256]) : 0.0f;
+    float mass = bs_sum(s, weight);
+    if (lane < count) s[128 + lane] = weight / mass;
+    sync_lanes();
+    for (uint j = lane; j < d; j += 128) {
+        float value = 0.0f;
+        for (uint i = 0; i < count; ++i)
+            value += s[128 + i] * bs_kv_load(a + p[3], (i * kv + group) * d + j, p[8]);
+        a[p[4] + start + j] = value * bs_sigmoid(a[p[1] + 2 * start + d + j]);
+    }
+}
+
+void attention65(uint count, uint batch, float *a, const uint *p) {
+    run_groups(op12_slots65, count, batch, a, p);
+}
+
 // Exercise production-size head and state strides at selected channels.
 void delta_row(uint optimized, uint channel, float *a, const uint *p) {
     assert(optimized <= 2);

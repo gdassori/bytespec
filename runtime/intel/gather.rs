@@ -1,6 +1,6 @@
 //! Positional reads into B3 shared ingress. Shard identity and tensor types
 //! must already have been checked by the model loader.
-use super::{Frame, Gather, Row, COUNT, VOCAB};
+use super::{Frame, Gather, Row, SLOTS, VOCAB};
 use std::{fs::File, io, mem::size_of, os::unix::fs::FileExt};
 
 pub struct Layout {
@@ -18,6 +18,7 @@ pub struct Packed<'a> {
     table: &'a File,
     layout: Layout,
     stride: usize,
+    limit: usize,
 }
 
 fn invalid() -> io::Error {
@@ -53,8 +54,11 @@ impl<'a> Packed<'a> {
         let stride = bytes / count;
         check_span(core, layout.token_offset, VOCAB.into(), size_of::<Row>())?;
         check_span(table, layout.table_offset, layout.table_rows, stride)?;
-        Ok(Self { core, table, layout, stride })
+        Ok(Self { core, table, layout, stride, limit: SLOTS as usize })
     }
+
+    /// Accept histories of up to `rows` tokens instead of the 65 of TG64.
+    pub fn context(&mut self, rows: usize) { self.limit = rows; }
 }
 
 impl Gather for Packed<'_> {
@@ -69,7 +73,7 @@ impl Gather for Packed<'_> {
     }
 
     fn frame(&mut self, history: &[u32], dst: &mut Frame) -> io::Result<()> {
-        if history.len() > COUNT + 1 || history.iter().any(|&t| t >= VOCAB) {
+        if history.len() > self.limit || history.iter().any(|&t| t >= VOCAB) {
             return Err(invalid());
         }
         let (&token, prefix) = history.split_last().ok_or_else(invalid)?;
@@ -129,6 +133,12 @@ mod tests {
                 }
             }
             assert!(reader.frame(&[], &mut frame).is_err());
+            assert!(reader.frame(&[3; 65], &mut frame).is_ok());
+            assert!(reader.frame(&[3; 66], &mut frame).is_err());
+            reader.context(1280);
+            assert!(reader.frame(&[3; 1280], &mut frame).is_ok());
+            assert!(reader.frame(&[3; 1281], &mut frame).is_err());
+            reader.context(65);
             assert!(reader.frame(&[VOCAB, 3], &mut frame).is_err());
             assert!(reader.row(VOCAB, &mut [0; 1280]).is_err());
             file.set_len(base)?;

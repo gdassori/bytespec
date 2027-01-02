@@ -180,11 +180,22 @@ static _Alignas(64) unsigned char mixer_dst[8192*SIGNED_STRIDE];
 static _Alignas(64) unsigned char qkv_dst[12288*1312];
 static U allocations, plane_allocations, mixer_allocations, qkv_allocations;
 
+static float grown;
+static void *freed;
+
+ze_result_t zeMemFree(ze_context_handle_t ctx, void *ptr) {
+    assert(!ctx && !freed);
+    freed = ptr;
+    return ZE_RESULT_SUCCESS;
+}
+
 ze_result_t zeMemAllocShared(ze_context_handle_t ctx, const ze_device_mem_alloc_desc_t *device,
                              const ze_host_mem_alloc_desc_t *host, size_t bytes, size_t alignment,
                              ze_device_handle_t dev, void **ptr) {
     assert(!ctx && !dev && device && host && alignment == 64);
-    if (bytes == sizeof(qkv_dst)) {
+    if (bytes == sizeof(float)*((size_t)ARENA+7)) {
+        *ptr = &grown;
+    } else if (bytes == sizeof(qkv_dst)) {
         assert(!qkv_allocations++);
         *ptr = qkv_dst;
     } else if (bytes == sizeof(mixer_dst)) {
@@ -904,6 +915,93 @@ static void overlap_rules(void) {
     assert(command_access(&route[1], &a) && a.writes[1].start == 70000 && a.writes[1].length == 24*512);
 }
 
+static void prefill(U width) {
+    prepare(width == 1 ? KV16 : engine.chosen, width, width);
+    bs_prefill(&engine, width, upload(), ids, hidden);
+    check(1);
+}
+
+// A 131-slot context. Prompt windows commit whole, verification continues
+// to the last slot, and every 65-slot guard moves with the capacity.
+static void long_context(void) {
+    Engine fresh = {.arena = arena};
+    MUST_FAIL(bs_context(NULL, 131, 0));
+    MUST_FAIL(bs_context(&fresh, SLOTS-1, 0));
+    MUST_FAIL(bs_context(&fresh, MAX_CONTEXT+1, 0));
+    MUST_FAIL(bs_context(&fresh, 131, 131*ROW_FLOATS+1));
+    MUST_FAIL(bs_context(&engine, 131, 0)); // Lists are already recorded.
+    assert(context_rows(&fresh) == SLOTS);
+    bs_context(&fresh, 131, 0);
+    assert(context_rows(&fresh) == 131 && arena_floats(&fresh) == ARENA);
+    MUST_FAIL(bs_context(&fresh, 131, 0));
+    // Extra position rows replace the arena once, before any recording.
+    Engine wide = {.arena = arena, .props.maxMemAllocSize = sizeof(float)*((size_t)ARENA+7)};
+    MUST_FAIL(wide.props.maxMemAllocSize--; bs_context(&wide, 131, 7));
+    bs_context(&wide, 131, 7);
+    assert(freed == arena && wide.arena == &grown && arena_floats(&wide) == (size_t)ARENA+7);
+
+    // K/V spans follow the capacity and may use the extra floats.
+    for (U compact=0; compact<2; ++compact) {
+        const U tg64 = 33280u >> compact, span = (131u*512u) >> compact;
+        Command rotate = {.op=11, .x=18, .y=3, .z=1,
+                          .p={[6]=ARENA-2*tg64, [7]=ARENA-tg64, [8]=256, 16, 2, [14]=compact}};
+        Command attend = {.op=12, .x=16, .y=3, .z=1,
+                          .p={[2]=ARENA-2*tg64, [3]=ARENA-tg64, [5]=256, 16, 2, [8]=compact}};
+        fresh.context = fresh.extra = 0;
+        check_kv(&fresh, &rotate, 3, compact);
+        check_kv(&fresh, &attend, 3, compact);
+        MUST_FAIL(check_kv(&fresh, &rotate, 1, compact));
+        MUST_FAIL(check_kv(&fresh, &rotate, 3, !compact));
+        MUST_FAIL(rotate.p[6]++; rotate.p[7]++; check_kv(&fresh, &rotate, 3, compact));
+        MUST_FAIL(fresh.context = 131; check_kv(&fresh, &rotate, 3, compact));
+        MUST_FAIL(fresh.context = 131; check_kv(&fresh, &attend, 3, compact));
+        fresh.context = 131;
+        fresh.extra = 2*span;
+        rotate.p[6] = attend.p[2] = ARENA;
+        rotate.p[7] = attend.p[3] = ARENA+span;
+        check_kv(&fresh, &rotate, 3, compact);
+        check_kv(&fresh, &attend, 3, compact);
+        MUST_FAIL(fresh.extra--; check_kv(&fresh, &rotate, 3, compact));
+        MUST_FAIL(fresh.extra--; check_kv(&fresh, &attend, 3, compact));
+        MUST_FAIL(rotate.p[7] = ARENA+tg64; check_kv(&fresh, &rotate, 3, compact));
+        MUST_FAIL(fresh.context = 0; check_kv(&fresh, &attend, 3, compact));
+    }
+
+    engine.context = 131;
+    bs_reset(&engine, NULL, 0, TRIPLE_DELTA_MIXER);
+    MUST_FAIL(bs_prefill(&engine, 1, raw, ids, hidden)); // Not seeded.
+    seed(TRIPLE_DELTA_MIXER);
+    MUST_FAIL(bs_prefill(NULL, 3, raw, ids, hidden));
+    MUST_FAIL(bs_prefill(&engine, 2, raw, ids, hidden));
+    MUST_FAIL(bs_prefill(&engine, 4, raw, ids, hidden));
+    MUST_FAIL(bs_prefill(&engine, 3, NULL, ids, hidden));
+    MUST_FAIL(bs_prefill(&engine, 3, raw, NULL, hidden));
+    MUST_FAIL(engine.chosen = KV16; bs_prefill(&engine, 1, raw, ids, hidden));
+    MUST_FAIL(engine.chosen = QUAD_BOTH; bs_prefill(&engine, 1, raw, ids, hidden));
+    MUST_FAIL(engine.chosen = TRACE_DELTA_MIXER; bs_prefill(&engine, 3, raw, ids, hidden));
+    MUST_FAIL(fault = BAD_HIDDEN; prefill(3));
+    for (U i=0; i<20; ++i) prefill(3);
+    prefill(1);
+    assert(position == 62 && engine.verifying);
+    prefill(3);
+    // The next window ends past the 65 slots of TG64.
+    MUST_FAIL(engine.context = 0; prefill(3));
+    MUST_FAIL(engine.context = 0; verify(3, 1));
+    prefill(3);
+    while (position < 131-3) verify(3, 1+position%3);
+    assert(position == 128);
+    verify(3, 2);
+    MUST_FAIL(verify(3, 1));
+    MUST_FAIL(prefill(3));
+    MUST_FAIL(bs_state(&engine, 2, 1));
+    prefill(1);
+    assert(position == 131 && bs_state(&engine, 2, 1) == arena+2);
+    MUST_FAIL(prefill(1));
+    MUST_FAIL(verify(1, 1));
+    MUST_FAIL(engine.context = 0; bs_state(&engine, 2, 1));
+    engine.context = 0;
+}
+
 int main(void) {
     overlap_rules();
     Matrix shared_gate = {.kind=66, .depth=1, .width=2048, .rows=512};
@@ -1026,6 +1124,7 @@ int main(void) {
         bs_step(&engine, 2, n == 1 ? 0 : 700+position, raw, ids, hidden);
         check(1);
     }
+    long_context();
     // Do not fork further guard checks after the parallel cache build.
     planar_cache();
     selective_cache();

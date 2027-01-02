@@ -88,6 +88,88 @@ unsafe extern "C" fn bs_verify4(e: *mut c_void, batch: u32, drafts: *const u32, 
     3
 }
 
+// Commit every prompt position. Each winner is its input plus one.
+#[no_mangle]
+unsafe extern "C" fn bs_prefill(e: *mut c_void, batch: u32, raw: *const u8,
+                                ids: *mut u32, hidden: *mut f32) -> u64 {
+    let target = &mut *e.cast::<Mock>();
+    for j in 0..batch as usize {
+        let input = raw.add(j * 3456).cast::<u32>().read_unaligned();
+        target.calls.push((batch, j as u32, input, 0));
+        *ids.add(j) = input + 1;
+        *hidden.add(j * 8192) = (input + 1) as f32;
+    }
+    4
+}
+
+struct Prompted(Vec<Vec<u32>>);
+
+impl Gather for Prompted {
+    type Error = ();
+
+    fn frame(&mut self, history: &[u32], dst: &mut Frame) -> Result<(), ()> {
+        self.0.push(history.to_vec());
+        dst[..4].copy_from_slice(&history.last().unwrap().to_ne_bytes());
+        Ok(())
+    }
+
+    fn row(&mut self, token: u32, dst: &mut Row) -> Result<(), ()> {
+        Source.row(token, dst)
+    }
+}
+
+const PROMPT: [u32; 6] = [SEED, 100, 200, 300, 400, 500];
+const PROMPTED: [u32; 9] = [506, 507, 512, 513, 514, 515, 516, 517, 518];
+
+#[test]
+fn prompt_prefill_commits_windows_and_primes_the_draft() {
+    let (mut target, mut draft) = (Mock::default(), Mock::default());
+    let mut gather = Prompted(Vec::new());
+    let result = unsafe {
+        generate(ptr::from_mut(&mut target).cast(), ptr::from_mut(&mut draft).cast(),
+                 &mut [[0; 3456]; 3], &mut [0; 1280], &mut gather, &PROMPT, 9)
+    }.unwrap();
+    // One seed, a full window, then single positions for the prompt tail.
+    assert_eq!(target.calls, [(3, 0, 100, 0), (3, 1, 200, 0), (3, 2, 300, 0),
+                              (1, 0, 400, 0), (1, 0, 500, 0)]);
+    assert_eq!((result.first, target.cursor), (501, 9));
+    assert_eq!(result.tokens, PROMPTED);
+    assert_eq!(result.steps.iter().map(|s| (s.cursor, s.batch, s.committed)).collect::<Vec<_>>(),
+               [(0, 3, 1), (1, 3, 2), (3, 3, 3), (6, 3, 3)]);
+    // Draft row q holds the verified state of position q and token q+1.
+    // Decoding continues at the position of the last prompt token.
+    assert!(!draft.bad);
+    assert_eq!(draft.calls, [
+        (0, 1, 100, 10), (1, 1, 200, 101), (2, 1, 300, 201), (3, 1, 400, 301), (4, 1, 500, 401),
+        (5, 0, 501, 501), (6, 0, 502, -502),
+        (6, 0, 506, 506), (7, 0, 507, -507), (7, 1, 507, 507),
+        (8, 0, 512, 512), (9, 0, 513, -513), (9, 1, 513, 513), (10, 1, 514, 514),
+        (11, 0, 515, 515), (12, 0, 516, -516), (12, 1, 516, 516), (13, 1, 517, 517),
+    ]);
+    // Every frame sees its causal prefix of prompt and committed tokens.
+    let frames = &gather.0;
+    assert_eq!(frames.len(), 6 + 4 * 3);
+    for (q, history) in frames[..6].iter().enumerate() { assert_eq!(history, &PROMPT[..=q]); }
+    assert_eq!(frames[6], [&PROMPT[..], &[501]].concat());
+    assert_eq!(frames[8], [&PROMPT[..], &[501, 502, 503]].concat());
+    assert_eq!(frames[9], [&PROMPT[..], &[501, 506]].concat());
+    assert_eq!(frames[17], [&PROMPT[..], &[501], &PROMPTED[..8]].concat());
+    // A prompt that ends on a full window decodes from its last state.
+    let (mut target, mut draft) = (Mock::default(), Mock::default());
+    let result = unsafe {
+        generate(ptr::from_mut(&mut target).cast(), ptr::from_mut(&mut draft).cast(),
+                 &mut [[0; 3456]; 3], &mut [0; 1280], &mut gather, &PROMPT[..4], 9)
+    }.unwrap();
+    assert_eq!((result.first, result.tokens[0], target.calls.len()), (301, 306, 3));
+    assert_eq!(draft.calls[..5], [(0, 1, 100, 10), (1, 1, 200, 101), (2, 1, 300, 201),
+                                  (3, 0, 301, 301), (4, 0, 302, -302)]);
+    let empty = unsafe {
+        generate(ptr::from_mut(&mut target).cast(), ptr::from_mut(&mut draft).cast(),
+                 &mut [[0; 3456]; 3], &mut [0; 1280], &mut gather, &[], 9)
+    };
+    assert!(matches!(empty, Err(Error::InvalidPrompt)));
+}
+
 fn run(target: &mut Mock, draft: &mut Mock) -> Result<Trial, Error<()>> {
     unsafe {
         decode(ptr::from_mut(target).cast(), ptr::from_mut(draft).cast(),
@@ -100,6 +182,7 @@ fn rollback_repair_and_serial_tail() {
     let (mut target, mut draft) = (Mock::default(), Mock::default());
     let result = run(&mut target, &mut draft).unwrap();
     assert_eq!(target.cursor, 64);
+    assert!(target.calls.is_empty());
     assert_eq!(result.steps.len(), 23);
     assert_eq!(result.steps.last().unwrap().batch, 1);
     assert_eq!(&result.tokens[..6], &[15, 16, 21, 22, 23, 24]);
@@ -146,9 +229,24 @@ extern "C" fn bs_weight(_: *mut c_void, _: i32, _: u64, _: u64, _: u32,
     987_115_520
 }
 
+static CONTEXT: std::sync::Mutex<Vec<(u32, u32)>> = std::sync::Mutex::new(Vec::new());
+static SPANS: std::sync::Mutex<Vec<(u32, u32)>> = std::sync::Mutex::new(Vec::new());
+
 #[no_mangle]
-unsafe extern "C" fn bs_record(e: *mut c_void, arm: u32, count: u32, _: *const Command) -> u32 {
+unsafe extern "C" fn bs_context(_: *mut c_void, rows: u32, extra: u32) {
+    CONTEXT.lock().unwrap().push((rows, extra));
+}
+
+#[no_mangle]
+unsafe extern "C" fn bs_record(e: *mut c_void, arm: u32, count: u32, program: *const Command) -> u32 {
     (*e.cast::<Mock>()).recorded.push((arm, count));
+    for cmd in std::slice::from_raw_parts(program, count as usize) {
+        match cmd.op {
+            11 => SPANS.lock().unwrap().push((arm, cmd.params[7] - cmd.params[6])),
+            12 => SPANS.lock().unwrap().push((arm, cmd.params[3] - cmd.params[2])),
+            _ => {}
+        }
+    }
     40
 }
 
@@ -220,6 +318,46 @@ fn session_records_both_widths_resets_and_releases() {
     second.elapsed_ns = 2_000_000_000;
     assert_eq!(second.tokens_per_second(), Some(32.0));
     drop(session);
+    assert_eq!(LIVE.load(Ordering::Relaxed), 0);
+    assert!(CONTEXT.lock().unwrap().is_empty() && SPANS.lock().unwrap().is_empty());
+
+    // A long context sizes both engines before recording. The FP32 control
+    // doubles the FP16 K/V span of the serial program.
+    let kv16 = |span: u32| {
+        let mut serial = [Command::default(); 2];
+        (serial[0].op, serial[1].op) = (11, 12);
+        serial[0].params[6..8].copy_from_slice(&[900, 900 + span]);
+        serial[1].params[2..4].copy_from_slice(&[900, 900 + span]);
+        serial
+    };
+    let (serial, short) = (kv16(131 * 256), kv16(16640));
+    let long = |capacity, extra| unsafe {
+        let main = Graph { hidden: 2, winners: 4, weights: &["weight"],
+                           initial: &[0.; 16], program: &serial };
+        let mtp = Graph { weights: &["weight"; 20], program: &commands, ..main };
+        Session::prepare_context(&file, &dir, main, mtp, &commands[..3], [&commands[..3]; 2], 40, capacity, extra)
+    };
+    assert!(long(64, 0).is_err() && long(2049, 0).is_err() && long(65, 1).is_err());
+    assert!(CONTEXT.lock().unwrap().is_empty());
+    let mut session = long(131, 7).unwrap();
+    assert_eq!(*CONTEXT.lock().unwrap(), [(131, 7), (131, 0)]);
+    assert_eq!(*SPANS.lock().unwrap(), [(2, 131 * 512), (2, 131 * 512), (4, 131 * 256), (4, 131 * 256)]);
+    let run = session.generate(&mut Source, engine::Qkv::Control, &PROMPT, 9).unwrap();
+    assert_eq!((run.first, run.tokens.as_slice()), (501, &PROMPTED[..]));
+    assert!(matches!(session.generate(&mut Source, engine::Qkv::Control, &[], 9), Err(Error::InvalidPrompt)));
+    assert!(matches!(session.generate(&mut Source, engine::Qkv::Control, &PROMPT, 126), Err(Error::InvalidPrompt)));
+    // The default session keeps the 33280-float FP32 span of TG64.
+    SPANS.lock().unwrap().clear();
+    let tg64 = unsafe {
+        let main = Graph { hidden: 2, winners: 4, weights: &["weight"],
+                           initial: &[0.; 16], program: &short };
+        let mtp = Graph { weights: &["weight"; 20], program: &commands, ..main };
+        Session::prepare(&file, &dir, main, mtp, &commands[..3], [&commands[..3]; 2], 40)
+    };
+    assert!(tg64.is_ok());
+    assert_eq!(*SPANS.lock().unwrap(), [(2, 33280), (2, 33280), (4, 16640), (4, 16640)]);
+    assert_eq!(CONTEXT.lock().unwrap().len(), 2);
+    drop((session, tg64));
     assert_eq!(LIVE.load(Ordering::Relaxed), 0);
 }
 

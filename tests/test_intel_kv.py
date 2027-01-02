@@ -47,8 +47,11 @@ class IntelKV(unittest.TestCase):
         cls.execute = ct.CDLL(str(lib)).execute
         cls.execute.argtypes = [ct.c_uint32]*3 + [ct.c_void_p]*2
         cls.execute.restype = None
+        cls.attention65 = ct.CDLL(str(lib)).attention65
+        cls.attention65.argtypes = [ct.c_uint32]*2 + [ct.c_void_p]*2
+        cls.attention65.restype = None
 
-    def check_attention(self, pos, batch):
+    def check_attention(self, pos, batch, slots=65):
         rng = random.Random(41 + pos)
         d, heads, kv = 256, 4, 2
         stride = kv*d
@@ -68,10 +71,12 @@ class IntelKV(unittest.TestCase):
         y = alloc(batch*width, False)
         prefix = [array("f", (rng.uniform(-1, 1) for _ in range(pos*stride))) for _ in range(2)]
         cached = []
+        # The kernel forms the FP32 angle pos*frequency, so its rounding grows with pos.
+        angle = 2e-5 * max(1, pos / 64)
         for compact in (0, 1):
             with self.subTest(compact=compact, pos=pos, batch=batch):
                 a = arena[:]
-                size = 65*stride*(2 if compact else 4)
+                size = slots*stride*(2 if compact else 4)
                 caches = []
                 for history in prefix:
                     a.extend([12345.]*9)
@@ -92,7 +97,7 @@ class IntelKV(unittest.TestCase):
                         i = q + (t*heads+h)*2*d
                         start = rotated_q + (t*heads+h)*d
                         target = rotated(arena[i:i+d], arena[qg:qg+d], pos+t)
-                        self.assertLess(max(abs(x-z) for x, z in zip(a[start:start+d], target)), 2e-5)
+                        self.assertLess(max(abs(x-z) for x, z in zip(a[start:start+d], target)), angle)
 
                 # Compare every cache byte with the independently rounded
                 # FP32 path. Check all padding, previous and future slots.
@@ -104,7 +109,7 @@ class IntelKV(unittest.TestCase):
                     for i in range(batch*kv):
                         start = k + i*d
                         target = rotated(arena[start:start+d], arena[kg:kg+d], pos+i//kv)
-                        self.assertLess(max(abs(x-z) for x, z in zip(key[i*d:(i+1)*d], target)), 2e-5)
+                        self.assertLess(max(abs(x-z) for x, z in zip(key[i*d:(i+1)*d], target)), angle)
                     cached = [key, arena[v:v+batch*stride]]
                 histories = []
                 for base, new in zip(caches, cached):
@@ -114,7 +119,14 @@ class IntelKV(unittest.TestCase):
                     fmt = "e" if compact else "f"
                     histories.append(struct.unpack_from(f"<{(pos+batch)*stride}{fmt}", expected, 4*base))
                 self.assertTrue(a.tobytes() == expected, "Unexpected cache bytes or overwritten guard")
+                if pos+batch <= 128:
+                    # One lane per position: the 65-slot kernel must agree bit for bit.
+                    old = a[:]
+                    p = (ct.c_uint32 * 32)(rotated_q, q, kc, vc, y, d, heads, kv, compact)
+                    self.attention65(heads, batch, old.buffer_info()[0], p)
                 run(12, heads, rotated_q, q, kc, vc, y, d, heads, kv, compact)
+                if pos+batch <= 128:
+                    self.assertTrue(a.tobytes() == old.tobytes(), "Changed 65-slot attention bits")
                 expected[4*y:4*(y+batch*width)] = a.tobytes()[4*y:4*(y+batch*width)]
                 self.assertTrue(a.tobytes() == expected, "Attention changed data outside its output")
                 keys, values = histories
@@ -137,3 +149,18 @@ class IntelKV(unittest.TestCase):
     def test_first_position_and_final_pair(self):
         for pos, batch in ((0, 1), (63, 2)):
             self.check_attention(pos, batch)
+
+    def test_triples_match_the_65_slot_kernel(self):
+        for pos in (1, 31, 62):
+            self.check_attention(pos, 3)
+
+    def test_lane_stripes_beyond_128_positions(self):
+        # The last 128-position window, the first striped one and a full
+        # 1280-slot context with an uneven final stripe.
+        for pos, batch, slots in ((125, 3, 129), (126, 3, 129), (1277, 3, 1280)):
+            self.check_attention(pos, batch, slots)
+
+    def test_kernel_and_host_share_the_context_limit(self):
+        root = Path(__file__).resolve().parents[1] / "runtime/intel"
+        self.assertTrue("#define BS_CONTEXT 2048\n" in (root / "ops.cl").read_text())
+        self.assertTrue("MAX_CONTEXT = 2048," in (root / "target.c").read_text())
