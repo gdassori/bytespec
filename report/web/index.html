@@ -46,16 +46,18 @@
     <p class="sub">Run by hand on selected versions. Each point is the median of three trials, and the vertical line shows their range. All trials use the same text. Different versions come from different sessions, so small differences can be chance.</p>
     <div class="plots lines" id="long-lines"></div>
     <h3>Generation speed along the text</h3>
-    <p class="sub">The 256 tokens in four consecutive parts of 62 to 65 tokens, median of three trials. Part 1, the slowest, also has the lowest share of accepted proposals. The tests of #236 and #239 did not record the parts.</p>
+    <p class="sub">The 256 tokens in four consecutive parts of 62 to 65 tokens, median of three trials. Part 1, the slowest, also has the lowest share of accepted proposals. The tests from #236 on did not record the parts.</p>
     <div class="scroll" id="long-parts"></div>
-    <h3>What we learned from #239</h3>
+    <h3>What we learned from #247</h3>
     <ul>
-      <li>This is the first test with three new paths together: reading the prompt 16 tokens at a time, attention kernels for long texts, and proposals copied from earlier text. The output is the same, token for token. All three are off by default.</li>
-      <li>In the same session, generation goes from 28.5 to 35.2 tok/s. The new attention alone gives 32.9, and copying alone 30.0.</li>
-      <li>The prompt is read at 91.8 tok/s instead of 49.4. The wait for the first token drops from 20.3 to 10.9 seconds, which is still long.</li>
-      <li>In a chat of four messages, the first answer starts after 5.0 seconds instead of 8.5, and the later ones after 0.7 instead of 1.1. Generation goes from 26.6 to 29.4 tok/s.</li>
-      <li>This text repeats many names, which helps copying. Other texts can gain less.</li>
-      <li>Peak memory use of the whole system was 16.2 GB.</li>
+      <li>The prompt is read at 112.2 tok/s, and the first token comes after 8.9 seconds. Part of the work is now done for 128 tokens at a time, and the draft model reads the prompt in groups. In the test of #239 it was 91.8 tok/s and 10.9 seconds.</li>
+      <li>Generation did not get faster: 34.9 tok/s, against 35.2 in the test of #239.</li>
+      <li>We now know where the generation time goes. Checking the proposed tokens on the GPU takes 87 percent, making the proposals 11 percent, and updating the draft model after accepted tokens 2 percent.</li>
+      <li>An earlier run of the same program gave 36.1 tok/s. Its results were complete, but our own output check rejected them, so it is not in the table. Runs of the same program can differ by about 3 percent.</li>
+      <li>In a chat of four messages, the first answer starts after 4.5 seconds and the later ones after 0.7. Generation is 29.5 tok/s.</li>
+      <li>The output is the same as without the new paths, token for token. They are still off by default.</li>
+      <li>This text repeats many names, which helps copying proposals from earlier text. Other texts can gain less.</li>
+      <li>Peak memory use of the whole system was 16.1 GB.</li>
     </ul>
     <h3>All long test results</h3>
     <div class="scroll" id="long"></div></section>
@@ -65,12 +67,12 @@
   <div class="intro"><div><h1>Against llama.cpp</h1>
     <p class="sub">What we can compare today, what we cannot, and what each program has.</p></div></div>
   <section class="card" id="engines"><h2>Speed</h2>
-    <p class="sub"><b>On this laptop, llama.cpp on the processor is faster than ByteSpec in every test on this page.</b> On the GPU, ByteSpec with the draft model generates faster than llama.cpp with Vulkan, but llama.cpp reads long prompts more than twice as fast.</p>
+    <p class="sub"><b>On this laptop, llama.cpp on the processor is faster than ByteSpec in every test on this page.</b> On the GPU, ByteSpec with the draft model generates faster than llama.cpp with Vulkan, but llama.cpp reads long prompts almost twice as fast.</p>
     <div class="plots" id="engine-bars"></div>
     <h3>Without the draft model</h3>
     <div class="scroll" id="engine-serial"></div>
     <h3>More sizes, and a chat</h3>
-    <p class="sub">Median of three trials. The llama.cpp results come from <a id="size-link">one later session</a>, and the ByteSpec results from <a id="size-own-link">one of its long tests</a>. "Processor" and "Vulkan" are llama.cpp. ByteSpec cannot read 10,000 tokens. Each chat message continues the conversation, so both programs read only the new text. ByteSpec uses its three new paths in the long test and the chat, but not in the 64 and 512 token prompts. A dash means that these sessions did not measure it, or that it is too short to give a useful number.</p>
+    <p class="sub">Median of three trials. The llama.cpp results come from <a id="size-link">one later session</a>, and the ByteSpec results from <a id="size-own-link">one of its long tests</a>. "Processor" and "Vulkan" are llama.cpp. ByteSpec cannot read 10,000 tokens. Each chat message continues the conversation, so both programs read only the new text. ByteSpec uses all its new paths in the long test. The chat does not use the groups of 128 tokens, and the 64 and 512 token prompts use none of the new paths. A dash means that these sessions did not measure it, or that it is too short to give a useful number.</p>
     <div class="scroll" id="engine-sizes"></div>
     <h3>How much the answers differ</h3>
     <p class="sub">We gave llama.cpp the 1,000 token prompt and ByteSpec's own answer, and asked at each of its 257 positions which token it would choose next. This is one text, and it uses ByteSpec as the reference. A different choice is not necessarily a worse one.</p>
