@@ -89,8 +89,10 @@ pub struct Run {
     pub first_token_ns: u128,
     /// Queue time of the target lists that consumed the prompt.
     pub prefill_queue_ns: u64,
-    /// Wall time of the row gathers and draft lists that primed the cache.
+    /// Wall time of the row gathers and draft lists before the first token.
     pub draft_ns: u64,
+    /// The same work after the first token, outside `first_token_ns`.
+    pub late_draft_ns: u64,
     /// Set by the session: resetting both engines before the prefill.
     pub reset_ns: u128,
 }
@@ -148,7 +150,7 @@ unsafe fn run_inner<G: Gather>(
     gather.frame(&inputs[..1], &mut frames[0]).map_err(Error::Gather)?;
     let mut prefill_queue_ns =
         bs_step(target, 1, u32::MAX, frames.as_ptr().cast(), &mut first, history.as_mut_ptr().cast());
-    let (mut draft_ns, mut first_token_ns) = (0, None);
+    let (mut draft_ns, mut late_draft_ns, mut first_token_ns) = (0, 0, None);
     // Prompt inputs are known, so whole windows commit. Draft row q pairs
     // the verified state of position q with prompt token q+1.
     let (mut at, mut n) = (0, 1);
@@ -162,7 +164,8 @@ unsafe fn run_inner<G: Gather>(
                 gather.row(prompt[at + j + 1], row).map_err(Error::Gather)?;
                 bs_mtp_step(draft, (at + j) as u32, 1, row.as_ptr(), state.as_ptr(),
                             ptr::null_mut(), ptr::null_mut());
-                draft_ns += monotonic_ns() - before;
+                let spent = monotonic_ns() - before;
+                if first_token_ns.is_none() { draft_ns += spent; } else { late_draft_ns += spent; }
             }
         }
         if let Some(buf) = states.as_mut() { buf.extend_from_slice(&history[..n]); }
@@ -241,7 +244,7 @@ unsafe fn run_inner<G: Gather>(
         step.wall_ns = (monotonic_ns() - before) as u128;
         steps.push(step);
     }
-    Ok(Run { first, tokens, steps, warm_ns, start_ns, first_token_ns, prefill_queue_ns, draft_ns,
+    Ok(Run { first, tokens, steps, warm_ns, start_ns, first_token_ns, prefill_queue_ns, draft_ns, late_draft_ns,
              reset_ns: 0, elapsed_ns: (monotonic_ns() - start_ns) as u128 })
 }
 

@@ -64,7 +64,8 @@ pub fn check(run: &Run, reference: &[u32], earlier: Option<&Run>, limit: usize) 
     require(cursor == DECODE, "blocks do not cover the decoded tokens")?;
     require(visible(PROMPT, &run.steps) <= limit, "visible positions exceed the dense attention limit")?;
     require(run.first_token_ns > 0 && run.first_token_ns <= run.warm_ns && run.elapsed_ns > 0
-            && u128::from(run.draft_ns) <= run.warm_ns && u128::from(run.prefill_queue_ns) <= run.first_token_ns,
+            && u128::from(run.draft_ns) + u128::from(run.prefill_queue_ns) <= run.first_token_ns
+            && u128::from(run.late_draft_ns) <= run.warm_ns - run.first_token_ns,
             "inconsistent intervals")?;
     require(earlier.map_or(true, |first| same_trace(first, run)), "trials differ")
 }
@@ -126,7 +127,7 @@ mod tests {
             cursor += committed;
         }
         Run { first: 999, tokens, steps, elapsed_ns: 2_000_000_000, warm_ns: 5_000_000_100, start_ns: 1,
-              first_token_ns: 5_000_000_000, prefill_queue_ns: 4_000_000_000, draft_ns: 600, reset_ns: 50 }
+              first_token_ns: 5_000_000_000, prefill_queue_ns: 4_000_000_000, draft_ns: 600, late_draft_ns: 60, reset_ns: 50 }
     }
 
     fn reference() -> Vec<u32> { (999..1000 + DECODE as u32).collect() }
@@ -184,6 +185,8 @@ mod tests {
         assert!(broken(|r| r.first_token_ns = r.warm_ns + 1).is_err());
         assert!(broken(|r| r.elapsed_ns = 0).is_err());
         assert!(broken(|r| r.draft_ns = u64::MAX).is_err());
+        assert!(broken(|r| r.draft_ns = 1_000_000_001).is_err());
+        assert!(broken(|r| r.late_draft_ns = 101).is_err());
         assert!(broken(|r| r.prefill_queue_ns += 1_000_000_001).is_err());
     }
 

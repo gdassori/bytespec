@@ -165,6 +165,8 @@ fn prompt_prefill_commits_windows_and_primes_the_draft() {
     assert_eq!((result.first, result.tokens[0], target.calls.len()), (301, 306, 3));
     // Its last two draft rows are primed after the first token is known.
     assert!(result.first_token_ns < result.warm_ns);
+    assert!(result.draft_ns > 0 && result.late_draft_ns > 0);
+    assert!(u128::from(result.draft_ns) <= result.first_token_ns);
     assert_eq!(draft.calls[..5], [(0, 1, 100, 10), (1, 1, 200, 101), (2, 1, 300, 201),
                                   (3, 0, 301, 301), (4, 0, 302, -302)]);
     let empty = unsafe {
@@ -373,7 +375,8 @@ fn session_records_both_widths_resets_and_releases() {
     assert_eq!(ARM.load(Ordering::Relaxed), 66);
     // The prompt has five target lists of queue time 1 or 4 and five draft rows.
     assert_eq!(run.prefill_queue_ns, 1 + 3 * 4);
-    assert!(run.draft_ns > 0 && u128::from(run.draft_ns) <= run.warm_ns);
+    assert!(run.draft_ns > 0 && u128::from(run.draft_ns) <= run.first_token_ns);
+    assert_eq!(run.late_draft_ns, 0);
     // The serial reference feeds each winner back through the one-position list.
     assert_eq!(session.reference(&mut Source, &PROMPT, 9).unwrap(), (501..=510).collect::<Vec<_>>());
     assert_eq!(ARM.load(Ordering::Relaxed), 4);

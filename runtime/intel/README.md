@@ -717,14 +717,16 @@ Each record is one line of `key=value` pairs after its name:
 - The prefill clock starts after both engines are reset and stops when the
   host knows the first token after the prompt. `wall_ns` is that interval
   and `tok_s` divides the 1,000 prompt tokens by it. `queue_ns` is the part
-  spent in target lists. `draft_ns` is the wall time of all draft cache
-  preparation: one row gather and one 12-command draft list for each of
-  the 999 prompt tokens after the first. These run between the target windows, so `wall_ns - draft_ns`
-  estimates a prefill without the draft. `first_token_ns` adds the engine
+  spent in target lists. `draft_ns` is the wall time of the
+  draft cache preparation before the first token: one row gather and one
+  12-command draft list for each of the prompt tokens 2 to 998. These run
+  between the target windows, so `wall_ns - draft_ns` is a prefill without
+  the draft. `first_token_ns` adds the engine
   reset to `wall_ns`.
 - The decode clock starts at the first token and stops after 256 more
-  committed tokens. The first token does not count. If the prompt ends on
-  a full window, its last two draft rows are prepared on the decode clock.
+  committed tokens. The first token does not count. The prompt is
+  one token and 333 full windows, so its last two draft rows are prepared
+  after the first token. They count on the decode clock, not in `draft_ns`.
 - A block belongs to the section that holds its first token, so the four
   sections hold about 64 tokens each and 256 in all. `queue_ns` is the
   verifier queue time. `proposed` and `accepted` count draft tokens.
