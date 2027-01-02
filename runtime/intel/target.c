@@ -46,7 +46,7 @@ enum { BASELINE, PAIRED, TUNED, HALF_INPUT, KV16, RESTORE_SHARED, RESTORE_MIXER,
        TRIPLE_QGU_BLOCK, TRIPLE_QGU_S256, TRIPLE_JOIN_SHARED, TRIPLE_JOIN_ALL,
        TRIPLE_POOL_UP, TRIPLE_POOL_BOTH, TRIPLE_POOL_SHARED, TRIPLE_POOL_SSM,
        TRIPLE_OVERLAP, TRIPLE_OVERLAP_ONCE, LISTS,
-       MTP_FULL = LISTS, MTP_PRIME, MTP_QUAD_FULL, MTP_QUAD_PRIME, ALL_LISTS };
+       MTP_FULL = LISTS, MTP_PRIME, MTP_QUAD_FULL, MTP_QUAD_PRIME, MTP_POOL_FULL, MTP_POOL_PRIME, ALL_LISTS };
 enum { MTP_PREFIX = 12, MTP_COMMANDS = 41, MTP_ROW = 1280, MTP_ROWS = 40960,
        MTP_HC_BYTES = HIDDEN*sizeof(float), MTP_FRAME_BYTES = MTP_ROW+3*MTP_HC_BYTES };
 _Static_assert(MTP_FRAME_BYTES >= 4*FRAME && MTP_ROW % 64 == 0 && sizeof(float) == 4,
@@ -157,7 +157,9 @@ typedef struct {
     U count, ordinal, hidden, winners, cursor, chosen, last_target, verifying, dispatches[ALL_LISTS];
     U mtp_perm, mtp_scores, mtp_updates, mtp_last_update, mtp_quad;
     U context, extra;
-    Command mtp_prefix[MTP_PREFIX];
+    Command mtp_prefix[MTP_PREFIX], mtp_program[MTP_COMMANDS];
+    unsigned char *mtp_pool;
+    size_t mtp_pool_bytes;
     uint64_t *timestamps;
     U *params, *routes;
     unsigned char *frames;
@@ -806,7 +808,7 @@ static void check_kv(const Engine *e, const Command *cmd, U batch, U compact) {
 
 static U record_list(Engine *e, U variant, U count, const Command *commands) {
     const int mtp = variant >= LISTS;
-    const int quad_ingress = variant == MTP_QUAD_FULL || variant == MTP_QUAD_PRIME;
+    const int quad_ingress = variant >= MTP_QUAD_FULL && variant <= MTP_POOL_PRIME;
     const U width = verification_width(variant);
     const U batch = width ? width : variant == PAIRED ? 2 : 1;
     U tracing = is_trace(variant);
@@ -942,6 +944,8 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
                 if (!extra_shape(cmd->p[30], m) || op != DENSE3) fail("Unexpected pool binding");
                 data = e->pooled[cmd->weight];
             }
+            if (variant == MTP_POOL_FULL || variant == MTP_POOL_PRIME)
+                data = e->pooled[cmd->weight];
             if (!data) fail("Missing projection data");
             p[6] = m.stride;
             p[11] = m.depth;
@@ -1039,6 +1043,7 @@ static U mtp_record(Engine *e, U prime, U count, const Command *commands, int bo
         memcpy(e->mtp_prefix, commands, sizeof(e->mtp_prefix));
     }
     if (!prime) {
+        memcpy(e->mtp_program, commands, sizeof(e->mtp_program));
         e->mtp_perm = commands[count-2].p[2];
         e->mtp_scores = commands[count-2].p[0];
     }
@@ -1077,8 +1082,41 @@ void bs_reset(Engine *e, const float *initial, size_t n, U variant) {
     reset_state(e, initial, n, variant);
 }
 
+// Keep the original lists and allocations live for interleaved trials.
+size_t bs_mtp_prepare_pool(Engine *e) {
+    if (!e || !e->lists[MTP_QUAD_FULL] || !e->lists[MTP_QUAD_PRIME] || e->count != 20)
+        fail("Incomplete MTP pool graph");
+    if (e->mtp_pool) return e->mtp_pool_bytes;
+    size_t offsets[20], total = 0;
+    for (U i=0; i<20; ++i) {
+        const Matrix m = e->matrices[i];
+        // bs_weight bounds each packed matrix to INT32_MAX bytes.
+        const size_t bytes = (size_t)m.rows*m.depth*m.stride;
+        if (!m.data || !bytes || bytes > INT32_MAX || m.stride != packed_row_bytes(m.kind, m.width))
+            fail("Invalid MTP pool layout");
+        const size_t span = (bytes + 4095) & ~(size_t)4095;
+        if (total > SIZE_MAX - span) fail("MTP pool overflow");
+        offsets[i] = total;
+        total += span;
+    }
+    e->mtp_pool = shared_aligned(e, total, 2u*1024*1024);
+    e->mtp_pool_bytes = total;
+    for (U i=0; i<20; ++i) {
+        const Matrix m = e->matrices[i];
+        e->pooled[i] = e->mtp_pool + offsets[i];
+        memcpy(e->pooled[i], m.data, (size_t)m.rows*m.depth*m.stride);
+    }
+    record_list(e, MTP_POOL_FULL, MTP_COMMANDS, e->mtp_program);
+    record_list(e, MTP_POOL_PRIME, MTP_PREFIX, e->mtp_program);
+    for (U i=0; i<2; ++i)
+        if (e->dispatches[MTP_POOL_FULL+i] != e->dispatches[MTP_QUAD_FULL+i])
+            fail("MTP pool dispatch mismatch");
+    return total;
+}
+
 void bs_mtp_reset_mode(Engine *e, const float *initial, size_t n, U quad) {
-    if (!e || !initial || quad > 1 || !e->lists[MTP_FULL] || !e->lists[MTP_PRIME] ||
+    if (!e || !initial || quad > 2 ||
+        (quad == 2 && (!e->lists[MTP_POOL_FULL] || !e->lists[MTP_POOL_PRIME])) || !e->lists[MTP_FULL] || !e->lists[MTP_PRIME] ||
         (quad && (!e->lists[MTP_QUAD_FULL] || !e->lists[MTP_QUAD_PRIME])) ||
         n < e->mtp_perm+VOCAB || n > ARENA) fail("Invalid MTP initial state");
     reset_state(e, initial, n, MTP_FULL);
@@ -1184,7 +1222,7 @@ static uint64_t mtp_step(Engine *e, U position, U prime, const unsigned char *to
         position > e->cursor || position >= context_rows(e)-1 || !token_row || !hc ||
         (prime ? id != NULL || out != NULL : !id || !out))
         fail("Invalid MTP step");
-    const U selected = (e->mtp_quad ? MTP_QUAD_FULL : MTP_FULL)+prime;
+    const U selected = (e->mtp_quad == 2 ? MTP_POOL_FULL : e->mtp_quad ? MTP_QUAD_FULL : MTP_FULL)+prime;
     if (!e->lists[selected]) fail("Missing MTP command list");
     for (U i=0; i<HIDDEN; ++i) if (!isfinite(hc[i])) fail("Invalid MTP input residual");
     if (token_row != e->frames) memcpy(e->frames, token_row, MTP_ROW);
@@ -1367,6 +1405,7 @@ void bs_destroy(Engine *e) {
         if (e->signed_weights[i]) ZE(zeMemFree(e->ctx, e->signed_weights[i]));
         ZE(zeMemFree(e->ctx, e->matrices[i].data));
     }
+    if (e->mtp_pool) ZE(zeMemFree(e->ctx, e->mtp_pool));
     if (e->extra_pool) ZE(zeMemFree(e->ctx, e->extra_pool));
     if (e->mix_pool) ZE(zeMemFree(e->ctx, e->mix_pool));
     ZE(zeMemFree(e->ctx, e->arena));
