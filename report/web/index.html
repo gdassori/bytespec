@@ -11,16 +11,17 @@
 </head>
 <body>
 <header><div class="wrap top">
-  <a class="brand" href="#top">ByteSpec</a>
-  <nav aria-label="Sections"><a href="#progress">Progress</a><a href="#long-test">Long prompt</a><a href="#comparisons">Comparisons</a><a href="#tests">Tests</a><a href="#costs">GPU costs</a><a href="#memory">Memory</a><a href="#hardware">Hardware</a><a href="#versions">Versions</a></nav>
+  <a class="brand" href="#overview">ByteSpec</a>
+  <nav aria-label="Pages"><a href="#overview">Overview</a><a href="#long-prompt">Long test</a><a href="#llama">llama.cpp</a><a href="#details">Details</a><a href="#history">Versions</a><a href="#method">Method</a></nav>
   <button id="export" class="button" type="button">Export CSV</button>
 </div></header>
-<main class="wrap" id="top">
-  <div class="intro"><div><h1>Performance on Intel Arc 140T</h1>
-    <p class="sub">T-Qwen4-35B-A3B on a ThinkPad X1 Carbon Gen 13. <a href="#hardware">Full test system</a></p></div><p class="sub" id="period"></p></div>
+<main class="wrap">
   <noscript><p>This report needs JavaScript. The measurements are also available as <a href="data.json">JSON</a>.</p></noscript>
   <p id="error" role="alert" hidden>The measurements could not be loaded. Reload the page to try again.</p>
   <div id="report" hidden>
+  <div data-page id="overview" hidden>
+  <div class="intro"><div><h1>Performance on Intel Arc 140T</h1>
+    <p class="sub">T-Qwen4-35B-A3B on a ThinkPad X1 Carbon Gen 13. <a href="#hardware">Full test system</a></p></div><p class="sub" id="period"></p></div>
   <section class="stats" id="stats" aria-label="Key figures"></section>
 
   <section class="card" id="progress">
@@ -29,24 +30,51 @@
         <button type="button" data-range="all" aria-pressed="true">All</button>
         <button type="button" data-range="b3" aria-pressed="false">Since B3</button>
         <button type="button" data-range="last" aria-pressed="false">Last 10</button></div></div>
-    <p class="sub">Short test only: 64 tokens, no prompt, always the same text. Real use with a long prompt is slower, see the <a href="#long-test">long test</a>.</p>
+    <p class="sub">Short test only: 64 tokens, no prompt, always the same text. Real use with a long prompt is slower, see the <a href="#long-prompt">long test</a>.</p>
     <p class="legend" id="legend"></p>
     <div id="chart"></div>
     <div id="detail" aria-live="polite"></div>
     <p class="hint" id="hint"></p>
   </section>
+  </div>
 
-  <section class="card" id="long-test"><h2>Long test: 1,000-token prompt, 256 more tokens</h2>
+  <div data-page id="long-prompt" hidden>
+  <div class="intro"><div><h1>Long test</h1>
+    <p class="sub">A prompt of 1,000 tokens, then 256 more tokens. This is the test closest to real use. <a href="#tests">What is measured</a></p></div></div>
+  <section class="card" id="long-test"><h2>Results by version</h2>
     <p class="sub">Run by hand on selected versions. Each point is the median of three trials, and the vertical line shows their range. All trials use the same text. Different versions come from different sessions, so small differences can be chance.</p>
-    <h3>Speed by version</h3>
     <div class="plots lines" id="long-lines"></div>
     <h3>Generation speed along the text</h3>
     <p class="sub">The 256 tokens in four consecutive parts of 62 to 65 tokens, median of three trials. Part 1, the slowest, also has the lowest share of accepted proposals.</p>
     <div class="scroll" id="long-parts"></div>
     <h3>All long test results</h3>
     <div class="scroll" id="long"></div></section>
+  </div>
 
-  <section class="card" id="measures"><h2>Short test: other measures by version</h2>
+  <div data-page id="llama" hidden>
+  <div class="intro"><div><h1>Against llama.cpp</h1>
+    <p class="sub">What we can compare today, what we cannot, and what each program has.</p></div></div>
+  <section class="card" id="engines"><h2>Speed</h2>
+    <p class="sub">We mean the llama.cpp version made for this model. Both programs ran on this laptop with the same model files. llama.cpp was measured once, on 30 December, with an older version. We are preparing a test of its current version with its best settings.</p>
+    <h3>Comparable: no draft model on either side</h3>
+    <div class="plots" id="engine-bars"></div>
+    <p class="hint">Not identical even here: llama.cpp was fed random tokens, ByteSpec its own text, and the arithmetic differs (see the <a href="#features">table below</a>). A difference this small between ByteSpec and Vulkan does not show which one is faster.</p>
+    <h3>Not comparable yet</h3>
+    <p class="sub">A row compares two programs only if both have a number.</p>
+    <div class="scroll" id="engine-gaps"></div>
+    <p class="hint"><b>Reading prompts is our weak point.</b> The lengths differ, so we cannot give an exact ratio, but llama.cpp on Vulkan is at least twice as fast at both lengths we measured.</p>
+  </section>
+
+  <section class="card" id="features"><h2>What each program has</h2>
+    <p class="sub">The ✗ marks in the ByteSpec column are practically our list of things to do.</p>
+    <div class="scroll" id="engine-features"></div>
+    <p class="hint">✓ yes, ✗ no. For llama.cpp this describes the version we are about to test, from its source code and documentation. We have not tried every item. In speed tests we turn its prompt cache off, so both programs read the whole prompt every time.</p></section>
+  </div>
+
+  <div data-page id="details" hidden>
+  <div class="intro"><div><h1>Details of the short test</h1>
+    <p class="sub">Other measures, tests of single changes, GPU time and memory.</p></div></div>
+  <section class="card" id="measures"><h2>Other measures by version</h2>
     <p class="sub">From the same sessions as the speed chart. In all three, lower is better. Versions without a measurement are left out: memory has not been recorded since #176. The short test has no prompt, so it has no prompt reading speed.</p>
     <div class="plots three lines" id="trends"></div></section>
 
@@ -56,19 +84,32 @@
     <div id="compare-plot"></div>
     <details><summary>Show the numbers</summary><div class="scroll" id="compare"></div></details></section>
 
-  <section class="card" id="engines"><h2>Against llama.cpp</h2>
-    <p class="sub">We mean the llama.cpp version made for this model. Both programs ran on this laptop with the same model files. llama.cpp was measured once, on 30 December, with an older version. We are preparing a test of its current version with its best settings.</p>
-    <h3>Comparable: no draft model on either side</h3>
-    <div class="plots" id="engine-bars"></div>
-    <p class="hint">Not identical even here: llama.cpp was fed random tokens, ByteSpec its own text, and the arithmetic differs (see the last table). A difference this small between ByteSpec and Vulkan does not show which one is faster.</p>
-    <h3>Not comparable yet</h3>
-    <p class="sub">A row compares two programs only if both have a number.</p>
-    <div class="scroll" id="engine-gaps"></div>
-    <p class="hint"><b>Reading prompts is our weak point.</b> The lengths differ, so we cannot give an exact ratio, but llama.cpp on Vulkan is at least twice as fast at both lengths we measured.</p>
-    <h3>What each program has</h3>
-    <div class="scroll" id="engine-features"></div>
-    <p class="hint">✓ yes, ✗ no. For llama.cpp this describes the version we are about to test, from its source code and documentation. We have not tried every item.</p></section>
+  <section class="card" id="costs"><h2>Where the time goes for 64 tokens</h2><p class="sub" id="cost-note"></p>
+    <div class="scroll" id="phases"></div>
+    <h3>GPU verification kernels</h3>
+    <p class="sub">Median milliseconds per verification block, from separately profiled blocks. The reverse column repeats the profile with the configurations in reverse order. Medians do not add up exactly to the measured verification time.</p>
+    <div class="scroll" id="kernels"></div></section>
 
+  <section class="card" id="memory"><h2>Memory use</h2><p class="sub" id="memory-note"></p>
+    <div class="scroll" id="memory-table"></div></section>
+  </div>
+
+  <div data-page id="history" hidden>
+  <div class="intro"><div><h1>All versions</h1>
+    <p class="sub">Every version measured with the short test. The highlights come first, then the full log.</p></div></div>
+  <section class="card" id="milestones"><h2>Milestones</h2><p class="sub">Changes we chose to highlight, newest first. Not all of them made it faster, and the speeds come from different sessions. Select one to show it in the chart.</p>
+    <ol id="milestone-list"></ol></section>
+
+  <section class="card" id="versions"><div class="head"><h2>Version log</h2>
+      <div class="switch" role="group" aria-label="Log entries shown">
+        <button type="button" data-log="all" aria-pressed="true">All</button>
+        <button type="button" data-log="milestones" aria-pressed="false">Milestones</button></div></div>
+    <div class="scroll" id="log"></div></section>
+  </div>
+
+  <div data-page id="method" hidden>
+  <div class="intro"><div><h1>How we test</h1>
+    <p class="sub">What each test measures, what it does not, and the laptop it runs on.</p></div></div>
   <section class="card" id="tests"><h2>What is measured</h2>
     <h3>Short test, used for every version since PR 118</h3>
     <ul>
@@ -80,7 +121,7 @@
       <li>"Best median" is the highest of many measurements, so luck is part of it.</li>
     </ul>
     <h3>Long test, run by hand</h3>
-    <p class="sub">It reads a prompt of 1,000 tokens, an original story with a request to summarize it, and then generates a first token and 256 additional tokens after it. This is closer to real use, but it is still one text. The results are in the <a href="#long-test">long test</a> section.</p>
+    <p class="sub">It reads a prompt of 1,000 tokens, an original story with a request to summarize it, and then generates a first token and 256 additional tokens after it. This is closer to real use, but it is still one text. The results are on the <a href="#long-prompt">long test</a> page.</p>
     <ul>
       <li>The wait for the first token is long because the program reads only three prompt tokens at a time.</li>
       <li>Generation speed covers the 256 additional tokens. The first one belongs to the wait.</li>
@@ -99,17 +140,12 @@
       <li>Other inference programs under the same conditions. The <a href="#engines">llama.cpp numbers</a> here come from a different test, so they do not show which program is faster.</li>
     </ul></section>
 
-  <section class="card" id="milestones"><h2>Milestones</h2><p class="sub">Changes we chose to highlight, newest first. Not all of them made it faster, and the speeds come from different sessions. Select one to show it in the chart.</p>
-    <ol id="milestone-list"></ol></section>
-
-  <section class="card" id="costs"><h2>Where the time goes for 64 tokens</h2><p class="sub" id="cost-note"></p>
-    <div class="scroll" id="phases"></div>
-    <h3>GPU verification kernels</h3>
-    <p class="sub">Median milliseconds per verification block, from separately profiled blocks. The reverse column repeats the profile with the configurations in reverse order. Medians do not add up exactly to the measured verification time.</p>
-    <div class="scroll" id="kernels"></div></section>
-
-  <section class="card" id="memory"><h2>Memory use</h2><p class="sub" id="memory-note"></p>
-    <div class="scroll" id="memory-table"></div></section>
+  <section class="card method" id="reading"><h2>How to read these numbers</h2>
+    <p>The first two versions use a short test on one E-core. From PR 118 on, a standalone runtime generates 64 tokens in a single sequence. The two protocols are not directly comparable.</p>
+    <p>Each point is the median of the timed trials of the named configuration in its last session. GPU frequency varies between sessions, so compare a version with the control measured in the same session before comparing it with an older version.</p>
+    <p>Total time includes proposals, verification, rejected tokens, cache rollback and the final serial steps. Tests that replay known tokens are left out, and so are failed sessions.</p>
+    <p>B3 means that each verification block covers three positions: the current token and two proposals. MTP is the model's trained block for proposing the next tokens.</p>
+    <p>The numbers are extracted from benchmark evidence after its checksums are verified. Benchmark sessions run in a private repository, so links to them need access. An entry marked as not reviewed was imported automatically and shows the fastest configuration in its session.</p></section>
 
   <section class="card" id="hardware"><h2>Test system</h2>
     <p class="sub">All GPU results come from this laptop, on AC power with the performance profile.</p>
@@ -123,19 +159,8 @@
       <dt>Software</dt><dd>Ubuntu 26.04.1, Linux 7.0.0-48, i915 driver, Intel compute runtime 26.05.37020.3, Level Zero loader 1.28.2</dd>
     </dl>
     <p class="sub">Read from the machine on 1 January 2027. The Xe-core count comes from <a href="https://www.intel.com/content/www/us/en/products/sku/241751/specifications.html">Intel's specifications</a>.</p></section>
+  </div>
 
-  <section class="card" id="versions"><div class="head"><h2>Version log</h2>
-      <div class="switch" role="group" aria-label="Log entries shown">
-        <button type="button" data-log="all" aria-pressed="true">All</button>
-        <button type="button" data-log="milestones" aria-pressed="false">Milestones</button></div></div>
-    <div class="scroll" id="log"></div></section>
-
-  <section class="method"><h2>How to read these numbers</h2>
-    <p>The first two versions use a short test on one E-core. From PR 118 on, a standalone runtime generates 64 tokens in a single sequence. The two protocols are not directly comparable.</p>
-    <p>Each point is the median of the timed trials of the named configuration in its last session. GPU frequency varies between sessions, so compare a version with the control measured in the same session before comparing it with an older version.</p>
-    <p>Total time includes proposals, verification, rejected tokens, cache rollback and the final serial steps. Tests that replay known tokens are left out, and so are failed sessions.</p>
-    <p>B3 means that each verification block covers three positions: the current token and two proposals. MTP is the model's trained block for proposing the next tokens.</p>
-    <p>The numbers are extracted from benchmark evidence after its checksums are verified. Benchmark sessions run in a private repository, so links to them need access. An entry marked as not reviewed was imported automatically and shows the fastest configuration in its session.</p></section>
   </div>
 </main>
 <footer class="wrap"><a href="https://github.com/gdassori/bytespec">Source code</a><a href="data.json">Data as JSON</a></footer>

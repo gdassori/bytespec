@@ -10,18 +10,30 @@ const trials = v => v.samples.length ? `${v.samples.length} ${v.samples.length =
 const PHASES = {verify: "GPU verification", draft: "MTP proposals", serial: "Final serial steps", cache: "MTP cache update", input: "Input preparation", other: "Other"};
 // ByteSpec, llama.cpp on Vulkan, llama.cpp on the processor.
 const FEATURES = [
+  ["This model on this laptop"],
   ["Runs this ternary model", 1, 1, 1],
-  ["Runs other models", 0, 1, 1],
   ["Computes on this laptop's GPU", 1, 1, 0],
-  ["Runs on other GPUs", 0, 1, 0],
   ["Uses the GPU's matrix units (XMX) on this laptop", 0, 0, 0],
   ["Can use the model's draft head (MTP)", 1, 1, 1],
   ["Keeps full 32-bit values in all products with ternary weights", 1, 0, 0],
-  ["Can use a 16-bit cache", 1, 1, 1],
+  ["Can store its attention cache in 16 bits", 1, 1, 1],
+  ["Long prompts"],
   ["Reads more than 3 prompt tokens at a time", 0, 1, 1],
+  ["Keeps a prompt it has read, so the next request can skip it", 0, 1, 1],
+  ["Saves that prompt cache to disk", 0, 1, 1],
   ["Contexts longer than 2,048 tokens", 0, 1, 1],
+  ["Everyday use"],
+  ["Takes text and returns text, from a command line", 0, 1, 1],
+  ["Server with an OpenAI-compatible API", 0, 1, 1],
+  ["Stops when the answer is finished", 0, 1, 1],
   ["Random sampling", 0, 1, 1],
-  ["Ready to use, with a command line and a server", 0, 1, 1]];
+  ["Chat templates and tool calls", 0, 1, 1],
+  ["Output that follows a grammar or a JSON schema", 0, 1, 1],
+  ["Several requests at the same time", 0, 1, 1],
+  ["Other models and systems"],
+  ["Runs other models", 0, 1, 1],
+  ["Runs on other GPUs", 0, 1, 0],
+  ["Runs on Windows and macOS", 0, 1, 1]];
 let data = [], longRuns = [], range = "all", selected = 0;
 
 // A missing value is always shown as a dash, never as an empty cell.
@@ -37,11 +49,11 @@ function controlText(v) {
 }
 
 function stats() {
-  const last = data.at(-1), best = data.reduce((a, b) => b.tok_s > a.tok_s ? b : a);
-  const items = [["Latest version", fix(last.tok_s), "tok/s", `${pr(last)}, ${trials(last)}`],
-    ["Best median", fix(best.tok_s), "tok/s", best === last ? "Set by the latest version" : `${pr(best)}, ${day(best.date)}`],
-    ["Time per token", fix(1000 / last.tok_s), "ms", "Complete generation"]];
-  if (last.verify_ms) items.push(["GPU verification", fix(last.verify_ms), "ms", "Per verification block"]);
+  const last = data.at(-1), best = data.reduce((a, b) => b.tok_s > a.tok_s ? b : a), long = longRuns.at(-1);
+  const items = [["Short test, latest version", fix(last.tok_s), "tok/s", `${pr(last)}, ${trials(last)}`],
+    ["Short test, best median", fix(best.tok_s), "tok/s", best === last ? "Set by the latest version" : `${pr(best)}, ${day(best.date)}`]];
+  if (long) items.push(["Long test, generation", fix(mid(long.decode_tok_s)), "tok/s", `#${long.pr}, after a long prompt`],
+    ["Long test, prompt reading", fix(mid(long.prefill_tok_s), 1), "tok/s", `${fix(mid(long.first_token_s), 1)} s before the first token`]);
   $("#stats").innerHTML = items.map(([a, b, u, c]) => `<div><span>${a}</span><b>${b}</b><em>${u}</em><small>${esc(c)}</small></div>`).join("");
   $("#period").textContent = `${day(data[0].date)} to ${day(last.date)}`;
 }
@@ -239,7 +251,7 @@ function engines(others, runs) {
     row("Reading a prompt of 64 tokens", 0, o => o.short_prompt_tok_s)]);
   const mark = x => x ? `<td class="yes"><span aria-hidden="true">✓</span><span class="sr">yes</span></td>` : `<td class="no"><span aria-hidden="true">✗</span><span class="sr">no</span></td>`;
   $("#engine-features").innerHTML = table(["Feature", "ByteSpec", "llama.cpp, Vulkan", "llama.cpp, processor"],
-    FEATURES.map(([name, ...has]) => `<tr><td>${name}</td>${has.map(mark).join("")}</tr>`));
+    FEATURES.map(([name, ...has]) => !has.length ? `<tr class="group"><th colspan="4" scope="colgroup">${name}</th></tr>` : `<tr><td>${name}</td>${has.map(mark).join("")}</tr>`));
 }
 
 function costs() {
@@ -300,6 +312,18 @@ function setRange(value) {
   chart();
 }
 
+// Each page is a [data-page] element. The address holds the id of a page, or of something inside it.
+function route() {
+  const pages = $$("[data-page]"), target = document.getElementById(location.hash.slice(1)), page = target?.closest("[data-page]") || pages[0];
+  pages.forEach(p => { p.hidden = p !== page; });
+  $$("nav a").forEach(a => a.hash === "#" + page.id ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current"));
+  document.title = `${page.querySelector("h1").textContent} | ByteSpec`;
+  $("#tip").hidden = true;
+  // Charts need the width of a visible page.
+  chart(); trends();
+  if (target && target !== page) target.scrollIntoView(); else scrollTo(0, 0);
+}
+
 function exportCSV() {
   const rows = [["PR", "Date", "tok/s", "ms/token", "Peak memory, bytes", "Change", "Note", "Protocol", "Trials", "Reviewed", "Runs"],
     ...data.map(v => [v.pr ?? "", v.date, v.tok_s, 1000 / v.tok_s, v.memory_bytes?.peak_use ?? "", v.title, v.note, v.protocol, v.samples.join(" "), v.reviewed, v.runs.map(r => r.url).join(" ")])];
@@ -311,17 +335,17 @@ function exportCSV() {
 fetch("data.json").then(r => { if (!r.ok) throw Error(r.status); return r.json(); }).then(json => {
   data = json.versions; longRuns = json.long_runs; selected = data.length - 1;
   $("#report").hidden = false;
-  stats(); comparisons(); costs(); memory(); longTests(json.long_runs); engines(json.other_engines, json.long_runs); milestones(); log(); chart(); trends();
-  $$("[data-jump]").forEach(b => b.onclick = () => { selected = +b.dataset.jump; setRange("all"); $("#progress").scrollIntoView(); });
+  stats(); comparisons(); costs(); memory(); longTests(json.long_runs); engines(json.other_engines, json.long_runs); milestones(); log();
+  $$("[data-jump]").forEach(b => b.onclick = () => { selected = +b.dataset.jump; setRange("all"); if (location.hash === "#progress") route(); else location.hash = "progress"; });
   $$("[data-range]").forEach(b => b.onclick = () => setRange(b.dataset.range));
   $$("[data-log]").forEach(b => b.onclick = () => {
     $$("[data-log]").forEach(o => o.setAttribute("aria-pressed", o === b));
     $$("#log tbody tr").forEach(r => r.hidden = b.dataset.log === "milestones" && r.dataset.milestone !== "true");
   });
   $("#export").onclick = exportCSV;
-  // The sections were hidden when the browser looked for the anchor.
-  if (location.hash.length > 1) document.getElementById(location.hash.slice(1))?.scrollIntoView();
+  addEventListener("hashchange", route);
+  route();
   $$(".scroll").forEach(e => { e.tabIndex = 0; e.setAttribute("role", "region"); e.setAttribute("aria-label", `Table: ${e.closest(".card").querySelector("h2").textContent}`); });
-  let width = $("#chart").clientWidth;
-  new ResizeObserver(() => { const w = $("#chart").clientWidth; if (w !== width) { width = w; chart(); trends(); } }).observe($("#chart"));
+  let width = $("#report").clientWidth;
+  new ResizeObserver(() => { const w = $("#report").clientWidth; if (w !== width) { width = w; chart(); trends(); } }).observe($("#report"));
 }).catch(() => { $("#error").hidden = false; });
