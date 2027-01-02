@@ -10,8 +10,11 @@ use b3::engine::PooledVerifier;
 #[derive(Clone, Copy)]
 enum Arm { Control, Prefetch, KvPrime }
 use Arm::{Control as C, Prefetch as F, KvPrime as B};
-// Every ordering exactly once to balance position and drift.
-const ORDER: [Arm; 18] = [C,F,B, B,F,C, F,B,C, C,B,F, B,C,F, F,C,B];
+// Every ordering twice, with the second cycle reversed, for 12 trials per arm.
+const ORDER: [Arm; 36] = [
+    C,F,B, B,F,C, F,B,C, C,B,F, B,C,F, F,C,B,
+    B,C,F, F,C,B, F,B,C, C,B,F, C,F,B, B,F,C,
+];
 fn label(mode: Arm) -> &'static str {
     match mode { C => "narrow_mtp", F => "prefetch_mtp", B => "narrow_kv_prime_mtp" }
 }
