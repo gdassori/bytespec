@@ -163,6 +163,13 @@ impl Target {
                 };
             }
         }
+        if window && cfg!(verify8) {
+            if layer!=40 || pairs!=10 || out.last().map(|c| c.op)!=Some(15) { return Err(bad()); }
+            let mut last=Command {op:18,x:1,y:batch,z:1,..Command::default()};
+            last.params[0]=self.winners;
+            out.push(last);
+            return Ok(out);
+        }
         if window {
             let injections=out.iter().filter(|c| c.op==3).count();
             if layer!=40 || pairs!=10 || injections!=80 || out.last().map(|c| c.op)!=Some(3) { return Err(bad()); }

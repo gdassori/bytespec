@@ -2,7 +2,7 @@
 //! recycled between residuals, but its historical low watermark is reserved.
 use std::{collections::BTreeMap, io};
 
-const LIMIT: usize = 66 * 1024 * 1024;
+const LIMIT: usize = (if cfg!(verify8) { 132 } else { 66 }) * 1024 * 1024;
 
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid Intel arena allocation")

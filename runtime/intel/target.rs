@@ -143,14 +143,14 @@ impl Builder<'_> {
         let raw = self.temp(inner)?;
         let result = self.temp(inner)?;
         let coeff = self.vector(&format!("{p}ssm_conv1d.weight"), taps * channels)?;
-        let ring = self.r.arena.state(&format!("{p}history"), ((taps + 2) * channels) as usize)?;
+        let ring = self.r.arena.state(&format!("{p}history"), ((taps + super::ROLLBACK - 2) * channels) as usize)?;
         self.op(8, 2*g+h, 1, &[qkv,stride,coeff,ring,conv,w,g,h,taps,batch,self.eps]);
         let rates = self.vector(&format!("{p}ssm_a"), h)?;
         if self.r.arena.initial()[rates as usize..(rates+h) as usize].iter().any(|&v| v > 0.) {
             return Err(bad());
         }
         let bias = self.vector(&format!("{p}ssm_dt.bias"), h)?;
-        let memory = self.r.arena.state(&format!("{p}memory"), (4 * inner * w) as usize)?;
+        let memory = self.r.arena.state(&format!("{p}memory"), (super::ROLLBACK * inner * w) as usize)?;
         self.op(9, inner, 1, &[conv,beta,alpha,ba,bias,rates,memory,raw,w,g,h,batch]);
         let norm = self.vector(&format!("{p}ssm_norm.weight"), w)?;
         self.op(10, h, batch, &[raw,z,if combined { stride } else { inner },norm,result,w,h,self.eps]);
@@ -280,7 +280,7 @@ impl Target {
         let mut arena = Arena::default();
         let hidden = arena.reserve(8192*4)?;
         let lookup = arena.reserve(2048*4)?;
-        let winners = arena.reserve(512*4)?;
+        let winners = arena.reserve(512*super::ROLLBACK as usize)?;
         if dir.tensors.contains_key("output.weight") || ["token_embd.weight","output_hi.weight",
             "output_lo.weight","output_inv_perm"].iter().any(|k| basis.blocks.contains_key(*k))
             || dir.tensors.get("output_lo.weight").ok_or_else(bad)?.kind!=66 { return Err(bad()); }
@@ -307,7 +307,7 @@ impl Target {
             wide_hidden = b.r.arena.reserve(8192*WINDOW).map_err(room)?;
             wide_lookup = b.r.arena.reserve(2048*WINDOW).map_err(room)?;
             (b.hidden, b.lookup) = (wide_hidden, wide_lookup);
-            wide = b.record(WINDOW as u32, false).map_err(room)?;
+            wide = b.record(WINDOW as u32, cfg!(verify8)).map_err(room)?;
             if n!=b.r.weights.len() || states!=b.r.arena.states().len()
                 || b.r.arena.initial().len()!=used+(8192+2048)*WINDOW { return Err(bad()); }
         }

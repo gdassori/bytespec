@@ -169,10 +169,17 @@ BS_OP op7(global float *a, global const uint *p) {
 // Keep taps-1 rows of committed history plus up to three rejected rows.
 // Each lane owns its channels and writes history in chronological order.
 // Read same-batch inputs directly from the QKV projection.
+// The first input always commits. Keep taps-1 preceding inputs even
+// after the remaining R-1 speculative writes have been rejected.
+#ifdef BS_VERIFY8
+#define BS_ROLLBACK 8u
+#else
+#define BS_ROLLBACK 4u
+#endif
 BS_OP op8(global float *a, global const uint *p) {
     local float s[128];
     uint d = p[5], groups = p[6], taps = p[8], channels = (2 * groups + p[7]) * d;
-    uint start = (uint)a[0], ring = taps + 2u;
+    uint start = (uint)a[0], ring = taps + BS_ROLLBACK - 2u;
     for (uint step = 0; step < p[9]; ++step) {
         uint pos = start + step;
         float v[2] = {0.0f, 0.0f};
@@ -228,7 +235,7 @@ BS_OP op9(global float *a, global const uint *p) {
         state[1] += residual * key[1];
         float value = bs_sum(s, state[0] * query[0] + state[1] * query[1]) * rsqrt((float)d);
         if (BS_LANE == 0) a[p[7] + step * inner + BS_GROUP] = value;
-        uint next = (previous + step + 1u) % 4u;
+        uint next = (previous + step + 1u) % BS_ROLLBACK;
         for (uint j = BS_LANE; j < d; j += 128)
             a[row + next * inner * d + j] = state[j / 128];
     }
@@ -290,7 +297,7 @@ static inline __attribute__((always_inline)) void bs_delta16(global float *a, gl
         if (BS_LANE == 0) a[p[7] + step * inner + channel] = value;
         // The fourth step replaces the initial snapshot. At least one
         // step commits, so only the four new snapshots can be resumed.
-        const uint next = (previous + step + 1u) % 4u;
+        const uint next = (previous + step + 1u) % BS_ROLLBACK;
         for (uint i = 0; i < 8; ++i)
             a[row + next * inner * d + 16*i] = state[i];
     }

@@ -9,7 +9,12 @@
 #include <time.h>
 
 typedef uint32_t U;
-enum { ARENA = 66u*1024*1024, FRAME = 3456, HIDDEN = 8192, VOCAB = 248320,
+#ifdef BS_VERIFY8
+enum { ROLLBACK = 8, WINDOW = 8, ARENA = 132u*1024*1024 };
+#else
+enum { ROLLBACK = 4, WINDOW = 16, ARENA = 66u*1024*1024 };
+#endif
+enum { FRAME = 3456, HIDDEN = 8192, VOCAB = 248320,
        MAX_MAT = 1024, MAX_OP = 4096, PARAMS = 32, ROUTE_GU = 89,
        DENSE66 = 90, WIDE66 = 91, QUAD_MAT = 92, GROUP = 93,
        GROUP_DOWN = 94, GROUP_GU = 95, MTP_PAIR = 96,
@@ -31,7 +36,7 @@ enum { ARENA = 66u*1024*1024, FRAME = 3456, HIDDEN = 8192, VOCAB = 248320,
        EMBED = 17, WINNER = 18, CONTROL = 19, MAT_BASE = 20,
        // A wide prompt window: positions, Z groups of its experts and the
        // four item words of each of its slots.
-       WINDOW = 16, WINDOW_Z = 32, ITEM_WORDS = 4*8*WINDOW };
+       WINDOW_Z = 32, ITEM_WORDS = 4*8*WINDOW };
 // Timestamped replays have their own lists. The throughput lists contain
 // no instrumentation. Paired verification stays separate from greedy trials.
 enum { BASELINE, PAIRED, TUNED, HALF_INPUT, KV16, RESTORE_SHARED, RESTORE_MIXER, RESTORE_BOTH,
@@ -360,6 +365,7 @@ static ze_kernel_handle_t get_kernel(Engine *e, U op) {
         else if (op == MTP_STAGE) strcpy(name, "mtp_stage");
         else if (op == ATTENTION_SCORES) strcpy(name, "attention_scores");
         else if (op == ATTENTION_VALUES) strcpy(name, "attention_values");
+        else if (op == DENSE_W8) strcpy(name, "dense_w8");
         else if (op == DENSE_R2W8) strcpy(name, "dense_r2w8");
         else if (op == EXPERT_ITEMS) strcpy(name, "expert_items");
         else if (op == WIDE_GU) strcpy(name, "wide_gu");
@@ -527,7 +533,7 @@ static void check_delta16(const Command *cmd, U width) {
         p[8] != 128 || p[9] != 16 || p[10] != 32 || p[11] != width ||
         (p[3] != 32 && p[3] != 64) || !span(p[0], width*8192) ||
         !span(p[1], (width-1)*p[3]+32) || !span(p[2], (width-1)*p[3]+32) ||
-        !span(p[4], 32) || !span(p[5], 32) || !span(p[6], 4*4096*128) ||
+        !span(p[4], 32) || !span(p[5], 32) || !span(p[6], ROLLBACK*4096*128) ||
         !span(p[7], width*4096)) fail("Invalid SIMD16 delta geometry");
 }
 
@@ -1316,7 +1322,7 @@ U bs_record_prefill(Engine *e, U variant, U keep, U count, const Command *comman
 // WINDOW positions each, apart from each other, in the original layout.
 static void check_wide_dense(const Command *cmd, Matrix m) {
     const U *p = cmd->p;
-    if (m.depth != 1 || cmd->z != 1 || m.rows > 32768 || m.stride != packed_row_bytes(66, m.width) ||
+    if (m.depth != 1 || cmd->z != 1 || (m.rows > 32768 && !(WINDOW == 8 && m.rows == VOCAB-MTP_ROWS && m.width == 2048)) || m.stride != packed_row_bytes(66, m.width) ||
         (m.width != 256 && m.width != 512 && m.width != 2048 && m.width != 4096 && m.width != 8192) ||
         !span(p[0], WINDOW*m.width) || !span(p[1], WINDOW*m.rows) ||
         (p[0] < p[1]+WINDOW*m.rows && p[1] < p[0]+WINDOW*m.width)) fail("Invalid wide projection");
@@ -1334,9 +1340,10 @@ static void check_wide_dense(const Command *cmd, Matrix m) {
 U bs_record_wide(Engine *e, U hidden, U count, const Command *commands) {
     if (!e || !commands || context_rows(e) == SLOTS || e->lists[WIDE16] || e->lists[MTP_FULL] ||
         e->lists[MTP_PRIME] || count < 2 || count > MAX_OP || commands[0].op != EMBED ||
-        commands[count-1].op != 3 || commands[count-1].p[0] != hidden ||
+        commands[count-1].op != (WINDOW == 8 ? WINNER : 3) ||
+        commands[count-1].p[0] != (WINDOW == 8 ? e->winners : hidden) ||
         !span(hidden, WINDOW*HIDDEN)) fail("Invalid wide graph");
-    e->wide_params = shared(e, count*PARAMS*sizeof(U));
+    e->wide_params = shared(e, (count+1)*PARAMS*sizeof(U));
     e->items = shared(e, LAYERS*ITEM_WORDS*sizeof(U));
     memset(e->items, 0, LAYERS*ITEM_WORDS*sizeof(U));
     e->wide_attention = shared(e, WIDE_ATTENTION_SCRATCH*sizeof(float));
@@ -1399,12 +1406,22 @@ U bs_record_wide(Engine *e, U hidden, U count, const Command *commands) {
                 projected++;
             } else if (m.kind == 66) {
                 check_wide_dense(cmd, m);
-                // One subgroup owns two rows for 8 positions, so every
-                // activation read feeds both: half the row groups, rounded
-                // up, and two groups of positions.
-                op = DENSE_R2W8;
-                groups.groupCountX = (m.rows+1)/2;
-                groups.groupCountZ = WINDOW/8;
+                if (WINDOW == 8) {
+                    // The build that times eight-position verification.
+                    op = DENSE_W8;
+                    groups.groupCountZ = 1;
+                    if (m.rows > 32768) {
+                        groups.groupCountX = 32768;
+                        groups.groupCountY = (m.rows+32767)/32768;
+                    }
+                } else {
+                    // One subgroup owns two rows for 8 positions, so every
+                    // activation read feeds both: half the row groups, rounded
+                    // up, and two groups of positions.
+                    op = DENSE_R2W8;
+                    groups.groupCountX = (m.rows+1)/2;
+                    groups.groupCountZ = WINDOW/8;
+                }
                 // The pooled mixer up is in the signed layout of the B3 lists.
                 if (e->pooled[cmd->weight] && !mixer_up(m.width, m.rows)) data = e->pooled[cmd->weight];
             } else if ((m.kind == 0 || m.kind == 1) && m.width == 2048 && m.depth == 1 &&
@@ -1412,6 +1429,13 @@ U bs_record_wide(Engine *e, U hidden, U count, const Command *commands) {
                        span(p[0], WINDOW*2048) && span(p[1], WINDOW*m.rows)) {
                 op = ROUTER_WIDE;
                 groups.groupCountZ = WINDOW;
+            } else if (WINDOW == 8 && m.kind == 68 && m.width == 2048 && m.rows == MTP_ROWS &&
+                       m.depth == 1 && cmd->z == 1 && !p[10] && i+4 == count &&
+                       span(p[0], 8*2048) && span(p[1], 8*MTP_ROWS)) {
+                // The high tier has a different packing. Use two exact quad
+                // launches, both inside the measured command list.
+                op = QUAD_MAT;
+                p[4] = 4;
             } else fail("Unsupported wide projection");
             p[6] = m.stride;
             p[11] = m.depth;
@@ -1425,6 +1449,14 @@ U bs_record_wide(Engine *e, U hidden, U count, const Command *commands) {
             }
         } else if (op == 8) {
             if (cmd->y != 1 || cmd->z != 1 || p[9] != WINDOW) fail("Invalid wide history");
+        } else if (WINDOW == 8 && op == 15) {
+            if (i+2 != count || cmd->x != 256 || cmd->y != 8 || cmd->z != 1 ||
+                !span(p[0], 8*MTP_ROWS) || !span(p[1], 8*(VOCAB-MTP_ROWS)) ||
+                !span(p[2], VOCAB) || !span(p[3], 8*512) || p[3] != e->winners ||
+                p[4] != VOCAB || p[5] != MTP_ROWS || p[6]) fail("Invalid wide logits");
+        } else if (WINDOW == 8 && op == WINNER) {
+            if (i+1 != count || cmd->x != 1 || cmd->y != 8 || cmd->z != 1 ||
+                cmd[-1].op != 15 || p[0] != e->winners) fail("Invalid wide winners");
         } else if (op > 14 || cmd->z != 1 ||
                    (cmd->y != WINDOW && !((op == 4 || op == 6) && cmd->y == 8*WINDOW))) {
             fail("Invalid wide operation");
@@ -1434,7 +1466,7 @@ U bs_record_wide(Engine *e, U hidden, U count, const Command *commands) {
             fail("Invalid wide dispatch");
         if (!kernel) kernel = bind_kernel(e, op, p, data);
         if (op == WIDE_DOWN) ZE(zeKernelSetArgumentValue(kernel, 3, sizeof(items), &items));
-        const U class = op == DENSE_R2W8 ? WIDE_DENSE : op == ROUTER_WIDE ? WIDE_ROUTER :
+        const U class = op == DENSE_R2W8 || op == DENSE_W8 || op == QUAD_MAT ? WIDE_DENSE : op == ROUTER_WIDE ? WIDE_ROUTER :
             op == EXPERT_ITEMS || op == ROUTE_GU || op == WIDE_DOWN ? WIDE_EXPERTS :
             op == 11 || op == ATTENTION_VALUES_WIDE ? WIDE_ATTENTION :
             op == 8 || op == DELTA16_WIDE || op == 13 || op == 14 ? WIDE_STATE : WIDE_SMALL;
@@ -1455,6 +1487,16 @@ U bs_record_wide(Engine *e, U hidden, U count, const Command *commands) {
         }
         ZE(zeCommandListAppendLaunchKernel(list, kernel, &groups, NULL, 0, NULL));
         ZE(zeCommandListAppendLaunchKernel(trace, kernel, &groups, NULL, 0, NULL));
+        if (op == QUAD_MAT) {
+            U *other = e->wide_params + count*PARAMS;
+            memcpy(other, p, PARAMS*sizeof(U));
+            other[0] += 4*2048;
+            other[1] += 4*MTP_ROWS;
+            kernel = bind_kernel(e, op, other, data);
+            ZE(zeCommandListAppendLaunchKernel(list, kernel, &groups, NULL, 0, NULL));
+            ZE(zeCommandListAppendLaunchKernel(trace, kernel, &groups, NULL, 0, NULL));
+            ++e->wide_launches[class];
+        }
     }
     if (grouped != LAYERS || fused != LAYERS || projected != LAYERS || deltas != 30 ||
         attention != ATTENTION_LAYERS)
@@ -1672,7 +1714,7 @@ static uint64_t consume(Engine *e, U selected, U batch, const unsigned char *raw
     if (raw == e->frames) (void)bs_frames(e, direct_frame_bytes(e->chosen));
     else memcpy(e->frames, raw, batch*FRAME);
     e->arena[0] = (float)e->cursor;
-    e->arena[1] = (float)(e->cursor % 4);
+    e->arena[1] = (float)(e->cursor % ROLLBACK);
     uint64_t elapsed = submit(e, selected);
     e->last_target = selected;
     return elapsed;
@@ -1861,6 +1903,24 @@ uint64_t bs_verify4(Engine *e, U batch, const U *drafts, const unsigned char *ra
     return elapsed;
 }
 
+#ifdef BS_VERIFY8
+// Seven proposals follow one committed input. All eight winners are
+// materialized before the cursor advances to the first mismatch.
+uint64_t bs_verify8(Engine *e, const U *drafts, const unsigned char *raw, U *ids, U *accepted) {
+    if (!e || e->chosen != TRIPLE_ATTENTION || !e->verifying || !e->cursor ||
+        e->cursor > context_rows(e)-8 || !drafts || !ids || !accepted || !raw || raw == e->frames)
+        fail("Invalid eight-position verification");
+    for (U i=0; i<7; ++i) if (drafts[i] >= VOCAB) fail("Invalid proposal ID");
+    uint64_t elapsed = consume(e, WIDE16, 8, raw);
+    for (U i=0; i<8; ++i) ids[i] = winner_id(e->arena + e->winners + i*512);
+    U keep = 1;
+    while (keep < 8 && ids[keep-1] == drafts[keep-1]) ++keep;
+    commit_from(e, e->wide_hidden, keep, NULL);
+    *accepted = keep;
+    return elapsed;
+}
+#endif
+
 // Prompt inputs are all known, so commit the whole window without comparing
 // predictions. Seed with bs_step(1) as for verification. Only the last
 // prediction of a prompt is a generated token. NULL ids ask for the headless
@@ -1889,7 +1949,7 @@ uint64_t bs_prefill_wide(Engine *e, const unsigned char *raw, float *hidden) {
         !raw || raw == e->frames) fail("Invalid wide prefill request");
     memcpy(e->frames, raw, WINDOW*FRAME);
     e->arena[0] = (float)e->cursor;
-    e->arena[1] = (float)(e->cursor % 4);
+    e->arena[1] = (float)(e->cursor % ROLLBACK);
     uint64_t elapsed = submit(e, e->wide_profile ? WIDE16_TRACE : WIDE16);
     if (e->wide_profile) {
         // The interval after a timestamp belongs to the command it precedes.

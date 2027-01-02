@@ -699,3 +699,7 @@ impl Session<'_> {
         unsafe { bs_wait_mode(self.target.0.as_ptr(), mode as u32); }
     }
 }
+
+#[cfg(verify8)]
+#[path = "verify8.rs"]
+mod verify8;
