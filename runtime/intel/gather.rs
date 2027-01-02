@@ -59,6 +59,33 @@ impl<'a> Packed<'a> {
 
     /// Accept histories of up to `rows` tokens instead of the 65 of TG64.
     pub fn context(&mut self, rows: usize) { self.limit = rows; }
+
+    fn fill_frame(&mut self, history: &[u32], dst: &mut Frame, staged: bool) -> io::Result<()> {
+        if history.len() > self.limit || history.iter().any(|&t| t >= VOCAB) {
+            return Err(invalid());
+        }
+        let (&token, prefix) = history.split_last().ok_or_else(invalid)?;
+        let (row, tail) = dst.split_at_mut(size_of::<Row>());
+        if !staged {
+            self.row(token, row.try_into().map_err(|_| invalid())?)?;
+        }
+        let layout = &self.layout;
+        let mut key = u64::from(token).wrapping_mul(layout.multipliers[0]);
+        let mut previous = prefix.iter().rev().copied().take_while(|&t| t != layout.eos).fuse();
+        let mut chunks = tail.chunks_exact_mut(self.stride);
+        for (&factor, heads) in layout.multipliers[1..].iter()
+            .zip(layout.heads.chunks_exact(layout.heads_per_order))
+        {
+            let id = previous.next().unwrap_or(layout.eos);
+            key ^= u64::from(id).wrapping_mul(factor);
+            for &(start, size) in heads {
+                let index = start + key % size;
+                let offset = layout.table_offset + index * self.stride as u64;
+                self.table.read_exact_at(chunks.next().ok_or_else(invalid)?, offset)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Gather for Packed<'_> {
@@ -82,29 +109,20 @@ impl Gather for Packed<'_> {
         frame[..size_of::<Row>()].try_into().map_err(|_| invalid())
     }
 
+    fn stage_row<'b>(&mut self, token: u32, frame: &'b mut Frame, _scratch: &'b mut Row)
+        -> io::Result<&'b Row>
+    {
+        let row: &mut Row = (&mut frame[..size_of::<Row>()]).try_into().map_err(|_| invalid())?;
+        self.row(token, row)?;
+        Ok(row)
+    }
+
+    fn finish_staged_frame(&mut self, history: &[u32], dst: &mut Frame) -> io::Result<()> {
+        self.fill_frame(history, dst, true)
+    }
+
     fn frame(&mut self, history: &[u32], dst: &mut Frame) -> io::Result<()> {
-        if history.len() > self.limit || history.iter().any(|&t| t >= VOCAB) {
-            return Err(invalid());
-        }
-        let (&token, prefix) = history.split_last().ok_or_else(invalid)?;
-        let (row, tail) = dst.split_at_mut(size_of::<Row>());
-        self.row(token, row.try_into().map_err(|_| invalid())?)?;
-        let layout = &self.layout;
-        let mut key = u64::from(token).wrapping_mul(layout.multipliers[0]);
-        let mut previous = prefix.iter().rev().copied().take_while(|&t| t != layout.eos).fuse();
-        let mut chunks = tail.chunks_exact_mut(self.stride);
-        for (&factor, heads) in layout.multipliers[1..].iter()
-            .zip(layout.heads.chunks_exact(layout.heads_per_order))
-        {
-            let id = previous.next().unwrap_or(layout.eos);
-            key ^= u64::from(id).wrapping_mul(factor);
-            for &(start, size) in heads {
-                let index = start + key % size;
-                let offset = layout.table_offset + index * self.stride as u64;
-                self.table.read_exact_at(chunks.next().ok_or_else(invalid)?, offset)?;
-            }
-        }
-        Ok(())
+        self.fill_frame(history, dst, false)
     }
 }
 
@@ -148,6 +166,20 @@ mod tests {
             assert_eq!(reused.as_ptr(), frame.as_ptr());
             assert_eq!(scratch, [0xA5; 1280]);
             assert!(reader.verified_row(VOCAB, &frame, &mut scratch).is_err());
+            for history in [&[7, 2, 3][..], &[3][..], &[7, 4, 3][..]] {
+                let mut staged = [0xCC; 3456];
+                let address = staged.as_ptr();
+                let row = reader.stage_row(3, &mut staged, &mut scratch)?;
+                assert_eq!(row.as_ptr(), address);
+                assert_eq!(row, &[99; 1280]);
+                assert_eq!(scratch, [0xA5; 1280]);
+                reader.finish_staged_frame(history, &mut staged)?;
+                reader.frame(history, &mut frame)?;
+                assert_eq!(staged, frame);
+            }
+            assert!(reader.stage_row(VOCAB, &mut frame, &mut scratch).is_err());
+            assert!(reader.finish_staged_frame(&[], &mut frame).is_err());
+            assert!(reader.finish_staged_frame(&[VOCAB, 3], &mut frame).is_err());
             assert!(reader.frame(&[], &mut frame).is_err());
             assert!(reader.frame(&[3; 65], &mut frame).is_ok());
             assert!(reader.frame(&[3; 66], &mut frame).is_err());
