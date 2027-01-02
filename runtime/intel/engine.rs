@@ -66,6 +66,9 @@ extern "C" {
     fn bs_reset(engine: *mut c_void, initial: *const f32, count: usize, variant: u32);
     fn bs_mtp_prepare_pool(engine: *mut c_void) -> usize;
     fn bs_mtp_prepare_kv_prime(engine: *mut c_void) -> u32;
+    fn bs_mtp_record_rows(engine: *mut c_void) -> u32;
+    fn bs_wide_profile(engine: *mut c_void, on: u32);
+    fn bs_wide_profile_read(engine: *mut c_void, ticks: *mut u64, launches: *mut u32) -> u32;
     fn bs_mtp_cache(engine: *mut c_void, plane: u32, rows: u32) -> *const u8;
     fn bs_mtp_reset_mode(engine: *mut c_void, initial: *const f32, count: usize, quad: u32);
     fn bs_frames(engine: *mut c_void, bytes: u32) -> *mut u8;
@@ -113,6 +116,18 @@ impl Engine {
     }
 }
 
+/// Where the wide windows of one pass spent their time, by operation class:
+/// dense projections, routers, routed experts, attention, recurrent state
+/// and the small operations. `ticks` are GPU timestamp ticks summed over
+/// `windows`, `launches` the launches of each class in one window, and
+/// `queue_ns` the queue time of those windows with their timestamps.
+pub struct WideProfile {
+    pub windows: u32,
+    pub queue_ns: u64,
+    pub ticks: [u64; 6],
+    pub launches: [u32; 6],
+}
+
 pub struct Session<'a> {
     target: Engine,
     draft: Engine,
@@ -128,6 +143,10 @@ pub struct Session<'a> {
     /// default, and only after `record_wide`.
     pub wide: bool,
     recorded_wide: bool,
+    /// With `wide`, prime the draft rows of a window of 16 positions by one
+    /// submission. Off by default. The rows do not change.
+    pub rows: bool,
+    recorded_rows: bool,
 }
 
 impl<'a> Session<'a> {
@@ -212,7 +231,7 @@ impl<'a> Session<'a> {
             }
         }
         Ok(Self { target, draft, initial: main.initial, mtp_initial: mtp.initial, device, capacity, copy: 0,
-                  wide: false, recorded_wide: false })
+                  wide: false, recorded_wide: false, rows: false, recorded_rows: false })
     }
 
     /// Record the opt-in headless list for prompt windows of 16 positions:
@@ -229,6 +248,16 @@ impl<'a> Session<'a> {
         }
         self.recorded_wide = true;
         Ok(())
+    }
+
+    /// Whether this run batches the draft rows. Records their list on the
+    /// first use, after the pooled draft lists and outside the timed interval.
+    fn batch_rows(&mut self) -> bool {
+        if !(self.wide && self.rows) { return false; }
+        if !self.recorded_rows {
+            self.recorded_rows = unsafe { bs_mtp_record_rows(self.draft.0.as_ptr()) } == 12 * super::WINDOW as u32;
+        }
+        self.recorded_rows
     }
 
     pub fn trial<G: Gather>(&mut self, gather: &mut G) -> Result<Trial, Error<G::Error>> {
@@ -344,6 +373,8 @@ impl<'a> Session<'a> {
         if self.wide && !(self.recorded_wide && best) { return Err(Error::InvalidPrompt); }
         // Allocated on the first use, outside the timed interval.
         if best && self.prepare_mtp_pool() == 0 { return Err(Error::InvalidPrompt); }
+        let rows = self.batch_rows();
+        if self.wide && self.rows && !rows { return Err(Error::InvalidPrompt); }
         let begin = std::time::Instant::now();
         unsafe {
             bs_reset(target, self.initial.as_ptr(), self.initial.len(), mode as u32);
@@ -353,13 +384,36 @@ impl<'a> Session<'a> {
             assert!(!frames.is_null() && !row.is_null());
             let reset_ns = begin.elapsed().as_nanos();
             let run = if self.wide {
-                super::generate_wide(target, draft, &mut *frames, &mut *row, gather, prompt, count, self.copy)?
+                super::generate_wide(target, draft, &mut *frames, &mut *row, gather, prompt, count, self.copy, rows)?
             } else {
                 super::generate_copying(target, draft, &mut *frames, &mut *row, gather, prompt, count,
                                         best, self.copy)?
             };
             Ok(Run { reset_ns, ..run })
         }
+    }
+
+    /// Read `prompt` once as `generate` does with `wide`, on a twin of the
+    /// wide list with a GPU timestamp before every command (GUI-248), and
+    /// decode nothing. The timestamps and their barriers slow the windows,
+    /// so this is a profile and never a timed run. The first token is that
+    /// of `generate`.
+    pub fn profile_wide<G: Gather>(&mut self, gather: &mut G, mode: Qkv, prompt: &[u32])
+        -> Result<(Run, WideProfile), Error<G::Error>>
+    {
+        if !self.recorded_wide { return Err(Error::InvalidPrompt); }
+        let target = self.target.0.as_ptr();
+        let before = (self.wide, self.rows);
+        (self.wide, self.rows) = (true, false);
+        unsafe { bs_wide_profile(target, 1) };
+        let run = self.generate(gather, mode, prompt, 0);
+        let (mut sums, mut launches) = ([0u64; 7], [0u32; 6]);
+        let windows = unsafe { bs_wide_profile_read(target, sums.as_mut_ptr(), launches.as_mut_ptr()) };
+        unsafe { bs_wide_profile(target, 0) };
+        (self.wide, self.rows) = before;
+        let mut ticks = [0; 6];
+        ticks.copy_from_slice(&sums[..6]);
+        Ok((run?, WideProfile { windows, queue_ns: sums[6], ticks, launches }))
     }
 
     /// A conversation on the lists of `mode`, which is `Qkv::NarrowBlock` or
@@ -378,6 +432,8 @@ impl<'a> Session<'a> {
         {
             return Err(Error::InvalidPrompt);
         }
+        let rows = self.batch_rows();
+        if self.wide && self.rows && !rows { return Err(Error::InvalidPrompt); }
         let target = self.target.0.as_ptr();
         let draft = self.draft.0.as_ptr();
         let (mut history, mut runs, mut past) = (Vec::new(), Vec::new(), Past::default());
@@ -394,7 +450,7 @@ impl<'a> Session<'a> {
                 assert!(!frames.is_null() && !row.is_null());
                 let reset_ns = begin.elapsed().as_nanos();
                 let run = super::resume(target, draft, &mut *frames, &mut *row, gather, &history, count,
-                                        true, &mut past, self.copy, self.wide)?;
+                                        true, &mut past, self.copy, self.wide, rows)?;
                 history.push(run.first);
                 history.extend_from_slice(&run.tokens);
                 runs.push(Run { reset_ns, ..run });

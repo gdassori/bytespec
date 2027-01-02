@@ -38,6 +38,7 @@ extern "C" {
     fn bs_prefill_wide(e: *mut c_void, raw: *const u8, hidden: *mut f32) -> u64;
     fn bs_mtp_step(e: *mut c_void, pos: u32, prime: u32, raw: *const u8,
                    hc: *const f32, id: *mut u32, out: *mut f32) -> u64;
+    fn bs_mtp_prime_rows(e: *mut c_void, pos: u32, rows: *const u8, hc: *const f32) -> u64;
 }
 
 pub trait Gather {
@@ -116,7 +117,7 @@ pub unsafe fn generate<G: Gather>(
     row: &mut Row, gather: &mut G, prompt: &[u32], count: usize,
     headless: bool,
 ) -> Result<Run, Error<G::Error>> {
-    run_inner(target,draft,frames,row,gather,prompt,count,headless,None,None,0,false)
+    run_inner(target,draft,frames,row,gather,prompt,count,headless,None,None,0,false,false)
 }
 
 /// The two tokens that followed the latest earlier occurrence of the last
@@ -146,22 +147,25 @@ pub unsafe fn generate_copying<G: Gather>(
     row: &mut Row, gather: &mut G, prompt: &[u32], count: usize,
     headless: bool, order: usize,
 ) -> Result<Run, Error<G::Error>> {
-    run_inner(target,draft,frames,row,gather,prompt,count,headless,None,None,order,false)
+    run_inner(target,draft,frames,row,gather,prompt,count,headless,None,None,order,false,false)
 }
 
 /// As `generate_copying` with headless windows, but the wide list reads the
 /// prompt in windows of `WINDOW` positions while at least one more position
 /// follows. The rest of the prompt and its last window stay on the B3 lists,
-/// so the first token and everything after it are unchanged.
+/// so the first token and everything after it are unchanged. With `rows`,
+/// the draft rows of a wide window are primed by one submission, which
+/// leaves the same rows as one submission each.
 ///
 /// # Safety
-/// As for `generate`. The target needs its wide list and a headless list.
+/// As for `generate`. The target needs its wide list and a headless list,
+/// and with `rows` the draft needs its rows list.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn generate_wide<G: Gather>(
     target: *mut c_void, draft: *mut c_void, frames: &mut [Frame; 3],
-    row: &mut Row, gather: &mut G, prompt: &[u32], count: usize, order: usize,
+    row: &mut Row, gather: &mut G, prompt: &[u32], count: usize, order: usize, rows: bool,
 ) -> Result<Run, Error<G::Error>> {
-    run_inner(target,draft,frames,row,gather,prompt,count,true,None,None,order,true)
+    run_inner(target,draft,frames,row,gather,prompt,count,true,None,None,order,true,rows)
 }
 
 /// Where a conversation stands: how many context positions both engines hold,
@@ -175,7 +179,7 @@ pub struct Past {
 /// As `generate`, but keep what the engines have already read. `history` is the
 /// whole conversation: every earlier prompt and reply, then the new tokens.
 /// The last token of a reply was never an input, so it is read here. `order`
-/// and `wide` are those of `generate_copying` and `generate_wide`.
+/// , `wide` and `rows` are those of `generate_copying` and `generate_wide`.
 ///
 /// # Safety
 /// As for `generate` and, with `wide`, `generate_wide`. Unless `past` is the default, the engines must be as the
@@ -184,9 +188,9 @@ pub struct Past {
 pub unsafe fn resume<G: Gather>(
     target: *mut c_void, draft: *mut c_void, frames: &mut [Frame; 3],
     row: &mut Row, gather: &mut G, history: &[u32], count: usize,
-    headless: bool, past: &mut Past, order: usize, wide: bool,
+    headless: bool, past: &mut Past, order: usize, wide: bool, rows: bool,
 ) -> Result<Run, Error<G::Error>> {
-    run_inner(target,draft,frames,row,gather,history,count,headless,None,Some(past),order,wide)
+    run_inner(target,draft,frames,row,gather,history,count,headless,None,Some(past),order,wide,rows)
 }
 
 /// Run one TG64 trial. Reset both engines before retrying any error.
@@ -207,7 +211,7 @@ unsafe fn decode_inner<G: Gather>(
     row: &mut Row, gather: &mut G, states: Option<&mut Vec<Hidden>>,
 ) -> Result<Trial, Error<G::Error>> {
     let Run { first, tokens, steps, elapsed_ns, warm_ns, start_ns, .. } =
-        run_inner(target,draft,frames,row,gather,&[SEED],COUNT,false,states,None,0,false)?;
+        run_inner(target,draft,frames,row,gather,&[SEED],COUNT,false,states,None,0,false,false)?;
     Ok(Trial { first, tokens: tokens.try_into().unwrap(), steps, elapsed_ns, warm_ns, start_ns })
 }
 
@@ -216,12 +220,13 @@ unsafe fn run_inner<G: Gather>(
     target: *mut c_void, draft: *mut c_void, frames: &mut [Frame; 3],
     row: &mut Row, gather: &mut G, prompt: &[u32], count: usize,
     headless: bool, mut states: Option<&mut Vec<Hidden>>, past: Option<&mut Past>, order: usize,
-    wide: bool,
+    wide: bool, rows: bool,
 ) -> Result<Run, Error<G::Error>> {
     // The last prompt token sits at context position `base`.
     let base = prompt.len().checked_sub(1).ok_or(Error::InvalidPrompt)?;
     let read = past.as_ref().map_or(0, |p| p.read);
-    if read > base { return Err(Error::InvalidPrompt); }
+    if read > base || (rows && !wide) { return Err(Error::InvalidPrompt); }
+    let mut batch: Vec<Row> = vec![[0; 1280]; if rows { WINDOW } else { 0 }];
     // A wide window returns WINDOW states and reads frames of the host.
     let mut history: Vec<Hidden> = vec![[0.; 8192]; if wide { WINDOW } else { 3 }];
     let mut window: Vec<Frame> = vec![[0; 3456]; if wide { WINDOW } else { 0 }];
@@ -250,7 +255,18 @@ unsafe fn run_inner<G: Gather>(
         if !skip && first >= VOCAB {
             return Err(Error::InvalidToken);
         }
-        for (j, state) in history.iter().take(n).enumerate() {
+        if rows && n == WINDOW {
+            // Every row of a wide window precedes the last prompt token.
+            // One submission primes them in the order of the loop below.
+            let before = monotonic_ns();
+            for (j, row) in batch.iter_mut().enumerate() {
+                gather.row(prompt[at + j + 1], row).map_err(Error::Gather)?;
+            }
+            bs_mtp_prime_rows(draft, at as u32, batch.as_ptr().cast(), history.as_ptr().cast());
+            let spent = monotonic_ns() - before;
+            if first_token_ns.is_none() { draft_ns += spent; } else { late_draft_ns += spent; }
+        }
+        for (j, state) in history.iter().take(if rows && n == WINDOW { 0 } else { n }).enumerate() {
             if at + j < base {
                 let before = monotonic_ns();
                 gather.row(prompt[at + j + 1], row).map_err(Error::Gather)?;

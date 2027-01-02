@@ -225,6 +225,33 @@ fn milestone(root: &std::path::Path, prompt: &[u32], prompt_sha256: &str) -> io:
         text += &milestone::chat_records("best_chat", trial, &runs, &rounds);
         earlier.get_or_insert(runs);
     }
+    // The long prompt again on the wide list, with the draft rows of each
+    // window in one submission (GUI-248). These trials follow all others, so
+    // no earlier record changes, and they keep the number of memory samples.
+    (session.copy, session.wide, session.rows) = (0, true, true);
+    for trial in 0..3 {
+        eprintln!("milestone trial {trial}, batched draft rows");
+        let run = session.generate(&mut model.gather, Qkv::NarrowBlock, prompt, DECODE).map_err(|_| invalid())?;
+        let available = guard::available_kib()?;
+        if let Some(last) = memory.last_mut() { *last = available.min(*last); }
+        if let Err(reason) = milestone::check(&run, reference, first.as_ref(), target.top_k as usize) {
+            eprintln!("milestone trial {trial}, batched draft rows: {reason}");
+            return Err(invalid());
+        }
+        text += &milestone::rows_record(trial, &run);
+    }
+    (session.wide, session.rows) = (false, false);
+    // Last of all, and timed by nothing: where the wide windows spend their
+    // time. The timestamps slow this pass, so it only splits the queue time.
+    eprintln!("wide profile");
+    let (run, profile) = session.profile_wide(&mut model.gather, Qkv::NarrowBlock, prompt).map_err(|_| invalid())?;
+    let available = guard::available_kib()?;
+    if let Some(last) = memory.last_mut() { *last = available.min(*last); }
+    if run.first != reference[0] || profile.windows == 0 {
+        eprintln!("wide profile: another first token or no window");
+        return Err(invalid());
+    }
+    text += &milestone::profile_record(&profile);
     text += &milestone::memory_record(memory_before, &memory).ok_or_else(invalid)?;
     guard::finish(&core_guard,&table_guard)?;
     print!("{text}");

@@ -713,8 +713,9 @@ moves more bytes through shared local memory than the row has weights.
 ## Wide prompt projections
 
 A prompt window reads every dense matrix once for three positions.
-`dense_w8` and `dense_w16` are the first kernels for wider windows. Only the
-opt-in wide prompt list below uses them.
+`dense_w8` and `dense_w16` are the first kernels for wider windows. The
+opt-in wide prompt list below used them until `dense_r2w8` replaced both.
+They remain as the controls of the memory probe.
 
 One SIMD16 subgroup owns one U27_1 row for 8 or 16 consecutive positions.
 X and Y select the row as in `dense3`, and Z selects the group of positions,
@@ -784,6 +785,26 @@ the cached case of one list (1.61e9 multiply-adds), against 2.8 ms today:
 By instruction count alone, with free reads, the estimate is 1.5 to 1.7 ms:
 decoding two rows costs as many instructions as six positions of
 multiply-adds. It is an estimate, not a measurement.
+
+The probe of run 53281328441 measured, per list of 1.61e9 multiply-adds:
+
+| Kernel | Cached weights, ms | Distinct weights, ms |
+| --- | --- | --- |
+| `dense_w16` | 2.81 to 2.92, both cases | |
+| `dense_w8` | 2.83 to 2.96, both cases | |
+| `dense_r2w8` | 2.06 to 2.14 | 2.12 to 2.22 |
+| `dense_r2w12` | 1.91 to 1.96 | 1.97 to 2.05 |
+
+Both meet the first limit, so the reads were part of the bound, but the
+gain is 26 and 33 %, less than the estimate, and the two-row kernels are
+the first whose time depends on the weights. The wide list now uses
+`dense_r2w8` for every dense U27_1 matrix: half of the row groups, rounded
+up, and two Z groups of 8 positions. That includes the matrices of at most
+512 rows, which ran `dense_w8` in two Z groups. Mixer down, with 260 rows,
+now starts 260 subgroups instead of 520 for about 1,000 hardware threads.
+The probe has 2,048 rows and does not cover that case, so only a timed
+prompt and the `dense` share of the profile below can tell whether those
+matrices gain. `dense_r2w12` needs a window that is a multiple of 12.
 
 ## Wide prompt experts
 
@@ -859,7 +880,7 @@ list if the arena has no room. `Target::schedule` lowers it for 16 positions, an
 | Operation | Window of 16 |
 | --- | --- |
 | `embed`, `op0` to `op7`, `op10` | same kernel, one Y group per position |
-| dense U27_1 | `dense_w16`, or `dense_w8` in two Z groups for at most 512 rows |
+| dense U27_1 | `dense_r2w8`: two rows per subgroup, half of the row groups and two Z groups of 8 positions |
 | router, FP32 and binary16 | new `router_wide`, one Z group per position |
 | routed experts | `expert_items`, `wide_gu`, `wide_down`, 32 Z groups |
 | `op8` history | same kernel, 16 steps: a step only reads rows that no later step has replaced |
@@ -903,6 +924,98 @@ with the wait for the first token, the queue time of the prefill and the
 speed. The other lines do not change: the memory record keeps its number of
 samples, and a wide run lowers the sample before it if it used more.
 
+### Draft rows of a window in one submission
+
+Every prompt position also primes one row of the draft cache: a row gather
+and the 12-command prime list of the draft, submitted and awaited alone.
+Run 53276693850 measures 1.09 to 1.10 s of `draft_ns` for 997 rows, 1.1 ms
+per position, on the wide list as on the others.
+
+A primed row depends on three inputs only: the token row of the next prompt
+token, the verified state of its position and the position. The prime
+commands normalize both, project them and append one key and one value row
+at that position. They read no other row and no state of an earlier
+prime, and with a zero update `mtp_pair` writes nothing that persists. The
+rows of a window are therefore independent, and only the shared input
+buffers force one submission each.
+
+`Session::rows` (GUI-248), off by default and used only with `Session::wide`,
+primes the 16 rows of a wide window with one submission.
+`bs_mtp_record_rows` records one more draft list, which repeats the
+launches of the prime list 16 times with the same kernels, parameters and
+weights. The token rows and states of the window are staged in their own
+buffers. Before the commands of each row the new kernel `mtp_stage` copies
+that row's state to the place where `bs_mtp_step` uploads it and writes its
+position and a zero update, and `mtp_pair` reads that row's token row.
+`bs_mtp_prime_rows` fills the buffers and submits the list. Afterwards the
+cursor, the token row in the frame buffer and the arena are as after 16
+calls of `bs_mtp_step`, so the rows, and a chat that continues, do not
+change. Rows outside a wide window, the seed and the tail keep today's path.
+
+The arithmetic and the launches of a row are unchanged, and each row gains
+one launch, so this saves only the 15 submissions and waits of a window
+and their host work. The shapes of the prime give 57e6 multiply-adds per
+row, about 0.1 ms at the measured dense rate (derived). How the remaining
+1.0 ms divides between the 11 launches with their barriers and the
+submission is not measured. The gain is a guess: 0.2 to 0.5 ms per
+position. If the launches dominate, it is near zero, and the next step is
+a prime program lowered for 16 rows, with one launch per command. Priming
+the rows after the first token would only move their cost to the decode
+clock, which needs them before its first block.
+
+`tests/mtp_host.c` records the list with driver stubs and checks every
+launch, the staged inputs and the engine state after a window.
+`tests/test_intel_mtp_kernel.py` runs `mtp_stage` on the CPU, and
+`b3_tests.rs` checks that a prompt and a chat make the same draft calls in
+the same order with and without it. The milestone benchmark reads the long
+prompt three more times on the wide list with batched rows, after all other
+trials. Each adds one line, `rows trial=... prefill_wall_ns=...
+prefill_queue_ns=... draft_ns=... prefill_tok_s=...`, with the fields of
+the `prefill` line. The tokens and every block must equal those of the
+control, which also compares the proposals that read the rows. Compare
+`draft_ns` with that of the `prefill` lines. No other line changes.
+
+### Profile of a wide window
+
+Run 53276693850 reads the long prompt at 9.7 ms of queue time per position
+on this list, 1 to 2 ms more than the budget below explains, and no part
+inside the queue is measured. `bs_record_wide` therefore records a twin of
+the list (GUI-248) with the same launches and a global GPU timestamp
+before every command and after the last one. No timed run submits it.
+`Session::profile_wide` reads a prompt once with every wide window on the
+twin and sums the ticks between consecutive timestamps by the class of
+the command that follows the first of them:
+
+| Class | Commands |
+| --- | --- |
+| `dense` | `dense_r2w8` |
+| `router` | `router_wide` |
+| `experts` | `expert_items`, `wide_gu`, `wide_down` |
+| `attention` | `op11`, and the two launches in the place of `op12` |
+| `state` | `op8`, `delta16_wide`, `op13`, `op14` |
+| `small` | `embed` and every other operation |
+
+The windows compute and commit the same rows, so the pass returns the
+first token of an ordinary one. The milestone benchmark runs it last, after
+every trial, and checks that token. It adds one line, `wide_profile
+windows=... positions=... queue_ns=...`, followed by `<class>_ticks=...`
+and `<class>_launches=...` for the six classes. `queue_ns` is the queue
+time of the profiled windows only, the ticks are sums over all of them in
+the unit of the GPU timestamp, and the launches are those of one window.
+No other line changes, and the memory record keeps its samples.
+
+Read the ticks as shares of their sum, not as times of the timed list.
+A timestamp is written when the commands before it have finished, so the
+twin has two barriers per command in the place of one and a store between
+them. Each interval thus holds one command with its launch and wait, and
+a class of many short launches looks larger than it is in the timed list.
+`queue_ns` per position against the 9.7 ms of the `wide` lines shows how
+much the timestamps add. Time outside the GPU, before the first timestamp
+and after the last, is in `queue_ns` but in no class. The counters wrap at
+the width the device reports, which the sums take into account.
+`tests/wide_record.c` checks the twin, the classes and the sums with driver
+stubs. No device has run it.
+
 No prompt has been timed on this list, so the numbers below are a budget,
 not a result. Per position of a 1,000-token prompt, from run 53263507484,
 the run of PR 219 and the memory probe of run 53272001099:
@@ -914,6 +1027,11 @@ the run of PR 219 and the memory probe of run 53272001099:
 | routed experts | 3.4 | guess: 4.9 today, 45 instead of 85 distinct experts per 16 positions |
 | dense projections | 3.5 | derived: the probe ran `dense_w16` at 2.8 to 2.9 ms per list of 8 matrices and 48 positions, `dense3` at 4.5 to 4.8 |
 | launches, barriers, small operations | 0.5 | guess |
+
+The table dates from the list with `dense_w16` and `dense_w8`. Run
+53276693850 then measured 10.8 ms per position, 9.7 of them queue time.
+With `dense_r2w8` the probe ratio of 2.1 to 2.85 ms would take 0.9 ms
+from the dense row (derived, not timed on a prompt).
 
 That is 8.7 to 9.7 ms per position, 103 to 115 tok/s, and about 3 % less with the seed
 and the tail on today's lists. The draft rows and the host do not shrink
