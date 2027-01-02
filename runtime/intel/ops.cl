@@ -329,10 +329,9 @@ static inline float bs_kv_load(global const float *base, uint i, uint compact) {
 }
 
 // Split-half text RoPE and KV append. Each Q projection includes its gate.
-BS_OP op11(global float *a, global const uint *p) {
-    local float s[128];
+static inline void bs_rope_append(global float *a, global const uint *p, local float *s, uint g) {
     uint d = p[8], heads = p[9], kv = p[10], pairs = p[11] / 2;
-    uint pos = (uint)a[0] + BS_TOKEN, g = BS_GROUP;
+    uint pos = (uint)a[0] + BS_TOKEN;
     bool query = g < heads;
     uint src = query ? p[0] + (BS_TOKEN * heads + g) * 2 * d
                      : p[1] + (BS_TOKEN * kv + g - heads) * d;
@@ -356,6 +355,18 @@ BS_OP op11(global float *a, global const uint *p) {
         for (uint j = BS_LANE; j < d; j += 128)
             bs_kv_store(a + p[7], row + j, a[vsrc + j], compact);
     }
+}
+
+BS_OP op11(global float *a, global const uint *p) {
+    local float s[128];
+    bs_rope_append(a, p, s, BS_GROUP);
+}
+
+// Repair only the persisted draft keys and values, using the same arithmetic.
+BS_OP mtp_kv_prime(global float *a, global const uint *p) {
+    local float s[128];
+    if (BS_GROUP >= p[10]) return;
+    bs_rope_append(a, p, s, BS_GROUP + p[9]);
 }
 
 // Lanes stripe the visible positions. Up to 128 positions each lane owns
