@@ -1,5 +1,7 @@
 //! Isolated native TG64 worker. The supervisor verifies all inputs before launch.
+//! With --milestone it runs the long-context benchmark instead.
 mod guard;
+pub mod milestone;
 pub mod record;
 use b3::{draft::Draft, engine::{Graph, Session, Qkv}, model::Model, overlap::overlap, prism::Basis, target::Target};
 use std::{env, io, process::ExitCode};
@@ -16,23 +18,100 @@ fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "failed B3 validation")
 }
 
-fn check_reference(ids: &[u32; 65], expected: &str, label: &str) -> io::Result<()> {
+const FP32: &str = "4f54ec757764f23a77599544295e43159188aa1cd235a31c35fa59c71f108343";
+const FP16: &str = "01d195ae223235965534a3152a8f588bd8e4948813ef9d9c6e360fd4c313dd8f";
+
+fn sha256(bytes: &[u8]) -> io::Result<String> {
     use std::{io::Write, process::{Command, Stdio}};
     let mut child = Command::new("/usr/bin/sha256sum").stdin(Stdio::piped())
         .stdout(Stdio::piped()).spawn()?;
-    let bytes: Vec<_> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
-    let write = child.stdin.take().ok_or_else(invalid)?.write_all(&bytes);
+    let write = child.stdin.take().ok_or_else(invalid)?.write_all(bytes);
     let output = child.wait_with_output()?;
     write?;
-    if !output.status.success() || output.stdout != format!("{expected}  -\n").as_bytes() {
+    let digest = output.stdout.strip_suffix(b"  -\n").filter(|d| output.status.success() && d.len() == 64);
+    String::from_utf8(digest.ok_or_else(invalid)?.to_vec()).map_err(|_| invalid())
+}
+
+fn check_reference(ids: &[u32; 65], expected: &str, label: &str) -> io::Result<()> {
+    let bytes: Vec<_> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
+    if sha256(&bytes)? != expected {
         eprintln!("greedy fingerprint mismatch for {label}");
         return Err(invalid());
     }
     Ok(())
 }
 
+fn peak_rss() -> io::Result<u64> {
+    let status = std::fs::read_to_string("/proc/self/status")?;
+    status.lines().find_map(|l| l.strip_prefix("VmHWM:")?.trim().strip_suffix("kB")?.trim().parse::<u64>().ok())
+        .map(|kb| kb * 1024).ok_or_else(invalid)
+}
+
+/// 1,000 prompt tokens, then 256 decoded tokens on the overlap arm, three
+/// times. Nothing is printed unless every trial repeats the serial reference.
+fn milestone(root: &std::path::Path, prompt: &[u32], prompt_sha256: &str) -> io::Result<()> {
+    use milestone::{DECODE, PROMPT};
+    // The last decoded token reads position 1255. No block looks further,
+    // so the capacity is the exact number of visible positions.
+    let capacity = (PROMPT + DECODE) as u32;
+    let (core_guard,table_guard)=guard::admit(root)?;
+    let core=&core_guard.file;
+    let table=&table_guard.file;
+    let mut model = Model::load(&core, &table)?;
+    model.gather.context(capacity as usize);
+    let draft = Draft::load_context(&core, &model.core, capacity)?;
+    let basis = Basis::load(&model.core)?;
+    let target = Target::load_context(&core, &model.core, &basis, capacity)?;
+    let serial = target.schedule(&model.core, 1, model.scale)?;
+    let triple = target.schedule(&model.core, 3, model.scale)?;
+    let [apart, once] = [false, true].map(|once| overlap(&triple, target.private, once));
+    let (apart, once) = (apart?, once?);
+    let weights: Vec<_> = target.weights.iter().map(String::as_str).collect();
+    let proposal: Vec<_> = draft.weights.iter().map(String::as_str).collect();
+    let main = Graph { hidden:target.hidden, winners:target.winners, weights:&weights,
+                       initial:target.arena.initial(), program:&serial };
+    let mtp = Graph { hidden:draft.hidden, winners:draft.winners, weights:&proposal,
+                      initial:draft.arena.initial(), program:&draft.program };
+    let mut session = unsafe {
+        Session::prepare_context(&core,&model.core,main,mtp,&triple,[&apart,&once],40,
+                                 capacity,target.arena.extra())?
+    };
+    if session.device[0]!=0x8086 { return Err(invalid()); }
+    // The 65-token controls use the first slots of the long context.
+    eprintln!("checking FP32 and FP16 controls");
+    check_reference(&session.greedy(&mut model.gather,false).map_err(|_|invalid())?,FP32,"FP32 control")?;
+    check_reference(&session.greedy(&mut model.gather,true).map_err(|_|invalid())?,FP16,"FP16 control")?;
+    eprintln!("serial reference: {} one-position steps", PROMPT + DECODE);
+    let reference = session.reference(&mut model.gather, prompt, DECODE).map_err(|_| invalid())?;
+    let mut text = milestone::header(prompt_sha256, capacity, target.top_k);
+    let mut first = None;
+    for trial in 0..3 {
+        eprintln!("milestone trial {trial}");
+        let run = session.generate(&mut model.gather, Qkv::Overlap, prompt, DECODE).map_err(|_| invalid())?;
+        if let Err(reason) = milestone::check(&run, &reference, first.as_ref(), target.top_k as usize) {
+            eprintln!("milestone trial {trial}: {reason}");
+            return Err(invalid());
+        }
+        text += &milestone::records(trial, &run, &sha256(&milestone::output(&run))?, peak_rss()?);
+        first.get_or_insert(run);
+    }
+    guard::finish(&core_guard,&table_guard)?;
+    print!("{text}");
+    Ok(())
+}
+
 fn run() -> io::Result<()> {
     let paths: Vec<_> = env::args_os().skip(1).collect();
+    if paths.len()==5 && paths[1]=="--milestone" && paths[3]=="--decode" && paths[4]=="256" {
+        // Read the prompt once. The printed hash covers the bytes that run.
+        let mut bytes = Vec::new();
+        io::Read::read_to_end(&mut io::Read::take(std::fs::File::open(&paths[2])?, 4001), &mut bytes)?;
+        let prompt = milestone::prompt(&bytes).map_err(|reason| {
+            eprintln!("milestone prompt: {reason}");
+            invalid()
+        })?;
+        return milestone(std::path::Path::new(&paths[0]), &prompt, &sha256(&bytes)?);
+    }
     if paths.len()!=1 { return Err(invalid()); }
     let (core_guard,table_guard)=guard::admit(std::path::Path::new(&paths[0]))?;
     let core=&core_guard.file;
@@ -57,10 +136,10 @@ fn run() -> io::Result<()> {
     if session.device[0]!=0x8086 { return Err(invalid()); }
     eprintln!("checking FP32 control");
     let fp32 = session.greedy(&mut model.gather,false).map_err(|_|invalid())?;
-    check_reference(&fp32,"4f54ec757764f23a77599544295e43159188aa1cd235a31c35fa59c71f108343","FP32 CPU run 52917666105")?;
+    check_reference(&fp32,FP32,"FP32 CPU run 52917666105")?;
     eprintln!("checking FP16 control");
     let reference = session.greedy(&mut model.gather,true).map_err(|_| invalid())?;
-    check_reference(&reference,"01d195ae223235965534a3152a8f588bd8e4948813ef9d9c6e360fd4c313dd8f","FP16 run 53178768673")?;
+    check_reference(&reference,FP16,"FP16 run 53178768673")?;
     eprintln!("checking B3 replay and teacher");
     let (replay,teacher) = session.teacher(&mut model.gather).map_err(|_| invalid())?;
     if replay.first!=reference[0] || replay.tokens!=reference[1..] { return Err(invalid()); }
