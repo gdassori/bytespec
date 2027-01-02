@@ -67,7 +67,8 @@ enum { BASELINE, PAIRED, TUNED, HALF_INPUT, KV16, RESTORE_SHARED, RESTORE_MIXER,
        TRIPLE_NARROW_SPLIT, TRIPLE_PREFETCH, TRIPLE_ATTENTION, LISTS,
        MTP_FULL = LISTS, MTP_PRIME, MTP_QUAD_FULL, MTP_QUAD_PRIME, MTP_POOL_FULL, MTP_POOL_PRIME,
        MTP_POOL_KV_PRIME, HEADLESS, HEADLESS_ATTENTION, WIDE16, MTP_PRIME_ROWS, WIDE16_TRACE, BLOCK_TRACE, MTP_ROWS_TRACE,
-       GROUP128, GROUP128_TRACE, MTP_FULL_TRACE, MTP_PRIME_TRACE, ALL_LISTS };
+       GROUP128, GROUP128_TRACE, MTP_FULL_TRACE, MTP_PRIME_TRACE, MTP_KV_PRIME_TRACE,
+       MTP_ATTENTION_TRACE, MTP_POOL_ATTENTION, ALL_LISTS };
 // Operation classes of the wide profile (GUI-248), and the queue time after them.
 enum { WIDE_DENSE, WIDE_ROUTER, WIDE_EXPERTS, WIDE_ATTENTION, WIDE_STATE, WIDE_SMALL, WIDE_CLASSES };
 // Finer classes of the same profile: the dense projections by shape, the
@@ -190,7 +191,7 @@ typedef struct {
     float *attention, *wide_attention, *group_attention;
     void *pooled[MAX_MAT];
     U count, ordinal, hidden, winners, cursor, chosen, last_target, verifying, dispatches[ALL_LISTS];
-    U mtp_perm, mtp_scores, mtp_updates, mtp_last_update, mtp_quad;
+    U mtp_perm, mtp_scores, mtp_updates, mtp_last_update, mtp_quad, mtp_attention;
     U context, extra, headless_base, wide_hidden;
     U *wide_params, *items;
     // The list of a prompt group (GUI-248), with its own parameters, items
@@ -215,8 +216,10 @@ typedef struct {
     // step and then the prime: on or off, whether the twins use the pool,
     // the command after each timestamp of a twin, the steps seen, and the
     // ticks of each command followed by the queue time of those steps.
-    U step_profile, step_first, step_pooled, step_stamps[2], step_count[2];
-    unsigned char step_slot[2][MTP_COMMANDS];
+    // The third twin is the query-free prime, which counts as a prime, and
+    // the fourth the full step with the attention kernels.
+    U step_profile, step_first, step_pooled, step_stamps[4], step_count[2];
+    unsigned char step_slot[4][MTP_COMMANDS];
     uint64_t step_ticks[2][MTP_COMMANDS+1];
     // The profile of the decode list: 1 runs the twin with timestamps, 2
     // only adds the queue time of the plain list. Then the class and the
@@ -1056,15 +1059,19 @@ static U record_list(Engine *e, U variant, U keep, U count, const Command *comma
     // never uses its query, so the rows are query-free like the KV prime
     // wherever the query scratch aliases nothing that lives on.
     const U rounds = variant == MTP_PRIME_ROWS ? WINDOW : 1;
-    const int kv_prime = variant == MTP_POOL_KV_PRIME ||
+    const int kv_prime = variant == MTP_POOL_KV_PRIME || variant == MTP_KV_PRIME_TRACE ||
         (rounds > 1 && count == MTP_PREFIX && mtp_prime_layout(e, commands));
     // The twins of the draft steps repeat the quad or pooled full step and
     // prime, with a timestamp before every launch (GUI-165).
-    const int step_trace = variant == MTP_FULL_TRACE || variant == MTP_PRIME_TRACE;
-    const U traced = variant == MTP_PRIME_TRACE;
+    const int step_trace = variant >= MTP_FULL_TRACE && variant <= MTP_ATTENTION_TRACE;
+    const U traced = step_trace ? variant-MTP_FULL_TRACE : 0;
+    // The pooled full step with attention_scores and attention_values in
+    // place of op12 (GUI-165). It shares the parameters of the pooled step.
+    const int draft_attention = variant == MTP_POOL_ATTENTION || variant == MTP_ATTENTION_TRACE;
     const U slot = rounds > 1 ? (e->prime_pooled ? MTP_POOL_PRIME : MTP_QUAD_PRIME) :
-        step_trace ? (e->step_pooled ? MTP_POOL_FULL : MTP_QUAD_FULL)+traced : variant;
-    const int quad_ingress = (variant >= MTP_QUAD_FULL && variant <= MTP_POOL_KV_PRIME) || rounds > 1 || step_trace;
+        draft_attention ? MTP_POOL_FULL : traced == 2 ? MTP_POOL_KV_PRIME : step_trace ? (e->step_pooled ? MTP_POOL_FULL : MTP_QUAD_FULL)+traced : variant;
+    const int quad_ingress = (variant >= MTP_QUAD_FULL && variant <= MTP_POOL_KV_PRIME) || rounds > 1 || step_trace ||
+        draft_attention;
     if (kv_prime && (count != MTP_PREFIX || keep || !mtp_prime_layout(e, commands)))
         fail("Invalid query-free MTP prime");
     const U width = verification_width(variant);
@@ -1230,7 +1237,7 @@ static U record_list(Engine *e, U variant, U keep, U count, const Command *comma
             if (uses_router_pool(variant) && op == ROUTER3 && m.kind == 1)
                 data = e->pooled[cmd->weight];
             if (variant == MTP_POOL_FULL || variant == MTP_POOL_PRIME || variant == MTP_POOL_KV_PRIME ||
-                (rounds > 1 && e->prime_pooled) || (step_trace && e->step_pooled))
+                variant == MTP_POOL_ATTENTION || (rounds > 1 && e->prime_pooled) || (step_trace && e->step_pooled))
                 data = e->pooled[cmd->weight];
             if (!data) fail("Missing projection data");
             const U narrow_op = narrow_block(variant, op, m, cmd->p[30] == 1);
@@ -1253,7 +1260,7 @@ static U record_list(Engine *e, U variant, U keep, U count, const Command *comma
                 fail("Invalid half scratch consumer");
         } else if (op == 11 || op == 12) {
             check_kv(e, cmd, batch, compact);
-            if (variant == TRIPLE_ATTENTION && op == 12) {
+            if ((variant == TRIPLE_ATTENTION || draft_attention) && op == 12) {
                 op = ATTENTION_VALUES;
                 data = e->attention;
                 ++attention;
@@ -1316,8 +1323,10 @@ static U record_list(Engine *e, U variant, U keep, U count, const Command *comma
             scores = bind_kernel(e, ATTENTION_SCORES, p, e->attention);
             ZE(zeCommandListAppendLaunchKernel(list, scores, &grid, NULL, 0, NULL));
             ZE(zeCommandListAppendBarrier(list, NULL, 0, NULL));
-            ZE(zeCommandListAppendLaunchKernel(twin, scores, &grid, NULL, 0, NULL));
-            ZE(zeCommandListAppendBarrier(twin, NULL, 0, NULL));
+            if (twin) {
+                ZE(zeCommandListAppendLaunchKernel(twin, scores, &grid, NULL, 0, NULL));
+                ZE(zeCommandListAppendBarrier(twin, NULL, 0, NULL));
+            }
         }
         ZE(zeCommandListAppendLaunchKernel(list, kernel, &groups, NULL, 0, NULL));
         if (twin) ZE(zeCommandListAppendLaunchKernel(twin, kernel, &groups, NULL, 0, NULL));
@@ -1352,7 +1361,7 @@ static U record_list(Engine *e, U variant, U keep, U count, const Command *comma
     // Every mixer down has its mixer up as the next projection.
     if (prefetched != (variant == TRIPLE_PREFETCH ? 2u*LAYERS+1 : 0u))
         fail("Incomplete prefetch schedule");
-    if (attention != (variant == TRIPLE_ATTENTION ? (U)ATTENTION_LAYERS : 0u))
+    if (attention != (variant == TRIPLE_ATTENTION ? (U)ATTENTION_LAYERS : (U)draft_attention))
         fail("Incomplete attention schedule");
     if (reuse && projected != LAYERS) fail("Incomplete grouped expert schedule");
     if (delta_width && delta_count != 30) fail("Incomplete SIMD16 recurrence schedule");
@@ -1384,7 +1393,7 @@ static U record_list(Engine *e, U variant, U keep, U count, const Command *comma
         ZE(zeCommandListClose(stamped));
         e->lists[MTP_ROWS_TRACE] = stamped;
     }
-    e->dispatches[variant] = rounds*(count - (U)quad_ingress - (U)kv_prime + (rounds > 1));
+    e->dispatches[variant] = rounds*(count - (U)quad_ingress - (U)kv_prime + (rounds > 1)) + (U)draft_attention;
     if (keep) {
         ZE(zeCommandListAppendBarrier(headless, NULL, 0, NULL));
         ZE(zeCommandListClose(headless));
@@ -1813,6 +1822,9 @@ size_t bs_mtp_prepare_pool(Engine *e) {
 U bs_mtp_prepare_kv_prime(Engine *e) {
     if (!e || !e->mtp_pool || !e->lists[MTP_POOL_FULL] || !e->lists[MTP_POOL_PRIME])
         fail("Missing pooled MTP control");
+    // As for the batched rows: nothing to record where the query scratch
+    // aliases something that lives on.
+    if (!mtp_prime_layout(e, e->mtp_program)) return 0;
     if (!e->lists[MTP_POOL_KV_PRIME]) {
         check_mtp(e, e->mtp_program, MTP_PREFIX);
         check_mtp_quad(e, e->mtp_program);
@@ -1821,6 +1833,31 @@ U bs_mtp_prepare_kv_prime(Engine *e) {
     if (e->dispatches[MTP_POOL_KV_PRIME]+1 != e->dispatches[MTP_POOL_PRIME])
         fail("Unexpected query-free MTP dispatch count");
     return e->dispatches[MTP_POOL_KV_PRIME];
+}
+
+// Opt-in (GUI-165): record the pooled full step with the attention kernels
+// of the long-context list, which give the bits of op12, on a scratch of
+// this engine. The step gains the launch of the scores.
+U bs_mtp_prepare_attention(Engine *e) {
+    if (!e || !e->mtp_pool || !e->lists[MTP_POOL_FULL] || !e->lists[MTP_POOL_PRIME])
+        fail("Missing pooled MTP control");
+    if (!e->lists[MTP_POOL_ATTENTION]) {
+        if (!e->attention) e->attention = shared(e, ATTENTION_SCRATCH*sizeof(float));
+        check_mtp(e, e->mtp_program, MTP_COMMANDS);
+        check_mtp_quad(e, e->mtp_program);
+        record_list(e, MTP_POOL_ATTENTION, 0, MTP_COMMANDS, e->mtp_program);
+    }
+    if (e->dispatches[MTP_POOL_ATTENTION] != e->dispatches[MTP_POOL_FULL]+1)
+        fail("Unexpected MTP attention dispatch count");
+    return e->dispatches[MTP_POOL_ATTENTION];
+}
+
+// Select that list for the full steps of the pooled draft, or the pooled
+// step again. Every reset turns it off.
+void bs_mtp_attention(Engine *e, U on) {
+    if (!e || on > 1 || (on && (e->chosen != MTP_FULL || e->mtp_quad < 2 || !e->lists[MTP_POOL_ATTENTION])))
+        fail("Invalid MTP attention mode");
+    e->mtp_attention = on;
 }
 
 // Opt-in (GUI-248): record one list that primes WINDOW consecutive draft
@@ -1848,17 +1885,26 @@ U bs_mtp_record_rows(Engine *e) {
 
 // Opt-in (GUI-165): record twins of the full draft step and of the prime
 // that a decode uses, the pooled lists if the pool exists and else the
-// quad lists, with a global timestamp before every launch.
+// quad lists, with a global timestamp before every launch. A later call
+// adds the twin of the query-free prime and that of the step with the
+// attention kernels, once the list of each exists.
 U bs_mtp_record_steps(Engine *e) {
-    if (!e || !e->lists[MTP_QUAD_FULL] || !e->lists[MTP_QUAD_PRIME] || e->lists[MTP_FULL_TRACE] ||
-        (e->mtp_pool && (!e->lists[MTP_POOL_FULL] || !e->lists[MTP_POOL_PRIME])))
+    const int kv = e && e->lists[MTP_POOL_KV_PRIME] && !e->lists[MTP_KV_PRIME_TRACE];
+    const int attention = e && e->lists[MTP_POOL_ATTENTION] && !e->lists[MTP_ATTENTION_TRACE];
+    if (!e || !e->lists[MTP_QUAD_FULL] || !e->lists[MTP_QUAD_PRIME] ||
+        (e->mtp_pool && (!e->lists[MTP_POOL_FULL] || !e->lists[MTP_POOL_PRIME])) ||
+        (e->lists[MTP_FULL_TRACE] && ((!kv && !attention) || e->step_pooled != (e->mtp_pool != NULL))))
         fail("Invalid MTP step recording");
     e->step_pooled = e->mtp_pool != NULL;
     check_mtp(e, e->mtp_program, MTP_COMMANDS);
     check_mtp_quad(e, e->mtp_program);
-    record_list(e, MTP_FULL_TRACE, 0, MTP_COMMANDS, e->mtp_program);
-    record_list(e, MTP_PRIME_TRACE, 0, MTP_PREFIX, e->mtp_program);
-    return e->step_stamps[0] + e->step_stamps[1];
+    if (!e->lists[MTP_FULL_TRACE]) {
+        record_list(e, MTP_FULL_TRACE, 0, MTP_COMMANDS, e->mtp_program);
+        record_list(e, MTP_PRIME_TRACE, 0, MTP_PREFIX, e->mtp_program);
+    }
+    if (kv) record_list(e, MTP_KV_PRIME_TRACE, 0, MTP_PREFIX, e->mtp_program);
+    if (attention) record_list(e, MTP_ATTENTION_TRACE, 0, MTP_COMMANDS, e->mtp_program);
+    return e->step_stamps[0] + e->step_stamps[1] + e->step_stamps[2] + e->step_stamps[3];
 }
 
 void bs_mtp_reset_mode(Engine *e, const float *initial, size_t n, U quad) {
@@ -1869,6 +1915,7 @@ void bs_mtp_reset_mode(Engine *e, const float *initial, size_t n, U quad) {
         n < e->mtp_perm+VOCAB || n > ARENA) fail("Invalid MTP initial state");
     reset_state(e, initial, n, MTP_FULL);
     e->mtp_quad = quad;
+    e->mtp_attention = 0;
 }
 
 void bs_mtp_reset(Engine *e, const float *initial, size_t n) {
@@ -1991,6 +2038,7 @@ static uint64_t mtp_step(Engine *e, U position, U prime, const unsigned char *to
         (prime ? id != NULL || out != NULL : !id || !out))
         fail("Invalid MTP step");
     const U selected = e->mtp_quad == 3 && prime ? MTP_POOL_KV_PRIME :
+        e->mtp_attention && !prime ? MTP_POOL_ATTENTION :
         (e->mtp_quad >= 2 ? MTP_POOL_FULL : e->mtp_quad ? MTP_QUAD_FULL : MTP_FULL)+prime;
     if (!e->lists[selected]) fail("Missing MTP command list");
     for (U i=0; i<HIDDEN; ++i) if (!isfinite(hc[i])) fail("Invalid MTP input residual");
@@ -2000,12 +2048,16 @@ static uint64_t mtp_step(Engine *e, U position, U prime, const unsigned char *to
     e->arena[1] = update;
     e->cursor = position;
     // The profile runs the twin of the same list and adds up its ticks.
-    const int profiled = e->step_profile && position >= e->step_first && e->mtp_quad == 1+e->step_pooled;
-    uint64_t elapsed = submit(e, profiled ? MTP_FULL_TRACE+prime : selected);
+    // The query-free prime has its own twin, without command 8, and so
+    // has the step with the attention kernels, both inside command 12.
+    const U twin = selected == MTP_POOL_KV_PRIME ? 2 : selected == MTP_POOL_ATTENTION ? 3 : prime;
+    const int profiled = e->step_profile && position >= e->step_first && e->lists[MTP_FULL_TRACE+twin] &&
+        (e->mtp_quad == 1+e->step_pooled || (e->mtp_quad == 3 && e->step_pooled));
+    uint64_t elapsed = submit(e, profiled ? MTP_FULL_TRACE+twin : selected);
     if (profiled) {
         const uint64_t mask = UINT64_MAX >> (64-e->props.timestampValidBits);
-        for (U i=0; i<e->step_stamps[prime]; ++i)
-            e->step_ticks[prime][e->step_slot[prime][i]] += (e->timestamps[i+1]-e->timestamps[i]) & mask;
+        for (U i=0; i<e->step_stamps[twin]; ++i)
+            e->step_ticks[prime][e->step_slot[twin][i]] += (e->timestamps[i+1]-e->timestamps[i]) & mask;
         e->step_ticks[prime][MTP_COMMANDS] += elapsed;
         ++e->step_count[prime];
     }
@@ -2028,7 +2080,7 @@ static uint64_t mtp_step(Engine *e, U position, U prime, const unsigned char *to
 // prime set, but for the queries that no prime uses. `rows` holds WINDOW token rows and `hc` WINDOW verified states.
 uint64_t bs_mtp_prime_rows(Engine *e, U position, const unsigned char *rows, const float *hc) {
     if (!e || !e->arena || !e->frames || e->chosen != MTP_FULL || !e->lists[MTP_PRIME_ROWS] ||
-        (e->mtp_quad != 1 && e->mtp_quad != 2) || (e->mtp_quad == 2) != e->prime_pooled ||
+        !e->mtp_quad || (e->mtp_quad >= 2) != e->prime_pooled ||
         position > e->cursor || context_rows(e) < WINDOW+1 || position > context_rows(e)-1-WINDOW ||
         !rows || !hc || rows == e->frames) fail("Invalid MTP rows step");
     for (U i=0; i<WINDOW*HIDDEN; ++i) if (!isfinite(hc[i])) fail("Invalid MTP input residual");
