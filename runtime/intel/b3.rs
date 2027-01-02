@@ -49,6 +49,23 @@ pub trait Gather {
     fn frame(&mut self, history: &[u32], dst: &mut Frame) -> Result<(), Self::Error>;
     fn row(&mut self, token: u32, dst: &mut Row) -> Result<(), Self::Error>;
 
+    /// Stage a proposal input before its full causal frame is known.
+    /// The default keeps the ordinary row read and full-frame gather.
+    fn stage_row<'a>(&mut self, token: u32, _frame: &'a mut Frame, scratch: &'a mut Row)
+        -> Result<&'a Row, Self::Error>
+    {
+        self.row(token, scratch)?;
+        Ok(scratch)
+    }
+
+    /// Complete a frame staged for the same final token in this block.
+    /// Implementations may reuse its row but must gather the causal tail.
+    fn finish_staged_frame(&mut self, history: &[u32], dst: &mut Frame)
+        -> Result<(), Self::Error>
+    {
+        self.frame(history, dst)
+    }
+
     /// Return the row of an accepted input from its already gathered frame.
     /// The caller guarantees that `frame` was gathered for `token` in the
     /// current block and that the verifier accepted that input. Gatherers
@@ -360,9 +377,11 @@ unsafe fn run_inner<G: Gather>(
             (step.proposals, step.copied) = (found, true);
         }
         for (j, output) in tentative.iter_mut().take(if step.copied { 0 } else { batch - 1 }).enumerate() {
-            gather.row(candidate, row).map_err(Error::Gather)?;
+            // This proposal input is also the input of target frame j.
+            let staged = gather.stage_row(candidate, &mut frames[j], row)
+                .map_err(Error::Gather)?;
             candidate = u32::MAX;
-            step.predict_ns[j] = bs_mtp_step(draft, (at + j) as u32, 0, row.as_ptr(),
+            step.predict_ns[j] = bs_mtp_step(draft, (at + j) as u32, 0, staged.as_ptr(),
                                             hc, &mut candidate, output.as_mut_ptr());
             if candidate >= VOCAB {
                 return Err(Error::InvalidToken);
@@ -383,7 +402,14 @@ unsafe fn run_inner<G: Gather>(
         // its causal prefix, including the seed and its own input token.
         inputs[at + 2..at + 1 + batch].copy_from_slice(&step.proposals[..batch - 1]);
         for (j, frame) in frames.iter_mut().take(batch).enumerate() {
-            gather.frame(&inputs[..at + 2 + j], frame).map_err(Error::Gather)?;
+            // Only full MTP proposal steps stage rows. Copied and serial
+            // blocks gather normally, including after a rejected suffix.
+            if !step.copied && j < batch - 1 {
+                gather.finish_staged_frame(&inputs[..at + 2 + j], frame)
+                    .map_err(Error::Gather)?;
+            } else {
+                gather.frame(&inputs[..at + 2 + j], frame).map_err(Error::Gather)?;
+            }
         }
         let after_gather = monotonic_ns();
         step.gather_ns = after_gather - after_draft;
