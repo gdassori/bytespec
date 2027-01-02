@@ -240,15 +240,17 @@ function engines(others, runs) {
   $("#engines").hidden = !others.length || !long;
   if ($("#engines").hidden) return;
   const link = o => `<a href="${o.url}">${esc(o.name)}</a>`;
-  $("#engine-bars").innerHTML = bars("Generating 64 tokens, one at a time", "tok/s, higher is better", [
-    ...(serial ? [{label: `ByteSpec ${pr(serial)}`, value: serial.tok_s}] : []), ...others.map(o => ({label: link(o), value: o.generation_tok_s, old: true}))]);
+  const chart = (title, hint, value, get, digits) => bars(title, hint,
+    [{label: value[0], value: value[1]}, ...others.map(o => ({label: link(o), value: o[get], old: true}))].sort((a, b) => hint.includes("lower") ? a.value - b.value : b.value - a.value), digits);
+  $("#engine-bars").innerHTML = [
+    chart("Long test, generating 256 tokens", "tok/s, higher is better", [`ByteSpec #${long.pr}`, mid(long.decode_tok_s)], "long_decode_tok_s", 1),
+    chart("Long test, reading the prompt", "tok/s, higher is better", [`ByteSpec #${long.pr}`, mid(long.prefill_tok_s)], "long_prompt_tok_s", 1),
+    chart("Long test, wait for the first token", "seconds, lower is better", [`ByteSpec #${long.pr}`, mid(long.first_token_s)], "first_token_s", 1),
+    chart("Short test, generating 64 tokens", "tok/s, higher is better", [`ByteSpec ${pr(short)}`, short.tok_s], "decode_tok_s", 1)].join("");
   const row = (name, own, get) => `<tr><td>${name}</td>${[own, ...others.map(get)].map(x => `<td>${x ? fix(x, 1) : '<span class="none">not measured</span>'}</td>`).join("")}</tr>`;
-  $("#engine-gaps").innerHTML = table(["tok/s", "ByteSpec", ...others.map(link)], [
-    row(`Generating 64 tokens with the draft model (${pr(short)})`, short.tok_s, () => 0),
-    row(`Generating ${long.decode_tokens} tokens after a long prompt, with the draft model (#${long.pr})`, mid(long.decode_tok_s), () => 0),
-    row(`Reading a prompt of ${fix(long.prompt_tokens, 0)} tokens (#${long.pr})`, mid(long.prefill_tok_s), () => 0),
-    row(`Reading a prompt of ${others[0].prompt_tokens} tokens`, 0, o => o.prompt_tok_s),
-    row("Reading a prompt of 64 tokens", 0, o => o.short_prompt_tok_s)]);
+  $("#engine-serial").innerHTML = table(["tok/s", "ByteSpec", ...others.map(link)], [
+    row(`Generating 64 tokens without the draft model${serial ? ` (ByteSpec ${pr(serial)})` : ""}`, serial && serial.tok_s, o => o.serial_tok_s)]);
+  $("#engine-settings").textContent = others.map(o => `${o.name}: ${o.settings}`).join(". ") + ".";
   const mark = x => x ? `<td class="yes"><span aria-hidden="true">✓</span><span class="sr">yes</span></td>` : `<td class="no"><span aria-hidden="true">✗</span><span class="sr">no</span></td>`;
   $("#engine-features").innerHTML = table(["Feature", "ByteSpec", "llama.cpp, Vulkan", "llama.cpp, processor"],
     FEATURES.map(([name, ...has]) => !has.length ? `<tr class="group"><th colspan="4" scope="colgroup">${name}</th></tr>` : `<tr><td>${name}</td>${has.map(mark).join("")}</tr>`));

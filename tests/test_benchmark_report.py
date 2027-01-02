@@ -206,8 +206,12 @@ class LongRunTest(unittest.TestCase):
         for source, engine in zip(curated["other_engines"], build.other_engines(curated)):
             self.assertIn(str(source["run"]), curated["excluded"])
             self.assertNotIn(source["run"], short)
-            self.assertGreater(engine["prompt_tokens"], 0)
-            self.assertGreater(engine["short_prompt_tok_s"], 0)
+            for key in ("serial_tok_s", "decode_tok_s", "long_decode_tok_s"):
+                self.assertGreater(engine[key], 0)
+            # The long test has the same size in both programs.
+            self.assertEqual([(r["prompt_tokens"], r["decode_tokens"]) for r in curated["long_runs"]],
+                             [(engine["prompt_tokens"], engine["decode_tokens"])] * len(curated["long_runs"]))
+            self.assertAlmostEqual(engine["prompt_tokens"] / engine["long_prompt_tok_s"], engine["first_token_s"], delta=0.01)
             self.assertIn(str(source["run"]), engine["url"])
         self.assertEqual(build.other_engines({}), [])
 

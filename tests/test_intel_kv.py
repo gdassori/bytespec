@@ -47,6 +47,9 @@ class IntelKV(unittest.TestCase):
         cls.execute = ct.CDLL(str(lib)).execute
         cls.execute.argtypes = [ct.c_uint32]*3 + [ct.c_void_p]*2
         cls.execute.restype = None
+        cls.execute_kv_prime = ct.CDLL(str(lib)).execute_kv_prime
+        cls.execute_kv_prime.argtypes = [ct.c_uint32, ct.c_void_p, ct.c_void_p]
+        cls.execute_kv_prime.restype = None
         cls.attention65 = ct.CDLL(str(lib)).attention65
         cls.attention65.argtypes = [ct.c_uint32]*2 + [ct.c_void_p]*2
         cls.attention65.restype = None
@@ -145,6 +148,48 @@ class IntelKV(unittest.TestCase):
                             value = sum(w*values[i+j] for w,i in zip(weights, offsets)) / mass
                             gate = arena[q+2*start+d+j]
                             self.assertAlmostEqual(a[y+start+j], value/(1+math.exp(-gate)), delta=2e-6)
+
+    def test_query_free_draft_prime_preserves_cache_and_only_cache(self):
+        # The production draft has 16 query heads, two KV heads and 256
+        # channels per head. Check rollback at several visible positions.
+        d, heads, kv, slots = 256, 16, 2, 65
+        stride = kv*d
+        for pos in (0, 1, 31, 63):
+            for compact in (0, 1):
+                with self.subTest(pos=pos, compact=compact):
+                    rng = random.Random(400 + pos)
+                    a = array("f", [pos, 0])
+
+                    def alloc(n):
+                        start = len(a)
+                        a.extend(rng.uniform(-1, 1) for _ in range(n))
+                        return start
+
+                    q, k, v = alloc(2*heads*d), alloc(stride), alloc(stride)
+                    qg, kg, rot = alloc(d), alloc(d), alloc(heads*d)
+                    kc, vc = alloc(slots*stride), alloc(slots*stride)
+                    alloc(17)
+                    p = (ct.c_uint32 * 32)(q, k, v, qg, kg, rot, kc, vc,
+                        d, heads, kv, 64, bits(1e7), bits(1e-6), compact)
+                    control = a[:]
+                    self.execute(11, heads+kv, 1, control.buffer_info()[0], p)
+
+                    # Omitted query data may be stale or uninitialized after
+                    # rollback. The repair must never consume or alter it.
+                    for start, n in ((q, 2*heads*d), (qg, d), (rot, heads*d)):
+                        a[start:start+n] = array("f", [float("nan")])*n
+                    before = a.tobytes()
+                    self.execute_kv_prime(kv, a.buffer_info()[0], p)
+                    expected = bytearray(before)
+                    control_bytes = control.tobytes()
+                    row_bytes = stride*(2 if compact else 4)
+                    for cache in (kc, vc):
+                        start = 4*cache + pos*row_bytes
+                        end = start + row_bytes
+                        expected[start:end] = control_bytes[start:end]
+                        self.assertNotEqual(before[start:end], control_bytes[start:end])
+                    self.assertEqual(a.tobytes(), expected,
+                                     "KV repair differs or overwrites non-KV data")
 
     def test_first_position_and_final_pair(self):
         for pos, batch in ((0, 1), (63, 2)):
