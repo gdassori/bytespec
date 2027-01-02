@@ -238,6 +238,8 @@ function trends() {
 function engineSizes(sizes) {
   if (!sizes) return;
   $("#size-link").href = sizes.url;
+  $("#size-own-link").href = sizes.bytespec_url;
+  $("#size-own-link").textContent = `the long test of #${sizes.bytespec_pr}`;
   const cells = values => (values || [null, null, null]).map((x, i) => `<td>${x == null ? '<span class="none">–</span>' : fix(x, i === 1 && x < 10 ? 2 : 1)}</td>`).join("");
   $("#engine-sizes").innerHTML = table(["Test", "ByteSpec: prompt, tok/s", "First token, s", "Generation, tok/s", "Processor: prompt, tok/s", "First token, s", "Generation, tok/s", "Vulkan: prompt, tok/s", "First token, s", "Generation, tok/s"],
     sizes.rows.map(r => `<tr><td>${esc(r.test)}</td>${cells(r.bytespec)}${cells(r.processor)}${cells(r.vulkan)}</tr>`));

@@ -148,6 +148,7 @@
   ],
   "engine_sizes": {
     "run": 53252864085,
+    "bytespec_run": 53263507484,
     "trials": 3,
     "rows": [
       {"test": "Short test: 64 tokens, no prompt", "processor": [null, null, 37.4], "vulkan": [null, null, 24.2]},

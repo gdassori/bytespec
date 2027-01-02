@@ -114,7 +114,12 @@ def other_engines(curated):
 def engine_sizes(curated):
     """One session of the other programs on more prompt sizes and a chat, entered by hand."""
     sizes = curated.get("engine_sizes")
-    return sizes and {**{k: v for k, v in sizes.items() if k != "run"}, "url": f"{PRIVATE}/actions/runs/{sizes['run']}"}
+    if not sizes:
+        return sizes
+    # The ByteSpec cells are fixed numbers, so they name their own run and not the latest one.
+    pr, = (r["pr"] for r in curated["long_runs"] if r["run"] == sizes["bytespec_run"])
+    return {**{k: v for k, v in sizes.items() if k not in ("run", "bytespec_run")}, "bytespec_pr": pr,
+            "url": f"{PRIVATE}/actions/runs/{sizes['run']}", "bytespec_url": f"{PRIVATE}/actions/runs/{sizes['bytespec_run']}"}
 
 
 def build(records, output):
