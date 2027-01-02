@@ -57,13 +57,13 @@ BS_Q8_INLINE uint bs_q8_signed(uint digits, int pentary) {
     return ((digits | 0x80808080u) - (pentary ? 0x02020202u : 0x01010101u)) ^ 0x80808080u;
 }
 
-// The weights of the digits 4*half to 4*half + 3 of one lane code.
-BS_Q8_INLINE uint bs_q8_weights(uint code, uint half, int pentary) {
-    uint d = (code >> (8*half)) & 0xffu;
+// The weights of the digits 4*side to 4*side + 3 of one lane code.
+BS_Q8_INLINE uint bs_q8_weights(uint code, uint side, int pentary) {
+    uint d = (code >> (8*side)) & 0xffu;
     d = (d | (d << 12)) & 0x000f000fu;
     d = (d | (d << 6)) & 0x03030303u;
     if (pentary) {
-        uint t = (code >> (16 + 4*half)) & 0xfu;
+        uint t = (code >> (16 + 4*side)) & 0xfu;
         t = (t | (t << 7) | (t << 14) | (t << 21)) & 0x01010101u;
         d |= t << 2;
     }

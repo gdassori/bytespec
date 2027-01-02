@@ -11,7 +11,6 @@
 // `b` is one weight row: each of the eight lanes owns a row of the expert
 // and decodes those 32 weights. M is the number of chains, 1, 2, 4 or 8.
 #ifndef BS_MAT_TEST
-#pragma OPENCL EXTENSION cl_intel_subgroup_matrix_multiply_accumulate : enable
 BS_Q8_INLINE void bs_mm_step(const uint *x, const uint *w, int *acc, const uint n) {
     const int8 b = (int8)((int)w[0], (int)w[1], (int)w[2], (int)w[3], (int)w[4], (int)w[5], (int)w[6], (int)w[7]);
     if (n == 1) {
@@ -66,12 +65,12 @@ BS_Q8_INLINE void bs_mm_row(global float *a, global const uint *p,
         const float scale = pentary ? bs_half_load(gs + 2*b) : bs_t3_scale(gs[b]);
         const float up_scale = pentary ? bs_half_load(us + 2*b) : bs_t3_scale(us[b]);
         #pragma unroll
-        for (uint half = 0; half < 2; ++half) {
+        for (uint side = 0; side < 2; ++side) {
             uint cg[4], cu[4], tg[4] = {0, 0, 0, 0}, tu[4] = {0, 0, 0, 0};
             #pragma unroll
             for (uint c = 0; c < 4; ++c) {
-                cg[c] = *(global const uint *)(gate + bytes*b + 16*half + 4*c);
-                cu[c] = *(global const uint *)(up + bytes*b + 16*half + 4*c);
+                cg[c] = *(global const uint *)(gate + bytes*b + 16*side + 4*c);
+                cu[c] = *(global const uint *)(up + bytes*b + 16*side + 4*c);
                 if (pentary) {
                     tg[c] = *(global const uint *)(gate + bytes*b + 32 + 4*c);
                     tu[c] = *(global const uint *)(up + bytes*b + 32 + 4*c);
@@ -79,7 +78,7 @@ BS_Q8_INLINE void bs_mm_row(global float *a, global const uint *p,
             }
             #pragma unroll
             for (uint pair = 0; pair < 2; ++pair) {
-                const uint j = 4*half + 2*pair;
+                const uint j = 4*side + 2*pair;
                 uint wg[8], wu[8], x[8];
                 #pragma unroll
                 for (uint c = 0; c < 4; ++c) {
@@ -94,10 +93,10 @@ BS_Q8_INLINE void bs_mm_row(global float *a, global const uint *p,
                 bs_mm_step(x, wg, ag, n);
                 bs_mm_step(x, wu, au, n);
             }
-            if (wide && !half) continue;
+            if (wide && !side) continue;
             #pragma unroll
             for (uint t = 0; t < n; ++t) {
-                const float sx = s[src[t]*32 + 2*b + half];
+                const float sx = s[src[t]*32 + 2*b + side];
                 sg[t] = fma((float)ag[t], sx*scale, sg[t]);
                 su[t] = fma((float)au[t], sx*up_scale, su[t]);
                 ag[t] = au[t] = 0;
