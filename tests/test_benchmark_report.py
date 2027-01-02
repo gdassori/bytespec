@@ -222,8 +222,8 @@ class LongRunTest(unittest.TestCase):
         self.assertIn(str(curated["engine_sizes"]["run"]), sizes["url"])
         self.assertNotIn("run", sizes)
         for row in sizes["rows"]:
-            for side in ("processor", "vulkan"):
-                self.assertTrue(row[side] is None or len(row[side]) == 3)
+            for side in ("bytespec", "processor", "vulkan"):
+                self.assertTrue(row.get(side) is None or len(row[side]) == 3)
         for answer in sizes["agreement"]:
             self.assertLessEqual(answer["same"], answer["of"])
         self.assertIsNone(build.engine_sizes({}))
