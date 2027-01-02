@@ -301,10 +301,13 @@ impl Target {
         if window {
             // Rows above every constant and state of the other programs.
             let (states, used) = (b.r.arena.states().len(), b.r.arena.initial().len());
-            wide_hidden = b.r.arena.reserve(8192*WINDOW)?;
-            wide_lookup = b.r.arena.reserve(2048*WINDOW)?;
+            // The rows and the scratch of 16 positions need room in the arena.
+            let room = |e: io::Error| io::Error::new(e.kind(), format!(
+                "the prompt list for {WINDOW} positions does not fit the arena or is not valid: {e}"));
+            wide_hidden = b.r.arena.reserve(8192*WINDOW).map_err(room)?;
+            wide_lookup = b.r.arena.reserve(2048*WINDOW).map_err(room)?;
             (b.hidden, b.lookup) = (wide_hidden, wide_lookup);
-            wide = b.record(WINDOW as u32, false)?;
+            wide = b.record(WINDOW as u32, false).map_err(room)?;
             if n!=b.r.weights.len() || states!=b.r.arena.states().len()
                 || b.r.arena.initial().len()!=used+(8192+2048)*WINDOW { return Err(bad()); }
         }
