@@ -935,84 +935,25 @@ The list has no number of its own in the ABI. TG64 sessions do not record it.
 That arm also uses the pooled draft weights. They are packed before the clock starts.
 The device ran this path with the `overlap` list. The narrow list has not run with a prompt yet.
 
-## Attention kernels for long contexts
+## Shared memory rate
 
-`op12` is the only kernel whose work grows with the context. `op13`
-writes one PLE row, `op14` reads a fixed number of taps and `op11` appends
-one row. On the host only the range check of the token prefix grows, one
-comparison per token and frame, outside the queue time. The draft runs
-`op12` too, on one layer and one position, and keeps it.
+`bytespec-shared-rate` (`shared_rate.c`) asks one question: how fast do the
+GPU and the processor read the same RAM when they run together? Splitting a
+verification between them can only pay if the sum is clearly above the GPU
+alone. The GPU reads 256 MiB with `stream_read`. Each of 1, 2, 4 or 6
+processor threads reads its own 128 MiB with AVX2, on the fastest processors
+first. The submitting thread has a processor of its own, the next
+one in that order. With six fast cores that is a slow one, in every case and
+in the GPU baseline too. The output lists the processors and their top clocks.
 
-An attention layer has 16 query heads, two KV heads and 256 channels per
-head. `op12` runs 16 workgroups of 128 lanes per position of a block, one
-per query head. For `n` visible positions a workgroup loads `256*n` key
-elements and `256*n` value elements, one element per lane and load, and
-one lane scans the `n` scores for the peak. Eight query heads share a KV
-head and the three positions of a block read almost the same rows, so a
-block loads every cached element 24 times. At 1,100 positions that is
-about 270 million element loads in ten layers, each with one multiply-add.
-The cache itself is small: ten layers hold 10,240 halves per position,
-20 KiB, so about 22 MB at 1,100 positions.
+Nine cases run in eight rounds with a rotating order: the GPU alone, the
+processor alone, and both. Every case lasts 250 ms, so the program takes
+about 25 s. Both sides check what they read. The output is one JSON object
+with `gpu_rate` and `cpu_rate` in GB/s for each round. It needs no model and
+no runtime list uses it. No device has run it.
 
-The opt-in `attention` list (92) is the `narrow_block` list with two
-launches in the place of every `op12`, and a barrier between them. Both
-kernels are in attention.cl. They take the parameters of `op12`, read the
-same caches in the same layout and write the same output, so `op11`, the
-draft, the FP32 control and the one-position list do not change. A
-rejected position is overwritten as before: the kernels read no row past
-the positions that the block position may see. Scores live in a scratch of
-1.2 MiB outside the arena.
-
-- `attention_scores` runs one SIMD16 subgroup per 16 context positions,
-  position of the block and KV head. Its lanes are 16 consecutive
-  positions. A step of 16 columns gathers 16 key elements per lane and
-  reads the same columns of eight queries with eight block reads. Each key
-  element then feeds the serial sums of the eight query heads.
-- `attention_values` runs on the grid of `op12`: eight subgroups per KV
-  head and position of the block, 32 channels each. It repeats the softmax
-  from the scores and reads each value row once, 64 bytes in one block
-  read, for eight query heads. Four rows are in flight at a time.
-
-Every float keeps the operand order of `op12`. A score is a serial sum
-over the 256 columns. The peak is a serial `fmax` over the positions: the
-scratch also holds the scores by position, so that lane `h` follows head
-`h`. The mass adds the positions in the 128 stripes of `op12`, eight
-registers of 16 lanes, and folds them with the tree of `bs_sum`. A value
-component is a serial sum over the positions. Products and sums share one
-expression as in `op12`, so the compiler contracts both alike, and the
-score scale is computed from `p[5]` before any test of it.
-
-`tests/test_intel_attention.py` runs both kernels on the CPU beside `op12`
-and compares the whole arena bit for bit: contexts of 1, 16, 64, 65, 127,
-128, 129, 1,000, 1,256 and 2,048 positions at each of the three positions
-of a block, FP16 and FP32 caches, signed zeros, subnormal halves,
-infinities, and stale rows after the block. The arena ends at an
-inaccessible page behind the last cache row, and so does the scratch.
-`tests/attention_record.c` records the list and its headless twin with
-driver stubs. A session selects the list with `Qkv::LongAttention`:
-`Session::generate` then prefills on the twin with the pooled draft, as
-for `narrow_mtp`.
-
-No device has compiled or run these kernels, so there is no timing and
-the build itself is untested. The CPU test does not contract products and
-cannot show what the device compiler does. The estimate below rests on
-run 53263507484, where a window of three prompt positions took 51.2 ms
-after 64 tokens and 57.6 ms after 1,000: about 14 us per window for every
-context position. If that slope is all `op12`, a block spends about 0.9 ms
-there at 65 positions, 7 ms at 500 and 15 ms at 1,100. The new kernels
-issue about 13 times fewer loads and move about 5 times fewer bytes, and
-the longest chain of dependent loads in a thread falls from about `5*n`
-to about `n/2`. They add ten launches and ten barriers per block. The
-guess is a saving of -0.3 to 0.6 ms per block at 65 positions, 3 to 6 ms
-at 500 and 7 to 13 ms at 1,100. The engine stops at 2,048 positions, so
-nothing can be said for 10,000.
-
-The milestone benchmark repeats each of its three trials on
-`Qkv::LongAttention`, in alternating order with the control. The tokens must
-equal the serial reference, and every block must equal the one of the
-control, its proposals and rejected winners included. Each trial adds one
-line, `attention trial=...`, with both speeds and the queue time of the
-decode blocks. The other lines do not change.
+The rates are those of plain reading without arithmetic. They are an upper
+limit for a split, not its speed.
 
 ## Milestone benchmark
 
@@ -1102,3 +1043,82 @@ Each record is one line of `key=value` pairs after its name:
   run can be missed, and other programs also change the value.
 
 The power and runtime guard still stops the worker 1200 s after admission.
+
+## Attention kernels for long contexts
+
+`op12` is the only kernel whose work grows with the context. `op13`
+writes one PLE row, `op14` reads a fixed number of taps and `op11` appends
+one row. On the host only the range check of the token prefix grows, one
+comparison per token and frame, outside the queue time. The draft runs
+`op12` too, on one layer and one position, and keeps it.
+
+An attention layer has 16 query heads, two KV heads and 256 channels per
+head. `op12` runs 16 workgroups of 128 lanes per position of a block, one
+per query head. For `n` visible positions a workgroup loads `256*n` key
+elements and `256*n` value elements, one element per lane and load, and
+one lane scans the `n` scores for the peak. Eight query heads share a KV
+head and the three positions of a block read almost the same rows, so a
+block loads every cached element 24 times. At 1,100 positions that is
+about 270 million element loads in ten layers, each with one multiply-add.
+The cache itself is small: ten layers hold 10,240 halves per position,
+20 KiB, so about 22 MB at 1,100 positions.
+
+The opt-in `attention` list (92) is the `narrow_block` list with two
+launches in the place of every `op12`, and a barrier between them. Both
+kernels are in attention.cl. They take the parameters of `op12`, read the
+same caches in the same layout and write the same output, so `op11`, the
+draft, the FP32 control and the one-position list do not change. A
+rejected position is overwritten as before: the kernels read no row past
+the positions that the block position may see. Scores live in a scratch of
+1.2 MiB outside the arena.
+
+- `attention_scores` runs one SIMD16 subgroup per 16 context positions,
+  position of the block and KV head. Its lanes are 16 consecutive
+  positions. A step of 16 columns gathers 16 key elements per lane and
+  reads the same columns of eight queries with eight block reads. Each key
+  element then feeds the serial sums of the eight query heads.
+- `attention_values` runs on the grid of `op12`: eight subgroups per KV
+  head and position of the block, 32 channels each. It repeats the softmax
+  from the scores and reads each value row once, 64 bytes in one block
+  read, for eight query heads. Four rows are in flight at a time.
+
+Every float keeps the operand order of `op12`. A score is a serial sum
+over the 256 columns. The peak is a serial `fmax` over the positions: the
+scratch also holds the scores by position, so that lane `h` follows head
+`h`. The mass adds the positions in the 128 stripes of `op12`, eight
+registers of 16 lanes, and folds them with the tree of `bs_sum`. A value
+component is a serial sum over the positions. Products and sums share one
+expression as in `op12`, so the compiler contracts both alike, and the
+score scale is computed from `p[5]` before any test of it.
+
+`tests/test_intel_attention.py` runs both kernels on the CPU beside `op12`
+and compares the whole arena bit for bit: contexts of 1, 16, 64, 65, 127,
+128, 129, 1,000, 1,256 and 2,048 positions at each of the three positions
+of a block, FP16 and FP32 caches, signed zeros, subnormal halves,
+infinities, and stale rows after the block. The arena ends at an
+inaccessible page behind the last cache row, and so does the scratch.
+`tests/attention_record.c` records the list and its headless twin with
+driver stubs. A session selects the list with `Qkv::LongAttention`:
+`Session::generate` then prefills on the twin with the pooled draft, as
+for `narrow_mtp`.
+
+No device has compiled or run these kernels, so there is no timing and
+the build itself is untested. The CPU test does not contract products and
+cannot show what the device compiler does. The estimate below rests on
+run 53263507484, where a window of three prompt positions took 51.2 ms
+after 64 tokens and 57.6 ms after 1,000: about 14 us per window for every
+context position. If that slope is all `op12`, a block spends about 0.9 ms
+there at 65 positions, 7 ms at 500 and 15 ms at 1,100. The new kernels
+issue about 13 times fewer loads and move about 5 times fewer bytes, and
+the longest chain of dependent loads in a thread falls from about `5*n`
+to about `n/2`. They add ten launches and ten barriers per block. The
+guess is a saving of -0.3 to 0.6 ms per block at 65 positions, 3 to 6 ms
+at 500 and 7 to 13 ms at 1,100. The engine stops at 2,048 positions, so
+nothing can be said for 10,000.
+
+The milestone benchmark repeats each of its three trials on
+`Qkv::LongAttention`, in alternating order with the control. The tokens must
+equal the serial reference, and every block must equal the one of the
+control, its proposals and rejected winners included. Each trial adds one
+line, `attention trial=...`, with both speeds and the queue time of the
+decode blocks. The other lines do not change.
