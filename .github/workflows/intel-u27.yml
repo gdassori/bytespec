@@ -131,6 +131,10 @@ jobs:
             -lm -o down_record
           ./down_record
           cc -std=c11 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror -fopenmp \
+            -ffunction-sections -fdata-sections -Wl,--gc-sections "$root/tests/prefetch_record.c" \
+            -lm -o prefetch_record
+          ./prefetch_record
+          cc -std=c11 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror -fopenmp \
             -ffunction-sections -fdata-sections -Wl,--gc-sections "$root/tests/mtp_host.c" \
             -lm -o mtp_host
           PYTHONPATH="$GITHUB_WORKSPACE:$GITHUB_WORKSPACE/tests" python3 -B -c \
@@ -152,7 +156,8 @@ jobs:
           # Report only. A "t" after the element count is a block load, no
           # "t" is a gather. The compiler metadata lists the register count
           # and, when a kernel needs them, its spill size and scratch buffers.
-          for kernel in dense3 dense3_block dense3_split router3 router3_block; do
+          # prefetch_lines has no arithmetic: it must keep its loads and its store.
+          for kernel in dense3 dense3_block dense3_split router3 router3_block prefetch_lines; do
             awk -v kernel="$kernel" '
               /load\.[a-z]+\.d[0-9]+/ { if (match($0, /load\.[a-z]+\.d[0-9]+(x[0-9]+t?)?/)) loads[substr($0, RSTART, RLENGTH)]++ }
               END { for (name in loads) printf "%s: %d %s\n", kernel, loads[name], name }
