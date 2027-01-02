@@ -36,6 +36,7 @@ extern "C" {
     fn bs_record(engine: *mut c_void, variant: u32, count: u32, program: *const Command) -> u32;
     fn bs_mtp_record_both(engine: *mut c_void, prime: u32, count: u32, program: *const Command) -> u32;
     fn bs_reset(engine: *mut c_void, initial: *const f32, count: usize, variant: u32);
+    fn bs_mtp_prepare_pool(engine: *mut c_void) -> usize;
     fn bs_mtp_reset_mode(engine: *mut c_void, initial: *const f32, count: usize, quad: u32);
     fn bs_frames(engine: *mut c_void, bytes: u32) -> *mut u8;
     fn bs_context(engine: *mut c_void, rows: u32, extra: u32);
@@ -162,11 +163,22 @@ impl<'a> Session<'a> {
 
     pub fn paired_trial<G: Gather>(&mut self, gather: &mut G, wg32: bool) -> Result<Trial, Error<G::Error>> {
         let variant = if wg32 { TRIPLE_GU_WG32 } else { TRIPLE_DELTA_MIXER };
-        self.run_variant(gather, variant)
+        self.run_variant(gather, variant, 1)
     }
 
     pub fn qkv_trial<G: Gather>(&mut self, gather: &mut G, mode: Qkv) -> Result<Trial, Error<G::Error>> {
-        self.run_variant(gather, mode as u32)
+        self.run_variant(gather, mode as u32, 1)
+    }
+
+    /// Materialize both pooled draft lists outside the timing interval.
+    pub fn prepare_mtp_pool(&mut self) -> usize {
+        unsafe { bs_mtp_prepare_pool(self.draft.0.as_ptr()) }
+    }
+
+    /// Identical target schedule to Overlap. Only the draft bindings differ.
+    pub fn pooled_mtp_trial<G: Gather>(&mut self, gather: &mut G) -> Result<Trial, Error<G::Error>> {
+        self.prepare_mtp_pool();
+        self.run_variant(gather, Qkv::Overlap as u32, 2)
     }
 
     /// Prefill `prompt` through the verifier lists, then decode `count`
@@ -189,14 +201,14 @@ impl<'a> Session<'a> {
         }
     }
 
-    fn run_variant<G: Gather>(&mut self, gather: &mut G, variant: u32) -> Result<Trial, Error<G::Error>> {
+    fn run_variant<G: Gather>(&mut self, gather: &mut G, variant: u32, draft_mode: u32) -> Result<Trial, Error<G::Error>> {
         let target = self.target.0.as_ptr();
         let draft = self.draft.0.as_ptr();
         // The two distinct synchronous engines own their ingress buffers.
         // The exclusive session borrow keeps both alive until decode returns.
         unsafe {
             bs_reset(target, self.initial.as_ptr(), self.initial.len(), variant);
-            bs_mtp_reset_mode(draft, self.mtp_initial.as_ptr(), self.mtp_initial.len(), 1);
+            bs_mtp_reset_mode(draft, self.mtp_initial.as_ptr(), self.mtp_initial.len(), draft_mode);
             let frames = bs_frames(target, size_of::<[Frame; 3]>() as u32).cast::<[Frame; 3]>();
             let row = bs_frames(draft, size_of::<Row>() as u32).cast::<Row>();
             assert!(!frames.is_null() && !row.is_null());

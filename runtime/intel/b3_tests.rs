@@ -31,6 +31,7 @@ struct Mock {
     cursor: u32,
     calls: Vec<(u32, u32, u32, i32)>,
     bad: bool,
+    pooled: bool,
 }
 
 #[no_mangle]
@@ -260,13 +261,25 @@ unsafe extern "C" fn bs_mtp_record_both(e: *mut c_void, prime: u32, count: u32, 
 unsafe extern "C" fn bs_reset(e: *mut c_void, _: *const f32, _: usize, arm: u32) {
     let m = &mut *e.cast::<Mock>();
     m.cursor = 0;
+    LAST_TARGET_MODE.store(arm as usize, Ordering::Relaxed);
     m.bad = !matches!(arm,66|68|84|85|86) || m.recorded != [(2, 2), (4, 2), (66, 3), (68, 3), (84, 3), (85, 3), (86, 3)];
+}
+
+static LAST_DRAFT_MODE: AtomicUsize = AtomicUsize::new(0);
+static LAST_TARGET_MODE: AtomicUsize = AtomicUsize::new(0);
+
+#[no_mangle]
+unsafe extern "C" fn bs_mtp_prepare_pool(e: *mut c_void) -> usize {
+    let m = &mut *e.cast::<Mock>();
+    m.pooled = m.recorded == [(0, 41), (1, 12)];
+    if m.pooled { 4096 } else { 0 }
 }
 
 #[no_mangle]
 unsafe extern "C" fn bs_mtp_reset_mode(e: *mut c_void, _: *const f32, _: usize, quad: u32) {
     let m = &mut *e.cast::<Mock>();
-    m.bad = quad != 1 || m.recorded != [(0, 41), (1, 12)];
+    LAST_DRAFT_MODE.store(quad as usize, Ordering::Relaxed);
+    m.bad = !(quad == 1 || (quad == 2 && m.pooled)) || m.recorded != [(0, 41), (1, 12)];
 }
 
 #[no_mangle]
@@ -300,6 +313,13 @@ fn session_records_both_widths_resets_and_releases() {
     assert_eq!(teacher[1], 16);
     assert_eq!(teacher[63], teacher_replay.tokens[62]+1);
     let first = session.trial(&mut Source).unwrap();
+    assert_eq!(session.prepare_mtp_pool(), 4096);
+    let modes = || (LAST_TARGET_MODE.load(Ordering::Relaxed), LAST_DRAFT_MODE.load(Ordering::Relaxed));
+    let pooled = session.pooled_mtp_trial(&mut Source).unwrap();
+    assert_eq!(modes(), (85, 2));
+    let control = session.qkv_trial(&mut Source, engine::Qkv::Overlap).unwrap();
+    assert_eq!(modes(), (85, 1));
+    assert!(pooled.matches_replay(&control));
     let mut snapshot = Vec::new();
     assert!(session.state_matches(&[(2, 4)], &mut snapshot).unwrap());
     assert_eq!(snapshot, vec![42; 16]);
