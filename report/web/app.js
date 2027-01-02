@@ -307,8 +307,8 @@ function log() {
 function longTests(runs) {
   $("#long-test").hidden = !runs.length;
   if (!runs.length) return;
-  const top = Math.max(...runs.flatMap(r => r.section_tok_s));
-  $("#long-parts").innerHTML = `<div class="columns">${[0, 1, 2, 3].map(k => `<div><div class="pair">${runs.map((r, i) => `<span><b>${fix(r.section_tok_s[k], 1)}</b><i class="${i < runs.length - 1 ? "old" : ""}" style="height:${(r.section_tok_s[k] / top * 120).toFixed(1)}px"></i><small>#${r.pr}</small></span>`).join("")}</div><p>Part ${k + 1}</p></div>`).join("")}</div>`;
+  const parts = runs.filter(r => r.section_tok_s), top = Math.max(...parts.flatMap(r => r.section_tok_s));
+  $("#long-parts").innerHTML = `<div class="columns">${[0, 1, 2, 3].map(k => `<div><div class="pair">${parts.map((r, i) => `<span><b>${fix(r.section_tok_s[k], 1)}</b><i class="${i < parts.length - 1 ? "old" : ""}" style="height:${(r.section_tok_s[k] / top * 120).toFixed(1)}px"></i><small>#${r.pr}</small></span>`).join("")}</div><p>Part ${k + 1}</p></div>`).join("")}</div>`;
   $("#long").innerHTML = table(["Date", "PR", "Configuration", "Prompt, tok/s", "Wait for first token, s", "Generation, tok/s", "Whole test, s", "Proposals accepted", "Trials", "Log"], runs.map(r => `<tr><td>${day(r.date)}</td><td class="left"><a href="${r.code}">#${r.pr}</a></td><td class="left"><code>${esc(r.configuration)}</code></td>
     <td>${fix(mid(r.prefill_tok_s), 1)}</td><td><b>${fix(mid(r.first_token_s), 1)}</b></td><td><b>${fix(mid(r.decode_tok_s))}</b></td><td>${fix(mid(r.total_s), 1)}</td><td>${r.accepted} of ${r.proposals}</td><td>${r.decode_tok_s.length}</td><td><a href="${r.url}">Private</a></td></tr>`), [1, 2]);
 }
