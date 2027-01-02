@@ -1359,6 +1359,50 @@ no runtime list uses it. No device has run it.
 The rates are those of plain reading without arithmetic. They are an upper
 limit for a split, not its speed.
 
+## Processor split study
+
+GUI-165 asked whether the processor can take rows of a verification
+product, or whole experts, with the floats the GPU would store.
+`cpu_split.h` holds two AVX2 and FMA twins: `bs_cpu_dense3` for any row
+range of `dense3` or `dense3_signed`, and `bs_cpu_gu_row` for one ternary
+gate/up row of one token. No runtime list uses them.
+
+Two registers stand for the sixteen lanes. Each lane keeps its columns, a
+first plain product, seven fused multiply-adds, then one fused scaling per
+block in block order, with the scale widened as in `bs_half_load`. MXCSR
+stays at its default. `tests/test_intel_cpu_split.py` compares both
+layouts bit for bit with the CPU build of the kernels at any cut of the
+rows, with signed zeros, subnormal and overflowing sums, and checks that
+an unfused multiply-add and a swapped scale order are caught. Ternary
+products are exact, so an expert block sum does not depend on fusion.
+
+That build uses `fmaf` for the vISA multiply-add and adds the lane sums
+from lane 15 down to 0. It does not show that the device fuses, in which
+order its compiler reduces the sixteen lanes, or how it treats subnormals.
+No run has compared a GPU float with a host float, only tokens. The twins
+take the reduction order as an argument: the simulator's order or a
+halving tree. A device probe must pick one before any split.
+
+`tests/cpu_split_bench.c` times the twins on 256 MiB of weights with 1, 2,
+4 and 6 pinned threads, seven samples each. On a shared i7-11850H held at
+2.5 GHz, GCC 13.3 with `-O2`, the medians were, in giga-multiply-adds and
+weight GB per second:
+
+| Kernel | 1 | 2 | 4 | 6 threads |
+| --- | --- | --- | --- | --- |
+| `dense3_signed`, 2,048 x 12,288 | 10.1, 2.2 | 20.9, 4.5 | 42.2, 9.0 | 58.8, 12.6 |
+| `dense3`, 2,048 x 12,288 | 9.1, 1.9 | 18.5, 3.9 | 36.4, 7.8 | 50.0, 10.7 |
+| ternary gate/up, one token | 6.7, 1.7 | 13.7, 3.5 | 29.8, 7.7 | 34.9, 9.0 |
+
+These are not target-device rates. The rate scales with threads, so the
+arithmetic limits it, not the memory. Derived from the per-class times of
+run 53178768673, the GPU does about 280 giga-multiply-adds per second in
+the SSM QKV product (30 products in 8.0 ms) and about 300 in an expert
+gate/up launch (24 slots in 168 us). By estimate, not measurement, four
+fast cores of the target would add a fifth to a third of that before the
+GPU slows under the shared memory and power, and every split product cuts
+the command list at least once. The study therefore stops here.
+
 ## Milestone benchmark
 
 `bytespec-b3 <config> --milestone <prompt.u32> --decode 256` runs a manual
