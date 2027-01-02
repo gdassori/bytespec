@@ -1525,6 +1525,51 @@ follows `layers_shapes` and `wide_shapes_four arm=1` follows
 can be read apart. Down has never been probed with eight members. No
 device has run this.
 
+### Many positions of one expert
+
+`many_probe.c` asks whether an exact gate/up kernel costs less per chain
+when an expert serves 8, 16 or 32 positions (GUI-248). The expert product
+of the Vulkan back end without integer dot products works on a tile of
+rows by positions of one expert: per 32 columns its workgroup writes the
+weights, already multiplied by their scale, and the inputs of the
+positions into shared memory once, and each thread then repeats a
+multiply-add per row, position and column from there. So the decoding and
+the loads are shared and the arithmetic is not. Its scaled weights change
+the order of the scale, so they cannot be taken over.
+
+The probe is standalone and its kernels are in `many_probe.cl`, which no
+runtime list uses. Controls: the rows of `wide_gu` with items of four and
+of eight. Variants, both with every chain in the order of `bs_wide_row`:
+
+- `read8`: items of four. The weights of a block are decoded once into
+  registers and the chains take turns, each with one read of its 128
+  inputs of the block in place of eight, as `dense_w8` does for the dense
+  matrices.
+- `shared`: one item per expert in a list without gaps. A workgroup of
+  members/4 subgroups decodes the row once into 16 KiB of shared local
+  memory, and each subgroup serves four members with one read per block
+  and plane for its weights and one per chain for its inputs.
+
+Gathering the inputs of the members next to each other is not a variant:
+the widest read gives a lane eight words, which one chain already uses
+for its own block, so a gathered layout saves no read and costs a copy of
+every input per expert.
+
+Cases: ternary and five-level experts with distinct weights, windows of
+128, 512 and 1,024 positions, 4, 8, 16 and 32 members, 128 experts or as
+many as the window holds. The times are taken under continuous load with
+device timestamps, as in the sustained mode of the split probe. `gu` lines
+give the ticks of a launch and `chain_milliticks`, the median over the
+live chains. A `serial` line per case checks `many_serial`, one chain per
+subgroup, against the processor, and `wrong` of a `gu` line counts the
+words that differ from it in any bit. The `limit` lines apply the limit
+fixed before the run: at 1,024 positions with 32 members the better
+variant takes at most 0.7 of the time of the items of four, for both
+formats. The grouping is timed for no variant, and the list of `shared`
+spares it the visit of the slots that lead no item. An alarm ends the
+run after 170 s. `tests/many_probe_host.c` runs the kernel sources on a
+driver stub, barriers included. No device has run it.
+
 ## Processor split study
 
 GUI-165 asked whether the processor can take rows of a verification

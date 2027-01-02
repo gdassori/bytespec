@@ -149,6 +149,15 @@ jobs:
           grep -q '^gu levels=5 weights=cached positions=128 members=5 placement=packed slots=1024 items=128 live=640 computed=1024 padded=384 idle_slots=384 ' expert.txt
           WRONG_GPU=1 ./expert_probe_host > expert.txt
           test "$(grep -c '^gu .* wrong=0$' expert.txt)" = 0
+          cc -std=c11 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror -Wno-attributes -Wno-unknown-pragmas \
+            -fno-strict-aliasing "$root/tests/many_probe_host.c" -lm -o many_probe_host
+          ./many_probe_host > many.txt
+          test "$(grep -c '^gu .* wrong=0$' many.txt)" = 96 && test "$(grep -c '^serial .* wrong=0$' many.txt)" = 24
+          test "$(grep -c '^limit .* clean=1 ' many.txt)" = 2 && test "$(wc -l < many.txt)" = 123
+          WRONG_GPU=1 ./many_probe_host > many.txt
+          test "$(grep -c '^gu .* wrong=0$' many.txt)" = 0 && test "$(grep -c '^limit .* clean=0 pass=0$' many.txt)" = 2
+          WRONG_SERIAL=1 ./many_probe_host > many.txt
+          test "$(grep -c '^serial .* wrong=0$' many.txt)" = 0 && test "$(grep -c '^limit .* clean=0 pass=0$' many.txt)" = 2
           cc -std=c11 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror -pthread \
             "$root/tests/split_probe_host.c" -lm -o split_probe_host
           ./split_probe_host > split.txt
@@ -293,6 +302,38 @@ jobs:
             "$root/split_probe.c" target.o -lze_loader -lm -o bytespec-split-probe
           ldd ./bytespec-split-probe
           sha256sum ./bytespec-split-probe
+          # The probe of many positions has a module of its own: mat.cl and
+          # its kernels. The log gives their static counts and the metadata
+          # of the compiler. Only the device can show a time.
+          cat "$root/mat.cl" "$root/many_probe.cl" > many.cl
+          ocloc compile -file many.cl -device 12.74.4 -64 --format zebin -exclude_ir \
+            -options '-cl-std=CL2.0' -o many.bin
+          ocloc validate -file many.bin
+          ocloc disasm -file many.bin -dump many_disassembly
+          for kernel in many_control many_read8 many_shared16 many_shared128; do
+            awk -v kernel="$kernel" '
+              /(^|[[:space:]])mad[[:space:]]+\(16\|/ && /:f[[:space:]]/ { mad++ }
+              /(^|[[:space:]])(shl|shr|asr|and|or|add)[[:space:]]+\(/ { integer++ }
+              /(^|[[:space:]])sendg?s?c?[[:space:]]+\(/ { send++ }
+              END { printf "%s: %d lines, %d SIMD16 MAD, %d shift/logic/add, %d send\n",
+                           kernel, NR, mad, integer, send }
+            ' "many_disassembly/.text.$kernel.asm"
+            if [[ -s many_disassembly/.ze_info ]]; then
+              awk -v kernel="$kernel" '
+                /^ *- *name:/ { on = ($NF == kernel); seen += on }
+                on && /grf_count|spill_size|private_size|per_thread_memory_buffers|type: *scratch/ { $1 = $1; print kernel ": " $0 }
+                END { if (!seen) print kernel ": no compiler metadata found" }
+              ' many_disassembly/.ze_info
+            else
+              echo "$kernel: no compiler metadata found"
+            fi
+          done
+          ld -r -b binary many.bin -o many.o
+          objcopy --rename-section .data=.rodata,alloc,load,readonly,data,contents many.o
+          cc -std=c11 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror -Wl,-z,noexecstack \
+            "$root/many_probe.c" many.o -lze_loader -lm -o bytespec-many-probe
+          ldd ./bytespec-many-probe
+          sha256sum ./bytespec-many-probe
           # Keep the larger rollback arena and eight-position list out of the normal worker.
           mkdir verify8
           (
@@ -345,6 +386,12 @@ jobs:
         with:
           name: bytespec-expert-probe-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/intel-target/bytespec-expert-probe
+          if-no-files-found: error
+          retention-days: 3
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: bytespec-many-probe-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/intel-target/bytespec-many-probe
           if-no-files-found: error
           retention-days: 3
       - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
