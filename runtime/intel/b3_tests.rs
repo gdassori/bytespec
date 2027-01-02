@@ -33,6 +33,8 @@ struct Mock {
     bad: bool,
     pooled: bool,
     headless: u32,
+    /// Accept the serial tail at any cursor, not only at the end of TG64.
+    any_tail: bool,
 }
 
 #[no_mangle]
@@ -69,12 +71,14 @@ unsafe extern "C" fn bs_verify4(e: *mut c_void, batch: u32, drafts: *const u32, 
     let target = &mut *e.cast::<Mock>();
     let pos = target.cursor;
     let token = raw.cast::<u32>().read_unaligned();
+    let tail = if target.any_tail { batch == 1 } else { pos == 63 };
     let n = match pos {
-        0 | 63 => 1,
+        _ if tail => 1,
+        0 => 1,
         1 => 2,
         _ => 3,
     };
-    target.bad |= batch != if pos == 63 { 1 } else { 3 };
+    target.bad |= batch != if tail { 1 } else { 3 };
     target.bad |= drafts.is_null() != (batch == 1);
     for j in 0..batch as usize {
         let input = raw.add(j * 3456).cast::<u32>().read_unaligned();
@@ -178,6 +182,47 @@ fn prompt_prefill_commits_windows_and_primes_the_draft() {
                  &mut [[0; 3456]; 3], &mut [0; 1280], &mut gather, &[], 9, false)
     };
     assert!(matches!(empty, Err(Error::InvalidPrompt)));
+}
+
+// Three rounds must leave the same calls as one prompt that holds the whole
+// conversation, apart from how the inputs are grouped.
+#[test]
+fn a_conversation_reads_every_position_once() {
+    for count in [1, 2, 3, 7, 8, 9] {
+        let (mut target, mut draft) = (Mock { headless: 1, any_tail: true, ..Mock::default() }, Mock::default());
+        let (mut past, mut history, mut gather) = (Past::default(), Vec::new(), Prompted(Vec::new()));
+        for (i, round) in [&PROMPT[..], &[700, 800], &[900]].into_iter().enumerate() {
+            history.extend_from_slice(round);
+            let (calls, rows, held) = (target.calls.len(), draft.calls.len(), past.read);
+            let run = unsafe {
+                resume(ptr::from_mut(&mut target).cast(), ptr::from_mut(&mut draft).cast(),
+                       &mut [[0; 3456]; 3], &mut [0; 1280], &mut gather, &history, count, true, &mut past)
+            }.unwrap();
+            assert_eq!((run.first, run.tokens.len()), (round.last().unwrap() + 1, count));
+            assert_eq!(past.read, history.len() + count);
+            if i > 0 {
+                // The last token of the reply comes first, then the new ones.
+                let read: Vec<_> = target.calls[calls..].iter().map(|c| c.2).collect();
+                assert_eq!(read, history[held..]);
+                // The draft continues with the row of the last held position.
+                let (pos, prime, token, _) = draft.calls[rows];
+                assert_eq!((pos as usize, prime, token), (held - 1, 1, history[held]));
+            }
+            history.push(run.first);
+            history.extend_from_slice(&run.tokens);
+        }
+        // Every draft row up to the last held position has its final token.
+        assert!(!draft.bad);
+        for at in 0..past.read - 1 {
+            let last = draft.calls.iter().rev().find(|c| c.0 as usize == at).unwrap();
+            assert_eq!(last.2, history[at + 1], "row {at}, count {count}");
+        }
+        let stale = unsafe {
+            resume(ptr::from_mut(&mut target).cast(), ptr::from_mut(&mut draft).cast(), &mut [[0; 3456]; 3],
+                   &mut [0; 1280], &mut gather, &history[..past.read], count, true, &mut past)
+        };
+        assert!(matches!(stale, Err(Error::InvalidPrompt)));
+    }
 }
 
 // Headless windows change neither the tokens nor any draft call. Every
@@ -476,6 +521,17 @@ fn session_records_both_widths_resets_and_releases() {
         assert!(run.tokens.is_empty() && run.steps.is_empty());
     }
     assert_eq!(session.reference(&mut Source, &PROMPT[..1], 0).unwrap(), [10]);
+    // A conversation resets the engines once and returns its transcript.
+    let rounds = [PROMPT.to_vec(), vec![700, 800]];
+    let (runs, transcript) = session.chat(&mut Source, &rounds, 9).unwrap();
+    assert_eq!((runs.len(), transcript.len()), (2, 8 + 2 * 10));
+    assert_eq!((runs[0].first, &runs[0].tokens[..], runs[1].first), (501, &PROMPTED[..], 801));
+    assert_eq!((&transcript[..6], transcript[6], &transcript[16..18]), (&PROMPT[..], 501, &[700, 800][..]));
+    assert_eq!((ARM.load(Ordering::Relaxed), LAST_DRAFT_MODE.load(Ordering::Relaxed)), (88, 2));
+    for (rounds, count) in [(vec![], 9), (vec![vec![]], 9), (vec![vec![100]], 0), (vec![vec![100; 123]], 9)] {
+        assert!(matches!(session.chat(&mut Source, &rounds, count), Err(Error::InvalidPrompt)));
+    }
+    SKIPPED.store(0, Ordering::Relaxed);
     assert!(matches!(session.reference(&mut Source, &[], 9), Err(Error::InvalidPrompt)));
     assert!(matches!(session.reference(&mut Source, &PROMPT, 126), Err(Error::InvalidPrompt)));
     assert!(matches!(session.generate(&mut Source, engine::Qkv::Control, &[], 9), Err(Error::InvalidPrompt)));

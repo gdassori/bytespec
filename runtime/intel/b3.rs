@@ -110,7 +110,31 @@ pub unsafe fn generate<G: Gather>(
     row: &mut Row, gather: &mut G, prompt: &[u32], count: usize,
     headless: bool,
 ) -> Result<Run, Error<G::Error>> {
-    run_inner(target,draft,frames,row,gather,prompt,count,headless,None)
+    run_inner(target,draft,frames,row,gather,prompt,count,headless,None,None)
+}
+
+/// Where a conversation stands: how many context positions both engines hold,
+/// and the verified state of the last one. The default is an empty context.
+#[derive(Default)]
+pub struct Past {
+    pub read: usize,
+    state: Vec<f32>,
+}
+
+/// As `generate`, but keep what the engines have already read. `history` is the
+/// whole conversation: every earlier prompt and reply, then the new tokens.
+/// The last token of a reply was never an input, so it is read here.
+///
+/// # Safety
+/// As for `generate`. Unless `past` is the default, the engines must be as the
+/// call that filled it left them, and `history` must start with its tokens.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn resume<G: Gather>(
+    target: *mut c_void, draft: *mut c_void, frames: &mut [Frame; 3],
+    row: &mut Row, gather: &mut G, history: &[u32], count: usize,
+    headless: bool, past: &mut Past,
+) -> Result<Run, Error<G::Error>> {
+    run_inner(target,draft,frames,row,gather,history,count,headless,None,Some(past))
 }
 
 /// Run one TG64 trial. Reset both engines before retrying any error.
@@ -131,7 +155,7 @@ unsafe fn decode_inner<G: Gather>(
     row: &mut Row, gather: &mut G, states: Option<&mut Vec<Hidden>>,
 ) -> Result<Trial, Error<G::Error>> {
     let Run { first, tokens, steps, elapsed_ns, warm_ns, start_ns, .. } =
-        run_inner(target,draft,frames,row,gather,&[SEED],COUNT,false,states)?;
+        run_inner(target,draft,frames,row,gather,&[SEED],COUNT,false,states,None)?;
     Ok(Trial { first, tokens: tokens.try_into().unwrap(), steps, elapsed_ns, warm_ns, start_ns })
 }
 
@@ -139,10 +163,12 @@ unsafe fn decode_inner<G: Gather>(
 unsafe fn run_inner<G: Gather>(
     target: *mut c_void, draft: *mut c_void, frames: &mut [Frame; 3],
     row: &mut Row, gather: &mut G, prompt: &[u32], count: usize,
-    headless: bool, mut states: Option<&mut Vec<Hidden>>,
+    headless: bool, mut states: Option<&mut Vec<Hidden>>, past: Option<&mut Past>,
 ) -> Result<Run, Error<G::Error>> {
     // The last prompt token sits at context position `base`.
     let base = prompt.len().checked_sub(1).ok_or(Error::InvalidPrompt)?;
+    let read = past.as_ref().map_or(0, |p| p.read);
+    if read > base { return Err(Error::InvalidPrompt); }
     let mut history: [Hidden; 3] = [[0.; 8192]; 3];
     let mut tentative: [Hidden; 2] = [[0.; 8192]; 2];
     let mut steps = Vec::with_capacity(count);
@@ -151,13 +177,19 @@ unsafe fn run_inner<G: Gather>(
     let warm = Instant::now();
     let mut inputs = vec![SEED; prompt.len() + count];
     inputs[..=base].copy_from_slice(prompt);
-    gather.frame(&inputs[..1], &mut frames[0]).map_err(Error::Gather)?;
-    let mut prefill_queue_ns =
-        bs_step(target, 1, u32::MAX, frames.as_ptr().cast(), &mut first, history.as_mut_ptr().cast());
+    let mut prefill_queue_ns = 0;
+    if let Some(past) = past.as_ref().filter(|p| p.read > 0) {
+        history[0].copy_from_slice(&past.state);
+    } else {
+        gather.frame(&inputs[..1], &mut frames[0]).map_err(Error::Gather)?;
+        prefill_queue_ns =
+            bs_step(target, 1, u32::MAX, frames.as_ptr().cast(), &mut first, history.as_mut_ptr().cast());
+    }
     let (mut draft_ns, mut late_draft_ns, mut first_token_ns) = (0, 0, None);
     // Prompt inputs are known, so whole windows commit. Draft row q pairs
     // the verified state of position q with prompt token q+1.
-    let (mut at, mut n, mut skip) = (0, 1, false);
+    // A resumed run starts at the draft row of the last position it holds.
+    let (mut at, mut n, mut skip) = (read.saturating_sub(1), 1, read > 0);
     loop {
         // A headless window has no prediction. The last window always has one.
         if !skip && first >= VOCAB {
@@ -210,6 +242,12 @@ unsafe fn run_inner<G: Gather>(
             step.proposals[j] = candidate;
             hc = output.as_ptr();
         }
+        // A single position asks for no proposal, so nothing fills its draft
+        // row. Only a conversation that continues will read that row.
+        if batch == 1 && past.is_some() {
+            gather.row(token, row).map_err(Error::Gather)?;
+            bs_mtp_step(draft, at as u32, 1, row.as_ptr(), hc, ptr::null_mut(), ptr::null_mut());
+        }
         let after_draft = monotonic_ns();
         step.draft_wall_ns = after_draft - before;
         // Overwrite rejected inputs at the committed cursor. Each frame sees
@@ -251,8 +289,13 @@ unsafe fn run_inner<G: Gather>(
         step.wall_ns = (monotonic_ns() - before) as u128;
         steps.push(step);
     }
+    let elapsed_ns = (monotonic_ns() - start_ns) as u128;
+    if let Some(past) = past {
+        past.read = base + 1 + count;
+        past.state = history[last].to_vec();
+    }
     Ok(Run { first, tokens, steps, warm_ns, start_ns, first_token_ns, prefill_queue_ns, draft_ns, late_draft_ns,
-             reset_ns: 0, elapsed_ns: (monotonic_ns() - start_ns) as u128 })
+             reset_ns: 0, elapsed_ns })
 }
 
 #[cfg(test)]
