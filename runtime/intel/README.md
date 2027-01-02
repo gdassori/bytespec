@@ -706,7 +706,8 @@ position. Prefill runs one verifier list per three prompt tokens.
 `bytespec-b3 <config> --milestone <prompt.u32> --decode 256` runs a manual
 long-context benchmark. Without these arguments the worker runs TG64 as
 before. The prompt file must hold exactly 4000 bytes: 1,000 little-endian
-u32 token IDs below the vocabulary size. No long run has been made on a
+u32 token IDs below the vocabulary size. `prompts/` holds source texts and
+the recipe to tokenize them. No long run has been made on a
 device yet, so there are no results.
 
 The run uses 1256 context positions: 1,000 for the prompt and 256 for the
@@ -734,6 +735,7 @@ Each record is one line of `key=value` pairs after its name:
     prefill   trial wall_ns queue_ns draft_ns tok_s first_token_ns
     decode    trial section start_token tokens wall_ns queue_ns accepted proposed tok_s
     total     trial decode_wall_ns decode_tok_s output_sha256 peak_rss_bytes
+    output    tokens ids
 
 - The prefill clock starts after both engines are reset and stops when the
   host knows the first token after the prompt. `wall_ns` is that interval
@@ -756,5 +758,7 @@ Each record is one line of `key=value` pairs after its name:
 - `output_sha256` covers the 257 tokens as little-endian u32.
   `peak_rss_bytes` is `VmHWM` after the trial. Model loading and the
   reference are outside all intervals.
+- `output` appears once, after the trials. `ids` holds the 257 generated
+  token IDs separated by commas, so the text can be decoded and read.
 
 The power and runtime guard still stops the worker 1200 s after admission.

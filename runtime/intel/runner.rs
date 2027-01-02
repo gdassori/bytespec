@@ -95,6 +95,7 @@ fn milestone(root: &std::path::Path, prompt: &[u32], prompt_sha256: &str) -> io:
         text += &milestone::records(trial, &run, &sha256(&milestone::output(&run))?, peak_rss()?);
         first.get_or_insert(run);
     }
+    if let Some(run) = &first { text += &milestone::output_record(run); }
     guard::finish(&core_guard,&table_guard)?;
     print!("{text}");
     Ok(())
