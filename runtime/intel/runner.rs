@@ -57,16 +57,18 @@ fn peak_rss() -> io::Result<u64> {
         .map(|kb| kb * 1024).ok_or_else(invalid)
 }
 
-/// 1,000 prompt tokens, then 256 decoded tokens on the overlap arm, three
-/// times. Nothing is printed unless every trial repeats the serial reference.
+/// 1,000 prompt tokens, then 256 decoded tokens on the fastest arm, three
+/// times, then the shorter prompts. Nothing is printed unless every trial
+/// repeats the serial reference.
 fn milestone(root: &std::path::Path, prompt: &[u32], prompt_sha256: &str) -> io::Result<()> {
-    use milestone::{DECODE, PROMPT};
+    use milestone::{DECODE, LENGTHS, PROMPT};
     // The last decoded token reads position 1255. No block looks further,
     // so the capacity is the exact number of visible positions.
     let capacity = (PROMPT + DECODE) as u32;
     let (core_guard,table_guard)=guard::admit(root)?;
     let core=&core_guard.file;
     let table=&table_guard.file;
+    let memory_before = guard::available_kib()?;
     let mut model = Model::load(&core, &table)?;
     model.gather.context(capacity as usize);
     let draft = Draft::load_context(&core, &model.core, capacity)?;
@@ -87,18 +89,23 @@ fn milestone(root: &std::path::Path, prompt: &[u32], prompt_sha256: &str) -> io:
                                  capacity,target.arena.extra())?
     };
     if session.device[0]!=0x8086 { return Err(invalid()); }
+    // Memory is sampled between the runs, never inside a timed interval.
+    let mut memory = vec![guard::available_kib()?];
     // The 65-token controls use the first slots of the long context.
     eprintln!("checking FP32 and FP16 controls");
     check_reference(&session.greedy(&mut model.gather,false).map_err(|_|invalid())?,FP32,"FP32 control")?;
     check_reference(&session.greedy(&mut model.gather,true).map_err(|_|invalid())?,FP16,"FP16 control")?;
     eprintln!("serial reference: {} one-position steps", PROMPT + DECODE);
-    let reference = session.reference(&mut model.gather, prompt, DECODE).map_err(|_| invalid())?;
+    let winners = session.serial_winners(&mut model.gather, prompt, DECODE).map_err(|_| invalid())?;
+    let reference = &winners[PROMPT - 1..];
+    memory.push(guard::available_kib()?);
     let mut text = milestone::header(prompt_sha256, capacity, target.top_k);
     let mut first = None;
     for trial in 0..3 {
         eprintln!("milestone trial {trial}");
-        let run = session.generate(&mut model.gather, Qkv::Overlap, prompt, DECODE).map_err(|_| invalid())?;
-        if let Err(reason) = milestone::check(&run, &reference, first.as_ref(), target.top_k as usize) {
+        let run = session.generate(&mut model.gather, Qkv::NarrowBlock, prompt, DECODE).map_err(|_| invalid())?;
+        memory.push(guard::available_kib()?);
+        if let Err(reason) = milestone::check(&run, reference, first.as_ref(), target.top_k as usize) {
             eprintln!("milestone trial {trial}: {reason}");
             return Err(invalid());
         }
@@ -106,6 +113,19 @@ fn milestone(root: &std::path::Path, prompt: &[u32], prompt_sha256: &str) -> io:
         first.get_or_insert(run);
     }
     if let Some(run) = &first { text += &milestone::output_record(run); }
+    for tokens in LENGTHS {
+        for trial in 0..3 {
+            eprintln!("prompt of {tokens} tokens, trial {trial}");
+            let run = session.generate(&mut model.gather, Qkv::NarrowBlock, &prompt[..tokens], 0).map_err(|_| invalid())?;
+            memory.push(guard::available_kib()?);
+            if let Err(reason) = milestone::check_length(&run, tokens, &winners) {
+                eprintln!("prompt of {tokens} tokens, trial {trial}: {reason}");
+                return Err(invalid());
+            }
+            text += &milestone::length_record(trial, tokens, &run);
+        }
+    }
+    text += &milestone::memory_record(memory_before, &memory).ok_or_else(invalid)?;
     guard::finish(&core_guard,&table_guard)?;
     print!("{text}");
     Ok(())

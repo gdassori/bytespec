@@ -31,11 +31,15 @@ fn hardware() -> io::Result<()> {
         || flags.peek().is_none() || flags.any(|l| ["avx2","bmi2","fma","f16c"].iter()
             .any(|&f| !l.split_whitespace().any(|word| word==f)))
         || thread::available_parallelism()?.get()<6 {return Err(denied());}
-    let mem=fs::read_to_string("/proc/meminfo")?;
-    let available=mem.lines().find(|l| l.starts_with("MemAvailable:"))
-        .and_then(|l| l.split_whitespace().nth(1)).and_then(|n| n.parse::<u64>().ok());
-    if available.unwrap_or(0)<14*1024*1024 {return Err(denied());}
+    if available_kib()?<14*1024*1024 {return Err(denied());}
     Ok(())
+}
+
+/// MemAvailable of the whole system.
+pub fn available_kib() -> io::Result<u64> {
+    let mem=fs::read_to_string("/proc/meminfo")?;
+    mem.lines().find(|l| l.starts_with("MemAvailable:"))
+        .and_then(|l| l.split_whitespace().nth(1)).and_then(|n| n.parse().ok()).ok_or_else(denied)
 }
 
 #[derive(PartialEq)]
