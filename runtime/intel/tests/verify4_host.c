@@ -6,7 +6,7 @@
 
 _Static_assert(ARENA == 66u*1024*1024, "Four recurrent state slots must fit");
 _Static_assert(GROUP_DOWN4 == 110 && GROUP_GU2_BLOCK == 111, "Expert kernel ABI changed");
-_Static_assert(MAT8_QUAD == 112 && DELTA16_B3 == 113 && TILE3_PLANES_BLOCK == 114 && GROUP_GU_WG32 == 115 && QKV4_ADJACENT == 116 && QKV4_STRIPED == 117 && QKV2_S3072 == 118 && QKV2_S6144 == 119 && MIX_S2048 == 120 && MIX_S4096 == 121 && GROUP_GU_S256 == 122 && DENSE3_BLOCK == 123 && ROUTER3_BLOCK == 124 && KERNELS == ROUTER3_BLOCK, "Draft kernel ABI changed");
+_Static_assert(MAT8_QUAD == 112 && DELTA16_B3 == 113 && TILE3_PLANES_BLOCK == 114 && GROUP_GU_WG32 == 115 && QKV4_ADJACENT == 116 && QKV4_STRIPED == 117 && QKV2_S3072 == 118 && QKV2_S6144 == 119 && MIX_S2048 == 120 && MIX_S4096 == 121 && GROUP_GU_S256 == 122 && DENSE3_BLOCK == 123 && ROUTER3_BLOCK == 124 && MTP_KV_PRIME_KERNEL == 127 && KERNELS == MTP_KV_PRIME_KERNEL, "Draft kernel ABI changed");
 _Static_assert(TILE3_QKV == 108 && TILE3_MIXER == 109, "Fixed kernel ABI changed");
 _Static_assert(REUSE_TRIPLE == 22 && REUSE_PAIR == 23, "Verification ABI changed");
 _Static_assert(TRIPLE_BASE == 24 && TRIPLE_DOWN2 == 25 && TRIPLE_SIGNED == 26 &&
@@ -32,7 +32,7 @@ _Static_assert(QUAD_DELTA == 32 && QUAD_BOTH == 33 && TRACE_QUAD_BOTH == 34 &&
                TRIPLE_QKV4_ADJACENT == 71 && TRIPLE_QKV4_STRIPED == 72 && TRIPLE_QKV2_S3072 == 73 && TRIPLE_QKV2_S6144 == 74 && TRIPLE_MIX_S2048 == 75 && TRIPLE_MIX_S4096 == 76 && TRIPLE_QGU_BLOCK == 77 && TRIPLE_QGU_S256 == 78 && TRIPLE_JOIN_SHARED == 79 && TRIPLE_JOIN_ALL == 80 && TRIPLE_POOL_UP == 81 && TRIPLE_POOL_BOTH == 82 && TRIPLE_POOL_SHARED == 83 && TRIPLE_POOL_SSM == 84 && TRIPLE_OVERLAP == 85 && TRIPLE_OVERLAP_ONCE == 86 && TRIPLE_POOL_ROUTER == 87 && TRIPLE_NARROW_BLOCK == 88 && TRIPLE_NARROW_ROUTER == 89 && LISTS == 90 && MTP_FULL == LISTS &&
                MTP_PRIME == LISTS+1 && MTP_QUAD_FULL == LISTS+2 &&
                MTP_QUAD_PRIME == LISTS+3 && MTP_POOL_FULL == LISTS+4 &&
-               MTP_POOL_PRIME == LISTS+5 && HEADLESS == LISTS+6 && ALL_LISTS == LISTS+7, "Quad and draft lists overlap");
+               MTP_POOL_PRIME == LISTS+5 && MTP_POOL_KV_PRIME == LISTS+6 && HEADLESS == LISTS+7 && ALL_LISTS == LISTS+8, "Quad and draft lists overlap");
 
 static Engine engine;
 static float arena[ARENA], hidden[4*HIDDEN+1];
@@ -1087,7 +1087,33 @@ static void router_pool_layout(void) {
               prepare_router_pool(&test, LAYERS, commands));
 }
 
+static void prime_layout(void) {
+    Engine e = {.hidden=2, .winners=9000};
+    Command c[MTP_PREFIX] = {0};
+    c[8].p[0] = c[9].p[0] = c[10].p[0] = 10000;
+    c[8].p[1] = c[11].p[0] = 13000;
+    c[9].p[1] = c[11].p[1] = 22000;
+    c[10].p[1] = c[11].p[2] = 23000;
+    c[11].p[4] = 24000;
+    c[11].p[5] = 25000;
+    c[11].p[6] = 30000;
+    c[11].p[7] = 30000 + SLOTS*512;
+    assert(mtp_prime_layout(&e, c));
+    c[9].p[0] = c[10].p[0] = c[8].p[0] = 13000;
+    assert(!mtp_prime_layout(&e, c));
+    c[9].p[0] = c[10].p[0] = c[8].p[0] = 10000;
+    c[11].p[5] = c[11].p[6];
+    assert(!mtp_prime_layout(&e, c));
+    c[11].p[5] = 25000;
+    c[11].p[14] = 1;
+    assert(!mtp_prime_layout(&e, c));
+    c[11].p[14] = 0;
+    c[11].p[1]++;
+    assert(!mtp_prime_layout(&e, c));
+}
+
 int main(void) {
+    prime_layout();
     router_pool_layout();
     overlap_rules();
     Matrix shared_gate = {.kind=66, .depth=1, .width=2048, .rows=512};
