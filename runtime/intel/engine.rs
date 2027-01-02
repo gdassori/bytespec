@@ -15,6 +15,7 @@ pub enum Qkv {
     PoolSsm = 84,
     Overlap = 85,
     NarrowBlock = 88,
+    NarrowSplit = 90,
     OverlapOnce = 86,
 }
 
@@ -41,6 +42,7 @@ pub enum PooledVerifier {
     Router,
     Narrow,
     NarrowRouter,
+    NarrowSplit,
 }
 
 extern "C" {
@@ -162,6 +164,7 @@ impl<'a> Session<'a> {
         for (variant, program) in [(TUNED,fp32.as_slice()),(KV16,main.program),(TRIPLE_DELTA_MIXER,verifier),(TRIPLE_GU_WG32,verifier),
                                    (Qkv::PoolSsm as u32, verifier), (Qkv::Overlap as u32, overlapped[0]),
                                    (Qkv::NarrowBlock as u32, overlapped[0]),
+                                   (Qkv::NarrowSplit as u32, overlapped[0]),
                                    (Qkv::OverlapOnce as u32, overlapped[1])] {
             let (raw, count) = (target.0.as_ptr(), program.len() as u32);
             let fused = if keep != 0 && variant == PREFILL {
@@ -228,6 +231,7 @@ impl<'a> Session<'a> {
             PooledVerifier::Router => POOL_ROUTER,
             PooledVerifier::Narrow => Qkv::NarrowBlock as u32,
             PooledVerifier::NarrowRouter => NARROW_ROUTER,
+            PooledVerifier::NarrowSplit => Qkv::NarrowSplit as u32,
         };
         self.prepare_mtp_pool();
         self.run_variant(gather, variant, 2)

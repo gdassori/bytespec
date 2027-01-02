@@ -675,6 +675,28 @@ checks that on the CPU. No device has run these kernels yet, so there is no
 timing. The hosted build prints the load messages of all four kernels. A
 gain needs fewer gathers than the control in the inner loop and no spills.
 
+### One subgroup per position for mixer down
+
+Mixer down is the only one of these projections that launches alone: the
+router and the shared gate and up already overlap each other and fill the
+hardware threads. The three positions of a row are separate outputs with
+separate sums, so they can run in different threads without any exchange
+of values. The opt-in `narrow_split` list is the `narrow_block` list with
+`dense3_split` on the 81 mixer down projections. Its grid has three Z
+layers, one per position, so 780 subgroups run instead of 260. Each one
+reads one input vector and repeats, for its position, the multiply-adds,
+scale order and reduction of `dense3`. The outputs are bitwise identical,
+and `tests/test_intel_narrow.py` also checks that seven injected faults
+are caught.
+
+The cost is that every subgroup unpacks the row again, so a launch
+requests each weight three times and decodes it three times. The kernel
+can only win if the 260 threads of the control leave execution units idle
+while they wait for loads. No device has run it. A split of a row by
+column blocks is not implemented: the scales must be applied in block
+order by one thread, and handing it the block sums of the other threads
+moves more bytes through shared local memory than the row has weights.
+
 ## Long contexts
 
 TG64 holds 65 context positions. `Target::load_context`, `Draft::load_context`

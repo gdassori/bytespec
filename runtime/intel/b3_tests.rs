@@ -322,9 +322,9 @@ unsafe extern "C" fn bs_reset(e: *mut c_void, _: *const f32, _: usize, arm: u32)
     m.cursor = 0;
     LAST_TARGET_MODE.store(arm as usize, Ordering::Relaxed);
     let n = if m.headless == 0 { 3 } else { m.headless + 11 };
-    let base = [(2, 2), (4, 2), (66, 3), (68, 3), (84, 3), (85, n), (88, n), (86, 3)];
+    let base = [(2, 2), (4, 2), (66, 3), (68, 3), (84, 3), (85, n), (88, n), (90, n), (86, 3)];
     let extra = m.recorded.strip_prefix(&base[..]);
-    m.bad = !matches!(arm,66|68|84|85|86|87|88|89) ||
+    m.bad = !matches!(arm,66|68|84|85|86|87|88|89|90) ||
         !(extra == Some(&[(87, 3), (89, 3)][..]) || (arm != 87 && arm != 89 && extra == Some(&[][..])));
 }
 
@@ -389,9 +389,12 @@ fn session_records_both_widths_resets_and_releases() {
     let narrow = session.qkv_trial(&mut Source, engine::Qkv::NarrowBlock).unwrap();
     assert_eq!(modes(), (88, 1));
     assert!(narrow.matches_replay(&control));
+    let split = session.qkv_trial(&mut Source, engine::Qkv::NarrowSplit).unwrap();
+    assert_eq!(modes(), (90, 1));
+    assert!(split.matches_replay(&control));
     assert!(router.matches_replay(&control));
-    use engine::PooledVerifier::{Narrow, NarrowRouter, Overlap, Router};
-    for (mode, target) in [(Router, 87), (NarrowRouter, 89), (Narrow, 88), (Overlap, 85), (NarrowRouter, 89)] {
+    use engine::PooledVerifier::{Narrow, NarrowRouter, NarrowSplit, Overlap, Router};
+    for (mode, target) in [(Router, 87), (NarrowRouter, 89), (Narrow, 88), (Overlap, 85), (NarrowSplit, 90), (NarrowRouter, 89)] {
         let run = session.pooled_trial(&mut Source, mode).unwrap();
         assert_eq!(modes(), (target, 2));
         assert!(run.matches_replay(&control));

@@ -1,19 +1,22 @@
-"""Bitwise controls for the block-read kernels of matrices with few rows."""
+"""Bitwise controls for the block-read and split kernels of matrices with few rows."""
 from array import array
 import ctypes as ct
 import math
 from pathlib import Path
 from random import Random
+import shutil
 import struct
 import subprocess
 import tempfile
 import unittest
 
 U, F = ct.c_uint32, ct.c_float
-DENSE3, DENSE3_BLOCK, ROUTER3, ROUTER3_BLOCK = range(4)
+DENSE3, DENSE3_BLOCK, ROUTER3, ROUTER3_BLOCK, DENSE3_SPLIT = range(5)
 # Signed zeros, subnormals and tiny values keep every sum finite. The large
 # values overflow some sums, which must then agree in their Inf or NaN bits.
 SMALL = (0.0, -0.0, 2**-149, -2**-149, 2**-127, 2**-126, -2**-126, 1e-30, -1e-30)
+# Zeros and subnormals only, so that sums and outputs are subnormal too.
+TINY = (0.0, -0.0, 2**-149, -2**-149, 2**-127, -2**-127, 2**-140)
 LARGE = (1e30, -1e30, 2**127, -(2 - 2**-23) * 2**127)
 HALF_EDGES = (0x0000, 0x8000, 0x0001, 0x8001, 0x03ff, 0x83ff, 0x0400, 0x8400, 0x7bff, 0xfbff)
 
@@ -40,27 +43,67 @@ def u27_rows(rng, width, rows):
     return bytes(raw)
 
 
+INTEL = Path(__file__).resolve().parents[1] / "runtime/intel"
+# Each fault changes one line of dense3_split or of its block helper.
+FAULTS = {
+    "scale order": ("    sum = fma(first, c.s0, sum);\n    return fma(second, c.s1, sum);",
+                    "    sum = fma(second, c.s1, sum);\n    return fma(first, c.s0, sum);"),
+    "unfused multiply-add": (
+        "first = bs_mad16(bs_u27_weight3(c.lo0, c.hi0, j, 0), as_float(a[j]), first);",
+        "first = bs_u27_weight3(c.lo0, c.hi0, j, 0) * as_float(a[j]) + first;"),
+    "column order": ("as_float(b[j]), second);", "as_float(b[j ^ 1]), second);"),
+    "one position for all": ("a + p[0] + position*width;", "a + p[0];"),
+    "no position guard": ("position >= 3 || ", ""),
+    "scales one pair early": ("scales + 2*(b + 2));", "scales + 2*b);"),
+    "last pair twice": ("sum = bs_u27_pair1_block(sum, x + 128*(blocks - 2), next);",
+                        "sum = bs_u27_pair1_block(sum, x + 128*(blocks - 4), next);"),
+}
+
+
+def build(folder, fault=None):
+    """Compile the host, optionally from a copy of the kernels with one fault.
+
+    A faulty copy is compiled without optimization, which is quicker and
+    gives the same FP32 results.
+    """
+    root = INTEL
+    if fault:
+        root = Path(folder) / "intel"
+        (root / "tests").mkdir(parents=True)
+        for name in ("pack.h", "mat.cl", "router.cl", "tests/mat_host.c", "tests/router_host.c",
+                     "tests/narrow_host.c"):
+            shutil.copy(INTEL / name, root / name)
+        source = (root / "mat.cl").read_text()
+        start = source.index("BS_MAT_INLINE float bs_u27_pair1_block")
+        end = source.index("// Two SIMD16 subgroups own four rows.")
+        old, new = FAULTS[fault]
+        if source[start:end].count(old) != 1:
+            raise ValueError(f"Fault {fault!r} does not apply")
+        (root / "mat.cl").write_text(source[:start] + source[start:end].replace(old, new) + source[end:])
+    lib = Path(folder) / "narrow.so"
+    subprocess.run(["cc", "-std=c11", "-O0" if fault else "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-attributes",
+                    "-Wno-unknown-pragmas", "-fno-strict-aliasing", "-fPIC", "-shared",
+                    str(root / "tests/narrow_host.c"), "-lm", "-o", str(lib)], check=True, timeout=60)
+    host = ct.CDLL(str(lib))
+    ptr = ct.c_void_p
+    for name, args, result in (
+            ("simulate_dense3", [ptr]*3, None), ("simulate_dense3_block", [ptr]*3, None),
+            ("simulate_dense3_split", [ptr]*3, None), ("simulate_triple", [ptr]*3, None),
+            ("simulate_router3", [ptr]*3, None), ("simulate_router3_block", [ptr]*3, None),
+            ("count_reads", [U, ptr, ptr, ptr, ptr], U), ("probe_narrow", [U, ptr, U, U], None),
+            ("half_widen_mismatches", [], U),
+            ("guarded", [U, ptr, ct.c_size_t, ptr, ptr, ct.c_size_t], ct.c_int)):
+        fn = getattr(host, name)
+        fn.argtypes, fn.restype = args, result
+    return host
+
+
 class NarrowTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        root = Path(__file__).resolve().parents[1] / "runtime/intel/tests"
         folder = tempfile.TemporaryDirectory()
         cls.addClassCleanup(folder.cleanup)
-        lib = Path(folder.name) / "narrow.so"
-        subprocess.run(["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-attributes",
-                        "-Wno-unknown-pragmas", "-fno-strict-aliasing", "-fPIC", "-shared",
-                        str(root / "narrow_host.c"), "-lm", "-o", str(lib)], check=True, timeout=60)
-        cls.host = ct.CDLL(str(lib))
-        ptr = ct.c_void_p
-        for name, args, result in (
-                ("simulate_dense3", [ptr]*3, None), ("simulate_dense3_block", [ptr]*3, None),
-                ("simulate_triple", [ptr]*3, None),
-                ("simulate_router3", [ptr]*3, None), ("simulate_router3_block", [ptr]*3, None),
-                ("count_reads", [U, ptr, ptr, ptr, ptr], U), ("probe_narrow", [U, ptr, U, U], None),
-                ("half_widen_mismatches", [], U),
-                ("guarded", [U, ptr, ct.c_size_t, ptr, ptr, ct.c_size_t], ct.c_int)):
-            fn = getattr(cls.host, name)
-            fn.argtypes, fn.restype = args, result
+        cls.host = build(folder.name)
 
     @staticmethod
     def dense(width, rows):
@@ -138,6 +181,93 @@ class NarrowTests(unittest.TestCase):
             expected[position*rows:(position+1)*rows] = [row + 2.5 for row in range(rows)]
             self.assertEqual(data[p[1]:p[1] + 3*rows], expected)
 
+    def split_mismatches(self, host, shapes=((8192, 260, "plain"), (8192, 256, "plain"))):
+        """Cases in which dense3_split and dense3 leave different arenas."""
+        rng = Random(1655)
+        failed = []
+        # Both mixer down shapes, then odd row counts, every admitted width,
+        # inputs that overflow and inputs of only zeros and tiny values.
+        for width, rows, mode in (*shapes, (8192, 3, "large"),
+                                  (4096, 5, "plain"), (2048, 7, "large"), (512, 9, "plain"),
+                                  (512, 1, "large"), (8192, 4, "tiny"), (512, 33, "tiny")):
+            p = self.dense(width, rows)
+            raw = u27_rows(rng, width, rows)
+            control = self.arena(rng, p, mode == "large")
+            if mode == "tiny":
+                control[p[0]:] = [rng.choice(TINY) for _ in range(3*width)]
+                # Scales below 2**-10 make the outputs subnormal as well.
+                raw = bytearray(raw)
+                for at in range(0, len(raw), width//128*82):
+                    for b in range(width//128):
+                        scale = rng.randrange(1, 0x1400) | rng.choice((0, 0x8000))
+                        struct.pack_into("<H", raw, at + 80*(width//128) + 2*b, scale)
+                raw = bytes(raw)
+            result = type(control).from_buffer_copy(control)
+            block = type(control).from_buffer_copy(control)
+            self.host.simulate_dense3(control, p, raw)
+            self.host.simulate_dense3_block(block, p, raw)
+            host.simulate_dense3_split(result, p, raw)
+            outputs = control[p[1]:p[1] + 3*rows]
+            self.assertEqual(all(map(math.isfinite, outputs)), mode != "large")
+            self.assertGreater(len(set(outputs)), 2*rows)
+            if mode == "tiny":
+                self.assertTrue(any(0 < abs(v) < 2**-126 for v in outputs))
+            self.assertTrue(bytes(control) == bytes(block))
+            self.assertEqual(bytes(control)[:4*p[1]], b"\xff" * (4*p[1]))
+            if bytes(control) != bytes(result):
+                failed.append((width, rows, mode))
+        return failed
+
+    def test_dense3_split_matches_dense3(self):
+        self.assertEqual(self.split_mismatches(self.host), [])
+
+    def test_dense3_split_faults_are_caught(self):
+        for fault in FAULTS:
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as folder:
+                self.assertNotEqual(self.split_mismatches(build(folder, fault), ()), [])
+
+    def test_dense3_split_keeps_signed_zeros(self):
+        # Code 0 is a weight of -13. With inputs of +0 every lane sum is -0
+        # after the first scale and +0 after the second, so a row of one
+        # block pair gives +0 and the sign of the scales decides nothing.
+        width, rows = 512, 4
+        p = self.dense(width, rows)
+        for scales, x, want in (((1.0, 1.0, 1.0, 1.0), 0.0, 0.0), ((-1.0, -1.0, -1.0, -1.0), -0.0, 0.0),
+                                ((1.0, 1.0, 1.0, 1.0), -0.0, 0.0), ((-1.0, 1.0, -1.0, 1.0), 0.0, 0.0)):
+            raw = bytearray(rows * 328)
+            for row in range(rows):
+                struct.pack_into("<4e", raw, row*328 + 320, *scales)
+            control = (F * (p[0] + 3*width))()
+            control[p[0]:] = [x] * (3*width)
+            result = type(control).from_buffer_copy(control)
+            self.host.simulate_dense3(control, p, bytes(raw))
+            self.host.simulate_dense3_split(result, p, bytes(raw))
+            self.assertTrue(bytes(control) == bytes(result))
+            self.assertEqual(struct.pack(f"<{3*rows}f", *control[p[1]:p[1] + 3*rows]),
+                             struct.pack("<f", want) * (3*rows))
+
+    def test_dense3_split_positions_are_independent(self):
+        # As for dense3_block: each Z layer sees only the vector of its position.
+        width, rows = 512, 5
+        p = self.dense(width, rows)
+        raw = bytearray(rows * 4 * 82)
+        for row in range(rows):
+            for b in range(4):
+                for lane in range(16):
+                    struct.pack_into("<I", raw, row*328 + 80*b + 4*lane, 0xdddddddd)
+                struct.pack_into("<e", raw, row*328 + 320 + 2*b, 1.0)
+            col = 101*row + 6
+            block, lane, j = col // 128, col % 16, col % 128 // 16
+            struct.pack_into("<I", raw, row*328 + 80*block + 4*lane, 0xdddddddd + (1 << (4*j)))
+        for position in range(3):
+            data = (F * (p[0] + 3*width))()
+            for row in range(rows):
+                data[p[0] + position*width + 101*row + 6] = row + 2.5
+            self.host.simulate_dense3_split(data, p, bytes(raw))
+            expected = [0.0] * (3*rows)
+            expected[position*rows:(position+1)*rows] = [row + 2.5 for row in range(rows)]
+            self.assertEqual(data[p[1]:p[1] + 3*rows], expected)
+
     def test_router3_block_matches_router3_and_triple(self):
         rng = Random(1651)
         p = self.router()
@@ -179,24 +309,25 @@ class NarrowTests(unittest.TestCase):
 
     def test_wrong_shapes_leave_the_output_untouched(self):
         rng = Random(1652)
+        dense_faults = ((2, 256), (2, 1024), (2, 2176), (2, 0), (3, 0), (3, 248321), (4, 2), (4, 4),
+                        (5, 64), (5, 68), (6, 1308), (6, 1316), (7, 8), (10, 1), (11, 0), (11, 2), (13, 1))
         cases = (
-            (DENSE3_BLOCK, self.host.simulate_dense3_block, self.dense(2048, 6),
-             ((2, 256), (2, 1024), (2, 2176), (2, 0), (3, 0), (3, 248321), (4, 2), (4, 4),
-              (5, 64), (5, 68), (6, 1308), (6, 1316), (7, 8), (10, 1), (11, 0), (11, 2), (13, 1))),
+            (DENSE3_BLOCK, self.host.simulate_dense3_block, self.dense(2048, 6), dense_faults),
+            (DENSE3_SPLIT, self.host.simulate_dense3_split, self.dense(2048, 6), dense_faults),
             (ROUTER3_BLOCK, self.host.simulate_router3_block, self.router(),
              ((2, 1024), (3, 1), (3, 255), (3, 257), (4, 2), (4, 4), (5, 0), (5, 66),
               (6, 4095), (6, 8192), (7, 8), (10, 1), (11, 2), (13, 1))))
         for kernel, simulate, p, faults in cases:
-            raw = u27_rows(rng, 2048, 6) if kernel == DENSE3_BLOCK else self.router_rows(rng)
+            raw = self.router_rows(rng) if kernel == ROUTER3_BLOCK else u27_rows(rng, 2048, 6)
             clean = self.arena(rng, p)
-            # Groups beyond the last row or in a second Z layer return at once.
+            # Groups beyond the last row or the last Z layer return at once.
             self.host.probe_narrow(kernel, p, p[3], 0)
-            self.host.probe_narrow(kernel, p, 0, 1)
+            self.host.probe_narrow(kernel, p, 0, 3 if kernel == DENSE3_SPLIT else 1)
             wrote = []
             for field, value in faults:
                 bad = type(p).from_buffer_copy(p)
                 bad[field] = value
-                if kernel == DENSE3_BLOCK and field == 2:
+                if kernel != ROUTER3_BLOCK and field == 2:
                     bad[6] = value//128*82
                 # A launch over the whole grid writes nothing.
                 data = type(clean).from_buffer_copy(clean)
@@ -218,9 +349,11 @@ class NarrowTests(unittest.TestCase):
         rng = Random(1653)
         for kernel, p in ((DENSE3_BLOCK, self.dense(8192, 5)), (DENSE3_BLOCK, self.dense(512, 3)),
                           (DENSE3_BLOCK, self.dense(2048, 2)), (DENSE3, self.dense(2048, 2)),
+                          (DENSE3_SPLIT, self.dense(8192, 5)), (DENSE3_SPLIT, self.dense(512, 3)),
                           (ROUTER3_BLOCK, self.router()), (ROUTER3, self.router())):
             with self.subTest(kernel=kernel, width=p[2]):
-                raw = (self.router_rows(rng) if kernel >= ROUTER3 else u27_rows(rng, p[2], p[3]))
+                raw = (self.router_rows(rng) if kernel in (ROUTER3, ROUTER3_BLOCK)
+                       else u27_rows(rng, p[2], p[3]))
                 data = self.arena(rng, p)
                 self.assertEqual(self.host.guarded(kernel, data, len(data), p, raw, len(raw)), 1)
                 # One byte less must fault, so the pages do guard the end.
@@ -240,6 +373,11 @@ class NarrowTests(unittest.TestCase):
                              16 * rows * pairs * 16)
             self.assertEqual(wide.value, 0)
             self.assertEqual(self.host.count_reads(DENSE3, data, p, raw, ct.byref(wide)), 0)
+            # Each position reads the codes again, and the activations of
+            # one block pair in two eight-word reads.
+            self.assertEqual(self.host.count_reads(DENSE3_SPLIT, data, p, raw, ct.byref(wide)),
+                             16 * rows * pairs * 4 * 3)
+            self.assertEqual(wide.value, 16 * rows * pairs * 2 * 3)
         # Per lane and block: one read of eight binary16 weights and three
         # eight-word activation reads, exactly as many as router3 issues.
         p = self.router()

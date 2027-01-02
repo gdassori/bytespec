@@ -613,6 +613,48 @@ kernel void dense3_block(global float *a, global const uint *p, global const uch
     }
 }
 
+// Opt-in B3 candidate for the mixer down projection, which launches alone
+// with one subgroup per row. Keep dense3_block as its control. The grid has
+// one Z layer per position, so three subgroups share a row and no value
+// crosses a thread. Each one unpacks the row again and keeps, for its own
+// position, the two MAD chains of bs_u27_pair3_block and its scale order.
+BS_MAT_INLINE float bs_u27_pair1_block(float sum, global const float *x, bs_u27_codes c) {
+    const uint8 a = intel_sub_group_block_read8((global const uint *)x);
+    const uint8 b = intel_sub_group_block_read8((global const uint *)x + 128);
+    float first = bs_u27_weight3(c.lo0, c.hi0, 0, 0) * as_float(a[0]);
+    float second = bs_u27_weight3(c.lo1, c.hi1, 0, 0) * as_float(b[0]);
+    #pragma unroll 7
+    for (uint j = 1; j < 8; ++j) {
+        first = bs_mad16(bs_u27_weight3(c.lo0, c.hi0, j, 0), as_float(a[j]), first);
+        second = bs_mad16(bs_u27_weight3(c.lo1, c.hi1, j, 0), as_float(b[j]), second);
+    }
+    sum = fma(first, c.s0, sum);
+    return fma(second, c.s1, sum);
+}
+
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(16, 1, 1)))
+kernel void dense3_split(global float *a, global const uint *p, global const uchar *w) {
+    const uint row = get_group_id(0) + get_num_groups(0) * get_group_id(1);
+    const uint position = get_group_id(2);
+    const uint width = p[2], rows = p[3], blocks = width / 128;
+    if (row >= rows || rows > 248320 || position >= 3 || p[4] != 3 || p[5] != 66 ||
+        p[6] != blocks*82 || p[7] || p[10] || p[11] != 1 || p[13] ||
+        (width != 512 && width != 2048 && width != 4096 && width != 8192)) return;
+    global const uchar *base = w + row*p[6], *scales = base + 80*blocks;
+    global const float *x = a + p[0] + position*width;
+    float sum = 0.0f;
+    bs_u27_codes next = bs_u27_pair_load(base, scales);
+    #pragma unroll 1
+    for (uint b = 0; b + 2 < blocks; b += 2) {
+        const bs_u27_codes now = next;
+        next = bs_u27_pair_load(base + 80*(b + 2), scales + 2*(b + 2));
+        sum = bs_u27_pair1_block(sum, x + 128*b, now);
+    }
+    sum = bs_u27_pair1_block(sum, x + 128*(blocks - 2), next);
+    const float y = sub_group_reduce_add(sum);
+    if (!get_local_id(0)) a[p[1] + position*rows + row] = y;
+}
+
 // Two SIMD16 subgroups own four rows. Within each subgroup, a single
 // activation load feeds both adjacent rows and six independent MAD chains.
 // The reductions remain private to each row and preserve FP32 block order.
