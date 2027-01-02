@@ -1,0 +1,82 @@
+{
+ "attempt": 1,
+ "created_at": "2027-01-02T01:58:01Z",
+ "evidence_sha256": "432627bfff1e5282f8b6fea9a0e4bb40a36062f27be6aa7f09903607b973d0fa",
+ "extractor": 2,
+ "kernels_ms": {},
+ "memory_bytes": {},
+ "mode": "intel-decode",
+ "panels": {
+  "mtp": {
+   "narrow_block": {
+    "accepted": 33,
+    "blocks": 29,
+    "phases_ms": {
+     "cache": 39.7495,
+     "draft": 257.7349,
+     "input": 1.4986,
+     "other": 0.257,
+     "serial": 142.4753,
+     "verify": 1556.3897
+    },
+    "proposals": 58,
+    "tok_s": [
+     30.89123,
+     31.72225,
+     31.86022,
+     32.41183,
+     32.34751,
+     32.2023
+    ],
+    "verify_ms_per_block": 53.6686
+   },
+   "overlap": {
+    "accepted": 33,
+    "blocks": 29,
+    "phases_ms": {
+     "cache": 39.6694,
+     "draft": 257.1475,
+     "input": 1.524,
+     "other": 0.2544,
+     "serial": 142.8584,
+     "verify": 1615.9453
+    },
+    "proposals": 58,
+    "tok_s": [
+     31.34831,
+     31.03181,
+     31.30694,
+     30.36006,
+     30.62528,
+     31.18303
+    ],
+    "verify_ms_per_block": 55.7223
+   },
+   "pool_mtp": {
+    "accepted": 33,
+    "blocks": 29,
+    "phases_ms": {
+     "cache": 32.7813,
+     "draft": 227.4953,
+     "input": 1.4789,
+     "other": 0.2503,
+     "serial": 143.4367,
+     "verify": 1609.5251
+    },
+    "proposals": 58,
+    "tok_s": [
+     31.17574,
+     31.67145,
+     31.93081,
+     31.87882,
+     31.85367,
+     30.65074
+    ],
+    "verify_ms_per_block": 55.5009
+   }
+  }
+ },
+ "request_id": "rust-b3-narrow-block-8a3e0108-1",
+ "run_id": 53232663998,
+ "source_revision": "8a3e0108caa04b263c975ab46302c3e443e87e8d"
+}
