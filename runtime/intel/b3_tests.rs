@@ -466,6 +466,14 @@ fn session_records_both_widths_resets_and_releases() {
     // The serial reference feeds each winner back through the one-position list.
     assert_eq!(session.reference(&mut Source, &PROMPT, 9).unwrap(), (501..=510).collect::<Vec<_>>());
     assert_eq!(ARM.load(Ordering::Relaxed), 4);
+    // Its winner after each prompt prefix is the first token of that prefix.
+    let winners = session.serial_winners(&mut Source, &PROMPT, 9).unwrap();
+    assert_eq!(winners, [&[10, 101, 201, 301, 401][..], &(501..=510).collect::<Vec<_>>()].concat());
+    for n in 1..=PROMPT.len() {
+        let run = session.generate(&mut Source, engine::Qkv::Overlap, &PROMPT[..n], 0).unwrap();
+        assert_eq!(run.first, winners[n - 1]);
+        assert!(run.tokens.is_empty() && run.steps.is_empty());
+    }
     assert_eq!(session.reference(&mut Source, &PROMPT[..1], 0).unwrap(), [10]);
     assert!(matches!(session.reference(&mut Source, &[], 9), Err(Error::InvalidPrompt)));
     assert!(matches!(session.reference(&mut Source, &PROMPT, 126), Err(Error::InvalidPrompt)));

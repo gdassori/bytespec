@@ -753,7 +753,8 @@ and the loader and each trial reject a model whose
 `attention.indexer.top_k` is smaller.
 
 The order is: model load, the two 65-token TG64 controls, a serial
-reference, then three trials on the `overlap` arm. The reference feeds the
+reference, three trials on the `overlap` arm, then the shorter prompts
+described below. The reference feeds the
 prompt and then its own output through the one-position FP16 list, 1256
 steps in all. At the roughly 71 ms per serial step seen on the device this
 takes about 90 s, plus about 9 s for the two controls. Every trial must
@@ -771,6 +772,8 @@ Each record is one line of `key=value` pairs after its name:
     decode    trial section start_token tokens wall_ns queue_ns accepted proposed tok_s
     total     trial decode_wall_ns decode_tok_s output_sha256 peak_rss_bytes
     output    tokens ids
+    prompt_length trial tokens wall_ns queue_ns draft_ns tok_s
+    memory    samples before_kib lowest_kib peak_use_bytes
 
 - The prefill clock starts after both engines are reset and stops when the
   host knows the first token after the prompt. `wall_ns` is that interval
@@ -796,5 +799,17 @@ Each record is one line of `key=value` pairs after its name:
   reference are outside all intervals.
 - `output` appears once, after the trials. `ids` holds the 257 generated
   token IDs separated by commas, so the text can be decoded and read.
+- `prompt_length` reports prompts of 64 and 512 tokens, three trials each:
+  the first tokens of the same prompt, on the same arm and in the same
+  1256-position session, with no decoding. The fields have the same meaning
+  as in `prefill`. The first token must equal the winner of the serial
+  reference after as many inputs, so no extra serial run is needed. The
+  512-token prompt ends with a single position instead of a full window.
+- `memory` reports the largest drop in `MemAvailable` of the whole system,
+  from after the file checks and before the model load to the lowest sample.
+  The benchmark report uses the same definition for `peak_use`. Samples are
+  taken after the model load, after the reference and after each trial,
+  never inside a timed interval. A short peak during the load or inside a
+  run can be missed, and other programs also change the value.
 
 The power and runtime guard still stops the worker 1200 s after admission.

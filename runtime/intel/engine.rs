@@ -269,12 +269,22 @@ impl<'a> Session<'a> {
     pub fn reference<G: Gather>(&mut self, gather: &mut G, prompt: &[u32], count: usize)
         -> Result<Vec<u32>, Error<G::Error>>
     {
+        let mut winners = self.serial_winners(gather, prompt, count)?;
+        Ok(winners.split_off(prompt.len() - 1))
+    }
+
+    /// The same serial run with the winner after every input, so entry `n-1`
+    /// is the first prediction for the first `n` prompt tokens.
+    pub fn serial_winners<G: Gather>(&mut self, gather: &mut G, prompt: &[u32], count: usize)
+        -> Result<Vec<u32>, Error<G::Error>>
+    {
         if prompt.is_empty() || prompt.len().saturating_add(count) > self.capacity as usize {
             return Err(Error::InvalidPrompt);
         }
         let target = self.target.0.as_ptr();
         let base = prompt.len() - 1;
         let mut inputs = prompt.to_vec();
+        let mut winners = Vec::with_capacity(prompt.len() + count);
         let mut frame = [0; 3456];
         unsafe { bs_reset(target, self.initial.as_ptr(), self.initial.len(), KV16); }
         for i in 0..=base + count {
@@ -284,9 +294,10 @@ impl<'a> Session<'a> {
                 super::bs_step(target, 1, u32::MAX, frame.as_ptr(), &mut next, std::ptr::null_mut());
             }
             if next >= super::VOCAB { return Err(Error::InvalidToken); }
+            winners.push(next);
             if i >= base { inputs.push(next); }
         }
-        Ok(inputs.split_off(base + 1))
+        Ok(winners)
     }
 
     fn run_variant<G: Gather>(&mut self, gather: &mut G, variant: u32, draft_mode: u32) -> Result<Trial, Error<G::Error>> {
