@@ -193,8 +193,21 @@ class LongRunTest(unittest.TestCase):
             self.assertNotIn(source["run"], short)
             self.assertNotIn("run", run)
             self.assertEqual(len(run["decode_tok_s"]), len(run["first_token_s"]))
+            self.assertEqual(len(run["decode_tok_s"]), len(run["total_s"]))
             self.assertLessEqual(run["accepted"], run["proposals"])
+            for first, rate, total in zip(run["first_token_s"], run["decode_tok_s"], run["total_s"]):
+                self.assertAlmostEqual(first + run["decode_tokens"] / rate, total, delta=0.01)
         self.assertEqual(build.long_runs({}), [])
+
+    def test_other_engines_stay_out_of_the_version_series(self):
+        curated = json.loads((build.ROOT / "versions.json").read_text(encoding="utf-8"))
+        short = {run for version in curated["versions"] for run in version["runs"]}
+        for source, engine in zip(curated["other_engines"], build.other_engines(curated)):
+            self.assertIn(str(source["run"]), curated["excluded"])
+            self.assertNotIn(source["run"], short)
+            self.assertGreater(engine["prompt_tokens"], 0)
+            self.assertIn(str(source["run"]), engine["url"])
+        self.assertEqual(build.other_engines({}), [])
 
 
 if __name__ == "__main__":
