@@ -1245,6 +1245,46 @@ list is unchanged launch by launch, that the twin repeats it with one
 timestamp per level, the classes, the sums and the control lists. No
 device has run any of this.
 
+### Decode time outside the verification (GUI-165)
+
+Run 53292652264 decoded 256 tokens in 7,212 ms: 6,047 ms of block queue
+time, 772 ms of draft wall time, and 393 ms that no line reported. The
+decode wall time of the `best` line is the decode loop plus the time
+between the first token and the end of the prompt loop. Inside a block it
+holds, in order: the search for a copy, the draft steps or the row of a
+copied block with their row gathers, the frame gathers, the verification
+call, the checks of its winners, the primes of the accepted rows with
+their row gathers, and the bookkeeping. Until now no line carried the
+primes, the frame gathers, the host part of the verification call, the
+single positions at the end or the time before the loop.
+
+Each `best` line is now followed by `split trial=... decode_wall_ns=...
+late_ns=... late_draft_ns=... steps=... draft_wall_ns=... full_steps=...
+full_queue_ns=... row_primes=... row_queue_ns=... gather_ns=...
+verify_wall_ns=... verify_queue_ns=... prime_wall_ns=... primes=...
+prime_queue_ns=... remainder_ns=...`, from the same run. `late_ns`,
+`draft_wall_ns`, `gather_ns`, `verify_wall_ns`, `prime_wall_ns` and
+`remainder_ns` add up to `decode_wall_ns`. `late_draft_ns` lies inside
+`late_ns`, the full steps and the rows of copied blocks inside
+`draft_wall_ns`, and each other queue time inside the wall time before
+it. The sums cover every step, also the single positions that
+`block_queue_ns` leaves out. The split adds one clock reading per block
+to the timed loop and stores one return value that was dropped.
+
+`Session::profile_steps` then decodes once more with the options of the
+best path, with every draft step of the decode on a twin of its list:
+`bs_mtp_record_steps` records the full step and the prime again with a
+global timestamp between two barriers before every launch, and
+`bs_mtp_step_profile` selects the twins from the first decode position
+on. The lines `draft_full steps=... wall_ns=... queue_ns=... c0_ticks=...`
+to `c40_ticks` and `draft_prime steps=... wall_ns=... queue_ns=...
+c0_ticks=...` to `c11_ticks` hold the steps, the host time of the code
+around them, their queue time with the timestamps, and the ticks of each
+draft command. `c2_ticks` is always zero, because the quad ingress folds
+command 2 into command 1. The pass is timed by nothing and its tokens are
+checked like those of a trial. `tests/mtp_host.c` checks the twins with
+driver stubs. No device has run them.
+
 No prompt has been timed on this list, so the numbers below are a budget,
 not a result. Per position of a 1,000-token prompt, from run 53263507484,
 the run of PR 219 and the memory probe of run 53272001099:

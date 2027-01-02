@@ -19,6 +19,9 @@ static U stage_params[WINDOW*PARAMS], row_lists;
 // last launch of the rows list, and the windows that ran on the twin.
 static U rows_created, twin_barriers, twin_stamps, twin_launches, twin_closed, twin_runs;
 static uint64_t stamps[WINDOW*(MTP_PREFIX+1)+1];
+// The twins of the draft steps: their timestamps and the steps they ran.
+static U trace_stamps, trace_runs;
+static int step_trace(void) { return recording == MTP_FULL_TRACE || recording == MTP_PRIME_TRACE; }
 static struct { ze_kernel_handle_t kernel; void *args[3]; ze_group_count_t groups; } last_launch;
 static unsigned char bias_marker = 0xff;
 static U id;
@@ -83,6 +86,13 @@ ze_result_t zeCommandListAppendBarrier(ze_command_list_handle_t list, ze_event_h
 
 ze_result_t zeCommandListAppendWriteGlobalTimestamp(ze_command_list_handle_t list, uint64_t *dst,
                  ze_event_handle_t event, U count, ze_event_handle_t *wait) {
+    if (step_trace()) {
+        // Between the two barriers before a launch, and after the last one.
+        assert((uintptr_t)list == recording && !event && !count && !wait);
+        assert(dst == stamps + trace_stamps && trace_stamps == dispatch && barriers == 2*dispatch+1);
+        ++trace_stamps;
+        return ZE_RESULT_SUCCESS;
+    }
     // Only in the twin, between the two barriers before a launch or the end.
     assert((uintptr_t)list == MTP_ROWS_TRACE && !event && !count && !wait && !twin_closed);
     assert(dst == stamps + twin_stamps && twin_stamps == twin_launches && twin_barriers == 2*twin_stamps+1);
@@ -100,7 +110,9 @@ ze_result_t zeCommandListAppendLaunchKernel(ze_command_list_handle_t list, ze_ke
         assert(!memcmp(groups, &last_launch.groups, sizeof(*groups)));
         return ZE_RESULT_SUCCESS;
     }
-    assert((uintptr_t)list == recording && !event && !count && !wait && barriers == dispatch+1);
+    const int trace = step_trace();
+    assert((uintptr_t)list == recording && !event && !count && !wait);
+    assert(trace ? barriers == 2*dispatch+2 && trace_stamps == dispatch+1 : barriers == dispatch+1);
     last_launch.kernel = handle;
     memcpy(last_launch.args, k->args, sizeof(last_launch.args));
     last_launch.groups = *groups;
@@ -116,11 +128,13 @@ ze_result_t zeCommandListAppendLaunchKernel(ze_command_list_handle_t list, ze_ke
         ++dispatch;
         return ZE_RESULT_SUCCESS;
     }
-    const int quad = recording == MTP_QUAD_FULL || recording == MTP_QUAD_PRIME || rows;
+    const int quad = recording == MTP_QUAD_FULL || recording == MTP_QUAD_PRIME || rows || trace;
     U index = step-1 + (quad && step > 2);
     index += rows && index >= 8;
     const Command *c = commands+index;
-    U *p = params + ((rows ? MTP_QUAD_PRIME : recording)*MAX_OP+index)*PARAMS;
+    // A twin of a draft step shares the parameters of its quad list.
+    const U slot = rows ? MTP_QUAD_PRIME : trace ? MTP_QUAD_FULL + (recording == MTP_PRIME_TRACE) : recording;
+    U *p = params + (slot*MAX_OP+index)*PARAMS;
     assert(k->args[0] == arena && k->args[1] == p);
     assert(groups->groupCountY == (c->x == MTP_ROWS ? 2 : c->y) && groups->groupCountZ == c->z);
     // The keys and values of a row take the two KV groups of op11.
@@ -153,12 +167,18 @@ ze_result_t zeCommandListClose(ze_command_list_handle_t list) {
                twin_barriers == 2*twin_stamps-1 && !twin_closed++);
         return ZE_RESULT_SUCCESS;
     }
-    assert((uintptr_t)list == recording && barriers == dispatch+1);
-    const int quad = recording == MTP_QUAD_FULL || recording == MTP_QUAD_PRIME;
-    const int full = recording == MTP_FULL || recording == MTP_QUAD_FULL;
+    const int trace = step_trace();
+    assert((uintptr_t)list == recording && barriers == (trace ? 2*dispatch+1 : dispatch+1));
+    assert(!trace || trace_stamps == dispatch+1);
+    const int quad = recording == MTP_QUAD_FULL || recording == MTP_QUAD_PRIME || trace;
+    const int full = recording == MTP_FULL || recording == MTP_QUAD_FULL || recording == MTP_FULL_TRACE;
     assert(dispatch == (recording == MTP_PRIME_ROWS ? WINDOW*ROW_LAUNCHES :
                         (full ? MTP_COMMANDS : MTP_PREFIX) - (U)quad));
     if (record_both && !quad) recording += MTP_QUAD_FULL-MTP_FULL;
+    if (recording == MTP_FULL_TRACE) {
+        recording = MTP_PRIME_TRACE;
+        trace_stamps = 0;
+    }
     return ZE_RESULT_SUCCESS;
 }
 
@@ -218,7 +238,18 @@ ze_result_t zeCommandQueueExecuteCommandLists(ze_command_queue_handle_t queue, U
         ++row_lists;
         return ZE_RESULT_SUCCESS;
     }
-    assert(*lists == engine.lists[(engine.mtp_quad ? MTP_QUAD_FULL : MTP_FULL)+prime]);
+    const int profiled = engine.step_profile && engine.mtp_quad == 1 && position >= engine.step_first;
+    assert(*lists == engine.lists[(profiled ? MTP_FULL_TRACE : engine.mtp_quad ? MTP_QUAD_FULL : MTP_FULL)+prime]);
+    if (profiled) {
+        // Command i takes i+1 ticks on a 32-bit clock that wraps on the
+        // way. The quad ingress skips command 2.
+        uint64_t tick = 0xffffff00u;
+        for (U i=0; i<(prime ? MTP_PREFIX : MTP_COMMANDS); ++i) {
+            stamps[i] = tick & 0xffffffffu;
+            tick += i + 1 + (i > 1);
+        }
+        ++trace_runs;
+    }
     assert(arena[0] == position && engine.cursor == position);
     assert(!memcmp(hc, arena+engine.hidden, sizeof(hc)));
     assert(!memcmp(token, frames, MTP_ROW) && frames[MTP_FRAME_BYTES] == 0xff);
@@ -355,6 +386,57 @@ static void check_rows(void) {
     step(63, 0);
     bs_mtp_reset(&engine, initial, n);
     MUST_FAIL(rows_step(0));
+}
+
+// The twins of the quad draft steps: the same launches with a timestamp
+// before each, run only while the profile is on and from its first position.
+static void check_steps(void) {
+    const size_t n = sizeof(initial)/sizeof(*initial);
+    uint64_t ticks[2][MTP_COMMANDS+1];
+    U steps[2];
+    bs_mtp_reset_mode(&engine, initial, n, 1);
+    MUST_FAIL(bs_mtp_step_profile(&engine, 1, 0));
+    MUST_FAIL(bs_mtp_step_profile_read(&engine, steps, ticks[0]));
+    recording = MTP_FULL_TRACE;
+    MUST_FAIL(engine.lists[MTP_QUAD_FULL] = NULL; bs_mtp_record_steps(&engine));
+    MUST_FAIL(engine.mtp_program[0].x = 8; bs_mtp_record_steps(&engine));
+    assert(bs_mtp_record_steps(&engine) == MTP_COMMANDS+MTP_PREFIX-2 && !engine.step_pooled);
+    assert(engine.dispatches[MTP_FULL_TRACE] == MTP_COMMANDS-1 && engine.dispatches[MTP_PRIME_TRACE] == MTP_PREFIX-1);
+    MUST_FAIL(bs_mtp_record_steps(&engine));
+    MUST_FAIL(bs_mtp_step_profile(&engine, 2, 0));
+    MUST_FAIL(engine.props.timestampValidBits = 0; bs_mtp_step_profile(&engine, 1, 0));
+    MUST_FAIL(bs_mtp_step_profile_read(&engine, NULL, ticks[0]));
+    step(0, 0);
+    step(1, 1);
+    assert(!trace_runs);
+    // Positions before the first profiled one stay on the timed lists.
+    bs_mtp_step_profile(&engine, 1, 2);
+    step(1, 1);
+    assert(!trace_runs);
+    step(2, 0);
+    step(3, 0);
+    step(3, 1);
+    step(4, 1);
+    step(5, 1);
+    bs_mtp_step_profile_read(&engine, steps, ticks[0]);
+    assert(trace_runs == 5 && steps[0] == 2 && steps[1] == 3);
+    for (U i=0; i<MTP_COMMANDS; ++i) {
+        assert(ticks[0][i] == (i == 2 ? 0u : 2u*(i+1)));
+        assert(ticks[1][i] == (i == 2 || i >= MTP_PREFIX ? 0u : 3u*(i+1)));
+    }
+    // Another ingress has no twin and runs its own lists.
+    bs_mtp_reset(&engine, initial, n);
+    step(0, 0);
+    bs_mtp_reset_mode(&engine, initial, n, 1);
+    bs_mtp_step_profile(&engine, 0, 0);
+    step(0, 0);
+    bs_mtp_step_profile_read(&engine, steps, ticks[0]);
+    assert(trace_runs == 5 && steps[0] == 2 && steps[1] == 3);
+    bs_mtp_step_profile(&engine, 1, 0);
+    bs_mtp_step_profile_read(&engine, steps, ticks[0]);
+    assert(!steps[0] && !steps[1] && !ticks[0][0] && !ticks[1][MTP_COMMANDS]);
+    bs_mtp_step_profile(&engine, 0, 0);
+    bs_mtp_reset(&engine, initial, n);
 }
 
 static void correct(U pos, U nth) {
@@ -589,6 +671,7 @@ int main(void) {
     MUST_FAIL(correct(130, 2));
     engine.context = 0;
     check_rows();
+    check_steps();
     puts("Verified both native MTP ingress lists, high-tier ranks, correction, priming, rows and rollback.");
     return 0;
 }

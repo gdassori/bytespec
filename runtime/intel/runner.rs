@@ -177,6 +177,7 @@ fn milestone(root: &std::path::Path, prompt: &[u32], prompt_sha256: &str) -> io:
             }
             if best {
                 text += &milestone::best_record(trial, position, &run);
+                text += &milestone::split_record(trial, &run);
             } else if wide {
                 text += &milestone::wide_record(trial, position, &run);
             } else if long {
@@ -297,6 +298,24 @@ fn milestone(root: &std::path::Path, prompt: &[u32], prompt_sha256: &str) -> io:
     }
     text += &milestone::block_record(&profile);
     text += &milestone::launch_record(&session.launch_cost());
+    // The decode of the best path once more, with every draft step on the
+    // twin of its list (GUI-165). Timed by nothing.
+    eprintln!("draft steps profile");
+    (session.copy, session.wide) = (milestone::COPY, true);
+    let steps = session.profile_steps(&mut model.gather, Qkv::LongAttention, prompt, DECODE);
+    (session.copy, session.wide) = (0, false);
+    let (run, steps) = steps.map_err(|_| invalid())?;
+    let available = guard::available_kib()?;
+    if let Some(last) = memory.last_mut() { *last = available.min(*last); }
+    let checked = match &first {
+        Some(control) => milestone::check_copy(&run, reference, control, target.top_k as usize),
+        None => Err("no control run".into()),
+    };
+    if let Err(reason) = checked {
+        eprintln!("draft steps profile: {reason}");
+        return Err(invalid());
+    }
+    text += &milestone::steps_record(&run, &steps);
     // After everything else: the long prompt in layer-major order, in
     // groups of 128 positions with batched draft rows (GUI-248), and then
     // one untimed pass with its groups on their twin.

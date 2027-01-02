@@ -65,6 +65,9 @@ extern "C" {
     fn bs_record_group(engine: *mut c_void, hidden: u32, count: u32, program: *const Command) -> u32;
     fn bs_group_profile(engine: *mut c_void, on: u32);
     fn bs_group_profile_read(engine: *mut c_void, ticks: *mut u64, launches: *mut u32) -> u32;
+    fn bs_mtp_record_steps(engine: *mut c_void) -> u32;
+    fn bs_mtp_step_profile(engine: *mut c_void, on: u32, first: u32);
+    fn bs_mtp_step_profile_read(engine: *mut c_void, steps: *mut u32, ticks: *mut u64);
     fn bs_mtp_record_both(engine: *mut c_void, prime: u32, count: u32, program: *const Command) -> u32;
     fn bs_reset(engine: *mut c_void, initial: *const f32, count: usize, variant: u32);
     fn bs_mtp_prepare_pool(engine: *mut c_void) -> usize;
@@ -185,6 +188,16 @@ pub struct LayersProfile {
     pub launches: [u32; SHAPES],
 }
 
+/// Where the draft steps of one decode spent their time (GUI-165): full
+/// steps at index 0, primes at index 1. `ticks` are GPU timestamp ticks of
+/// each draft command summed over `steps`, and `queue_ns` their queue time
+/// with the timestamps.
+pub struct StepsProfile {
+    pub steps: [u32; 2],
+    pub queue_ns: [u64; 2],
+    pub ticks: [[u64; 41]; 2],
+}
+
 /// Queue times of two lists that launch a kernel of one thread as often as
 /// a decode block launches any kernel: `wall_ns[0]` with the barriers of
 /// the block, `wall_ns[1]` with one barrier at the end.
@@ -218,6 +231,7 @@ pub struct Session<'a> {
     /// only after `record_layers`. The rows do not change.
     pub layers: bool,
     recorded_layers: bool,
+    recorded_steps: bool,
 }
 
 impl<'a> Session<'a> {
@@ -303,7 +317,7 @@ impl<'a> Session<'a> {
         }
         Ok(Self { target, draft, initial: main.initial, mtp_initial: mtp.initial, device, capacity, copy: 0,
                   wide: false, recorded_wide: false, rows: false, recorded_rows: false,
-                  layers: false, recorded_layers: false })
+                  layers: false, recorded_layers: false, recorded_steps: false })
     }
 
     /// Record the opt-in headless list for prompt windows of 16 positions:
@@ -556,6 +570,34 @@ impl<'a> Session<'a> {
         let mut ticks = [0; 12];
         ticks.copy_from_slice(&sums[..12]);
         Ok((run?, RowsProfile { windows, queue_ns: sums[13], ticks, stage_ticks: sums[12] }))
+    }
+
+    /// Prefill and decode as `generate` does with the current options, with
+    /// every draft step of the decode on a twin of its list that has a GPU
+    /// timestamp before every launch (GUI-165). The twins are recorded on
+    /// the first use, after the pooled draft lists. Never a timed run.
+    pub fn profile_steps<G: Gather>(&mut self, gather: &mut G, mode: Qkv, prompt: &[u32], count: usize)
+        -> Result<(Run, StepsProfile), Error<G::Error>>
+    {
+        let draft = self.draft.0.as_ptr();
+        if prompt.is_empty() || self.capacity == SLOTS || self.prepare_mtp_pool() == 0 {
+            return Err(Error::InvalidPrompt);
+        }
+        if !self.recorded_steps {
+            // One timestamp per launch: 40 of a full step and 11 of a prime.
+            self.recorded_steps = unsafe { bs_mtp_record_steps(draft) } == 51;
+            if !self.recorded_steps { return Err(Error::InvalidPrompt); }
+        }
+        unsafe { bs_mtp_step_profile(draft, 1, prompt.len() as u32 - 1) };
+        let run = self.generate(gather, mode, prompt, count);
+        let (mut steps, mut sums) = ([0u32; 2], [[0u64; 42]; 2]);
+        unsafe {
+            bs_mtp_step_profile_read(draft, steps.as_mut_ptr(), sums.as_mut_ptr().cast());
+            bs_mtp_step_profile(draft, 0, 0);
+        }
+        let mut p = StepsProfile { steps, queue_ns: [sums[0][41], sums[1][41]], ticks: [[0; 41]; 2] };
+        for kind in 0..2 { p.ticks[kind].copy_from_slice(&sums[kind][..41]); }
+        Ok((run?, p))
     }
 
     /// Decode as `generate` does on `Qkv::LongAttention`, twice: first with
