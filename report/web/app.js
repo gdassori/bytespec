@@ -129,13 +129,77 @@ function chart() {
   detail(selected);
 }
 
-function comparison(v) {
-  if (!v || v.panel.length < 2) { $("#compare").closest("section").hidden = true; return; }
-  const count = Math.max(...v.panel.map(a => a.samples.length)), same = v.panel.every(a => a.samples.length === count);
-  $("#compare-title").textContent = `Latest comparison: ${v.title}`;
-  $("#compare-note").textContent = `All configurations measured in the session for ${v.pr ? "PR " + v.pr : "the latest run"}, in tokens per second. The highlighted row is the version shown above.`;
-  const rows = [...v.panel].sort((a, b) => b.tok_s - a.tok_s).map(a => `<tr class="${a.arm === v.arm ? "chosen" : ""}"><td><code>${esc(a.arm)}</code></td><td>${fix(a.tok_s, 3)}</td><td>${a.verify_ms ? fix(a.verify_ms) : ""}</td>${same ? a.samples.map(x => `<td>${fix(x)}</td>`).join("") : ""}</tr>`);
-  $("#compare").innerHTML = table(["Configuration", "Median", "Verification, ms per block", ...(same ? Array.from({length: count}, (_, i) => `Trial ${i + 1}`) : [])], rows);
+const mid = a => { const s = [...a].sort((x, y) => x - y), h = s.length >> 1; return s.length % 2 ? s[h] : (s[h - 1] + s[h]) / 2; };
+
+// Horizontal bars from zero. Every value is printed, so the chart also works without hover.
+function bars(title, hint, items, digits = 1) {
+  const top = Math.max(...items.map(i => Math.max(i.value, ...(i.samples || [])))), at = x => (x / top * 100).toFixed(2) + "%";
+  return `<figure><figcaption><b>${esc(title)}</b> <span>${esc(hint)}</span></figcaption>${items.map(i => `<div class="row"><span>${i.label}</span><span class="track" aria-hidden="true"><i class="${i.old ? "old" : ""}" style="width:${at(i.value)}"></i>${i.samples ? `<u style="left:${at(Math.min(...i.samples))};width:${at(Math.max(...i.samples) - Math.min(...i.samples))}"></u>` : ""}</span><b>${fix(i.value, digits)}</b></div>`).join("")}</figure>`;
+}
+
+function comparison(i) {
+  const v = data[i], arms = [...v.panel].sort((a, b) => b.tok_s - a.tok_s);
+  const count = Math.max(...arms.map(a => a.samples.length)), same = arms.every(a => a.samples.length === count);
+  const all = arms.flatMap(a => a.samples), step = niceStep(Math.max(...all) - Math.min(...all) || 1);
+  const min = Math.floor(Math.min(...all) / step) * step, max = Math.max(min + step, Math.ceil(Math.max(...all) / step) * step);
+  const at = x => ((x - min) / (max - min) * 100).toFixed(2) + "%";
+  $("#compare-note").textContent = `${v.title}, ${day(v.date)}. ${v.note}${controlText(v)}`;
+  const ticks = [];
+  for (let k = 0; min + k * step <= max + step / 100; k++) ticks.push(min + k * step);
+  $("#compare-plot").innerHTML = `<div class="dots">${arms.map(a => `<div class="row"><span><code>${esc(a.arm)}</code></span><span class="track" aria-hidden="true">${ticks.map(t => `<s style="left:${at(t)}"></s>`).join("")}${a.samples.map(x => `<i style="left:${at(x)}" title="${fix(x)} tok/s"></i>`).join("")}<u class="${a.arm === v.arm ? "" : "old"}" style="left:${at(a.tok_s)}"></u></span><b>${fix(a.tok_s)}</b></div>`).join("")}
+    <div class="row axis" aria-hidden="true"><span></span><span class="track">${ticks.map(t => `<em style="left:${at(t)}">${fix(t, step < 1 ? 1 : 0)}</em>`).join("")}</span><b></b></div></div>
+    <p class="hint">Tokens per second in the short test. Each light dot is one trial and the vertical bar is the median. The green bar is the version in the speed chart. The scale does not start at zero. Every version uses its last session only.</p>`;
+  $("#compare").innerHTML = table(["Configuration", "Median", "Verification, ms per block", ...(same ? Array.from({length: count}, (_, k) => `Trial ${k + 1}`) : [])],
+    arms.map(a => `<tr class="${a.arm === v.arm ? "chosen" : ""}"><td><code>${esc(a.arm)}</code></td><td>${fix(a.tok_s, 3)}</td><td>${a.verify_ms ? fix(a.verify_ms) : ""}</td>${same ? a.samples.map(x => `<td>${fix(x)}</td>`).join("") : ""}</tr>`));
+}
+
+function comparisons() {
+  const usable = data.map((v, i) => i).filter(i => data[i].panel?.length > 1).reverse(), pick = $("#compare-pick");
+  $("#comparisons").hidden = !usable.length;
+  if (!usable.length) return;
+  pick.innerHTML = usable.map(i => `<option value="${i}">${pr(data[i])}, ${esc(data[i].title)}</option>`).join("");
+  pick.onchange = () => comparison(+pick.value);
+  comparison(usable[0]);
+}
+
+function trends() {
+  const sets = [["GPU verification", "ms per block", v => v.verify_ms, 1],
+    ["MTP proposals", "ms per block", v => v.phases_ms && v.speculation?.blocks ? v.phases_ms.draft / v.speculation.blocks : null, 1],
+    ["Peak system memory", "GB", v => v.memory_bytes?.peak_use ? v.memory_bytes.peak_use / 1e9 : null, 1]];
+  $("#trends").innerHTML = sets.map(([name, unit]) => `<figure><figcaption><b>${name}</b> <span>${unit}</span></figcaption><div></div></figure>`).join("");
+  const tip = $("#tip");
+  sets.forEach(([name, unit, get, digits], k) => {
+    const view = $$("#trends figure > div")[k], points = data.map(v => [v, get(v)]).filter(p => p[1]);
+    if (!points.length) { view.textContent = "Not measured"; return; }
+    const W = view.clientWidth || 320, H = 170, left = 30, right = 40, high = Math.max(...points.map(p => p[1])), step = niceStep(high), max = Math.ceil(high / step) * step;
+    const X = i => left + i * (W - left - right) / Math.max(1, points.length - 1), Y = y => 140 - y / max * 125;
+    let s = "";
+    for (let t = 0; t <= max + step / 100; t += step) s += `<line class="grid" x1="${left}" x2="${W - right}" y1="${Y(t)}" y2="${Y(t)}"/><text x="${left - 6}" y="${Y(t) + 4}" text-anchor="end">${fix(t, 0)}</text>`;
+    const last = points.length - 1;
+    s += `<polyline class="line gpu" points="${points.map((p, i) => `${X(i)},${Y(p[1])}`).join(" ")}"/><circle class="dot gpu" r="4.5" cx="${X(last)}" cy="${Y(points[last][1])}"/>
+      <text class="value" x="${X(last) + 8}" y="${Y(points[last][1]) + 5}">${fix(points[last][1], digits)}</text><text x="${left}" y="162">${pr(points[0][0])}</text><text x="${X(last)}" y="162" text-anchor="end">${pr(points[last][0])}</text><circle class="dot gpu mark" r="5" visibility="hidden"/>`;
+    view.innerHTML = `<svg viewBox="0 0 ${W} ${H}" height="${H}" role="img" aria-label="${name}, ${unit}: from ${fix(points[0][1], digits)} in ${pr(points[0][0])} to ${fix(points[last][1], digits)} in ${pr(points[last][0])}">${s}</svg>`;
+    const mark = view.querySelector(".mark");
+    view.onpointermove = e => {
+      const box = view.getBoundingClientRect(), i = Math.max(0, Math.min(last, Math.round((e.clientX - box.left - left) / ((W - left - right) / Math.max(1, last)))));
+      mark.setAttribute("cx", X(i)); mark.setAttribute("cy", Y(points[i][1])); mark.setAttribute("visibility", "visible");
+      tip.innerHTML = `<b>${fix(points[i][1], digits)} ${unit}</b>${pr(points[i][0])}, ${esc(points[i][0].title)}`; tip.hidden = false;
+      tip.style.left = Math.max(8, Math.min(innerWidth - tip.offsetWidth - 8, box.left + X(i) - tip.offsetWidth / 2)) + "px";
+      tip.style.top = box.top + Y(points[i][1]) + 16 + "px";
+    };
+    view.onpointerleave = () => { tip.hidden = true; mark.setAttribute("visibility", "hidden"); };
+  });
+}
+
+function engines(others, runs) {
+  const long = runs.at(-1), short = data.at(-1), serial = data.filter(v => v.arm === "fp16" && !v.speculation).at(-1);
+  $("#engines").hidden = !others.length || !long;
+  if ($("#engines").hidden) return;
+  const old = (key, text) => others.map(o => ({label: `<a href="${o.url}">${esc(o.name)}</a>${text(o)}`, value: o[key], old: true}));
+  $("#engine-bars").innerHTML = bars("Generating 64 tokens", "tok/s, higher is better", [
+    {label: `ByteSpec ${pr(short)}, with draft model`, value: short.tok_s}, ...(serial ? [{label: `ByteSpec ${pr(serial)}, without draft model`, value: serial.tok_s}] : []),
+    ...old("generation_tok_s", () => ", without draft model")]) +
+    bars("Reading a prompt", "tok/s, higher is better", [{label: `ByteSpec #${long.pr}, ${fix(long.prompt_tokens, 0)} tokens`, value: mid(long.prefill_tok_s)}, ...old("prompt_tok_s", o => `, ${o.prompt_tokens} tokens`)]);
 }
 
 function costs() {
@@ -175,9 +239,15 @@ function log() {
 }
 
 function longTests(runs) {
-  const mid = a => [...a].sort((x, y) => x - y)[a.length >> 1];
-  $("#long").innerHTML = table(["Date", "PR", "Configuration", "Wait for first token, s", "Prompt, tok/s", "Generation, tok/s", "Proposals accepted", "Trials", "Run"], runs.map(r => `<tr><td>${day(r.date)}</td><td class="left"><a href="${r.code}">#${r.pr}</a></td><td class="left"><code>${esc(r.configuration)}</code></td>
-    <td><b>${fix(mid(r.first_token_s), 1)}</b></td><td>${fix(mid(r.prefill_tok_s), 1)}</td><td><b>${fix(mid(r.decode_tok_s))}</b></td><td>${r.accepted} of ${r.proposals}</td><td>${r.decode_tok_s.length}</td><td><a href="${r.url}">Private</a></td></tr>`), [1, 2]);
+  $("#long-test").hidden = !runs.length;
+  if (!runs.length) return;
+  const set = (title, hint, key, digits) => bars(title, hint, runs.map((r, i) => ({label: `#${r.pr}`, value: mid(r[key]), samples: r[key], old: i < runs.length - 1})), digits);
+  $("#long-bars").innerHTML = set("Reading the prompt", "tok/s, higher is better", "prefill_tok_s") + set("Wait for the first token", "seconds, lower is better", "first_token_s") +
+    set("Generating 256 tokens", "tok/s, higher is better", "decode_tok_s") + set("Whole test", "seconds, lower is better", "total_s");
+  const top = Math.max(...runs.flatMap(r => r.section_tok_s));
+  $("#long-parts").innerHTML = `<div class="columns">${[0, 1, 2, 3].map(k => `<div><div class="pair">${runs.map((r, i) => `<span><b>${fix(r.section_tok_s[k], 1)}</b><i class="${i < runs.length - 1 ? "old" : ""}" style="height:${(r.section_tok_s[k] / top * 120).toFixed(1)}px"></i><small>#${r.pr}</small></span>`).join("")}</div><p>Part ${k + 1}</p></div>`).join("")}</div>`;
+  $("#long").innerHTML = table(["Date", "PR", "Configuration", "Prompt, tok/s", "Wait for first token, s", "Generation, tok/s", "Whole test, s", "Proposals accepted", "Trials", "Run"], runs.map(r => `<tr><td>${day(r.date)}</td><td class="left"><a href="${r.code}">#${r.pr}</a></td><td class="left"><code>${esc(r.configuration)}</code></td>
+    <td>${fix(mid(r.prefill_tok_s), 1)}</td><td><b>${fix(mid(r.first_token_s), 1)}</b></td><td><b>${fix(mid(r.decode_tok_s))}</b></td><td>${fix(mid(r.total_s), 1)}</td><td>${r.accepted} of ${r.proposals}</td><td>${r.decode_tok_s.length}</td><td><a href="${r.url}">Private</a></td></tr>`), [1, 2]);
 }
 
 function milestones() {
@@ -204,7 +274,7 @@ function exportCSV() {
 fetch("data.json").then(r => { if (!r.ok) throw Error(r.status); return r.json(); }).then(json => {
   data = json.versions; selected = data.length - 1;
   $("#report").hidden = false;
-  stats(); comparison(data.at(-1)); costs(); memory(); longTests(json.long_runs); milestones(); log(); chart();
+  stats(); comparisons(); costs(); memory(); longTests(json.long_runs); engines(json.other_engines, json.long_runs); milestones(); log(); chart(); trends();
   $$("[data-jump]").forEach(b => b.onclick = () => { selected = +b.dataset.jump; setRange("all"); $("#progress").scrollIntoView(); });
   $$("[data-range]").forEach(b => b.onclick = () => setRange(b.dataset.range));
   $$("[data-log]").forEach(b => b.onclick = () => {
@@ -213,5 +283,5 @@ fetch("data.json").then(r => { if (!r.ok) throw Error(r.status); return r.json()
   });
   $("#export").onclick = exportCSV;
   let width = $("#chart").clientWidth;
-  new ResizeObserver(() => { const w = $("#chart").clientWidth; if (w !== width) { width = w; chart(); } }).observe($("#chart"));
+  new ResizeObserver(() => { const w = $("#chart").clientWidth; if (w !== width) { width = w; chart(); trends(); } }).observe($("#chart"));
 }).catch(() => { $("#error").hidden = false; });
