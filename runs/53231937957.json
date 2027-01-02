@@ -1,0 +1,82 @@
+{
+ "attempt": 1,
+ "created_at": "2027-01-02T01:50:49Z",
+ "evidence_sha256": "782c47caa3ef7c54cac3739f43b9d7ed7ccd16eb4be57a72af39f1bd05b8d78e",
+ "extractor": 2,
+ "kernels_ms": {},
+ "memory_bytes": {},
+ "mode": "intel-decode",
+ "panels": {
+  "mtp": {
+   "overlap": {
+    "accepted": 33,
+    "blocks": 29,
+    "phases_ms": {
+     "cache": 40.1407,
+     "draft": 264.9111,
+     "input": 1.5615,
+     "other": 0.2579,
+     "serial": 143.0396,
+     "verify": 1617.9213
+    },
+    "proposals": 58,
+    "tok_s": [
+     30.43809,
+     30.87619,
+     31.02474,
+     31.03188,
+     31.05599,
+     30.65628
+    ],
+    "verify_ms_per_block": 55.7904
+   },
+   "pool_mtp": {
+    "accepted": 33,
+    "blocks": 29,
+    "phases_ms": {
+     "cache": 33.4748,
+     "draft": 230.1645,
+     "input": 1.5664,
+     "other": 0.2526,
+     "serial": 142.5325,
+     "verify": 1623.4456
+    },
+    "proposals": 58,
+    "tok_s": [
+     31.25608,
+     31.23792,
+     31.77796,
+     31.1479,
+     31.75751,
+     31.91236
+    ],
+    "verify_ms_per_block": 55.8159
+   },
+   "pool_router": {
+    "accepted": 33,
+    "blocks": 29,
+    "phases_ms": {
+     "cache": 40.1119,
+     "draft": 266.7684,
+     "input": 1.5475,
+     "other": 0.2573,
+     "serial": 143.9485,
+     "verify": 1602.8636
+    },
+    "proposals": 58,
+    "tok_s": [
+     31.10452,
+     30.84829,
+     30.36879,
+     31.7181,
+     31.17488,
+     31.16758
+    ],
+    "verify_ms_per_block": 55.2712
+   }
+  }
+ },
+ "request_id": "rust-b3-pool-router-c65d1c96-1",
+ "run_id": 53231937957,
+ "source_revision": "c65d1c96962dbcc580c9104eb17bfc5221873f36"
+}
