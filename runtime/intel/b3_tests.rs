@@ -554,6 +554,48 @@ fn rollback_repair_and_serial_tail() {
 }
 
 #[test]
+fn accepted_ingress_rows_match_the_fallback_repair_trace() {
+    #[derive(Default)]
+    struct Reuse {
+        repairs: Vec<u32>,
+        reads: usize,
+    }
+    impl Gather for Reuse {
+        type Error = ();
+        fn frame(&mut self, history: &[u32], dst: &mut Frame) -> Result<(), ()> {
+            Source.frame(history, dst)
+        }
+        fn row(&mut self, token: u32, dst: &mut Row) -> Result<(), ()> {
+            self.reads += 1;
+            Source.row(token, dst)
+        }
+        fn verified_row<'a>(&mut self, token: u32, frame: &'a Frame, _scratch: &'a mut Row)
+            -> Result<&'a Row, ()>
+        {
+            assert_eq!(u32::from_ne_bytes(frame[..4].try_into().unwrap()), token);
+            self.repairs.push(token);
+            Ok(frame[..1280].try_into().unwrap())
+        }
+    }
+    let (mut control_target, mut control_draft) = (Mock::default(), Mock::default());
+    let control = run(&mut control_target, &mut control_draft).unwrap();
+    let (mut target, mut draft) = (Mock::default(), Mock::default());
+    let mut gather = Reuse::default();
+    let result = unsafe {
+        decode(ptr::from_mut(&mut target).cast(), ptr::from_mut(&mut draft).cast(),
+               &mut [[0; 3456]; 3], &mut [0; 1280], &mut gather)
+    }.unwrap();
+    assert!(control.matches_replay(&result));
+    assert_eq!(draft.calls, control_draft.calls);
+    assert!(!target.bad && !draft.bad);
+    let repairs: Vec<_> = control.steps.iter()
+        .flat_map(|s| s.winners[..s.committed - 1].iter().copied()).collect();
+    assert_eq!(gather.repairs, repairs);
+    assert_eq!(gather.reads + gather.repairs.len(), draft.calls.len());
+    assert!(!gather.repairs.is_empty());
+}
+
+#[test]
 fn rejects_invalid_commit_before_repair() {
     let mut target = Mock { bad: true, ..Mock::default() };
     let mut draft = Mock::default();
