@@ -89,7 +89,11 @@ fn run() -> io::Result<()> {
     }
     guard::finish(&core_guard,&table_guard)?;
     eprintln!("validating timing records");
-    write_evidence(&trials, &reference, teacher, serial.len(), triple.len(), session.device[2])?;
+    write_evidence(&trials, &reference, teacher, serial.len(),
+        ORDER.map(|arm| match arm {
+            C => triple.len(), F => apart.len(), B => once.len(),
+            Qkv::Control | Qkv::PoolBoth => triple.len(),
+        }), session.device[2])?;
     for (i, trial) in trials.iter().enumerate() {
         println!("trial={} arm={} submitting_thread_cpu_ns={} session_wall_ns={} thread_cpu_percent={:.2}",
                  i,label(ORDER[i]),cpu_ns[i].0,cpu_ns[i].1,100. * cpu_ns[i].0 as f64 / cpu_ns[i].1 as f64);
@@ -120,13 +124,13 @@ fn thread_clock() -> io::Result<u64> {
 }
 
 fn write_evidence(trials:&[b3::Trial], ids:&[u32;65], teacher:[u32;64],
-                  serial:usize, verify:usize, frequency:u64) -> io::Result<()> {
+                  serial:usize, verify:[usize; ORDER.len()], frequency:u64) -> io::Result<()> {
     use std::{fs::File, io::Write, path::PathBuf};
     let out=PathBuf::from(env::var_os("HOME").ok_or_else(invalid)?);
     let run=env::var("GITHUB_RUN_ID").ok().and_then(|v| v.parse::<u64>().ok()).ok_or_else(invalid)?;
     let reference=record::Reference {first:ids[0],tokens:ids[1..].try_into().unwrap(),teacher:Some(teacher)};
-    let calls=record::Dispatches {serial:serial as u64,verify:verify as u64,draft:40,prime:11};
-    record::write_labeled(&out.join("mtp4.json"),"causal_mtp3_delta_mixer_fp16",
+    let calls=verify.map(|n| record::Dispatches {serial:serial as u64,verify:n as u64,draft:40,prime:11});
+    record::write_per_trial(&out.join("mtp4.json"),"causal_mtp3_delta_mixer_fp16",
                   &ORDER.map(label),trials,&calls,&reference,0)?;
     let mut receipt=File::create_new(out.join("native-decode.json"))?;
     writeln!(receipt,r#"{{"status":"ok","run_id":"{run}","frequency_hz":{frequency},"method":"rust_b3"}}"#)
