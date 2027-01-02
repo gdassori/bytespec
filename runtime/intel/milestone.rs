@@ -358,18 +358,39 @@ pub fn split_record(trial: usize, run: &Run) -> String {
             sum(|s| s.verify_ns), parts[3], sum(|s| s.prime_ns[0] + s.prime_ns[1]))
 }
 
+/// One checked trial of the best path with an exact change of its draft
+/// steps (GUI-165), next to the `best` run of the same trial. `applied`
+/// says whether the change ran, `same_blocks` whether every block has the
+/// size, the acceptance and the origin of the control. The other fields
+/// are those of `split_record`.
+pub fn draft_exact_record(trial: usize, change: &str, applied: bool, run: &Run, control: &Run) -> String {
+    let wall = run.elapsed_ns + run.warm_ns - run.first_token_ns;
+    let sum = |f: fn(&Step) -> u64| run.steps.iter().map(f).sum::<u64>();
+    let blocks = |r: &Run| r.steps.iter().map(|s| (s.batch, s.committed, s.copied)).collect::<Vec<_>>();
+    let full = run.steps.iter().filter(|s| !s.copied).map(|s| s.batch - 1).sum::<usize>();
+    let rows = run.steps.iter().filter(|s| s.row_ns != 0).count();
+    let primes = run.steps.iter().map(|s| s.committed - 1).sum::<usize>();
+    format!("draft_exact trial={trial} change={change} applied={} same_blocks={} decode_wall_ns={wall} \
+             decode_tok_s={:.5} draft_wall_ns={} full_steps={full} full_queue_ns={} row_primes={rows} \
+             row_queue_ns={} prime_wall_ns={} primes={primes} prime_queue_ns={}\n",
+            applied as u8, (blocks(run) == blocks(control)) as u8, rate(DECODE, wall), sum(|s| s.draft_wall_ns),
+            sum(|s| s.predict_ns[0] + s.predict_ns[1]), sum(|s| s.row_ns), sum(|s| s.prime_wall_ns),
+            sum(|s| s.prime_ns[0] + s.prime_ns[1]))
+}
+
 /// The draft steps of one untimed decode by command (GUI-165): a line for
 /// the full steps and one for the primes. `wall_ns` is the host time of
 /// the code around those steps in `run`, `queue_ns` their queue time with
 /// the timestamps. Command 2 is folded into command 1, and a prime ends
-/// after command 11.
-pub fn steps_record(run: &Run, p: &StepsProfile) -> String {
+/// after command 11. `suffix` names a second profile, with the exact
+/// changes of the draft steps: its query-free primes never run command 8.
+pub fn steps_record(suffix: &str, run: &Run, p: &StepsProfile) -> String {
     let sum = |f: fn(&Step) -> u64| run.steps.iter().map(f).sum::<u64>();
     let wall = [sum(|s| if s.copied { 0 } else { s.draft_wall_ns }),
                 sum(|s| s.prime_wall_ns + if s.copied { s.draft_wall_ns } else { 0 })];
     let mut text = String::new();
     for (kind, name) in ["draft_full", "draft_prime"].into_iter().enumerate() {
-        write!(text, "{name} steps={} wall_ns={} queue_ns={}", p.steps[kind], wall[kind], p.queue_ns[kind]).unwrap();
+        write!(text, "{name}{suffix} steps={} wall_ns={} queue_ns={}", p.steps[kind], wall[kind], p.queue_ns[kind]).unwrap();
         for (i, ticks) in p.ticks[kind].iter().take(if kind == 0 { 41 } else { 12 }).enumerate() {
             write!(text, " c{i}_ticks={ticks}").unwrap();
         }
@@ -557,6 +578,20 @@ mod tests {
     }
 
     #[test]
+    fn draft_exact_record_compares_the_blocks_with_the_control() {
+        let mut control = run(&[3, 1]);
+        for s in &mut control.steps { (s.draft_wall_ns, s.prime_wall_ns, s.predict_ns, s.prime_ns) = (30, 5, [9, 8], [2, 1]); }
+        let mut exact = run(&[3, 1]);
+        for s in &mut exact.steps { (s.draft_wall_ns, s.prime_wall_ns, s.predict_ns, s.prime_ns) = (30, 5, [9, 8], [2, 1]); }
+        assert_eq!(draft_exact_record(2, "kv_prime", true, &exact, &control),
+                   "draft_exact trial=2 change=kv_prime applied=1 same_blocks=1 decode_wall_ns=2000000100 \
+                    decode_tok_s=127.99999 draft_wall_ns=3840 full_steps=254 full_queue_ns=2176 row_primes=0 \
+                    row_queue_ns=0 prime_wall_ns=640 primes=128 prime_queue_ns=384\n");
+        exact.steps[0].copied = true;
+        assert!(draft_exact_record(0, "kv_prime", false, &exact, &control).contains(" applied=0 same_blocks=0 "));
+    }
+
+    #[test]
     fn steps_record_has_a_line_for_full_steps_and_one_for_primes() {
         let mut best = run(&[3]);
         for s in &mut best.steps { (s.draft_wall_ns, s.prime_wall_ns) = (30, 5); }
@@ -564,7 +599,8 @@ mod tests {
         let mut p = StepsProfile { steps: [170, 171], queue_ns: [7, 9], ticks: [[0; 41]; 2] };
         for i in 0..41 { p.ticks[0][i] = i as u64; p.ticks[1][i] = 100 + i as u64; }
         (p.ticks[0][2], p.ticks[1][2]) = (0, 0);
-        let text = steps_record(&best, &p);
+        assert!(steps_record("_exact", &best, &p).lines().nth(1).unwrap().starts_with("draft_prime_exact steps=171 "));
+        let text = steps_record("", &best, &p);
         let lines: Vec<_> = text.lines().collect();
         assert_eq!(lines.len(), 2);
         assert!(lines[0].starts_with("draft_full steps=170 wall_ns=2550 queue_ns=7 c0_ticks=0 c1_ticks=1 c2_ticks=0 c3_ticks=3 "));
