@@ -846,6 +846,57 @@ with the wait for the first token, the queue time of the prefill and the
 speed. The other lines do not change: the memory record keeps its number of
 samples, and a wide run lowers the sample before it if it used more.
 
+### Draft rows of a window in one submission
+
+Every prompt position also primes one row of the draft cache: a row gather
+and the 12-command prime list of the draft, submitted and awaited alone.
+Run 53276693850 measures 1.09 to 1.10 s of `draft_ns` for 997 rows, 1.1 ms
+per position, on the wide list as on the others.
+
+A primed row depends on three inputs only: the token row of the next prompt
+token, the verified state of its position and the position. The prime
+commands normalize both, project them and append one key and one value row
+at that position. They read no other row and no state of an earlier
+prime, and with a zero update `mtp_pair` writes nothing that persists. The
+rows of a window are therefore independent, and only the shared input
+buffers force one submission each.
+
+`Session::rows` (GUI-248), off by default and used only with `Session::wide`,
+primes the 16 rows of a wide window with one submission.
+`bs_mtp_record_rows` records one more draft list, which repeats the
+launches of the prime list 16 times with the same kernels, parameters and
+weights. The token rows and states of the window are staged in their own
+buffers. Before the commands of each row the new kernel `mtp_stage` copies
+that row's state to the place where `bs_mtp_step` uploads it and writes its
+position and a zero update, and `mtp_pair` reads that row's token row.
+`bs_mtp_prime_rows` fills the buffers and submits the list. Afterwards the
+cursor, the token row in the frame buffer and the arena are as after 16
+calls of `bs_mtp_step`, so the rows, and a chat that continues, do not
+change. Rows outside a wide window, the seed and the tail keep today's path.
+
+The arithmetic and the launches of a row are unchanged, and each row gains
+one launch, so this saves only the 15 submissions and waits of a window
+and their host work. The shapes of the prime give 57e6 multiply-adds per
+row, about 0.1 ms at the measured dense rate (derived). How the remaining
+1.0 ms divides between the 11 launches with their barriers and the
+submission is not measured. The gain is a guess: 0.2 to 0.5 ms per
+position. If the launches dominate, it is near zero, and the next step is
+a prime program lowered for 16 rows, with one launch per command. Priming
+the rows after the first token would only move their cost to the decode
+clock, which needs them before its first block.
+
+`tests/mtp_host.c` records the list with driver stubs and checks every
+launch, the staged inputs and the engine state after a window.
+`tests/test_intel_mtp_kernel.py` runs `mtp_stage` on the CPU, and
+`b3_tests.rs` checks that a prompt and a chat make the same draft calls in
+the same order with and without it. The milestone benchmark reads the long
+prompt three more times on the wide list with batched rows, after all other
+trials. Each adds one line, `rows trial=... prefill_wall_ns=...
+prefill_queue_ns=... draft_ns=... prefill_tok_s=...`, with the fields of
+the `prefill` line. The tokens and every block must equal those of the
+control, which also compares the proposals that read the rows. Compare
+`draft_ns` with that of the `prefill` lines. No other line changes.
+
 No prompt has been timed on this list, so the numbers below are a budget,
 not a result. Per position of a 1,000-token prompt, from run 53263507484,
 the run of PR 219 and the memory probe of run 53272001099:

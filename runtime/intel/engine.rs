@@ -66,6 +66,7 @@ extern "C" {
     fn bs_reset(engine: *mut c_void, initial: *const f32, count: usize, variant: u32);
     fn bs_mtp_prepare_pool(engine: *mut c_void) -> usize;
     fn bs_mtp_prepare_kv_prime(engine: *mut c_void) -> u32;
+    fn bs_mtp_record_rows(engine: *mut c_void) -> u32;
     fn bs_mtp_cache(engine: *mut c_void, plane: u32, rows: u32) -> *const u8;
     fn bs_mtp_reset_mode(engine: *mut c_void, initial: *const f32, count: usize, quad: u32);
     fn bs_frames(engine: *mut c_void, bytes: u32) -> *mut u8;
@@ -128,6 +129,10 @@ pub struct Session<'a> {
     /// default, and only after `record_wide`.
     pub wide: bool,
     recorded_wide: bool,
+    /// With `wide`, prime the draft rows of a window of 16 positions by one
+    /// submission. Off by default. The rows do not change.
+    pub rows: bool,
+    recorded_rows: bool,
 }
 
 impl<'a> Session<'a> {
@@ -212,7 +217,7 @@ impl<'a> Session<'a> {
             }
         }
         Ok(Self { target, draft, initial: main.initial, mtp_initial: mtp.initial, device, capacity, copy: 0,
-                  wide: false, recorded_wide: false })
+                  wide: false, recorded_wide: false, rows: false, recorded_rows: false })
     }
 
     /// Record the opt-in headless list for prompt windows of 16 positions:
@@ -229,6 +234,16 @@ impl<'a> Session<'a> {
         }
         self.recorded_wide = true;
         Ok(())
+    }
+
+    /// Whether this run batches the draft rows. Records their list on the
+    /// first use, after the pooled draft lists and outside the timed interval.
+    fn batch_rows(&mut self) -> bool {
+        if !(self.wide && self.rows) { return false; }
+        if !self.recorded_rows {
+            self.recorded_rows = unsafe { bs_mtp_record_rows(self.draft.0.as_ptr()) } == 12 * super::WINDOW as u32;
+        }
+        self.recorded_rows
     }
 
     pub fn trial<G: Gather>(&mut self, gather: &mut G) -> Result<Trial, Error<G::Error>> {
@@ -344,6 +359,8 @@ impl<'a> Session<'a> {
         if self.wide && !(self.recorded_wide && best) { return Err(Error::InvalidPrompt); }
         // Allocated on the first use, outside the timed interval.
         if best && self.prepare_mtp_pool() == 0 { return Err(Error::InvalidPrompt); }
+        let rows = self.batch_rows();
+        if self.wide && self.rows && !rows { return Err(Error::InvalidPrompt); }
         let begin = std::time::Instant::now();
         unsafe {
             bs_reset(target, self.initial.as_ptr(), self.initial.len(), mode as u32);
@@ -353,7 +370,7 @@ impl<'a> Session<'a> {
             assert!(!frames.is_null() && !row.is_null());
             let reset_ns = begin.elapsed().as_nanos();
             let run = if self.wide {
-                super::generate_wide(target, draft, &mut *frames, &mut *row, gather, prompt, count, self.copy)?
+                super::generate_wide(target, draft, &mut *frames, &mut *row, gather, prompt, count, self.copy, rows)?
             } else {
                 super::generate_copying(target, draft, &mut *frames, &mut *row, gather, prompt, count,
                                         best, self.copy)?
@@ -378,6 +395,8 @@ impl<'a> Session<'a> {
         {
             return Err(Error::InvalidPrompt);
         }
+        let rows = self.batch_rows();
+        if self.wide && self.rows && !rows { return Err(Error::InvalidPrompt); }
         let target = self.target.0.as_ptr();
         let draft = self.draft.0.as_ptr();
         let (mut history, mut runs, mut past) = (Vec::new(), Vec::new(), Past::default());
@@ -394,7 +413,7 @@ impl<'a> Session<'a> {
                 assert!(!frames.is_null() && !row.is_null());
                 let reset_ns = begin.elapsed().as_nanos();
                 let run = super::resume(target, draft, &mut *frames, &mut *row, gather, &history, count,
-                                        true, &mut past, self.copy, self.wide)?;
+                                        true, &mut past, self.copy, self.wide, rows)?;
                 history.push(run.first);
                 history.extend_from_slice(&run.tokens);
                 runs.push(Run { reset_ns, ..run });

@@ -22,7 +22,7 @@ enum { ARENA = 66u*1024*1024, FRAME = 3456, HIDDEN = 8192, VOCAB = 248320,
        DENSE3_BLOCK = 123, ROUTER3_BLOCK = 124, DENSE3_SPLIT = 125, PREFETCH_LINES = 126, MTP_KV_PRIME_KERNEL = 127,
        ATTENTION_SCORES = 128, ATTENTION_VALUES = 129, DENSE_W8 = 130, DENSE_W16 = 131,
        EXPERT_ITEMS = 132, WIDE_GU = 133, WIDE_DOWN = 134, DELTA16_WIDE = 135, ROUTER_WIDE = 136,
-       ATTENTION_SCORES_WIDE = 137, ATTENTION_VALUES_WIDE = 138, KERNELS = ATTENTION_VALUES_WIDE,
+       ATTENTION_SCORES_WIDE = 137, ATTENTION_VALUES_WIDE = 138, MTP_STAGE = 139, KERNELS = MTP_STAGE,
        SIGNED_LIMIT = 1536u*1024*1024,
        LAYERS = 40, ROUTE_WORDS = 64*LAYERS,
        SLOTS = 65, MAX_CONTEXT = 2048, ROW_FLOATS = HIDDEN + 2*512*LAYERS,
@@ -57,7 +57,7 @@ enum { BASELINE, PAIRED, TUNED, HALF_INPUT, KV16, RESTORE_SHARED, RESTORE_MIXER,
        TRIPLE_OVERLAP, TRIPLE_OVERLAP_ONCE, TRIPLE_POOL_ROUTER, TRIPLE_NARROW_BLOCK, TRIPLE_NARROW_ROUTER,
        TRIPLE_NARROW_SPLIT, TRIPLE_PREFETCH, TRIPLE_ATTENTION, LISTS,
        MTP_FULL = LISTS, MTP_PRIME, MTP_QUAD_FULL, MTP_QUAD_PRIME, MTP_POOL_FULL, MTP_POOL_PRIME,
-       MTP_POOL_KV_PRIME, HEADLESS, HEADLESS_ATTENTION, WIDE16, ALL_LISTS };
+       MTP_POOL_KV_PRIME, HEADLESS, HEADLESS_ATTENTION, WIDE16, MTP_PRIME_ROWS, ALL_LISTS };
 enum { MTP_PREFIX = 12, MTP_COMMANDS = 41, MTP_ROW = 1280, MTP_ROWS = 40960,
        MTP_HC_BYTES = HIDDEN*sizeof(float), MTP_FRAME_BYTES = MTP_ROW+3*MTP_HC_BYTES };
 _Static_assert(MTP_FRAME_BYTES >= WINDOW*FRAME && MTP_ROW % 64 == 0 && sizeof(float) == 4,
@@ -174,6 +174,10 @@ typedef struct {
     Command mtp_prefix[MTP_PREFIX], mtp_program[MTP_COMMANDS];
     unsigned char *mtp_pool;
     size_t mtp_pool_bytes;
+    // Inputs of MTP_PRIME_ROWS: WINDOW token rows, states and stage parameters.
+    unsigned char *prime_rows;
+    float *prime_states;
+    U *prime_params, prime_pooled;
     uint64_t *timestamps;
     U *params, *routes;
     unsigned char *frames;
@@ -346,6 +350,7 @@ static ze_kernel_handle_t get_kernel(Engine *e, U op) {
         else if (op == DENSE3_SPLIT) strcpy(name, "dense3_split");
         else if (op == PREFETCH_LINES) strcpy(name, "prefetch_lines");
         else if (op == MTP_KV_PRIME_KERNEL) strcpy(name, "mtp_kv_prime");
+        else if (op == MTP_STAGE) strcpy(name, "mtp_stage");
         else if (op == ATTENTION_SCORES) strcpy(name, "attention_scores");
         else if (op == ATTENTION_VALUES) strcpy(name, "attention_values");
         else if (op == DENSE_W8) strcpy(name, "dense_w8");
@@ -362,7 +367,7 @@ static ze_kernel_handle_t get_kernel(Engine *e, U op) {
         ze_kernel_desc_t desc = {.stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName=name};
         ZE(zeKernelCreate(e->module, &desc, &e->kernels[op]));
         U size = op == WINNER ? 1 : (op == GROUP || op == GROUP_GU_WG32 || tiled_triple(op) || op == TILE4) ? 32 :
-                 op == WIDE66 || op == MTP_PAIR || op == MTP_KV_PRIME_KERNEL || op < CONTROL ? 128 : 16;
+                 op == WIDE66 || op == MTP_PAIR || op == MTP_KV_PRIME_KERNEL || op == MTP_STAGE || op < CONTROL ? 128 : 16;
         ZE(zeKernelSetGroupSize(e->kernels[op], size, 1, 1));
         ZE(zeKernelSetArgumentValue(e->kernels[op], 0, sizeof(e->arena), &e->arena));
     }
@@ -976,7 +981,11 @@ static int mtp_prime_layout(const Engine *e, const Command *c) {
 static U record_list(Engine *e, U variant, U keep, U count, const Command *commands) {
     const int mtp = variant >= LISTS;
     const int kv_prime = variant == MTP_POOL_KV_PRIME;
-    const int quad_ingress = variant >= MTP_QUAD_FULL && variant <= MTP_POOL_KV_PRIME;
+    // One list primes WINDOW rows: the commands of the quad or pooled prime
+    // once per row, each time after the stage of that row.
+    const U rounds = variant == MTP_PRIME_ROWS ? WINDOW : 1;
+    const U slot = rounds > 1 ? (e->prime_pooled ? MTP_POOL_PRIME : MTP_QUAD_PRIME) : variant;
+    const int quad_ingress = (variant >= MTP_QUAD_FULL && variant <= MTP_POOL_KV_PRIME) || rounds > 1;
     if (kv_prime && (count != MTP_PREFIX || keep || !mtp_prime_layout(e, commands)))
         fail("Invalid query-free MTP prime");
     const U width = verification_width(variant);
@@ -1007,10 +1016,17 @@ static U record_list(Engine *e, U variant, U keep, U count, const Command *comma
     ze_command_list_handle_t list, headless = NULL;
     ZE(zeCommandListCreate(e->ctx, e->dev, &desc, &list));
     if (keep) ZE(zeCommandListCreate(e->ctx, e->dev, &desc, &headless));
-    for (U i=0; i<count; i++) {
+    for (U round=0; round<rounds; ++round) for (U i=0; i<count; i++) {
+        if (rounds > 1 && !i) {
+            const ze_group_count_t all = {HIDDEN/128, 1, 1};
+            ze_kernel_handle_t stage = bind_kernel(e, MTP_STAGE, e->prime_params + round*PARAMS, e->prime_states);
+            ZE(zeCommandListAppendBarrier(list, NULL, 0, NULL));
+            ZE(zeCommandListAppendLaunchKernel(list, stage, &all, NULL, 0, NULL));
+        }
         if (quad_ingress && i == 2) continue;
         const Command *cmd = commands+i;
-        U *p = e->params + (variant*MAX_OP+i)*PARAMS;
+        // The rows list shares the parameters of the prime it repeats.
+        U *p = e->params + (slot*MAX_OP+i)*PARAMS;
         memcpy(p, cmd->p, PARAMS*sizeof(U));
         U op = cmd->op;
         if (op == 16 && width == 3) p[30] = p[31] = 0; // Never expose recorder hints to kernels.
@@ -1019,7 +1035,7 @@ static U record_list(Engine *e, U variant, U keep, U count, const Command *comma
         ze_group_count_t groups = {cmd->x, cmd->y, cmd->z};
         ze_kernel_handle_t kernel = NULL;
         if (mtp && op == MTP_PAIR) {
-            data = e->frames;
+            data = rounds > 1 ? e->prime_rows + round*MTP_ROW : e->frames;
         } else if (delta_width && op == 9) {
             check_delta16(cmd, delta_width);
             op = uses_fixed_delta(variant) ? DELTA16_B3 : DELTA16;
@@ -1117,7 +1133,8 @@ static U record_list(Engine *e, U variant, U keep, U count, const Command *comma
             }
             if (uses_router_pool(variant) && op == ROUTER3 && m.kind == 1)
                 data = e->pooled[cmd->weight];
-            if (variant == MTP_POOL_FULL || variant == MTP_POOL_PRIME || kv_prime)
+            if (variant == MTP_POOL_FULL || variant == MTP_POOL_PRIME || kv_prime ||
+                (rounds > 1 && e->prime_pooled))
                 data = e->pooled[cmd->weight];
             if (!data) fail("Missing projection data");
             const U narrow_op = narrow_block(variant, op, m, cmd->p[30] == 1);
@@ -1228,7 +1245,7 @@ static U record_list(Engine *e, U variant, U keep, U count, const Command *comma
     if (tracing) ZE(zeCommandListAppendWriteGlobalTimestamp(list, e->timestamps+count, NULL, 0, NULL));
     ZE(zeCommandListClose(list));
     e->lists[variant] = list;
-    e->dispatches[variant] = count - (U)quad_ingress - (U)kv_prime;
+    e->dispatches[variant] = rounds*(count - (U)quad_ingress - (U)kv_prime + (rounds > 1));
     if (keep) {
         ZE(zeCommandListAppendBarrier(headless, NULL, 0, NULL));
         ZE(zeCommandListClose(headless));
@@ -1524,6 +1541,27 @@ U bs_mtp_prepare_kv_prime(Engine *e) {
     return e->dispatches[MTP_POOL_KV_PRIME];
 }
 
+// Opt-in (GUI-248): record one list that primes WINDOW consecutive draft
+// rows. It repeats the launches of the quad ingress prime, with the pooled
+// weights if the pool exists, so every row gets the bits of bs_mtp_step.
+U bs_mtp_record_rows(Engine *e) {
+    if (!e || !e->lists[MTP_QUAD_PRIME] || e->lists[MTP_PRIME_ROWS] ||
+        (e->mtp_pool && !e->lists[MTP_POOL_PRIME])) fail("Invalid MTP rows recording");
+    e->prime_pooled = e->mtp_pool != NULL;
+    e->prime_rows = shared(e, WINDOW*MTP_ROW);
+    e->prime_states = shared(e, WINDOW*MTP_HC_BYTES);
+    e->prime_params = shared(e, WINDOW*PARAMS*sizeof(U));
+    memset(e->prime_params, 0, WINDOW*PARAMS*sizeof(U));
+    for (U j=0; j<WINDOW; ++j) {
+        e->prime_params[j*PARAMS] = e->hidden;
+        e->prime_params[j*PARAMS+1] = j;
+    }
+    check_mtp(e, e->mtp_program, MTP_PREFIX);
+    check_mtp_quad(e, e->mtp_program);
+    record_list(e, MTP_PRIME_ROWS, 0, MTP_PREFIX, e->mtp_program);
+    return e->dispatches[MTP_PRIME_ROWS];
+}
+
 void bs_mtp_reset_mode(Engine *e, const float *initial, size_t n, U quad) {
     if (!e || !initial || quad > 3 ||
         (quad == 3 && !e->lists[MTP_POOL_KV_PRIME]) ||
@@ -1664,6 +1702,27 @@ static uint64_t mtp_step(Engine *e, U position, U prime, const unsigned char *to
             fail("Invalid MTP shortlist prediction");
         commit(e, 1, out);
     }
+    return elapsed;
+}
+
+// Prime the rows `position` to `position+WINDOW-1` with one submission:
+// the same launches, in the same order, as WINDOW calls of bs_mtp_step with
+// prime set. `rows` holds WINDOW token rows and `hc` WINDOW verified states.
+uint64_t bs_mtp_prime_rows(Engine *e, U position, const unsigned char *rows, const float *hc) {
+    if (!e || !e->arena || !e->frames || e->chosen != MTP_FULL || !e->lists[MTP_PRIME_ROWS] ||
+        (e->mtp_quad != 1 && e->mtp_quad != 2) || (e->mtp_quad == 2) != e->prime_pooled ||
+        position > e->cursor || context_rows(e) < WINDOW+1 || position > context_rows(e)-1-WINDOW ||
+        !rows || !hc || rows == e->frames) fail("Invalid MTP rows step");
+    for (U i=0; i<WINDOW*HIDDEN; ++i) if (!isfinite(hc[i])) fail("Invalid MTP input residual");
+    memcpy(e->prime_rows, rows, WINDOW*MTP_ROW);
+    memcpy(e->prime_states, hc, WINDOW*MTP_HC_BYTES);
+    for (U j=0; j<WINDOW; ++j) e->prime_params[j*PARAMS+2] = position+j;
+    e->cursor = position;
+    uint64_t elapsed = submit(e, MTP_PRIME_ROWS);
+    // As after the last bs_mtp_step: its token row, position and cursor.
+    memcpy(e->frames, rows + (WINDOW-1)*MTP_ROW, MTP_ROW);
+    e->last_target = MTP_PRIME;
+    e->cursor = position+WINDOW;
     return elapsed;
 }
 
@@ -1871,6 +1930,9 @@ void bs_destroy(Engine *e) {
     if (e->wide_attention) ZE(zeMemFree(e->ctx, e->wide_attention));
     if (e->wide_params) ZE(zeMemFree(e->ctx, e->wide_params));
     if (e->items) ZE(zeMemFree(e->ctx, e->items));
+    if (e->prime_rows) ZE(zeMemFree(e->ctx, e->prime_rows));
+    if (e->prime_states) ZE(zeMemFree(e->ctx, e->prime_states));
+    if (e->prime_params) ZE(zeMemFree(e->ctx, e->prime_params));
     ZE(zeMemFree(e->ctx, e->arena));
     ZE(zeMemFree(e->ctx, e->frames));
     ZE(zeMemFree(e->ctx, e->params));

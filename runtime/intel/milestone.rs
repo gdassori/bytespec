@@ -220,6 +220,14 @@ pub fn wide_record(trial: usize, position: usize, run: &Run) -> String {
             run.first_token_ns, run.prefill_queue_ns, rate(PROMPT, run.first_token_ns))
 }
 
+/// One checked trial on the wide list with the draft rows of each window in
+/// one submission (GUI-248). `draft_ns` is the wall time of the row gathers
+/// and draft lists before the first token, as in the `prefill` lines.
+pub fn rows_record(trial: usize, run: &Run) -> String {
+    format!("rows trial={trial} prefill_wall_ns={} prefill_queue_ns={} draft_ns={} prefill_tok_s={:.5}\n",
+            run.first_token_ns, run.prefill_queue_ns, run.draft_ns, rate(PROMPT, run.first_token_ns))
+}
+
 /// One checked trial with every opt-in path at once: wide prompt windows,
 /// the attention kernels for long contexts and copied proposals.
 pub fn best_record(trial: usize, position: usize, run: &Run) -> String {
@@ -310,6 +318,15 @@ mod tests {
         assert_eq!(attention_record(1, 0, &run(&[3])),
                    "attention trial=1 position=0 prefill_wall_ns=5000000000 prefill_queue_ns=4000000000 \
                     prefill_tok_s=200.00000 decode_wall_ns=2000000100 decode_tok_s=127.99999 blocks=85 block_queue_ns=595\n");
+    }
+
+    #[test]
+    fn rows_record_reports_the_prefill_and_the_draft_rows() {
+        let mut batched = run(&[3]);
+        batched.draft_ns = 77;
+        assert_eq!(rows_record(1, &batched),
+                   "rows trial=1 prefill_wall_ns=5000000000 prefill_queue_ns=4000000000 draft_ns=77 \
+                    prefill_tok_s=200.00000\n");
     }
 
     #[test]

@@ -90,6 +90,21 @@ kernel void mtp_pair(global float *a, global const uint *p, global uchar *frames
     }
 }
 
+// Stage one draft row of a window (GUI-248): its verified state, its
+// position and the plain normalization of mtp_pair. The list of
+// bs_mtp_prime_rows runs it before the prime commands of each row, in the
+// place of the host upload of bs_mtp_step.
+__attribute__((reqd_work_group_size(128, 1, 1)))
+kernel void mtp_stage(global float *a, global const uint *p, global const float *states) {
+    const uint i = get_global_id(0);
+    if (i >= 8192 || get_group_id(1) || get_group_id(2)) return;
+    a[p[0] + i] = states[p[1]*8192 + i];
+    if (!i) {
+        a[0] = (float)p[2];
+        a[1] = 0.0f;
+    }
+}
+
 // op15 has already applied the vocabulary permutation and reduced each tile.
 __attribute__((reqd_work_group_size(1, 1, 1)))
 kernel void winner(global float *a, global const uint *p) {

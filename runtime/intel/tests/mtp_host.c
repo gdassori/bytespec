@@ -11,6 +11,10 @@ static float arena[ARENA], initial[512*1024], hc[HIDDEN], out[HIDDEN+1];
 static unsigned char token[MTP_ROW], frames[MTP_FRAME_BYTES+1];
 static float verified[HIDDEN], predicted[HIDDEN];
 static U update, record_both;
+// The inputs of one window of draft rows and the buffers of its list.
+static unsigned char window_rows[WINDOW*MTP_ROW], staged_rows[WINDOW*MTP_ROW];
+static float window_states[WINDOW*HIDDEN], staged_states[WINDOW*HIDDEN];
+static U stage_params[WINDOW*PARAMS], row_lists;
 static unsigned char bias_marker = 0xff;
 static U id;
 enum { OK, BAD_TOKEN, BAD_SCORE, BAD_HIDDEN, LOW_TIER };
@@ -69,12 +73,22 @@ ze_result_t zeCommandListAppendWriteGlobalTimestamp(ze_command_list_handle_t lis
 ze_result_t zeCommandListAppendLaunchKernel(ze_command_list_handle_t list, ze_kernel_handle_t handle,
                   const ze_group_count_t *groups, ze_event_handle_t event, U count, ze_event_handle_t *wait) {
     assert((uintptr_t)list == recording && !event && !count && !wait && barriers == dispatch+1);
-    assert(dispatch < MTP_COMMANDS);
     Kernel *k = (Kernel *)handle;
-    const int quad = recording == MTP_QUAD_FULL || recording == MTP_QUAD_PRIME;
-    const U index = dispatch + (quad && dispatch >= 2);
+    // The rows list repeats a stage and the quad prime once per row.
+    const int rows = recording == MTP_PRIME_ROWS;
+    const U round = rows ? dispatch / MTP_PREFIX : 0, step = rows ? dispatch % MTP_PREFIX : dispatch+1;
+    assert(rows ? round < WINDOW : dispatch < MTP_COMMANDS);
+    if (!step) {
+        assert(!strcmp(k->name, "mtp_stage") && k->size == 128 && k->args[0] == arena &&
+               k->args[1] == stage_params + round*PARAMS && k->args[2] == staged_states &&
+               groups->groupCountX == HIDDEN/128 && groups->groupCountY == 1 && groups->groupCountZ == 1);
+        ++dispatch;
+        return ZE_RESULT_SUCCESS;
+    }
+    const int quad = recording == MTP_QUAD_FULL || recording == MTP_QUAD_PRIME || rows;
+    const U index = step-1 + (quad && step > 2);
     const Command *c = commands+index;
-    U *p = params + (recording*MAX_OP+index)*PARAMS;
+    U *p = params + ((rows ? MTP_QUAD_PRIME : recording)*MAX_OP+index)*PARAMS;
     assert(k->args[0] == arena && k->args[1] == p);
     assert(groups->groupCountY == (c->x == MTP_ROWS ? 2 : c->y) && groups->groupCountZ == c->z);
     assert(groups->groupCountX == (c->x == MTP_ROWS ? 32768 : c->x));
@@ -88,7 +102,7 @@ ze_result_t zeCommandListAppendLaunchKernel(ze_command_list_handle_t list, ze_ke
     } else {
         if (c->op == MTP_PAIR) {
             strcpy(name, "mtp_pair");
-            assert(k->args[2] == frames);
+            assert(k->args[2] == (rows ? staged_rows + round*MTP_ROW : frames));
         } else if (c->op == WINNER) strcpy(name, "winner");
         else snprintf(name, sizeof(name), "op%u", c->op);
         assert(k->size == (c->op == WINNER ? 1u : 128u) && !memcmp(p, c->p, sizeof(c->p)));
@@ -102,11 +116,13 @@ ze_result_t zeCommandListClose(ze_command_list_handle_t list) {
     assert((uintptr_t)list == recording && barriers == dispatch+1);
     const int quad = recording == MTP_QUAD_FULL || recording == MTP_QUAD_PRIME;
     const int full = recording == MTP_FULL || recording == MTP_QUAD_FULL;
-    assert(dispatch == (full ? MTP_COMMANDS : MTP_PREFIX) - (U)quad);
+    assert(dispatch == (recording == MTP_PRIME_ROWS ? WINDOW*MTP_PREFIX :
+                        (full ? MTP_COMMANDS : MTP_PREFIX) - (U)quad));
     if (record_both && !quad) recording += MTP_QUAD_FULL-MTP_FULL;
     return ZE_RESULT_SUCCESS;
 }
 
+// Only the rows list allocates: its token rows, states and stage parameters.
 // The draft context never needs extra arena floats in these tests.
 ze_result_t zeMemFree(ze_context_handle_t ctx, void *ptr) {
     (void)ctx; (void)ptr;
@@ -116,8 +132,13 @@ ze_result_t zeMemFree(ze_context_handle_t ctx, void *ptr) {
 ze_result_t zeMemAllocShared(ze_context_handle_t ctx, const ze_device_mem_alloc_desc_t *device,
                              const ze_host_mem_alloc_desc_t *host, size_t bytes, size_t alignment,
                              ze_device_handle_t dev, void **ptr) {
-    (void)ctx; (void)device; (void)host; (void)bytes; (void)alignment; (void)dev; (void)ptr;
-    abort();
+    (void)ctx; (void)device; (void)host; (void)dev;
+    assert(recording == MTP_PRIME_ROWS && alignment == 64);
+    if (bytes == sizeof(staged_rows)) *ptr = staged_rows;
+    else if (bytes == sizeof(staged_states)) *ptr = staged_states;
+    else if (bytes == sizeof(stage_params)) *ptr = stage_params;
+    else abort();
+    return ZE_RESULT_SUCCESS;
 }
 
 ze_result_t zeCommandQueueSynchronize(ze_command_queue_handle_t queue, uint64_t timeout) {
@@ -129,8 +150,22 @@ ze_result_t zeCommandQueueSynchronize(ze_command_queue_handle_t queue, uint64_t 
 
 ze_result_t zeCommandQueueExecuteCommandLists(ze_command_queue_handle_t queue, U count,
                                               ze_command_list_handle_t *lists, ze_fence_handle_t fence) {
-    assert(!queue && count == 1 && !fence &&
-           *lists == engine.lists[(engine.mtp_quad ? MTP_QUAD_FULL : MTP_FULL)+prime]);
+    assert(!queue && count == 1 && !fence);
+    if (row_lists) {
+        // One submission holds the whole window, staged outside the frames.
+        assert(*lists == engine.lists[MTP_PRIME_ROWS] && engine.cursor == position);
+        assert(!memcmp(staged_rows, window_rows, sizeof(window_rows)));
+        assert(!memcmp(staged_states, window_states, sizeof(window_states)));
+        for (U j=0; j<WINDOW; ++j)
+            assert(stage_params[j*PARAMS] == engine.hidden && stage_params[j*PARAMS+1] == j &&
+                   stage_params[j*PARAMS+2] == position+j);
+        // The device leaves the position of the last row.
+        arena[0] = (float)(position+WINDOW-1);
+        arena[1] = 0;
+        ++row_lists;
+        return ZE_RESULT_SUCCESS;
+    }
+    assert(*lists == engine.lists[(engine.mtp_quad ? MTP_QUAD_FULL : MTP_FULL)+prime]);
     assert(arena[0] == position && engine.cursor == position);
     assert(!memcmp(hc, arena+engine.hidden, sizeof(hc)));
     assert(!memcmp(token, frames, MTP_ROW) && frames[MTP_FRAME_BYTES] == 0xff);
@@ -192,6 +227,59 @@ static void step(U pos, U warm) {
         assert(id == VOCAB-1-position);
         for (U i=0; i<HIDDEN; ++i) assert(out[i] == position*HIDDEN+i);
     }
+}
+
+// One window of draft rows. Afterwards the engine is as after WINDOW primes.
+static void rows_step(U pos) {
+    position = pos;
+    for (U i=0; i<WINDOW*HIDDEN; ++i) window_states[i] = (float)(i+pos);
+    for (U j=0; j<WINDOW; ++j) memset(window_rows + j*MTP_ROW, (int)(pos+j+1), MTP_ROW);
+    row_lists = 1;
+    bs_mtp_prime_rows(&engine, pos, window_rows, window_states);
+    assert(row_lists == 2 && engine.cursor == pos+WINDOW && engine.last_target == MTP_PRIME);
+    row_lists = 0;
+    assert(!memcmp(frames, window_rows + (WINDOW-1)*MTP_ROW, MTP_ROW) && frames[MTP_FRAME_BYTES] == 0xff);
+    for (U i=MTP_ROW+2*MTP_HC_BYTES; i<MTP_FRAME_BYTES; ++i) assert(frames[i] == bias_marker);
+}
+
+static void check_rows(void) {
+    const size_t n = sizeof(initial)/sizeof(*initial);
+    bs_mtp_reset_mode(&engine, initial, n, 1);
+    MUST_FAIL(rows_step(0));
+    recording = MTP_PRIME_ROWS;
+    engine.props.maxMemAllocSize = sizeof(staged_states);
+    MUST_FAIL(engine.lists[MTP_QUAD_PRIME] = NULL; bs_mtp_record_rows(&engine));
+    MUST_FAIL(engine.mtp_program[11].p[11] = 32; bs_mtp_record_rows(&engine));
+    assert(bs_mtp_record_rows(&engine) == WINDOW*MTP_PREFIX && !engine.prime_pooled);
+    assert(engine.dispatches[MTP_PRIME_ROWS] == WINDOW*MTP_PREFIX);
+    MUST_FAIL(bs_mtp_record_rows(&engine));
+    MUST_FAIL(rows_step(1));
+    MUST_FAIL(bs_mtp_prime_rows(NULL, 0, window_rows, window_states));
+    MUST_FAIL(bs_mtp_prime_rows(&engine, 0, NULL, window_states));
+    MUST_FAIL(bs_mtp_prime_rows(&engine, 0, window_rows, NULL));
+    MUST_FAIL(bs_mtp_prime_rows(&engine, 0, frames, window_states));
+    MUST_FAIL(engine.chosen = KV16; rows_step(0));
+    MUST_FAIL(engine.mtp_quad = 0; rows_step(0));
+    MUST_FAIL(engine.mtp_quad = 2; rows_step(0));
+    MUST_FAIL(engine.mtp_quad = 3; rows_step(0));
+    MUST_FAIL(engine.lists[MTP_PRIME_ROWS] = NULL; rows_step(0));
+    MUST_FAIL(row_lists = 1; window_states[WINDOW*HIDDEN-1] = NAN;
+              bs_mtp_prime_rows(&engine, 0, window_rows, window_states));
+    rows_step(0);
+    // A primed window invalidates the rank snapshot, and proposals follow it.
+    MUST_FAIL(bs_mtp_rank(&engine, 15, id, id));
+    step(16, 0);
+    step(17, 1);
+    rows_step(18);
+    rows_step(5); // Rows may be primed again.
+    rows_step(21);
+    rows_step(37);
+    MUST_FAIL(rows_step(54));
+    rows_step(48); // The last window of a 65-slot context.
+    MUST_FAIL(rows_step(49));
+    step(63, 0);
+    bs_mtp_reset(&engine, initial, n);
+    MUST_FAIL(rows_step(0));
 }
 
 static void correct(U pos, U nth) {
@@ -425,6 +513,7 @@ int main(void) {
     MUST_FAIL(engine.context = 0; bs_mtp_rank(&engine, 129, id, id));
     MUST_FAIL(correct(130, 2));
     engine.context = 0;
-    puts("Verified both native MTP ingress lists, high-tier ranks, correction, priming and rollback.");
+    check_rows();
+    puts("Verified both native MTP ingress lists, high-tier ranks, correction, priming, rows and rollback.");
     return 0;
 }

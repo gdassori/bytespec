@@ -24,6 +24,18 @@ void ingress(float *a, const uint *p, uchar *raw) {
     run_groups(pair, 4, 1, a, p);
 }
 
+static const float *staged;
+
+static void stage_row(float *a, const uint *p) {
+    mtp_stage(a, p, staged);
+}
+
+// One group more than the recorded grid, to exercise the guard.
+void stage(float *a, const uint *p, const float *states) {
+    staged = states;
+    run_groups(stage_row, 65, 1, a, p);
+}
+
 void embeddings(float *a, const uint *p, const uchar *raw, uint batch) {
     for (token = 0; token < batch; ++token)
         for (current_group = 0; current_group < 16; ++current_group)

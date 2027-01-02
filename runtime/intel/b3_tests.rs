@@ -41,6 +41,9 @@ struct Mock {
     cyclic: bool,
     /// Commands of the wide list, once recorded.
     wide: u32,
+    /// Windows of draft rows primed by one submission, and their list.
+    windows: u32,
+    rows_list: bool,
 }
 
 // A model that repeats 600..=606 for ever. Other tokens count up.
@@ -74,6 +77,18 @@ unsafe extern "C" fn bs_mtp_step(e: *mut c_void, pos: u32, prime: u32, raw: *con
         draft.bad = true;
     }
     2
+}
+
+// One submission for WINDOW rows: the calls of WINDOW primes, in order.
+#[no_mangle]
+unsafe extern "C" fn bs_mtp_prime_rows(e: *mut c_void, pos: u32, rows: *const u8, hc: *const f32) -> u64 {
+    let draft = &mut *e.cast::<Mock>();
+    for j in 0..WINDOW {
+        let token = rows.add(j * 1280).cast::<u32>().read_unaligned();
+        draft.calls.push((pos + j as u32, 1, token, *hc.add(j * 8192) as i32));
+    }
+    draft.windows += 1;
+    5
 }
 
 #[no_mangle]
@@ -227,8 +242,9 @@ fn prompt_prefill_commits_windows_and_primes_the_draft() {
 #[test]
 fn a_conversation_reads_every_position_once() {
     let long: Vec<u32> = (0..40).map(|i| 1000 + 10 * i).collect();
-    for (count, order, wide) in [1, 2, 3, 7, 8, 9].into_iter()
-        .flat_map(|count| [(count, 0, false), (count, 0, true), (count, 2, false), (count, 2, true)]) {
+    for (count, order, wide, batched) in [1, 2, 3, 7, 8, 9].into_iter()
+        .flat_map(|count| [(count, 0, false, false), (count, 0, true, false), (count, 2, false, false),
+                           (count, 2, true, false), (count, 0, true, true), (count, 2, true, true)]) {
         let (mut target, mut draft) = (Mock { headless: 1, any_tail: true, ..Mock::default() }, Mock::default());
         let (mut past, mut history, mut gather) = (Past::default(), Vec::new(), Prompted(Vec::new()));
         for (i, round) in [&PROMPT[..], &[700, 800], &long, &[900], &[800]].into_iter().enumerate() {
@@ -237,7 +253,7 @@ fn a_conversation_reads_every_position_once() {
             let run = unsafe {
                 resume(ptr::from_mut(&mut target).cast(), ptr::from_mut(&mut draft).cast(),
                        &mut [[0; 3456]; 3], &mut [0; 1280], &mut gather, &history, count, true, &mut past,
-                       order, wide)
+                       order, wide, batched)
             }.unwrap();
             assert_eq!((run.first, run.tokens.len()), (round.last().unwrap() + 1, count));
             assert_eq!(past.read, history.len() + count);
@@ -256,13 +272,16 @@ fn a_conversation_reads_every_position_once() {
         }
         // Every draft row up to the last held position has its final token.
         assert!(!draft.bad);
+        // Batched rows take one submission for each wide window.
+        let windows = target.calls.iter().filter(|c| (c.0, c.1) == (WINDOW as u32, 0)).count();
+        assert_eq!((windows > 0, draft.windows as usize), (wide, if batched { windows } else { 0 }));
         for at in 0..past.read - 1 {
             let last = draft.calls.iter().rev().find(|c| c.0 as usize == at).unwrap();
             assert_eq!(last.2, history[at + 1], "row {at}, count {count}, order {order}, wide {wide}");
         }
         let stale = unsafe {
             resume(ptr::from_mut(&mut target).cast(), ptr::from_mut(&mut draft).cast(), &mut [[0; 3456]; 3],
-                   &mut [0; 1280], &mut gather, &history[..past.read], count, true, &mut past, order, wide)
+                   &mut [0; 1280], &mut gather, &history[..past.read], count, true, &mut past, order, wide, batched)
         };
         assert!(matches!(stale, Err(Error::InvalidPrompt)));
     }
@@ -314,15 +333,17 @@ fn wide_windows_read_sixteen_positions_before_the_tail() {
                               (19, 1, tail(0, 2)), (21, 1, vec![(3, 1), (1, 0)]), (33, 1, tail(5, 1)),
                               (34, 2, tail(0, 1)), (1000, 62, tail(2, 1))] {
         let prompt: Vec<u32> = (0..len).map(|i| if i == 0 { SEED } else { 10 * i }).collect();
-        let run = |window: bool| {
+        let run = |window: bool, rows: bool| {
             let mut target = Mock { headless: 1, ..Mock::default() };
             let (mut draft, mut gather) = (Mock::default(), Prompted(Vec::new()));
             let (t, d) = (ptr::from_mut(&mut target).cast(), ptr::from_mut(&mut draft).cast());
             let result = unsafe {
-                if window { generate_wide(t, d, &mut [[0; 3456]; 3], &mut [0; 1280], &mut gather, &prompt, 9, 0) }
+                if window { generate_wide(t, d, &mut [[0; 3456]; 3], &mut [0; 1280], &mut gather, &prompt, 9, 0, rows) }
                 else { generate(t, d, &mut [[0; 3456]; 3], &mut [0; 1280], &mut gather, &prompt, 9, true) }
             }.unwrap();
             assert!(!target.bad && !draft.bad);
+            // Batched rows take one submission for each wide window.
+            assert_eq!(draft.windows as usize, if rows { wide } else { 0 });
             // Every frame sees its causal prefix, in a window of any width.
             for (q, history) in gather.0[..len as usize].iter().enumerate() { assert_eq!(history, &prompt[..=q]); }
             let inputs: Vec<_> = target.calls.iter().map(|c| c.2).collect();
@@ -330,10 +351,12 @@ fn wide_windows_read_sixteen_positions_before_the_tail() {
             let seen: Vec<_> = target.calls.iter().filter(|c| c.1 == 0).map(|c| (c.0, c.3)).collect();
             (seen, result.prefill_queue_ns, (result.first, result.tokens, draft.calls))
         };
-        let (seen, queue, windows) = run(true);
+        let (seen, queue, windows) = run(true, false);
+        // Batched draft rows leave the same draft calls, in the same order.
+        assert!(run(true, true) == (seen.clone(), queue, windows.clone()));
         assert_eq!(seen, [vec![(WINDOW as u32, 1); wide], rest.clone()].concat(), "prompt of {len}");
         assert_eq!(queue, if len == 1 { 1 } else { 1 + 16 * wide as u64 + 4 * rest.len() as u64 });
-        let (seen, _, control) = run(false);
+        let (seen, _, control) = run(false, false);
         assert!(seen.iter().all(|w| w.0 != WINDOW as u32));
         assert_eq!(windows, control);
     }
@@ -373,7 +396,7 @@ fn copied_proposals_keep_the_tokens_and_every_draft_row() {
         let (mut gather, mut past) = (Prompted(Vec::new()), Past::default());
         let result = unsafe {
             run_inner(ptr::from_mut(&mut target).cast(), ptr::from_mut(&mut draft).cast(), &mut [[0; 3456]; 3],
-                      &mut [0; 1280], &mut gather, &prompt, count, false, None, Some(&mut past), order, false)
+                      &mut [0; 1280], &mut gather, &prompt, count, false, None, Some(&mut past), order, false, false)
         }.unwrap();
         assert!(!target.bad && !draft.bad);
         assert_eq!(past.read, prompt.len() + count);
@@ -540,6 +563,15 @@ unsafe extern "C" fn bs_record_wide(e: *mut c_void, hidden: u32, count: u32, pro
     }
     m.wide = count;
     40
+}
+
+// Once, after the pooled draft lists.
+#[no_mangle]
+unsafe extern "C" fn bs_mtp_record_rows(e: *mut c_void) -> u32 {
+    let m = &mut *e.cast::<Mock>();
+    if m.rows_list || !m.pooled { return 0; }
+    m.rows_list = true;
+    12 * WINDOW as u32
 }
 
 #[no_mangle]
@@ -750,6 +782,12 @@ fn session_records_both_widths_resets_and_releases() {
     assert_eq!((wide.first, &wide.tokens), (narrow.first, &narrow.tokens));
     // One seed, two windows of 16, two headless windows of three and one position.
     assert_eq!((narrow.prefill_queue_ns, wide.prefill_queue_ns), (1 + 13 * 4, 1 + 2 * 16 + 3 * 4));
+    // Batched draft rows are opt-in on top of the wide list and change nothing.
+    session.rows = true;
+    let batched = session.generate(&mut Source, engine::Qkv::NarrowBlock, &long_prompt, 9).unwrap();
+    assert_eq!((batched.first, &batched.tokens, batched.prefill_queue_ns),
+               (wide.first, &wide.tokens, wide.prefill_queue_ns));
+    // Without the wide list they are not used.
     session.wide = false;
     let again = session.generate(&mut Source, engine::Qkv::NarrowBlock, &long_prompt, 9).unwrap();
     assert_eq!(again.prefill_queue_ns, narrow.prefill_queue_ns);
@@ -784,7 +822,7 @@ fn session_records_both_widths_resets_and_releases() {
     assert_eq!((transcript, ARM.load(Ordering::Relaxed)), (expected, 92));
     assert_eq!(wide[0].prefill_queue_ns, plain[0].prefill_queue_ns);
     assert!(wide[1].prefill_queue_ns < plain[1].prefill_queue_ns);
-    session.wide = false;
+    (session.wide, session.rows) = (false, false);
     assert!(matches!(session.chat(&mut Source, engine::Qkv::Control, &rounds, 9), Err(Error::InvalidPrompt)));
     SKIPPED.store(0, Ordering::Relaxed);
     assert!(matches!(session.reference(&mut Source, &[], 9), Err(Error::InvalidPrompt)));
