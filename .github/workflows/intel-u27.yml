@@ -150,14 +150,22 @@ jobs:
             ' "$asm"
           done
           # Report only. A "t" after the element count is a block load, no
-          # "t" is a gather, and dc0 or ss[ is a spill or fill of registers.
+          # "t" is a gather. The compiler metadata lists the register count
+          # and, when a kernel needs them, its spill size and scratch buffers.
           for kernel in dense3 dense3_block router3 router3_block; do
             awk -v kernel="$kernel" '
               /load\.[a-z]+\.d[0-9]+/ { if (match($0, /load\.[a-z]+\.d[0-9]+(x[0-9]+t?)?/)) loads[substr($0, RSTART, RLENGTH)]++ }
-              /dc0|ss\[/ { spills++ }
-              END { for (name in loads) printf "%s: %d %s\n", kernel, loads[name], name
-                    printf "%s: %d scratch or dc0 lines\n", kernel, spills }
+              END { for (name in loads) printf "%s: %d %s\n", kernel, loads[name], name }
             ' "disassembly/.text.$kernel.asm"
+            if [[ -s disassembly/.ze_info ]]; then
+              awk -v kernel="$kernel" '
+                /^ *- *name:/ { on = ($NF == kernel); seen += on }
+                on && /grf_count|spill_size|private_size|per_thread_memory_buffers|type: *scratch/ { $1 = $1; print kernel ": " $0 }
+                END { if (!seen) print kernel ": no compiler metadata found" }
+              ' disassembly/.ze_info
+            else
+              echo "$kernel: no compiler metadata found"
+            fi
           done
           ld -r -b binary target.bin -o target.o
           objcopy --rename-section .data=.rodata,alloc,load,readonly,data,contents target.o
