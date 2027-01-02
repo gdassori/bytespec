@@ -838,11 +838,12 @@ guess is a saving of -0.3 to 0.6 ms per block at 65 positions, 3 to 6 ms
 at 500 and 7 to 13 ms at 1,100. The engine stops at 2,048 positions, so
 nothing can be said for 10,000.
 
-The benchmark arm would be `attention_mtp`: the milestone trials of
-`narrow_mtp`, repeated in alternating order on `Qkv::LongAttention` in the
-same session, with the same checks against the serial reference. Equal
-tokens and hidden states on both arms are the first test. The arm is not
-in the runner yet, and its output format is unchanged.
+The milestone benchmark repeats each of its three trials on
+`Qkv::LongAttention`, in alternating order with the control. The tokens must
+equal the serial reference, and every block must equal the one of the
+control, its proposals and rejected winners included. Each trial adds one
+line, `attention trial=...`, with both speeds and the queue time of the
+decode blocks. The other lines do not change.
 
 ## Milestone benchmark
 

@@ -105,12 +105,16 @@ fn milestone(root: &std::path::Path, prompt: &[u32], prompt_sha256: &str) -> io:
     let mut text = milestone::header(prompt_sha256, capacity, target.top_k);
     let mut first = None;
     for trial in 0..3 {
-        // Each trial runs with the draft alone and with copied proposals. The
-        // order alternates, so that a slow drift does not favour one of them.
-        for copying in if trial == 1 { [true, false] } else { [false, true] } {
-            eprintln!("milestone trial {trial}, copying {copying}");
+        // Each trial runs with the draft alone, with copied proposals and with
+        // the attention kernels for long contexts. The order alternates, so
+        // that a slow drift does not favour one of them.
+        let mut order = [(false, Qkv::NarrowBlock), (true, Qkv::NarrowBlock), (false, Qkv::LongAttention)];
+        if trial == 1 { order.reverse(); }
+        for (position, (copying, list)) in order.into_iter().enumerate() {
+            let long = matches!(list, Qkv::LongAttention);
+            eprintln!("milestone trial {trial}, copying {copying}, long attention {long}");
             session.copy = if copying { milestone::COPY } else { 0 };
-            let run = session.generate(&mut model.gather, Qkv::NarrowBlock, prompt, DECODE).map_err(|_| invalid())?;
+            let run = session.generate(&mut model.gather, list, prompt, DECODE).map_err(|_| invalid())?;
             session.copy = 0;
             memory.push(guard::available_kib()?);
             let checked = match &first {
@@ -121,7 +125,9 @@ fn milestone(root: &std::path::Path, prompt: &[u32], prompt_sha256: &str) -> io:
                 eprintln!("milestone trial {trial}: {reason}");
                 return Err(invalid());
             }
-            if copying {
+            if long {
+                text += &milestone::attention_record(trial, position, &run);
+            } else if copying {
                 text += &milestone::copy_record(trial, milestone::COPY, &run);
             } else {
                 text += &milestone::records(trial, &run, &sha256(&milestone::output(&run))?, peak_rss()?);
