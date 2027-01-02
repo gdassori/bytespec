@@ -13,6 +13,8 @@
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
+#include <linux/futex.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #ifndef WINDOW_MS
@@ -255,7 +257,324 @@ static void input(int kind) {
     }
 }
 
-int main(void) {
+// The sustained mode, `split_probe sustain` (GUI-165): one list of
+// PRODUCTS dense products that feed each other, each followed by a gate/up
+// product that only the GPU computes, run back to back for ARM_MS per arm.
+// An arm is the GPU alone or a split with an event handover in both
+// directions inside the list, per product:
+//
+//   barrier, signal to_cpu, GPU rows, barrier, wait to_gpu, GPU-only work
+//
+// Everything before the signal has ended, so the input of the product is
+// in memory when the host sees the event and starts the workers, while
+// the GPU computes its rows. The host signals to_gpu only when every
+// worker has stored its rows, and the list launches nothing that reads
+// them before that wait. The next product reads rows of both sides. Both
+// events have the host scope for signal and wait, which is the scope that
+// makes the writes of one side visible to the other.
+#ifndef ARM_MS
+#define ARM_MS 20000
+#define SHORT_MS 3000
+#define SUSTAIN_LIMIT_S 240
+#define WAIT_TIMEOUT_NS UINT64_C(2000000000)
+#endif
+enum { PRODUCTS = DENSE_MATRICES, WINDOWS = 20, ARMS = 10, MOST_LISTS = 1 << 17,
+       S_OUT = 3*WIDTH, S_ARENA = S_OUT + PRODUCTS*3*DENSE_ROWS };
+// Threads, the processor's share of the rows in eighths, whether the
+// workers sleep between products, and the length. The GPU alone runs
+// before each group of three splits. The last two arms are short: they
+// only show what a sleeping worker costs.
+static const struct { int threads, eighths, sleep, ms; } arms[ARMS] = {
+    {0, 0, 0, ARM_MS}, {4, 2, 0, ARM_MS}, {6, 3, 0, ARM_MS}, {4, 4, 0, ARM_MS},
+    {0, 0, 0, ARM_MS}, {6, 2, 0, ARM_MS}, {4, 3, 0, ARM_MS}, {6, 4, 0, ARM_MS},
+    {4, 2, 1, SHORT_MS}, {6, 2, 1, SHORT_MS}};
+
+typedef struct {
+    _Alignas(64) atomic_uint done;
+    atomic_uint_fast64_t began;
+    uint64_t cpu_ns, work_ns;
+    int cpu;
+    uint32_t first, last;
+} Hand;
+static Hand hands[MOST];
+static float *s_arena;
+static const uint32_t *s_p;
+static const unsigned char *s_w;
+static int s_sleep;
+static atomic_uint broken;
+
+static uint64_t cpu_time(clockid_t clock) {
+    struct timespec t;
+    if (clock_gettime(clock, &t)) fail("clock_gettime");
+    return UINT64_C(1000000000) * t.tv_sec + t.tv_nsec;
+}
+
+// A worker waits for the next turn, spinning or asleep on the turn word,
+// computes its rows of the current product and reports the turn. A worker
+// that fails reports nothing, and the host then releases the GPU.
+BS_CPU_TARGET static void *hand(void *arg) {
+    Hand *h = arg;
+    pin(h->cpu);
+    atomic_fetch_add(&ready, 1);
+    for (unsigned seen = atomic_load(&h->done);;) {
+        unsigned now;
+        while ((now = atomic_load_explicit(&turn, memory_order_acquire)) == seen) {
+            if (atomic_load_explicit(&stop, memory_order_relaxed)) {
+                h->cpu_ns = cpu_time(CLOCK_THREAD_CPUTIME_ID);
+                return NULL;
+            }
+            const struct timespec nap = {0, 50000000};
+            if (s_sleep) syscall(SYS_futex, &turn, FUTEX_WAIT, seen, &nap, NULL, 0);
+            else _mm_pause();
+        }
+        seen = now;
+        const uint64_t begin = now_ns();
+        atomic_store_explicit(&h->began, begin, memory_order_relaxed);
+        int ok = h->first >= h->last || bs_cpu_dense3(s_arena, s_p, s_w, h->first, h->last, 1, BS_CPU_TREE);
+#ifdef TEST_FAULTS
+        if (getenv("BREAK_WORKER") && h == hands && seen % 5 == 4) ok = 0;
+#endif
+        h->work_ns += now_ns() - begin;
+        if (ok) atomic_store_explicit(&h->done, seen, memory_order_release);
+        else atomic_store(&broken, 1);
+    }
+}
+
+static uint64_t median_of(const uint64_t *v, size_t first, size_t last, uint64_t *scratch, unsigned tenths) {
+    if (first == last) return 0;
+    memcpy(scratch, v + first, (last-first)*sizeof(*v));
+    qsort(scratch, last-first, sizeof(*v), by_value);
+    return scratch[(last-first-1)*tenths/10];
+}
+
+// Package energy in microjoules, if this process may read it.
+static int energy(uint64_t *uj) {
+    FILE *f = fopen("/sys/class/powercap/intel-rapl:0/energy_uj", "r");
+    if (!f) return 0;
+    const int ok = fscanf(f, "%" SCNu64, uj) == 1;
+    fclose(f);
+    return ok;
+}
+
+static int sustain(ze_command_queue_handle_t later, const int *cpus, uint64_t mask) {
+    alarm(SUSTAIN_LIMIT_S);
+    float *twin = malloc(S_ARENA*sizeof(float));
+    if (!twin) fail("No memory for the twin");
+    if (DENSE_ROWS < WIDTH) fail("The sustained list needs 2048 rows");
+    // Scales near 2^-9 keep the values of the chain in range.
+    for (size_t row = 0; row < (size_t)DENSE_MATRICES*DENSE_ROWS; ++row)
+        for (uint32_t b = 0; b < BLOCKS; ++b) {
+            unsigned char *high = dense_w + row*DENSE_STRIDE + 80*BLOCKS + 2*b + 1;
+            *high = (unsigned char)((*high & 0x83) | 0x18);
+        }
+    s_arena = shared(S_ARENA*sizeof(float), 64);
+    uint32_t *sp = shared(ARMS*PRODUCTS*PARAMS*sizeof(uint32_t), 64);
+    uint64_t *stamps = shared(2*PRODUCTS*sizeof(uint64_t), 64);
+    memset(s_arena, 0, S_ARENA*sizeof(float));
+    memset(sp, 0, ARMS*PRODUCTS*PARAMS*sizeof(uint32_t));
+    for (uint32_t i = 0; i < 3*WIDTH; ++i) s_arena[i] = (float)(int32_t)(next() >> 40) * 0x1p-21f;
+    ze_event_pool_desc_t pd = {.stype = ZE_STRUCTURE_TYPE_EVENT_POOL_DESC,
+                               .flags = ZE_EVENT_POOL_FLAG_HOST_VISIBLE, .count = 2*PRODUCTS};
+    ze_event_pool_handle_t pool;
+    ZE(zeEventPoolCreate(ctx, &pd, 1, &dev, &pool));
+    ze_event_handle_t to_cpu[PRODUCTS], to_gpu[PRODUCTS];
+    for (uint32_t i = 0; i < 2*PRODUCTS; ++i) {
+        ze_event_desc_t ed = {.stype = ZE_STRUCTURE_TYPE_EVENT_DESC, .index = i,
+                              .signal = ZE_EVENT_SCOPE_FLAG_HOST, .wait = ZE_EVENT_SCOPE_FLAG_HOST};
+        ZE(zeEventCreate(pool, &ed, i % 2 ? &to_gpu[i/2] : &to_cpu[i/2]));
+    }
+    // Product i reads 6144 floats of product i-1 around the cut, so rows
+    // of both sides, and the first product reads the input.
+    ze_command_list_handle_t lists[ARMS];
+    uint32_t cuts[ARMS];
+    ZE(zeKernelSetArgumentValue(dense_kernel, 0, sizeof(s_arena), &s_arena));
+    for (uint32_t a = 0; a < ARMS; ++a) {
+        const uint32_t cut = cuts[a] = DENSE_ROWS - DENSE_ROWS/8*(uint32_t)arms[a].eighths;
+        const uint32_t start = cut >= 3*WIDTH/2 ? cut - 3*WIDTH/2 : 0;
+        lists[a] = new_list();
+        for (uint32_t i = 0; i < PRODUCTS; ++i) {
+            const uint32_t *p = sp + (a*PRODUCTS + i)*PARAMS, out = S_OUT + i*3*DENSE_ROWS;
+            const uint32_t block[PARAMS] = {i ? out - 3*DENSE_ROWS + start : 0, out, WIDTH, DENSE_ROWS, 3, 66,
+                                            DENSE_STRIDE};
+            memcpy(sp + (a*PRODUCTS + i)*PARAMS, block, sizeof(block));
+            ZE(zeKernelSetArgumentValue(dense_kernel, 1, sizeof(p), &p));
+            if (arms[a].threads) ZE(zeCommandListAppendSignalEvent(lists[a], to_cpu[i]));
+            product(lists[a], DENSE, i, cut);
+            if (arms[a].threads) {
+                ZE(zeCommandListAppendWriteGlobalTimestamp(lists[a], stamps + 2*i, NULL, 0, NULL));
+                ZE(zeCommandListAppendWaitOnEvents(lists[a], 1, &to_gpu[i]));
+                ZE(zeCommandListAppendWriteGlobalTimestamp(lists[a], stamps + 2*i + 1, NULL, 0, NULL));
+                ZE(zeCommandListAppendBarrier(lists[a], NULL, 0, NULL));
+            }
+            product(lists[a], GU, 1 + i % SETS, GU_ROWS);
+        }
+        ZE(zeCommandListClose(lists[a]));
+    }
+    uint64_t joules = 0;
+    const int readable = energy(&joules);
+    printf("split_sustain version=1 arm_ms=%d short_ms=%d windows=%d products=%d dense_rows=%d gu_rows=%d "
+           "energy_readable=%d submit_cpu=%d worker_cpus=", ARM_MS, SHORT_MS, WINDOWS, PRODUCTS, DENSE_ROWS, GU_ROWS,
+           readable, cpus[MOST]);
+    for (int i = 0; i < MOST; ++i) printf("%s%d", i ? "," : "", cpus[i]);
+    puts("");
+    fflush(stdout);
+
+    static uint64_t wall[MOST_LISTS], at[MOST_LISTS], wake[MOST_LISTS], busy[MOST_LISTS], stall[MOST_LISTS],
+                    scratch[MOST_LISTS];
+    uint64_t alone = 0, best = 0, best_alone = 0, differing = 0;
+    uint32_t best_arm = 0, released = 0;
+    for (uint32_t a = 0; a < ARMS && !released; ++a) {
+        const int threads = arms[a].threads;
+        const uint32_t cut = cuts[a];
+        const char *reason = "none";
+        pthread_t ids[MOST];
+        s_sleep = arms[a].sleep;
+        atomic_store(&ready, 0);
+        atomic_store(&stop, 0);
+        for (int i = 0; i < threads; ++i) {
+            hands[i].cpu = cpus[i];
+            hands[i].first = cut + (DENSE_ROWS-cut)*(uint32_t)i/(uint32_t)threads;
+            hands[i].last = cut + (DENSE_ROWS-cut)*(uint32_t)(i+1)/(uint32_t)threads;
+            hands[i].work_ns = 0;
+            atomic_store(&hands[i].done, atomic_load(&turn));
+            if (pthread_create(&ids[i], NULL, hand, &hands[i])) fail("pthread_create");
+        }
+        while (atomic_load(&ready) < (unsigned)threads) sched_yield();
+        uint64_t before_uj = 0, after_uj = 0;
+        energy(&before_uj);
+        const uint64_t cpu_before = cpu_time(CLOCK_PROCESS_CPUTIME_ID), begin = now_ns();
+        const uint64_t length = (uint64_t)arms[a].ms*1000000;
+        uint32_t lists_run = 0, drained = 1;
+        while (lists_run < MOST_LISTS && now_ns() - begin < length && !released) {
+            // Every list has another input, so a stale row cannot pass.
+            for (uint32_t j = 0; j < 48; ++j)
+                s_arena[j/16*WIDTH + (16*lists_run + j%16) % WIDTH] = (float)(int32_t)(next() >> 40) * 0x1p-21f;
+            for (uint32_t i = 0; i < PRODUCTS && threads; ++i) {
+                ZE(zeEventHostReset(to_cpu[i]));
+                ZE(zeEventHostReset(to_gpu[i]));
+            }
+            uint64_t late = 0, worked_ns = 0, stalled = 0;
+            const uint64_t t0 = now_ns();
+            ZE(zeCommandQueueExecuteCommandLists(later, 1, &lists[a], NULL));
+            for (uint32_t i = 0; i < PRODUCTS && threads; ++i) {
+                // Poll for the GPU, so that no sleep in the driver counts.
+                ze_result_t status;
+                for (uint32_t spins = 1; (status = zeEventHostSynchronize(to_cpu[i], 0)) == ZE_RESULT_NOT_READY; ++spins) {
+                    if (!(spins & 1023) && now_ns() - t0 > WAIT_TIMEOUT_NS) break;
+                    _mm_pause();
+                }
+                if (status != ZE_RESULT_SUCCESS) reason = "no_signal";
+                else {
+                    s_p = sp + (a*PRODUCTS + i)*PARAMS;
+                    s_w = dense_w + i*DENSE_BYTES;
+                    const uint64_t go = now_ns();
+                    const unsigned mine = atomic_fetch_add_explicit(&turn, 1, memory_order_release) + 1;
+                    if (s_sleep) syscall(SYS_futex, &turn, FUTEX_WAKE, MOST, NULL, NULL, 0);
+                    for (int t = 0; t < threads && !released; ++t)
+                        for (uint32_t spins = 1; atomic_load_explicit(&hands[t].done, memory_order_acquire) != mine; ++spins) {
+                            if (atomic_load(&broken) || (!(spins & 1023) && now_ns() - go > WAIT_TIMEOUT_NS)) {
+                                reason = "worker";
+                                released = 1;
+                                break;
+                            }
+                            _mm_pause();
+                        }
+                    const uint64_t end = now_ns();
+                    for (int t = 0; t < threads && !released; ++t) {
+                        const uint64_t began = atomic_load_explicit(&hands[t].began, memory_order_relaxed);
+                        if (began - go > late) late = began - go;
+                    }
+                    worked_ns += end - go;
+                }
+                if (status != ZE_RESULT_SUCCESS || released) {
+                    // The host always releases the GPU: every wait that is
+                    // still ahead gets its event, then the list must end.
+                    released = 1;
+                    for (uint32_t j = i; j < PRODUCTS; ++j) ZE(zeEventHostSignal(to_gpu[j]));
+                    drained = zeCommandQueueSynchronize(later, 5*WAIT_TIMEOUT_NS) == ZE_RESULT_SUCCESS;
+                    break;
+                }
+                ZE(zeEventHostSignal(to_gpu[i]));
+            }
+            if (released) break;
+            ZE(zeCommandQueueSynchronize(later, UINT64_MAX));
+            const uint64_t t1 = now_ns();
+            for (uint32_t i = 0; i < PRODUCTS && threads; ++i) stalled += (stamps[2*i+1] - stamps[2*i]) & mask;
+            wall[lists_run] = t1 - t0;
+            at[lists_run] = t1 - begin;
+            wake[lists_run] = late;
+            busy[lists_run] = worked_ns;
+            stall[lists_run++] = stalled;
+        }
+        const uint64_t total = now_ns() - begin, cpu_ns = cpu_time(CLOCK_PROCESS_CPUTIME_ID) - cpu_before;
+        energy(&after_uj);
+        atomic_store(&stop, 1);
+        if (s_sleep) syscall(SYS_futex, &turn, FUTEX_WAKE, MOST, NULL, NULL, 0);
+        uint64_t worker_cpu = 0, worker_work = 0;
+        // A broken worker may never come back: it is left behind.
+        for (int i = 0; i < threads && !released; ++i) {
+            if (pthread_join(ids[i], NULL)) fail("pthread_join");
+            worker_cpu += hands[i].cpu_ns;
+            worker_work += hands[i].work_ns;
+        }
+        const char *wait = !threads ? "none" : s_sleep ? "sleep" : "spin";
+        uint32_t first = 0;
+        for (uint32_t w = 0; w < WINDOWS; ++w) {
+            uint32_t last = first;
+            while (last < lists_run && at[last] < length*(w+1)/WINDOWS) ++last;
+            if (w == WINDOWS-1) last = lists_run;
+            printf("sustain_window arm=%u split=%d threads=%d cpu_rows=%u wait=%s window=%u lists=%u min_ns=%" PRIu64
+                   " median_ns=%" PRIu64 " p90_ns=%" PRIu64 " max_ns=%" PRIu64 " wake_ns=%" PRIu64 " cpu_ns=%" PRIu64
+                   " stall_ticks=%" PRIu64 "\n", a, threads != 0, threads, DENSE_ROWS-cut, wait, w, last-first,
+                   median_of(wall, first, last, scratch, 0), median_of(wall, first, last, scratch, 5),
+                   median_of(wall, first, last, scratch, 9), median_of(wall, first, last, scratch, 10),
+                   median_of(wake, first, last, scratch, 5), median_of(busy, first, last, scratch, 5),
+                   median_of(stall, first, last, scratch, 5));
+            first = last;
+        }
+        // The last quarter of the arm decides. Every word of the last list
+        // is compared with the twin, which computes the chain in tree order.
+        first = 0;
+        while (first < lists_run && at[first] < length*3/4) ++first;
+        const uint64_t quarter = median_of(wall, first, lists_run, scratch, 5);
+        uint32_t differ = 0, nans = 0, where = 0;
+        const uint32_t words = PRODUCTS*3*DENSE_ROWS;
+        if (!released) {
+            memcpy(twin, s_arena, S_OUT*sizeof(float));
+            for (uint32_t i = 0; i < PRODUCTS; ++i)
+                if (!bs_cpu_dense3(twin, sp + (a*PRODUCTS + i)*PARAMS, dense_w + i*DENSE_BYTES, 0, DENSE_ROWS, 1,
+                                   BS_CPU_TREE)) fail("Invalid twin");
+            for (uint32_t i = 0; i < words; ++i) {
+                if (!memcmp(s_arena + S_OUT + i, twin + S_OUT + i, 4)) continue;
+                if (isnan(s_arena[S_OUT + i]) && isnan(twin[S_OUT + i])) { ++nans; continue; }
+                if (!differ++) where = i;
+            }
+        }
+        differing += differ + released;
+        printf("sustain_arm arm=%u split=%d threads=%d cpu_rows=%u wait=%s lists=%u wall_ns=%" PRIu64
+               " last_quarter_ns=%" PRIu64 " process_cpu_ns=%" PRIu64 " worker_cpu_ns=%" PRIu64 " worker_work_ns=%" PRIu64
+               " energy_uj=%" PRIu64 " words=%u differ=%u first=%u nan_differ=%u released=%u drained=%u reason=%s\n",
+               a, threads != 0, threads, DENSE_ROWS-cut, wait, lists_run, total, quarter, cpu_ns, worker_cpu,
+               worker_work, readable && after_uj >= before_uj ? after_uj - before_uj : 0, words, differ, where, nans,
+               released, drained, reason);
+        fflush(stdout);
+        // A split is measured against the GPU alone that ran before it.
+        if (!threads) alone = quarter;
+        else if (!arms[a].sleep && quarter && alone && (!best || quarter*best_alone < best*alone)) {
+            best = quarter;
+            best_alone = alone;
+            best_arm = a;
+        }
+    }
+    // The limit fixed before any run: the best spinning split at least 5 %
+    // faster than the GPU alone in the last quarter, with all bits equal.
+    printf("sustain_limit best_arm=%u split_last_quarter_ns=%" PRIu64 " alone_last_quarter_ns=%" PRIu64
+           " bits_match=%d released=%u pass=%d\n", best_arm, best, best_alone, !differing, released,
+           best && !differing && best*100 <= best_alone*95);
+    return 0;
+}
+
+int main(int argc, char **argv) {
     alarm(RUN_LIMIT_S);
     ze_driver_handle_t driver;
     ze_device_properties_t props;
@@ -342,6 +661,10 @@ int main(void) {
     pin(cpus[MOST]);
     const uint64_t mask = props.timestampValidBits && props.timestampValidBits < 64 ?
         (UINT64_C(1) << props.timestampValidBits) - 1 : UINT64_MAX;
+    if (argc > 1) {
+        if (argc != 2 || strcmp(argv[1], "sustain")) fail("usage: split_probe [sustain]");
+        return sustain(later, cpus, mask);
+    }
     printf("split_probe version=1 window_ms=%d dense_rows=%d dense_matrices=%d gu_rows=%d experts=%d "
            "timer_resolution=%" PRIu64 " timestamp_bits=%u submit_cpu=%d worker_cpus=", WINDOW_MS, DENSE_ROWS,
            DENSE_MATRICES, GU_ROWS, EXPERTS, (uint64_t)props.timerResolution, (unsigned)props.timestampValidBits,

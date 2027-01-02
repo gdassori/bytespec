@@ -171,6 +171,21 @@ jobs:
           grep -q '^limit .* bits_match=0 ' split.txt
           NO_EVENTS=1 ./split_probe_host > split.txt
           grep -q '^handover_events ok=0' split.txt && test "$(grep -c '^handover name=' split.txt)" = 2
+          cc -std=c11 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror -pthread -DSUSTAIN \
+            "$root/tests/split_probe_host.c" -lm -o split_sustain_host
+          STUB_TREE=1 ./split_sustain_host sustain > sustain.txt
+          test "$(grep -c '^sustain_window ' sustain.txt)" = 200
+          test "$(grep -c '^sustain_arm .* differ=0 first=0 nan_differ=0 released=0 drained=1 reason=none$' sustain.txt)" = 10
+          grep -q '^sustain_limit .* bits_match=1 released=0 ' sustain.txt
+          ./split_sustain_host sustain > sustain.txt
+          grep -q '^sustain_limit .* bits_match=0 released=0 pass=0$' sustain.txt
+          STUB_TREE=1 WRONG_GPU=1 ./split_sustain_host sustain > sustain.txt
+          grep -q '^sustain_limit .* bits_match=0 released=0 pass=0$' sustain.txt
+          STUB_TREE=1 NO_EVENTS=1 ./split_sustain_host sustain > sustain.txt
+          grep -q '^sustain_arm arm=1 .* released=1 drained=1 reason=no_signal$' sustain.txt
+          STUB_TREE=1 BREAK_WORKER=1 ./split_sustain_host sustain > sustain.txt
+          grep -q '^sustain_arm arm=1 .* released=1 drained=1 reason=worker$' sustain.txt
+          grep -q '^sustain_limit .* released=1 pass=0$' sustain.txt
           cc -std=c11 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror -fopenmp \
             -ffunction-sections -fdata-sections -Wl,--gc-sections "$root/tests/wide_record.c" \
             -lm -o wide_record

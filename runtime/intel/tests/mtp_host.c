@@ -21,7 +21,13 @@ static U rows_created, twin_barriers, twin_stamps, twin_launches, twin_closed, t
 static uint64_t stamps[WINDOW*(MTP_PREFIX+1)+1];
 // The twins of the draft steps: their timestamps and the steps they ran.
 static U trace_stamps, trace_runs;
-static int step_trace(void) { return recording == MTP_FULL_TRACE || recording == MTP_PRIME_TRACE; }
+static int step_trace(void) { return recording >= MTP_FULL_TRACE && recording <= MTP_ATTENTION_TRACE; }
+// The twin of the step with the attention kernels: its scratch, and the
+// launch of the scores, which has a barrier and no timestamp of its own.
+static float attention_scratch[16];
+static U scored;
+// The twin of the query-free prime: no command 8, and the KV kernel last.
+static int query_free(void) { return recording == MTP_KV_PRIME_TRACE; }
 static struct { ze_kernel_handle_t kernel; void *args[3]; ze_group_count_t groups; } last_launch;
 static unsigned char bias_marker = 0xff;
 static U id;
@@ -67,7 +73,7 @@ ze_result_t zeCommandListCreate(ze_context_handle_t ctx, ze_device_handle_t dev,
         *list = (ze_command_list_handle_t)(uintptr_t)MTP_ROWS_TRACE;
         return ZE_RESULT_SUCCESS;
     }
-    dispatch = barriers = 0;
+    dispatch = barriers = scored = 0;
     *list = (ze_command_list_handle_t)(uintptr_t)recording;
     return ZE_RESULT_SUCCESS;
 }
@@ -89,7 +95,7 @@ ze_result_t zeCommandListAppendWriteGlobalTimestamp(ze_command_list_handle_t lis
     if (step_trace()) {
         // Between the two barriers before a launch, and after the last one.
         assert((uintptr_t)list == recording && !event && !count && !wait);
-        assert(dst == stamps + trace_stamps && trace_stamps == dispatch && barriers == 2*dispatch+1);
+        assert(dst == stamps + trace_stamps && trace_stamps == dispatch-scored && barriers == 2*dispatch+1-scored);
         ++trace_stamps;
         return ZE_RESULT_SUCCESS;
     }
@@ -112,15 +118,24 @@ ze_result_t zeCommandListAppendLaunchKernel(ze_command_list_handle_t list, ze_ke
     }
     const int trace = step_trace();
     assert((uintptr_t)list == recording && !event && !count && !wait);
-    assert(trace ? barriers == 2*dispatch+2 && trace_stamps == dispatch+1 : barriers == dispatch+1);
+    assert(trace ? barriers == 2*dispatch+2-scored && trace_stamps == dispatch+1-scored : barriers == dispatch+1);
+    if (recording == MTP_ATTENTION_TRACE && dispatch == 11 && !scored) {
+        // Command 12 starts with the scores of every context position.
+        assert(!strcmp(k->name, "attention_scores") && k->size == 16 && k->args[0] == arena &&
+               k->args[1] == params + (MTP_POOL_FULL*MAX_OP+12)*PARAMS && k->args[2] == attention_scratch &&
+               groups->groupCountX == (SLOTS+15)/16 && groups->groupCountY == 1 && groups->groupCountZ == 2);
+        ++dispatch;
+        ++scored;
+        return ZE_RESULT_SUCCESS;
+    }
     last_launch.kernel = handle;
     memcpy(last_launch.args, k->args, sizeof(last_launch.args));
     last_launch.groups = *groups;
     // The rows list repeats a stage and the quad prime once per row,
     // without the query projection: ROW_LAUNCHES launches a row.
     const int rows = recording == MTP_PRIME_ROWS;
-    const U round = rows ? dispatch / ROW_LAUNCHES : 0, step = rows ? dispatch % ROW_LAUNCHES : dispatch+1;
-    assert(rows ? round < WINDOW : dispatch < MTP_COMMANDS);
+    const U round = rows ? dispatch / ROW_LAUNCHES : 0, step = rows ? dispatch % ROW_LAUNCHES : dispatch+1-scored;
+    assert(rows ? round < WINDOW : dispatch-scored < MTP_COMMANDS);
     if (!step) {
         assert(!strcmp(k->name, "mtp_stage") && k->size == 128 && k->args[0] == arena &&
                k->args[1] == stage_params + round*PARAMS && k->args[2] == staged_states &&
@@ -130,15 +145,17 @@ ze_result_t zeCommandListAppendLaunchKernel(ze_command_list_handle_t list, ze_ke
     }
     const int quad = recording == MTP_QUAD_FULL || recording == MTP_QUAD_PRIME || rows || trace;
     U index = step-1 + (quad && step > 2);
-    index += rows && index >= 8;
+    index += (rows || query_free()) && index >= 8;
     const Command *c = commands+index;
     // A twin of a draft step shares the parameters of its quad list.
-    const U slot = rows ? MTP_QUAD_PRIME : trace ? MTP_QUAD_FULL + (recording == MTP_PRIME_TRACE) : recording;
+    const U slot = rows ? MTP_QUAD_PRIME : query_free() ? MTP_POOL_KV_PRIME :
+        recording == MTP_ATTENTION_TRACE ? MTP_POOL_FULL :
+        trace ? MTP_QUAD_FULL + (recording == MTP_PRIME_TRACE) : recording;
     U *p = params + (slot*MAX_OP+index)*PARAMS;
     assert(k->args[0] == arena && k->args[1] == p);
     assert(groups->groupCountY == (c->x == MTP_ROWS ? 2 : c->y) && groups->groupCountZ == c->z);
     // The keys and values of a row take the two KV groups of op11.
-    const int kv = rows && index == MTP_PREFIX-1;
+    const int kv = (rows || query_free()) && index == MTP_PREFIX-1;
     assert(groups->groupCountX == (c->x == MTP_ROWS ? 32768 : kv ? 2 : c->x));
     char name[32];
     if (c->op == 16) {
@@ -153,8 +170,10 @@ ze_result_t zeCommandListAppendLaunchKernel(ze_command_list_handle_t list, ze_ke
             assert(k->args[2] == (rows ? staged_rows + round*MTP_ROW : frames));
         } else if (c->op == WINNER) strcpy(name, "winner");
         else if (kv) strcpy(name, "mtp_kv_prime");
+        else if (scored && c->op == 12) strcpy(name, "attention_values");
         else snprintf(name, sizeof(name), "op%u", c->op);
-        assert(k->size == (c->op == WINNER ? 1u : 128u) && !memcmp(p, c->p, sizeof(c->p)));
+        assert(k->size == (c->op == WINNER ? 1u : !strcmp(name, "attention_values") ? 16u : 128u));
+        assert(!memcmp(p, c->p, sizeof(c->p)) && (c->op != 12 || !scored || k->args[2] == attention_scratch));
     }
     assert(!strcmp(k->name, name));
     ++dispatch;
@@ -168,12 +187,13 @@ ze_result_t zeCommandListClose(ze_command_list_handle_t list) {
         return ZE_RESULT_SUCCESS;
     }
     const int trace = step_trace();
-    assert((uintptr_t)list == recording && barriers == (trace ? 2*dispatch+1 : dispatch+1));
-    assert(!trace || trace_stamps == dispatch+1);
+    assert((uintptr_t)list == recording && barriers == (trace ? 2*dispatch+1-scored : dispatch+1));
+    assert(!trace || trace_stamps == dispatch+1-scored);
     const int quad = recording == MTP_QUAD_FULL || recording == MTP_QUAD_PRIME || trace;
-    const int full = recording == MTP_FULL || recording == MTP_QUAD_FULL || recording == MTP_FULL_TRACE;
+    const int full = recording == MTP_FULL || recording == MTP_QUAD_FULL || recording == MTP_FULL_TRACE ||
+        recording == MTP_ATTENTION_TRACE;
     assert(dispatch == (recording == MTP_PRIME_ROWS ? WINDOW*ROW_LAUNCHES :
-                        (full ? MTP_COMMANDS : MTP_PREFIX) - (U)quad));
+                        (full ? MTP_COMMANDS : MTP_PREFIX) - (U)quad - (U)query_free() + scored));
     if (record_both && !quad) recording += MTP_QUAD_FULL-MTP_FULL;
     if (recording == MTP_FULL_TRACE) {
         recording = MTP_PRIME_TRACE;
@@ -403,6 +423,25 @@ static void check_steps(void) {
     assert(bs_mtp_record_steps(&engine) == MTP_COMMANDS+MTP_PREFIX-2 && !engine.step_pooled);
     assert(engine.dispatches[MTP_FULL_TRACE] == MTP_COMMANDS-1 && engine.dispatches[MTP_PRIME_TRACE] == MTP_PREFIX-1);
     MUST_FAIL(bs_mtp_record_steps(&engine));
+    // The twin of the query-free prime follows its list, here a stand-in.
+    engine.lists[MTP_POOL_KV_PRIME] = engine.lists[MTP_QUAD_PRIME];
+    recording = MTP_KV_PRIME_TRACE;
+    trace_stamps = 0;
+    assert(bs_mtp_record_steps(&engine) == MTP_COMMANDS+2*MTP_PREFIX-4);
+    assert(engine.dispatches[MTP_KV_PRIME_TRACE] == MTP_PREFIX-2 && engine.step_slot[2][7] == 9);
+    MUST_FAIL(bs_mtp_record_steps(&engine));
+    engine.lists[MTP_POOL_KV_PRIME] = NULL;
+    // So does the twin of the step with the attention kernels: one more
+    // launch, inside command 12.
+    engine.lists[MTP_POOL_ATTENTION] = engine.lists[MTP_QUAD_FULL];
+    engine.attention = attention_scratch;
+    recording = MTP_ATTENTION_TRACE;
+    trace_stamps = 0;
+    assert(bs_mtp_record_steps(&engine) == 2*MTP_COMMANDS+2*MTP_PREFIX-5 && scored == 1);
+    assert(engine.dispatches[MTP_ATTENTION_TRACE] == MTP_COMMANDS && engine.step_slot[3][11] == 12);
+    MUST_FAIL(bs_mtp_record_steps(&engine));
+    engine.lists[MTP_POOL_ATTENTION] = NULL;
+    engine.attention = NULL;
     MUST_FAIL(bs_mtp_step_profile(&engine, 2, 0));
     MUST_FAIL(engine.props.timestampValidBits = 0; bs_mtp_step_profile(&engine, 1, 0));
     MUST_FAIL(bs_mtp_step_profile_read(&engine, NULL, ticks[0]));

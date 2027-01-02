@@ -1285,6 +1285,39 @@ command 2 into command 1. The pass is timed by nothing and its tokens are
 checked like those of a trial. `tests/mtp_host.c` checks the twins with
 driver stubs. No device has run them.
 
+#### Exact changes of the draft steps
+
+Run 53299519507 put 0.36 ms of each single prime of 1.02 ms into command
+8, the query projection, which no prime reads. `Session::kv_primes`, off
+by default, runs those primes on `MTP_POOL_KV_PRIME`, the list without
+command 8 that the batched rows already use under the same layout
+condition: the accepted rows of a block and the row of a copied block.
+Where the layout does not allow it the run keeps the pooled prime.
+
+The full step spent 1.88 ms of 6.08 ms in command 12, the attention on
+op12. `attention_scores` and `attention_values` of the long-context list
+take the parameters and the caches of op12 and give its bits; the draft
+passes the same layout check (256 wide, 16 heads on 2 KV heads, FP32
+caches, one position, the same context limit). `Session::draft_attention`,
+off by default, runs the full steps on `MTP_POOL_ATTENTION`: the pooled
+step with those two launches in place of op12, on a scratch of 144 floats
+per context position that the draft engine allocates on the first use.
+The step gains one launch and one barrier.
+
+After each `best` and `split` line the same path runs again with each
+change and with both, in an order that turns with the trial, and a line
+`draft_exact trial=... change=kv_prime|attention|both applied=...
+same_blocks=... decode_wall_ns=... decode_tok_s=... draft_wall_ns=...
+full_steps=... full_queue_ns=... row_primes=... row_queue_ns=...
+prime_wall_ns=... primes=... prime_queue_ns=...` follows. Its tokens are
+checked like those of a trial. `applied` is 0 where the change did not
+run, and `same_blocks` is 0 where a block differs from the `best` run in
+size, acceptance or origin. After `draft_prime`, a second untimed pass
+with both changes gives `draft_full_exact` and `draft_prime_exact` with
+the same fields; the twin of the query-free prime has no command 8, so
+its `c8_ticks` is zero, and `c12_ticks` of the full step holds both
+attention launches. No device has run this.
+
 No prompt has been timed on this list, so the numbers below are a budget,
 not a result. Per position of a 1,000-token prompt, from run 53263507484,
 the run of PR 219 and the memory probe of run 53272001099:
@@ -1656,6 +1689,72 @@ fastest processors and the submitting thread the seventh, as in the shared
 rate probe. `tests/split_probe_host.c` runs the whole program
 on a driver stub that executes the lists with the twins, with a flipped
 bit and with a driver whose list never signals. No device has run it.
+
+
+### Sustained mode
+
+`bytespec-split-probe sustain` asks what the bursts above cannot: whether
+a split still wins when it runs for a long time inside one list. A list
+holds eight dense products, each followed by a gate/up product that only
+the GPU computes. Product i reads 6,144 floats of product i-1 around the
+cut, so rows of both sides. A split list does, per product:
+
+    barrier, signal to_cpu, GPU rows, barrier, timestamp, wait to_gpu,
+    timestamp, barrier, GPU-only work, barrier
+
+Everything before the signal has ended, so the host starts the workers on
+complete input while the GPU computes its rows. The host signals `to_gpu`
+only after every worker has stored its rows, and nothing in the list reads
+them before that wait. Both events are created with the host scope for
+signal and wait, the scope under which Level Zero makes the writes of one
+side visible to the other. The input changes before every list, so a row
+left over from an earlier list cannot pass the check.
+
+Ten arms run one after the other, each on the asynchronous queue: the GPU
+alone for 20 s, then splits with 4, 6 and 4 threads taking 1/4, 3/8 and
+1/2 of the rows, the GPU alone again, then 6, 4 and 6 threads on the same
+shares, all with spinning workers and 20 s each. Two arms of 3 s repeat
+the 1/4 share with 4 and 6 workers that sleep on a futex between products.
+The submitting thread always polls the event and spins. The run takes
+about 172 s and an alarm ends it after 240 s.
+
+Lines:
+
+- `split_sustain version= arm_ms= short_ms= windows= products= dense_rows=
+  gu_rows= energy_readable= submit_cpu= worker_cpus=`. `energy_readable`
+  is zero where the package counter needs privileges, which the probe
+  never asks for.
+- `sustain_window arm= split= threads= cpu_rows= wait=none|spin|sleep
+  window= lists= min_ns= median_ns= p90_ns= max_ns= wake_ns= cpu_ns=
+  stall_ticks=`: twenty windows per arm, over the lists that ended in
+  them. `wake_ns` is the median over lists of the longest time from the
+  start of a product to the last worker computing, `cpu_ns` the time the
+  workers needed per list, and `stall_ticks` the GPU timestamp ticks
+  between the two timestamps around the waits of a list: what the GPU
+  waited for the processor, handover included. `split`, `threads`,
+  `cpu_rows`, `wake_ns`, `cpu_ns` and `stall_ticks` are zero for the GPU
+  alone, `window` counts from zero, and a window in which no list ended
+  has `lists=0` and zero times.
+- `sustain_arm arm= split= threads= cpu_rows= wait= lists= wall_ns=
+  last_quarter_ns= process_cpu_ns= worker_cpu_ns= worker_work_ns=
+  energy_uj= words= differ= first= nan_differ= released= drained= reason=`.
+  `worker_cpu_ns` less `worker_work_ns` is what the workers burn while
+  they wait. `last_quarter_ns` is the median list of the last quarter of
+  the arm. Every word of the last list is compared with the twin in tree
+  order. `energy_uj`, `differ`, `first`, `nan_differ` and `released` are
+  zero in a good run, as are the worker fields of the GPU alone.
+- `sustain_limit best_arm= split_last_quarter_ns= alone_last_quarter_ns=
+  bits_match= released= pass=`. A spinning split is measured against the
+  GPU alone that ran before it. All fields but `bits_match` can be zero.
+
+If the list does not signal within 2 s, or a worker fails or does not
+report within 2 s, the host signals every wait that is still ahead, lets
+the list end, prints `released=1` with `reason=no_signal` or `worker` and
+stops. The limit fixed before any run: go on to the engine only if the
+best split is at least 5 % faster than the GPU alone in the last quarter
+with all bits equal. The host test runs the mode on the driver stub, also
+with a GPU in serial order, a flipped bit, a list that never signals and
+a failing worker. No device has run it.
 
 ## Milestone benchmark
 
