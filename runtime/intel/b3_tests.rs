@@ -47,6 +47,8 @@ struct Mock {
     /// The wide profile is on, and the windows it has seen.
     profile: bool,
     profiled: u32,
+    /// The arm of the wide list.
+    arm: u32,
     /// The rows profile is on, and the windows it has seen.
     rows_profile: bool,
     rows_profiled: u32,
@@ -586,6 +588,13 @@ unsafe extern "C" fn bs_wide_profile(e: *mut c_void, on: u32) {
     if m.profile { m.profiled = 0; }
 }
 
+#[no_mangle]
+unsafe extern "C" fn bs_wide_arm(e: *mut c_void, arm: u32) {
+    let m = &mut *e.cast::<Mock>();
+    m.bad |= m.wide == 0 || arm > 2;
+    m.arm = arm;
+}
+
 // Shape class i takes 2i ticks a window, and only the even ones launch.
 #[no_mangle]
 unsafe extern "C" fn bs_wide_shapes_read(e: *mut c_void, ticks: *mut u64, launches: *mut u32) -> u32 {
@@ -895,6 +904,14 @@ fn session_records_both_widths_resets_and_releases() {
                (2, 32, [2, 4, 6, 8, 10, 12], [10, 11, 12, 13, 14, 15]));
     assert!(!session.wide && session.rows);
     assert_eq!((profile.shape_ticks[30], profile.shape_launches[30], profile.shape_launches[29]), (120, 1, 0));
+    // An arm changes the kernels of the windows and none of their results.
+    assert!(session.wide_arm(3).is_err());
+    session.wide_arm(2).unwrap();
+    session.wide = true;
+    let arm = session.generate(&mut Source, engine::Qkv::NarrowBlock, &long_prompt, 9).unwrap();
+    assert_eq!((arm.first, &arm.tokens, arm.prefill_queue_ns), (wide.first, &wide.tokens, wide.prefill_queue_ns));
+    session.wide_arm(0).unwrap();
+    session.wide = false;
     // The rows profile reads it with batched draft rows on their twin.
     let (read, rows) = session.profile_rows(&mut Source, engine::Qkv::NarrowBlock, &long_prompt).unwrap();
     assert_eq!((read.first, read.tokens.len(), read.prefill_queue_ns), (wide.first, 0, wide.prefill_queue_ns));

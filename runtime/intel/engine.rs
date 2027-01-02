@@ -69,6 +69,7 @@ extern "C" {
     fn bs_mtp_record_rows(engine: *mut c_void) -> u32;
     fn bs_wide_profile(engine: *mut c_void, on: u32);
     fn bs_wide_profile_read(engine: *mut c_void, ticks: *mut u64, launches: *mut u32) -> u32;
+    fn bs_wide_arm(engine: *mut c_void, arm: u32);
     fn bs_wide_shapes_read(engine: *mut c_void, ticks: *mut u64, launches: *mut u32) -> u32;
     fn bs_rows_profile(engine: *mut c_void, on: u32);
     fn bs_rows_profile_read(engine: *mut c_void, ticks: *mut u64) -> u32;
@@ -140,6 +141,9 @@ pub struct WideProfile {
     pub shape_ticks: [u64; SHAPES],
     pub shape_launches: [u32; SHAPES],
 }
+
+/// Arms of the wide list, see `Session::wide_arm`.
+pub const WIDE_ARMS: u32 = 3;
 
 /// Shape classes of `WideProfile`: eleven named ones and twenty operations.
 pub const SHAPES: usize = 31;
@@ -443,6 +447,15 @@ impl<'a> Session<'a> {
             };
             Ok(Run { reset_ns, ..run })
         }
+    }
+
+    /// Select the dense kernels of the wide windows that follow (GUI-248):
+    /// 0 is `dense_r2w8` everywhere, 1 gives matrices of at most 512 rows
+    /// `dense_w8`, 2 is `dense_w16` everywhere. All compute the same rows.
+    pub fn wide_arm(&mut self, arm: u32) -> io::Result<()> {
+        if !self.recorded_wide || arm >= WIDE_ARMS { return Err(invalid()); }
+        unsafe { bs_wide_arm(self.target.0.as_ptr(), arm) };
+        Ok(())
     }
 
     /// Read `prompt` once as `generate` does with `wide`, on a twin of the

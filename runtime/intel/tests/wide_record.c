@@ -20,6 +20,12 @@ static U count, created, recorded, barriers, launches, closed, submitted, fault;
 static char events[4*MAX_OP];
 static U traced, trace_launches, stamps, trace_closed, profiled;
 static uint64_t timestamps[MAX_OP+1];
+// The lists of the other arms, as created: list and twin of arm 1, then of
+// arm 2. Each repeats arm 0 but for the kernel and grid of a dense launch.
+enum { EXTRA = 4 };
+static U extra_launches[EXTRA], extra_barriers[EXTRA], extra_stamps[EXTRA], extra_closed[EXTRA];
+static U extra_events[EXTRA], swapped[WIDE_ARMS];
+static char extra_log[EXTRA][4*MAX_OP];
 static size_t allocated;
 
 typedef struct {
@@ -60,7 +66,7 @@ ze_result_t zeKernelSetArgumentValue(ze_kernel_handle_t handle, U i, size_t size
 
 ze_result_t zeCommandListCreate(ze_context_handle_t ctx, ze_device_handle_t dev,
                                 const ze_command_list_desc_t *desc, ze_command_list_handle_t *list) {
-    assert(!ctx && !dev && desc->commandQueueGroupOrdinal == engine.ordinal && recorded < 2);
+    assert(!ctx && !dev && desc->commandQueueGroupOrdinal == engine.ordinal && recorded < 2+EXTRA);
     *list = (ze_command_list_handle_t)(uintptr_t)++recorded;
     return ZE_RESULT_SUCCESS;
 }
@@ -68,6 +74,13 @@ ze_result_t zeCommandListCreate(ze_context_handle_t ctx, ze_device_handle_t dev,
 ze_result_t zeCommandListAppendBarrier(ze_command_list_handle_t list, ze_event_handle_t event,
                                       U waits, ze_event_handle_t *wait) {
     assert(!event && !waits && !wait);
+    if ((uintptr_t)list > 2) {
+        const U x = (U)(uintptr_t)list-3;
+        assert(x < EXTRA && !extra_closed[x]);
+        ++extra_barriers[x];
+        extra_log[x][extra_events[x]++] = 'b';
+        return ZE_RESULT_SUCCESS;
+    }
     if ((uintptr_t)list == 2) {
         assert(!trace_closed && traced < sizeof(events));
         events[traced++] = 'b';
@@ -80,6 +93,13 @@ ze_result_t zeCommandListAppendBarrier(ze_command_list_handle_t list, ze_event_h
 
 ze_result_t zeCommandListAppendWriteGlobalTimestamp(ze_command_list_handle_t list, uint64_t *dst,
                  ze_event_handle_t event, U waits, ze_event_handle_t *wait) {
+    if ((uintptr_t)list > 2) {
+        // Only the twins are stamped, with the timestamps of arm 0.
+        const U x = (U)(uintptr_t)list-3;
+        assert(x < EXTRA && x % 2 && !extra_closed[x] && dst == timestamps + extra_stamps[x]++);
+        extra_log[x][extra_events[x]++] = 't';
+        return ZE_RESULT_SUCCESS;
+    }
     assert((uintptr_t)list == 2 && !trace_closed && !event && !waits && !wait);
     assert(dst == timestamps + stamps++ && traced < sizeof(events));
     events[traced++] = 't';
@@ -90,6 +110,27 @@ ze_result_t zeCommandListAppendLaunchKernel(ze_command_list_handle_t list, ze_ke
                   const ze_group_count_t *groups, ze_event_handle_t event, U waits, ze_event_handle_t *wait) {
     assert(!event && !waits && !wait);
     const Kernel *k = (const Kernel *)handle;
+    if ((uintptr_t)list > 2) {
+        // The launch that arm 0 has at this place, with its bindings.
+        const U x = (U)(uintptr_t)list-3, arm = 1+x/2;
+        assert(x < EXTRA && !extra_closed[x] && extra_launches[x] < launches);
+        const Launch *l = logs + extra_launches[x]++;
+        assert(l->p == k->args[1] && !memcmp(l->args, k->args, sizeof(l->args)));
+        assert(x % 2 || extra_barriers[x] == l->barriers);
+        extra_log[x][extra_events[x]++] = 'l';
+        const U rows = l->p[3], dense = !strcmp(l->name, "dense_r2w8");
+        if (dense && (arm == 2 || rows <= 512)) {
+            // One row per subgroup: 16 positions in arm 2, 8 for few rows in arm 1.
+            assert(!strcmp(k->name, arm == 2 ? "dense_w16" : "dense_w8") && k->size == 16);
+            assert(groups->groupCountX == rows && groups->groupCountY == 1 &&
+                   groups->groupCountZ == (arm == 2 ? WINDOW/16 : WINDOW/8));
+            swapped[arm] += !(x % 2);
+            return ZE_RESULT_SUCCESS;
+        }
+        assert(l->name == k->name);
+        assert(l->x == groups->groupCountX && l->y == groups->groupCountY && l->z == groups->groupCountZ);
+        return ZE_RESULT_SUCCESS;
+    }
     if ((uintptr_t)list == 2) {
         // The same launch as the one just appended to the timed list.
         assert(!trace_closed && traced < sizeof(events) && trace_launches+1 == launches);
@@ -108,6 +149,14 @@ ze_result_t zeCommandListAppendLaunchKernel(ze_command_list_handle_t list, ze_ke
 }
 
 ze_result_t zeCommandListClose(ze_command_list_handle_t list) {
+    if ((uintptr_t)list > 2) {
+        const U x = (U)(uintptr_t)list-3;
+        assert(x < EXTRA && trace_closed && !extra_closed[x]++ && extra_launches[x] == launches);
+        // The twin has the events of the twin of arm 0, the list its barriers.
+        if (x % 2) assert(extra_events[x] == traced && !memcmp(extra_log[x], events, traced));
+        else assert(extra_barriers[x] == barriers && !extra_stamps[x]);
+        return ZE_RESULT_SUCCESS;
+    }
     if ((uintptr_t)list == 2) {
         assert(closed && !trace_closed);
         trace_closed = 1;
@@ -132,7 +181,7 @@ ze_result_t zeMemAllocShared(ze_context_handle_t ctx, const ze_device_mem_alloc_
 ze_result_t zeCommandQueueExecuteCommandLists(ze_command_queue_handle_t queue, U n,
                                               ze_command_list_handle_t *lists, ze_fence_handle_t fence) {
     assert(queue == engine.queue && n == 1 && !fence &&
-           *lists == engine.lists[engine.wide_profile ? WIDE16_TRACE : WIDE16]);
+           *lists == engine.lists[wide_list(engine.wide_arm, engine.wide_profile != 0)]);
     // Command i takes i+1 ticks of a 32-bit clock that wraps on the way.
     if (engine.wide_profile) {
         uint64_t tick = 0xffffff00u;
@@ -327,7 +376,9 @@ int main(void) {
     assert(REJECTED(engine.context = 0) && REJECTED(engine.lists[MTP_FULL] = (void *)1));
 
     assert(bs_record_wide(&engine, WIDE, count, commands) == LAYERS);
-    assert(recorded == 2 && closed && engine.lists[WIDE16] && engine.dispatches[WIDE16] == count);
+    assert(recorded == 2+EXTRA && closed && engine.lists[WIDE16] && engine.dispatches[WIDE16] == count);
+    for (U x=0; x<EXTRA; ++x)
+        assert(extra_closed[x] == 1 && (uintptr_t)engine.lists[wide_list(1+x/2, x % 2)] == 3+x);
     assert(trace_closed && (uintptr_t)engine.lists[WIDE16_TRACE] == 2 && trace_launches == launches);
     // Two launches stand in the place of every op12.
     assert(engine.wide_hidden == WIDE && launches == count+ATTENTION_LAYERS && barriers == launches+1);
@@ -402,6 +453,9 @@ int main(void) {
     // Mixer down, shared gate and up, attention keys and values.
     assert(names[1] == 2*LAYERS + 2*LAYERS + 10*2);
     assert(REJECTED((void)0)); // One wide list.
+    // Arm 1 gives the matrices of few rows one subgroup per row, arm 2
+    // all of them.
+    assert(swapped[1] == names[1] && swapped[2] == names[0]+names[1]);
     // The twin list: a timestamp between two barriers before every
     // command, the same launches, and a last timestamp behind a barrier.
     U at = 0, classes[WIDE_CLASSES] = {0}, shapes[SHAPES] = {0}, per_shape[SHAPES];
@@ -478,6 +532,19 @@ int main(void) {
     assert(!bs_wide_profile_read(&engine, ticks, per_window) && !ticks[WIDE_DENSE]);
     assert(bs_wide_shapes_read(&engine, by_shape, per_shape) == SHAPES && !by_shape[SHAPE_QKV]);
     bs_wide_profile(&engine, 0);
+    // Each arm runs its own list and twin, and commits the same rows.
+    MUST_FAIL(bs_wide_arm(&engine, WIDE_ARMS));
+    MUST_FAIL(engine.lists[WIDE16] = NULL; bs_wide_arm(&engine, 1));
+    for (U arm=1; arm<WIDE_ARMS; ++arm) {
+        bs_wide_arm(&engine, arm);
+        assert(wide_list(arm, 0) != WIDE16 && wide_list(arm, 1) != WIDE16_TRACE);
+        window();
+        bs_wide_profile(&engine, 1);
+        window();
+        assert(bs_wide_profile_read(&engine, ticks, per_window) == 1 && ticks[WIDE_DENSE] == expected[WIDE_DENSE]);
+        bs_wide_profile(&engine, 0);
+    }
+    bs_wide_arm(&engine, 0);
     engine.cursor = POSITION+WINDOW;
     submitted = 2;
     // A nonfinite row is an error, and a window must fit the context.

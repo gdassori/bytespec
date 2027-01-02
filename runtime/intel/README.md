@@ -1021,7 +1021,7 @@ stubs. No device has run it.
 Run 53285117473 puts 4.07 ms per position in the `dense` class and 3.76 ms
 in `experts`, and neither says which launches cost it. The twin of the
 wide list therefore also sums its ticks by a finer class, printed as one
-more line, `wide_shapes windows=...` with `<class>_ticks=...` and
+more line, `wide_shapes arm=... windows=... queue_ns=...` with `<class>_ticks=...` and
 `<class>_launches=...`. The `wide_profile` line does not change.
 
 | Class | Commands |
@@ -1047,6 +1047,53 @@ rows. Command 2 is folded into command 1 by the quad ingress and stays at
 zero. Both passes run after every trial. `tests/wide_record.c` and
 `tests/mtp_host.c` check the classes, the twin and the sums with driver
 stubs. No device has run them.
+
+### Dense kernel by shape
+
+Run 53285117473 reads the prompt no faster with `dense_r2w8` than with
+`dense_w16` (91.6 to 92.7 against 92.2 tok/s), although the probe has it
+at 2.1 against 2.8 ms. The probe uses 2,048 rows of 2,048 weights. In the
+list, 162 of the 412 dense launches are mixers. One hardware thread runs
+one SIMD16 subgroup and the GPU has 1,024 threads, so the subgroups of a
+launch at 16 positions say how much of it a shape can fill:
+
+| Shape | `dense_r2w8` | `dense_w16` | `dense_w8` |
+| --- | --- | --- | --- |
+| mixer down, 260 rows | 260 | 260 | 520 |
+| shared gate and up, attention K and V, 512 rows | 512 | 512 | 1,024 |
+| every shape of 2,048 rows or more | at least 2,048 | at least 2,048 | at least 4,096 |
+
+Mixer down has as few subgroups with two rows as it had before, so it did
+not lose threads, but it leaves three quarters of them idle with either
+kernel. Only `dense_w8` doubles them. Mixer up fills the threads with any
+kernel, and each subgroup has only two blocks of weights for 4,096
+multiply-adds, so its cost is the start of 8,192 subgroups and no kernel
+here lowers it.
+
+`bs_record_wide` therefore records three arms of the list, each with its
+twin, and `bs_wide_arm` selects one. They differ only in the dense kernel
+and its grid, and all write the same bits:
+
+| Arm | Dense kernels |
+| --- | --- |
+| 0 | `dense_r2w8` everywhere, as before |
+| 1 | `dense_w8` for at most 512 rows, `dense_r2w8` otherwise |
+| 2 | `dense_w16` everywhere, the choice before `dense_r2w8` |
+
+The milestone benchmark reads the prompt three times on each arm, in a
+rotating order, and prints `wide_arm trial=... arm=... prefill_wall_ns=...
+prefill_queue_ns=... prefill_tok_s=...`. It then prints one `wide_shapes
+arm=...` line per arm, so one run gives the ticks of every shape under
+each kernel. Arm 0 stays the default and eight-position verification does
+not change. `tests/wide_record.c` checks that the other arms repeat arm 0
+launch by launch but for the dense kernel and grid. No device has run them.
+
+A kernel for mixer up is not written. It would give one subgroup eight
+rows for eight positions: the 16 activation words of a position are read
+once for eight rows, and 1,024 subgroups of 32,768 multiply-adds replace
+8,192 of 4,096. The sixteen code words of the rows and the eight
+accumulators per row do not fit in 128 registers at once by estimate, so the rows
+would run in two halves of four, each with the order of `mat66`.
 
 ### Profile of a decode block
 

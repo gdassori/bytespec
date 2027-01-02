@@ -243,10 +243,10 @@ pub fn profile_record(p: &WideProfile) -> String {
 /// The windows of `profile_record` by shape: ticks and launches per window
 /// of each dense shape, the router and the three expert launches, then of
 /// every other operation that the list launches, by its number.
-pub fn shapes_record(p: &WideProfile) -> String {
+pub fn shapes_record(arm: u32, p: &WideProfile) -> String {
     const NAMES: [&str; 11] = ["qkv", "mixer_down", "mixer_up", "ssm", "shared", "attention", "rest",
                                "router", "items", "expert_gu", "expert_down"];
-    let mut text = format!("wide_shapes windows={}", p.windows);
+    let mut text = format!("wide_shapes arm={arm} windows={} queue_ns={}", p.windows, p.queue_ns);
     for (i, (ticks, launches)) in p.shape_ticks.iter().zip(p.shape_launches).enumerate() {
         match NAMES.get(i) {
             Some(class) => text += &format!(" {class}_ticks={ticks} {class}_launches={launches}"),
@@ -257,6 +257,12 @@ pub fn shapes_record(p: &WideProfile) -> String {
         }
     }
     text + "\n"
+}
+
+/// One timed reading of the prompt on an arm of the wide list (GUI-248).
+pub fn arm_record(trial: usize, arm: u32, run: &Run) -> String {
+    format!("wide_arm trial={trial} arm={arm} prefill_wall_ns={} prefill_queue_ns={} prefill_tok_s={:.5}\n",
+            run.first_token_ns, run.prefill_queue_ns, rate(PROMPT, run.first_token_ns))
 }
 
 /// One untimed pass over the prompt with the draft rows of every window on
@@ -437,8 +443,11 @@ mod tests {
         (shape_ticks[30], shape_launches[30]) = (88, 1);
         let p = WideProfile { windows: 62, queue_ns: 9, ticks: [1, 2, 3, 4, 5, 6], launches: [7, 8, 9, 10, 11, 12],
                               shape_ticks, shape_launches };
-        assert_eq!(shapes_record(&p),
-                   "wide_shapes windows=62 qkv_ticks=1 qkv_launches=20 mixer_down_ticks=2 mixer_down_launches=21 \
+        assert_eq!(arm_record(2, 1, &run(&[3])),
+                   "wide_arm trial=2 arm=1 prefill_wall_ns=5000000000 prefill_queue_ns=4000000000 \
+                    prefill_tok_s=200.00000\n");
+        assert_eq!(shapes_record(2, &p),
+                   "wide_shapes arm=2 windows=62 queue_ns=9 qkv_ticks=1 qkv_launches=20 mixer_down_ticks=2 mixer_down_launches=21 \
                     mixer_up_ticks=3 mixer_up_launches=22 ssm_ticks=4 ssm_launches=23 shared_ticks=5 shared_launches=24 \
                     attention_ticks=6 attention_launches=25 rest_ticks=7 rest_launches=26 \
                     router_ticks=8 router_launches=27 items_ticks=9 items_launches=28 \
