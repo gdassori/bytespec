@@ -1,23 +1,25 @@
 // Compare weight allocation strategies with the production B3 kernels.
 // All weights are synthetic. Every allocation arm holds the same bytes, and
 // each kernel runs once over distinct matrices and once over a cached set.
-// The last three kernels project the same 48 positions through the same
-// matrices: dense3 in sixteen windows, then dense_w8 and dense_w16 in one
-// launch per matrix. Their outputs must agree bit for bit.
+// The last five kernels project the same 48 positions through the same
+// matrices: dense3 in sixteen windows, then dense_w8, dense_w16 and the
+// two-row dense_r2w8 and dense_r2w12 (GUI-248) in one launch per matrix.
+// Their outputs must agree bit for bit.
 #include "device.h"
 #include <math.h>
 
 typedef uint32_t U;
 enum { MIXERS = 40, PASSES = 14, EXPERTS = 256, LOW = 182, HIGH = EXPERTS-LOW,
-       SLOTS = 24, PICKS = 16, HOT = 4, PARAMS = 32, ALLOCS = 4, KERNELS = 7,
+       SLOTS = 24, PICKS = 16, HOT = 4, PARAMS = 32, ALLOCS = 4, KERNELS = 9,
        CASES = 2*ALLOCS, ROUNDS = 32, WARMUP = 2, MIB2 = 2u*1024*1024,
        WIDE = 48, SQUARE = 2048, SQUARES = 8, LAUNCHES = SQUARES*WIDE/3,
        INPUT = WIDE*SQUARE, OUTPUT = 2*1024*1024 };
-enum { UP, DOWN, EXPERT_GU, EXPERT_DOWN, WIDE_B3, WIDE_W8, WIDE_W16 };
+enum { UP, DOWN, EXPERT_GU, EXPERT_DOWN, WIDE_B3, WIDE_W8, WIDE_W16, WIDE_R2W8, WIDE_R2W12 };
 static const char *const kernel_names[KERNELS] =
-    {"tile3_planes_block", "dense3", "reuse_gu2", "reuse_down4", "dense3", "dense_w8", "dense_w16"};
+    {"tile3_planes_block", "dense3", "reuse_gu2", "reuse_down4", "dense3", "dense_w8", "dense_w16",
+     "dense_r2w8", "dense_r2w12"};
 static const char *const labels[KERNELS] = {"mixer_up", "mixer_down", "expert_gate_up", "expert_down",
-                                            "wide_b3", "wide_w8", "wide_w16"};
+                                            "wide_b3", "wide_w8", "wide_w16", "wide_r2w8", "wide_r2w12"};
 _Static_assert(INPUT >= 3*8192 && WIDE % 48 == 0 && LAUNCHES >= MIXERS &&
                SQUARES*WIDE*SQUARE <= OUTPUT, "Invalid wide probe geometry");
 static const char *const alloc_names[ALLOCS] =
@@ -178,10 +180,11 @@ int main(void) {
     U *params = allocate(&g, sizeof(U)*PARAMS*KERNELS*CASES*LAUNCHES, 64, 0);
     memset(params, 0, sizeof(U)*PARAMS*KERNELS*CASES*LAUNCHES);
     const U outputs[KERNELS] = {3*8192, 3*260, 2*SLOTS*512, SLOTS*2048,
-                                3*SQUARE, WIDE*SQUARE, WIDE*SQUARE};
-    const U counts[KERNELS] = {MIXERS, MIXERS, PASSES, PASSES, LAUNCHES, SQUARES, SQUARES};
+                                3*SQUARE, WIDE*SQUARE, WIDE*SQUARE, WIDE*SQUARE, WIDE*SQUARE};
+    const U counts[KERNELS] = {MIXERS, MIXERS, PASSES, PASSES, LAUNCHES, SQUARES, SQUARES, SQUARES, SQUARES};
     const ze_group_count_t grids[KERNELS] = {{2048,1,1}, {260,1,1}, {256,1,12}, {512,1,12},
-                                             {SQUARE,1,1}, {SQUARE,1,WIDE/8}, {SQUARE,1,WIDE/16}};
+                                             {SQUARE,1,1}, {SQUARE,1,WIDE/8}, {SQUARE,1,WIDE/16},
+                                             {SQUARE/2,1,WIDE/8}, {SQUARE/2,1,WIDE/12}};
     ze_command_list_handle_t lists[KERNELS][CASES];
     for (U k=0; k<KERNELS; ++k) for (U c=0; c<CASES; ++c) {
         const U a = c/2, hot = c & 1u;
@@ -250,7 +253,7 @@ int main(void) {
         ZE(zeCommandQueueExecuteCommandLists(g.queue, 1, &lists[k][c], NULL));
         const uint64_t elapsed = now_ns()-start;
         if (round >= WARMUP) wall[k][c][round-WARMUP] = elapsed;
-        // The three wide kernels share one reference.
+        // The five wide kernels share one reference.
         float **want = &expected[k > WIDE_B3 ? WIDE_B3 : k][c & 1u];
         if (!*want) {
             for (size_t i=0; i<count; ++i) if (!isfinite(out[i])) fail("Missing or invalid kernel output");
