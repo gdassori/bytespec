@@ -1386,8 +1386,11 @@ extra chains. 128 positions make about 257 items, 2.0 per position, and
 the measured time rises by 27 %, which rules out the weight reads as the
 main cost unless routing is far more concentrated than uniform. The fixed
 cost of a launch is ruled out too, since a launch of 128 positions lasts
-ten times longer. The chains computed per position rise by 20 %, close to
-the time, so the cost follows the chains. That leaves the activation
+ten times longer. With uniform routing the chains computed per position
+rise by 20 %. That is close to the time but proves nothing, because it
+depends on the routing: in a simulation where the expert of rank r has a
+weight of 1/r, the items per position still halve (4.4 to 2.1) while the
+chains do not rise at all. That leaves the activation
 reads, the arithmetic of a chain, the extra chains, the slot visits and
 the balance between Z groups. The code probe of GUI-247 (`codes.c`) times
 `reuse_gu2` and `reuse_down4` of the decode list with distinct and cached
