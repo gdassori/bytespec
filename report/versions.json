@@ -15,11 +15,32 @@
       "configuration": "overlap",
       "prompt_tokens": 1000,
       "decode_tokens": 256,
-      "prefill_tok_s": [44.16344, 44.2257, 44.14272],
-      "first_token_s": [22.679, 22.64, 22.67],
-      "decode_tok_s": [28.1151, 28.28407, 28.50198],
-      "total_s": [31.785, 31.691, 31.652],
-      "section_tok_s": [26.36964, 29.70342, 28.13096, 28.98924],
+      "prefill_tok_s": [
+        44.16344,
+        44.2257,
+        44.14272
+      ],
+      "first_token_s": [
+        22.679,
+        22.64,
+        22.67
+      ],
+      "decode_tok_s": [
+        28.1151,
+        28.28407,
+        28.50198
+      ],
+      "total_s": [
+        31.785,
+        31.691,
+        31.652
+      ],
+      "section_tok_s": [
+        26.36964,
+        29.70342,
+        28.13096,
+        28.98924
+      ],
       "proposals": 202,
       "accepted": 153
     },
@@ -30,11 +51,32 @@
       "configuration": "overlap",
       "prompt_tokens": 1000,
       "decode_tokens": 256,
-      "prefill_tok_s": [49.86537, 49.3711, 49.39713],
-      "first_token_s": [20.088, 20.283, 20.26],
-      "decode_tok_s": [28.2565, 29.06871, 28.90945],
-      "total_s": [29.148, 29.09, 29.115],
-      "section_tok_s": [27.27044, 29.92213, 28.84918, 29.84425],
+      "prefill_tok_s": [
+        49.86537,
+        49.3711,
+        49.39713
+      ],
+      "first_token_s": [
+        20.088,
+        20.283,
+        20.26
+      ],
+      "decode_tok_s": [
+        28.2565,
+        29.06871,
+        28.90945
+      ],
+      "total_s": [
+        29.148,
+        29.09,
+        29.115
+      ],
+      "section_tok_s": [
+        27.27044,
+        29.92213,
+        28.84918,
+        29.84425
+      ],
       "proposals": 202,
       "accepted": 153
     }
@@ -45,6 +87,7 @@
       "run": 52802251841,
       "generation_tok_s": 14.43096,
       "prompt_tok_s": 120.59323,
+      "short_prompt_tok_s": 102.14953,
       "prompt_tokens": 512
     },
     {
@@ -52,6 +95,7 @@
       "run": 52802251841,
       "generation_tok_s": 7.41335,
       "prompt_tok_s": 16.10281,
+      "short_prompt_tok_s": 18.77664,
       "prompt_tokens": 512
     }
   ],
@@ -753,6 +797,19 @@
       "protocol": "B3",
       "panel": "mtp",
       "arm": "narrow_router_mtp"
+    },
+    {
+      "pr": 218,
+      "runs": [
+        53240972512,
+        53241015428
+      ],
+      "title": "Mixer rows split by position",
+      "note": "Each of the three checked positions runs in its own GPU thread for one group of matrices. It won only 6 of 12 paired comparisons against the reference, so it shows no gain and stays off. The reference is block reads alone.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp",
+      "arm": "narrow_split_mtp"
     }
   ]
 }

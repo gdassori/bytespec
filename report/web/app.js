@@ -8,9 +8,25 @@ const time = d => new Date(d).toLocaleTimeString("en-GB", {hour: "2-digit", minu
 const pr = v => v.pr ? "#" + v.pr : "Run";
 const trials = v => v.samples.length ? `${v.samples.length} ${v.samples.length === 1 ? "trial" : "trials"}` : "";
 const PHASES = {verify: "GPU verification", draft: "MTP proposals", serial: "Final serial steps", cache: "MTP cache update", input: "Input preparation", other: "Other"};
+// ByteSpec, llama.cpp on Vulkan, llama.cpp on the processor.
+const FEATURES = [
+  ["Runs this ternary model", 1, 1, 1],
+  ["Runs other models", 0, 1, 1],
+  ["Computes on this laptop's GPU", 1, 1, 0],
+  ["Runs on other GPUs", 0, 1, 0],
+  ["Uses the GPU's matrix units (XMX) on this laptop", 0, 0, 0],
+  ["Can use the model's draft head (MTP)", 1, 1, 1],
+  ["Keeps full 32-bit values in all products with ternary weights", 1, 0, 0],
+  ["Can use a 16-bit cache", 1, 1, 1],
+  ["Reads more than 3 prompt tokens at a time", 0, 1, 1],
+  ["Contexts longer than 2,048 tokens", 0, 1, 1],
+  ["Random sampling", 0, 1, 1],
+  ["Ready to use, with a command line and a server", 0, 1, 1]];
 let data = [], range = "all", selected = 0;
 
-const table = (head, rows, left = []) => `<table><thead><tr>${head.map((h, i) => `<th scope="col"${left.includes(i) ? ' class="left"' : ""}>${h}</th>`).join("")}</tr></thead><tbody>${rows.join("")}</tbody></table>`;
+// A missing value is always shown as a dash, never as an empty cell.
+const NONE = '<span class="none">–</span>';
+const table = (head, rows, left = []) => `<table><thead><tr>${head.map((h, i) => `<th scope="col"${left.includes(i) ? ' class="left"' : ""}>${h}</th>`).join("")}</tr></thead><tbody>${rows.join("").replaceAll("<td></td>", `<td>${NONE}</td>`).replaceAll('<td class="left"></td>', `<td class="left">${NONE}</td>`)}</tbody></table>`;
 const bar = share => `<td class="bar" aria-hidden="true"><i style="width:${Math.max(1, share * 100).toFixed(1)}%"></i></td>`;
 
 function controlText(v) {
@@ -195,11 +211,19 @@ function engines(others, runs) {
   const long = runs.at(-1), short = data.at(-1), serial = data.filter(v => v.arm === "fp16" && !v.speculation).at(-1);
   $("#engines").hidden = !others.length || !long;
   if ($("#engines").hidden) return;
-  const old = (key, text) => others.map(o => ({label: `<a href="${o.url}">${esc(o.name)}</a>${text(o)}`, value: o[key], old: true}));
-  $("#engine-bars").innerHTML = bars("Generating 64 tokens", "tok/s, higher is better", [
-    {label: `ByteSpec ${pr(short)}, with draft model`, value: short.tok_s}, ...(serial ? [{label: `ByteSpec ${pr(serial)}, without draft model`, value: serial.tok_s}] : []),
-    ...old("generation_tok_s", () => ", without draft model")]) +
-    bars("Reading a prompt", "tok/s, higher is better", [{label: `ByteSpec #${long.pr}, ${fix(long.prompt_tokens, 0)} tokens`, value: mid(long.prefill_tok_s)}, ...old("prompt_tok_s", o => `, ${o.prompt_tokens} tokens`)]);
+  const link = o => `<a href="${o.url}">${esc(o.name)}</a>`;
+  $("#engine-bars").innerHTML = bars("Generating 64 tokens, one at a time", "tok/s, higher is better", [
+    ...(serial ? [{label: `ByteSpec ${pr(serial)}`, value: serial.tok_s}] : []), ...others.map(o => ({label: link(o), value: o.generation_tok_s, old: true}))]);
+  const row = (name, own, get) => `<tr><td>${name}</td>${[own, ...others.map(get)].map(x => `<td>${x ? fix(x, 1) : '<span class="none">not measured</span>'}</td>`).join("")}</tr>`;
+  $("#engine-gaps").innerHTML = table(["tok/s", "ByteSpec", ...others.map(link)], [
+    row(`Generating 64 tokens with the draft model (${pr(short)})`, short.tok_s, () => 0),
+    row(`Generating ${long.decode_tokens} tokens after a long prompt, with the draft model (#${long.pr})`, mid(long.decode_tok_s), () => 0),
+    row(`Reading a prompt of ${fix(long.prompt_tokens, 0)} tokens (#${long.pr})`, mid(long.prefill_tok_s), () => 0),
+    row(`Reading a prompt of ${others[0].prompt_tokens} tokens`, 0, o => o.prompt_tok_s),
+    row("Reading a prompt of 64 tokens", 0, o => o.short_prompt_tok_s)]);
+  const mark = x => x ? `<td class="yes"><span aria-hidden="true">✓</span><span class="sr">yes</span></td>` : `<td class="no"><span aria-hidden="true">✗</span><span class="sr">no</span></td>`;
+  $("#engine-features").innerHTML = table(["Feature", "ByteSpec", "llama.cpp, Vulkan", "llama.cpp, processor"],
+    FEATURES.map(([name, ...has]) => `<tr><td>${name}</td>${has.map(mark).join("")}</tr>`));
 }
 
 function costs() {
@@ -209,14 +233,14 @@ function costs() {
   $("#cost-note").textContent = `Mean of the two central trials by duration. ${pr(v)} accepted ${s.accepted} of ${s.proposals} proposals in ${s.blocks} blocks.` + (old ? ` ${pr(old)} comes from a different session, so GPU frequency also affects the difference.` : "");
   const keys = Object.keys(PHASES).sort((a, b) => v.phases_ms[b] - v.phases_ms[a]);
   const row = (n, p, q, c = "") => `<tr class="${c}"><td>${n}</td>${old ? `<td>${fix(q)}</td>` : ""}<td>${fix(p)}</td><td>${fix(p / 64, 3)}</td><td>${fix(p / total * 100, 1)}%</td>${bar(p / total)}</tr>`;
-  $("#phases").innerHTML = table(["Phase", ...(old ? [`${pr(old)}, ms`] : []), `${pr(v)}, ms`, "ms per token", "Share", ""],
-    [...keys.map(k => row(PHASES[k], v.phases_ms[k], old?.phases_ms[k])), row("Total", total, old && sum(old.phases_ms), "chosen")]);
+  $("#phases").innerHTML = table(["Phase", ...(old ? [`${pr(old)}, ms`] : []), `${pr(v)}, ms`, "ms per token", "Share of total", "Share, as a bar"],
+    [...keys.map(k => row(PHASES[k], v.phases_ms[k], old?.phases_ms[k])), row("Total", total, old && sum(old.phases_ms), "chosen")], [old ? 5 : 4]);
   const k = v.kernels_ms, before = old?.kernels_ms?.forward;
   if (!k?.forward) { $("#kernels").textContent = "No kernel profile was recorded for this version."; return; }
   const names = Object.keys(k.forward).sort((a, b) => k.forward[b] - k.forward[a]), top = k.forward[names[0]];
-  const head = ["Kernel", ...(before ? [`${pr(old)}, ms`] : []), `${pr(v)}, ms`, ...(k.reverse ? ["Reverse order, ms"] : []), ""];
+  const head = ["Kernel", ...(before ? [`${pr(old)}, ms`] : []), `${pr(v)}, ms`, ...(k.reverse ? ["Reverse order, ms"] : []), "Compared with the slowest"];
   const line = n => `<tr><td><code>${esc(n)}</code></td>${before ? `<td>${n in before ? fix(before[n], 3) : ""}</td>` : ""}<td>${fix(k.forward[n], 3)}</td>${k.reverse ? `<td>${n in k.reverse ? fix(k.reverse[n], 3) : ""}</td>` : ""}${bar(k.forward[n] / top)}</tr>`;
-  $("#kernels").innerHTML = table(head, names.slice(0, 10).map(line)) + (names.length > 10 ? `<details><summary>${names.length - 10} more kernels</summary>${table(head, names.slice(10).map(line))}</details>` : "");
+  $("#kernels").innerHTML = table(head, names.slice(0, 10).map(line), [head.length - 1]) + (names.length > 10 ? `<details><summary>${names.length - 10} more kernels</summary>${table(head, names.slice(10).map(line), [head.length - 1])}</details>` : "");
 }
 
 function memory() {
@@ -228,14 +252,14 @@ function memory() {
   $("#memory-note").textContent = `From the session for ${pr(v)}.${newest} The first rows are the sizes of the packed weights. Peak system use is measured separately: it is the largest drop in available system memory during the session, so it also covers model state, buffers, the host process and anything else that ran at the time.`;
   const top = Math.max(m.peak_use, ...parts.map(p => p[1]));
   const row = (n, b, c = "") => `<tr class="${c}"><td>${n}</td><td>${fix(b / 1e9)}</td>${bar(b / top)}</tr>`;
-  $("#memory-table").innerHTML = table(["Item", "GB", ""], [...parts.map(p => row(...p)), row("Peak system use", m.peak_use, "chosen")]);
+  $("#memory-table").innerHTML = table(["Item", "GB", "Compared with peak use"], [...parts.map(p => row(...p)), row("Peak system use", m.peak_use, "chosen")], [2]);
 }
 
 function log() {
   const rows = data.map((v, i) => `<tr data-milestone="${!!v.milestone}"><td>${day(v.date)}<br><span class="sub">${time(v.date)}</span></td><td class="left">${v.code ? `<a href="${v.code}">${pr(v)}</a>` : ""}</td>
     <td class="text"><button type="button" data-jump="${i}">${esc(v.title)}</button>${v.reviewed ? "" : '<span class="tag">Not reviewed</span>'}<small>${esc(v.note)}${controlText(v)}</small></td>
-    <td><b>${fix(v.tok_s)}</b></td><td>${v.memory_bytes?.peak_use ? fix(v.memory_bytes.peak_use / 1e9, 1) : ""}</td><td class="left">${esc(v.protocol)}${trials(v) ? ", " + trials(v) : ""}<br>${v.runs.map(r => `<a href="${r.url}">${r.id}</a>`).join("<br>")}</td></tr>`).reverse();
-  $("#log").innerHTML = table(["Date, UTC", "PR", "Change", "tok/s", "Peak GB", "Measurement"], rows, [1, 2, 5]);
+    <td><b>${fix(v.tok_s)}</b></td><td>${v.memory_bytes?.peak_use ? fix(v.memory_bytes.peak_use / 1e9, 1) : ""}</td><td class="left">${esc(v.protocol)}${trials(v) ? ", " + trials(v) : ""}<br>${v.runs.map(r => `<a href="${r.url}">${r.id}</a>${r.private ? " (private)" : ""}`).join("<br>")}</td></tr>`).reverse();
+  $("#log").innerHTML = table(["Date, UTC", "PR", "Change", "tok/s", "Peak memory, GB", "Test and run"], rows, [1, 2, 5]);
 }
 
 function longTests(runs) {
@@ -246,7 +270,7 @@ function longTests(runs) {
     set("Generating 256 tokens", "tok/s, higher is better", "decode_tok_s") + set("Whole test", "seconds, lower is better", "total_s");
   const top = Math.max(...runs.flatMap(r => r.section_tok_s));
   $("#long-parts").innerHTML = `<div class="columns">${[0, 1, 2, 3].map(k => `<div><div class="pair">${runs.map((r, i) => `<span><b>${fix(r.section_tok_s[k], 1)}</b><i class="${i < runs.length - 1 ? "old" : ""}" style="height:${(r.section_tok_s[k] / top * 120).toFixed(1)}px"></i><small>#${r.pr}</small></span>`).join("")}</div><p>Part ${k + 1}</p></div>`).join("")}</div>`;
-  $("#long").innerHTML = table(["Date", "PR", "Configuration", "Prompt, tok/s", "Wait for first token, s", "Generation, tok/s", "Whole test, s", "Proposals accepted", "Trials", "Run"], runs.map(r => `<tr><td>${day(r.date)}</td><td class="left"><a href="${r.code}">#${r.pr}</a></td><td class="left"><code>${esc(r.configuration)}</code></td>
+  $("#long").innerHTML = table(["Date", "PR", "Configuration", "Prompt, tok/s", "Wait for first token, s", "Generation, tok/s", "Whole test, s", "Proposals accepted", "Trials", "Log"], runs.map(r => `<tr><td>${day(r.date)}</td><td class="left"><a href="${r.code}">#${r.pr}</a></td><td class="left"><code>${esc(r.configuration)}</code></td>
     <td>${fix(mid(r.prefill_tok_s), 1)}</td><td><b>${fix(mid(r.first_token_s), 1)}</b></td><td><b>${fix(mid(r.decode_tok_s))}</b></td><td>${fix(mid(r.total_s), 1)}</td><td>${r.accepted} of ${r.proposals}</td><td>${r.decode_tok_s.length}</td><td><a href="${r.url}">Private</a></td></tr>`), [1, 2]);
 }
 
@@ -282,6 +306,9 @@ fetch("data.json").then(r => { if (!r.ok) throw Error(r.status); return r.json()
     $$("#log tbody tr").forEach(r => r.hidden = b.dataset.log === "milestones" && r.dataset.milestone !== "true");
   });
   $("#export").onclick = exportCSV;
+  // The sections were hidden when the browser looked for the anchor.
+  if (location.hash.length > 1) document.getElementById(location.hash.slice(1))?.scrollIntoView();
+  $$(".scroll").forEach(e => { e.tabIndex = 0; e.setAttribute("role", "region"); e.setAttribute("aria-label", `Table: ${e.closest(".card").querySelector("h2").textContent}`); });
   let width = $("#chart").clientWidth;
   new ResizeObserver(() => { const w = $("#chart").clientWidth; if (w !== width) { width = w; chart(); trends(); } }).observe($("#chart"));
 }).catch(() => { $("#error").hidden = false; });
