@@ -1596,8 +1596,21 @@ four, the second trial in the other order: `layers_four trial=...` with
 the fields of `layers` follows each `layers` line. `layers_shapes_four`
 follows `layers_shapes` and `wide_shapes_four arm=1` follows
 `wide_shapes arm=1`, each from one more untimed pass, so gate/up and down
-can be read apart. Down has never been probed with eight members. No
-device has run this.
+can be read apart.
+
+Run 53320813721 passed the limit fixed before it. The first 896 positions
+of the prompt in groups of 128, and the whole prompt of 1,000 tokens:
+
+| | Items of eight | Items of four | |
+| --- | --- | --- | --- |
+| gate/up, profile | 2,319 ms | 1,520 ms | -34% |
+| down, profile | 1,164 ms | 1,133 ms | -3% |
+| prompt, trial 1 | 9.10 s | 8.17 s | -10.2% |
+| prompt, trial 2 | 8.98 s | 8.12 s | -9.6% |
+| prompt, trial 3 | 8.99 s | 8.14 s | -9.5% |
+
+In windows of 16 gate/up takes 7% less. So the `best` and `best_chat`
+trials of the long run use items of four. All lines stay as they are.
 
 ### Many positions of one expert
 

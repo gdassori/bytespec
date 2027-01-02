@@ -158,12 +158,15 @@ fn milestone(root: &std::path::Path, prompt: &[u32], prompt_sha256: &str) -> io:
             session.copy = if copying { milestone::COPY } else { 0 };
             // The best path also batches its draft rows and reads the prompt
             // in groups of 128 positions where that list exists. Its draft
-            // steps use both exact changes (GUI-165).
+            // steps use both exact changes (GUI-165), and its expert items
+            // have at most four positions (GUI-248).
             (session.wide, session.rows, session.layers) = (wide, best, best && layered);
             (session.kv_primes, session.draft_attention) = (best, best);
+            session.items_of_four = best;
             let run = session.generate(&mut model.gather, list, prompt, DECODE);
             (session.wide, session.rows, session.layers) = (false, false, false);
             (session.kv_primes, session.draft_attention) = (false, false);
+            session.items_of_four = false;
             let run = run.map_err(|_| invalid())?;
             session.copy = 0;
             if best && !(session.query_free() && session.attended()) {
@@ -240,7 +243,7 @@ fn milestone(root: &std::path::Path, prompt: &[u32], prompt_sha256: &str) -> io:
     // A chat has no groups of 128 positions, but it batches its draft rows.
     let mut earlier: Option<Vec<b3::Run>> = None;
     (session.copy, session.wide, session.rows) = (milestone::COPY, true, true);
-    (session.kv_primes, session.draft_attention) = (true, true);
+    (session.kv_primes, session.draft_attention, session.items_of_four) = (true, true, true);
     for trial in 0..3 {
         eprintln!("chat trial {trial}, every opt-in path");
         let (runs, _) = session.chat(&mut model.gather, Qkv::LongAttention, &rounds, milestone::CHAT)
@@ -258,7 +261,7 @@ fn milestone(root: &std::path::Path, prompt: &[u32], prompt_sha256: &str) -> io:
     // window in one submission (GUI-248). These trials follow all others, so
     // no earlier record changes, and they keep the number of memory samples.
     (session.copy, session.wide, session.rows) = (0, true, true);
-    (session.kv_primes, session.draft_attention) = (false, false);
+    (session.kv_primes, session.draft_attention, session.items_of_four) = (false, false, false);
     for trial in 0..3 {
         eprintln!("milestone trial {trial}, batched draft rows");
         let run = session.generate(&mut model.gather, Qkv::NarrowBlock, prompt, DECODE).map_err(|_| invalid())?;
