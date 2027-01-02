@@ -178,10 +178,15 @@ int main(void) {
 
     // Alternate which layout runs first, and rotate the sets each round.
     static uint64_t wall[2][SETS][LAYOUTS][ROUNDS];
+    U first_layout[2][SETS][LAYOUTS] = {{{0}}};
     float *expected[2][SETS] = {{NULL}};
     for (U round=0; round<ROUNDS+WARMUP; ++round) for (U k=0; k<2; ++k)
         for (U j=0; j<SETS; ++j) for (U turn=0; turn<LAYOUTS; ++turn) {
-            const U set = (round + j) % SETS, l = (round + j + turn) & 1u;
+            const U set = (round + j) % SETS;
+            // Use round independently of the rotated set: otherwise each set
+            // always has the same first layout when SETS is even.
+            const U l = (round + set + turn) & 1u;
+            if (round >= WARMUP && turn == 0) ++first_layout[k][set][l];
             const size_t count = (size_t)PASSES*outputs[k];
             float *out = arena+INPUT;
             for (size_t i=0; i<count; ++i) out[i] = NAN;
@@ -197,6 +202,11 @@ int main(void) {
                 memcpy(*want, out, count*sizeof(float));
             } else if (memcmp(*want, out, count*sizeof(float))) fail("Output differs between layouts");
         }
+
+    for (U k=0; k<2; ++k) for (U set=0; set<SETS; ++set)
+        for (U l=0; l<LAYOUTS; ++l)
+            if (first_layout[k][set][l] != ROUNDS / LAYOUTS)
+                fail("Unbalanced measurement order");
 
     printf("{\"kind\":\"bytespec-code-probe\",\"version\":1,\"unit\":\"ns_per_list\",\"bytes_per_layout\":%zu,\"results\":[", total);
     for (U k=0; k<2; ++k) for (U set=0; set<SETS; ++set) for (U l=0; l<LAYOUTS; ++l) {
