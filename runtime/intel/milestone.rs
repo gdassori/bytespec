@@ -6,6 +6,8 @@ use std::fmt::Write as _;
 
 pub const PROMPT: usize = 1000;
 /// Tokens after the first prediction, which belongs to the prefill.
+/// Context tokens that must repeat before a block copies what followed them.
+pub const COPY: usize = 5;
 pub const DECODE: usize = 256;
 /// Shorter prompts: the first tokens of the same prompt, with no decoding.
 pub const LENGTHS: [usize; 2] = [64, 512];
@@ -122,6 +124,27 @@ pub fn records(trial: usize, run: &Run, output_sha256: &str, peak_rss_bytes: u64
     out
 }
 
+/// A trial with copied proposals passes the checks of any other trial. Its
+/// blocks can differ from those of the control, but its tokens cannot.
+pub fn check_copy(run: &Run, reference: &[u32], control: &Run, limit: usize) -> Checked<()> {
+    check(run, reference, None, limit)?;
+    require(run.first == control.first && run.tokens == control.tokens, "copying changed the output")
+}
+
+/// One checked trial with copied proposals: its decode speed on the clock of
+/// `records`, and the blocks of three that copied or drafted their proposals.
+pub fn copy_record(trial: usize, order: usize, run: &Run) -> String {
+    let wall = run.elapsed_ns + run.warm_ns - run.first_token_ns;
+    let mut out = format!("copy trial={trial} order={order} decode_wall_ns={wall} decode_tok_s={:.5}", rate(DECODE, wall));
+    for (name, copied) in [("copied", true), ("drafted", false)] {
+        let blocks = || run.steps.iter().filter(move |s| s.batch == 3 && s.copied == copied);
+        let accepted: usize = blocks().map(|s| s.committed - 1).sum();
+        let draft: u64 = blocks().map(|s| s.draft_wall_ns).sum();
+        write!(out, " {name}_blocks={} {name}_accepted={accepted} {name}_draft_ns={draft}", blocks().count()).unwrap();
+    }
+    out + "\n"
+}
+
 /// The 257 generated token IDs, so that the text can be read after the run.
 /// Every checked trial returns the same ones.
 pub fn output_record(run: &Run) -> String {
@@ -180,6 +203,33 @@ mod tests {
         assert!(prompt(&bytes[..3996]).is_err() && prompt(&bytes[..3999]).is_err());
         bytes.extend([0; 4]);
         assert!(prompt(&bytes).is_err() && prompt(&[]).is_err());
+    }
+
+    #[test]
+    fn copied_blocks_are_counted_apart() {
+        let mut r = run(&[3, 1, 2]);
+        for s in &mut r.steps { s.draft_wall_ns = 10; }
+        for s in r.steps.iter_mut().step_by(3) { (s.copied, s.draft_wall_ns) = (true, 2); }
+        // 127 blocks of three commit 3, 1 and 2 tokens in turn. Every third one copied.
+        let text = copy_record(1, 5, &r);
+        assert!(text.starts_with("copy trial=1 order=5 decode_wall_ns="), "{text}");
+        assert!(text.ends_with(" copied_blocks=43 copied_accepted=86 copied_draft_ns=86 \
+                                drafted_blocks=84 drafted_accepted=42 drafted_draft_ns=840\n"), "{text}");
+        // The serial tail is not a block, copied or not.
+        r.steps.last_mut().unwrap().copied = true;
+        assert!(copy_record(1, 5, &r).contains(" copied_blocks=43 "));
+    }
+
+    #[test]
+    fn copying_may_change_blocks_but_not_tokens() {
+        let (control, other) = (run(&[3]), run(&[3, 1, 2]));
+        let reference = [&[control.first], &control.tokens[..]].concat();
+        assert!(check(&other, &reference, Some(&control), 4096).is_err());
+        check_copy(&other, &reference, &control, 4096).unwrap();
+        let mut wrong = run(&[3]);
+        wrong.tokens[7] += 1;
+        assert!(check_copy(&other, &reference, &wrong, 4096).is_err());
+        assert!(check_copy(&wrong, &reference, &control, 4096).is_err());
     }
 
     #[test]

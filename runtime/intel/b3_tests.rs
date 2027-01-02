@@ -34,6 +34,15 @@ struct Mock {
     pooled: bool,
     kv_prime: bool,
     headless: u32,
+    /// Accept the serial tail at any cursor, not only at the end of TG64.
+    any_tail: bool,
+    /// Predict with `cycle` and accept any proposals that match it.
+    cyclic: bool,
+}
+
+// A model that repeats 600..=606 for ever. Other tokens count up.
+fn cycle(token: u32) -> u32 {
+    if token == 606 { 600 } else { token + 1 }
 }
 
 #[no_mangle]
@@ -70,12 +79,28 @@ unsafe extern "C" fn bs_verify4(e: *mut c_void, batch: u32, drafts: *const u32, 
     let target = &mut *e.cast::<Mock>();
     let pos = target.cursor;
     let token = raw.cast::<u32>().read_unaligned();
+    if target.cyclic {
+        let mut n = 0;
+        for j in 0..batch as usize {
+            let input = raw.add(j * 3456).cast::<u32>().read_unaligned();
+            target.bad |= j > 0 && *drafts.add(j - 1) != input;
+            target.calls.push((batch, j as u32, input, 0));
+            *ids.add(j) = cycle(input);
+            *hidden.add(j * 8192) = cycle(input) as f32;
+            if n == j && (j == 0 || input == *ids.add(j - 1)) { n += 1; }
+        }
+        *accepted = n as u32;
+        target.cursor += n as u32;
+        return 3;
+    }
+    let tail = if target.any_tail { batch == 1 } else { pos == 63 };
     let n = match pos {
-        0 | 63 => 1,
+        _ if tail => 1,
+        0 => 1,
         1 => 2,
         _ => 3,
     };
-    target.bad |= batch != if pos == 63 { 1 } else { 3 };
+    target.bad |= batch != if tail { 1 } else { 3 };
     target.bad |= drafts.is_null() != (batch == 1);
     for j in 0..batch as usize {
         let input = raw.add(j * 3456).cast::<u32>().read_unaligned();
@@ -181,6 +206,47 @@ fn prompt_prefill_commits_windows_and_primes_the_draft() {
     assert!(matches!(empty, Err(Error::InvalidPrompt)));
 }
 
+// Three rounds must leave the same calls as one prompt that holds the whole
+// conversation, apart from how the inputs are grouped.
+#[test]
+fn a_conversation_reads_every_position_once() {
+    for count in [1, 2, 3, 7, 8, 9] {
+        let (mut target, mut draft) = (Mock { headless: 1, any_tail: true, ..Mock::default() }, Mock::default());
+        let (mut past, mut history, mut gather) = (Past::default(), Vec::new(), Prompted(Vec::new()));
+        for (i, round) in [&PROMPT[..], &[700, 800], &[900]].into_iter().enumerate() {
+            history.extend_from_slice(round);
+            let (calls, rows, held) = (target.calls.len(), draft.calls.len(), past.read);
+            let run = unsafe {
+                resume(ptr::from_mut(&mut target).cast(), ptr::from_mut(&mut draft).cast(),
+                       &mut [[0; 3456]; 3], &mut [0; 1280], &mut gather, &history, count, true, &mut past)
+            }.unwrap();
+            assert_eq!((run.first, run.tokens.len()), (round.last().unwrap() + 1, count));
+            assert_eq!(past.read, history.len() + count);
+            if i > 0 {
+                // The last token of the reply comes first, then the new ones.
+                let read: Vec<_> = target.calls[calls..].iter().map(|c| c.2).collect();
+                assert_eq!(read, history[held..]);
+                // The draft continues with the row of the last held position.
+                let (pos, prime, token, _) = draft.calls[rows];
+                assert_eq!((pos as usize, prime, token), (held - 1, 1, history[held]));
+            }
+            history.push(run.first);
+            history.extend_from_slice(&run.tokens);
+        }
+        // Every draft row up to the last held position has its final token.
+        assert!(!draft.bad);
+        for at in 0..past.read - 1 {
+            let last = draft.calls.iter().rev().find(|c| c.0 as usize == at).unwrap();
+            assert_eq!(last.2, history[at + 1], "row {at}, count {count}");
+        }
+        let stale = unsafe {
+            resume(ptr::from_mut(&mut target).cast(), ptr::from_mut(&mut draft).cast(), &mut [[0; 3456]; 3],
+                   &mut [0; 1280], &mut gather, &history[..past.read], count, true, &mut past)
+        };
+        assert!(matches!(stale, Err(Error::InvalidPrompt)));
+    }
+}
+
 // Headless windows change neither the tokens nor any draft call. Every
 // window that holds the last prompt token keeps its prediction.
 #[test]
@@ -216,6 +282,101 @@ fn prefill_skips_the_output_head_before_the_last_window() {
                  &mut [[0; 3456]; 3], &mut [0; 1280], &mut Prompted(Vec::new()), &prompt, 0, true)
     };
     assert!(matches!(result, Err(Error::InvalidToken)));
+}
+
+#[test]
+fn copies_need_an_earlier_occurrence_with_two_successors() {
+    assert_eq!(copied(&[1, 2, 3, 4, 1, 2], 2), Some([3, 4]));
+    // The latest occurrence wins, and it may overlap the end.
+    assert_eq!(copied(&[1, 2, 3, 4, 1, 2, 5, 6, 1, 2], 2), Some([5, 6]));
+    assert_eq!(copied(&[1, 2, 3, 1, 2, 9, 1, 2], 2), Some([9, 1]));
+    assert_eq!(copied(&[5, 5], 1), None);
+    assert_eq!(copied(&[5, 5, 5], 1), Some([5, 5]));
+    // The last successor must already be in the context.
+    assert_eq!(copied(&[3, 1, 2, 2], 1), None);
+    assert_eq!(copied(&[1, 2, 3, 1, 2], 2), Some([3, 1]));
+    assert_eq!(copied(&[1, 2, 1, 2], 2), Some([1, 2]));
+    assert_eq!(copied(&[1, 2, 3, 4, 1, 2], 0), None);
+    assert_eq!(copied(&[1, 2, 3, 4, 1, 2], 3), None);
+    assert_eq!(copied(&[1, 2, 3, 4, 1, 2], usize::MAX), None);
+    assert_eq!(copied(&[1], 1), None);
+    assert_eq!(copied(&[1, 2, 3, 4, 9, 2], 2), None);
+    assert_eq!(copied(&[1, 2, VOCAB, 4, 1, 2], 2), None);
+    assert_eq!(copied(&[1, 2, 3, VOCAB, 1, 2], 2), None);
+    assert_eq!(copied(&[], 2), None);
+    assert_eq!(copied(&[1, 2], 9), None);
+}
+
+// The prompt misleads the first copy, then holds a stretch of the cycle
+// that the draft, which only counts up, cannot cross.
+#[test]
+fn copied_proposals_keep_the_tokens_and_every_draft_row() {
+    let prompt = [SEED, 601, 602, 603, 650, 601, 602, 9, 604, 605, 606, 600, 601, 602];
+    let run = |order, count| {
+        let mut target = Mock { cyclic: true, ..Mock::default() };
+        let mut draft = Mock::default();
+        let (mut gather, mut past) = (Prompted(Vec::new()), Past::default());
+        let result = unsafe {
+            run_inner(ptr::from_mut(&mut target).cast(), ptr::from_mut(&mut draft).cast(), &mut [[0; 3456]; 3],
+                      &mut [0; 1280], &mut gather, &prompt, count, false, None, Some(&mut past), order)
+        }.unwrap();
+        assert!(!target.bad && !draft.bad);
+        assert_eq!(past.read, prompt.len() + count);
+        // The row of each position is what the draft last wrote there: its
+        // token and the state that came with it.
+        let rows: Vec<_> = (0..(prompt.len() + count - 1) as u32).map(|q| {
+            let last = draft.calls.iter().rev().find(|c| c.0 == q).expect("a draft row was never written");
+            (last.2, last.3)
+        }).collect();
+        let drafted = draft.calls.iter().filter(|c| c.1 == 0).count();
+        (result, rows, drafted, gather.0)
+    };
+    for count in [1, 2, 3, 19, 20, 21] {
+        let (plain, rows, drafted, _) = run(0, count);
+        let serial: Vec<u32> = (0..count as u32).map(|i| 600 + (4 + i) % 7).collect();
+        assert_eq!((plain.first, &plain.tokens), (603, &serial));
+        assert!(plain.steps.iter().all(|s| !s.copied));
+        assert_eq!(drafted, 2 * plain.steps.iter().filter(|s| s.batch == 3).count());
+        // Every row holds the token that followed its position and the
+        // verified state of that position, never a draft's own state.
+        let context = [&prompt[..], &[603], &serial[..]].concat();
+        for (q, &(token, state)) in rows.iter().enumerate() {
+            assert_eq!(token, context[q + 1], "row {q}, count {count}");
+            assert!(state > 0, "row {q}, count {count}");
+        }
+        for order in [1, 2, 3, 5] {
+            let (copy, copy_rows, copy_drafted, frames) = run(order, count);
+            assert_eq!((copy.first, &copy.tokens), (plain.first, &plain.tokens), "order {order}, count {count}");
+            assert_eq!(copy_rows, rows, "order {order}, count {count}");
+            let blocks = |copied| copy.steps.iter().filter(|s| s.batch == 3 && s.copied == copied).count();
+            assert_eq!(copy_drafted, 2 * blocks(false));
+            assert!(copy.steps.iter().all(|s| s.batch == 3 || !s.copied));
+            // Each frame holds the committed context, then this block's proposals.
+            let mut frame = frames.len() - copy.steps.iter().map(|s| s.batch).sum::<usize>();
+            let mut cursor = 0;
+            for s in &copy.steps {
+                for j in 0..s.batch {
+                    let seen = [&context[..prompt.len() + 1 + cursor], &s.proposals[..j]].concat();
+                    assert_eq!(frames[frame], seen, "order {order}, count {count}");
+                    frame += 1;
+                }
+                assert_eq!(s.cursor, cursor);
+                assert_eq!(s.winners[..s.committed], copy.tokens[cursor..cursor + s.committed]);
+                assert!(s.proposals[..s.committed - 1] == s.winners[..s.committed - 1]);
+                cursor += s.committed;
+            }
+            assert_eq!(cursor, count);
+        }
+    }
+    // With two tokens of context the first copy is wrong, the draft fills
+    // in once, and every later block copies the cycle correctly. The last
+    // two tokens are single positions.
+    let (copy, _, drafted, _) = run(2, 21);
+    let trace: Vec<_> = copy.steps.iter().map(|s| (s.cursor, s.copied, s.proposals, s.committed)).collect();
+    assert_eq!(trace[..4], [(0, true, [650, 601], 1), (1, false, [605, 606], 3),
+                            (4, true, [601, 602], 3), (7, true, [604, 605], 3)]);
+    assert!(copy.steps[2..].iter().all(|s| s.batch == 1 || (s.copied && s.committed == 3)));
+    assert_eq!((drafted, copy.steps.len()), (2, 9));
 }
 
 fn run(target: &mut Mock, draft: &mut Mock) -> Result<Trial, Error<()>> {
@@ -502,6 +663,17 @@ fn session_records_both_widths_resets_and_releases() {
         assert!(run.tokens.is_empty() && run.steps.is_empty());
     }
     assert_eq!(session.reference(&mut Source, &PROMPT[..1], 0).unwrap(), [10]);
+    // A conversation resets the engines once and returns its transcript.
+    let rounds = [PROMPT.to_vec(), vec![700, 800]];
+    let (runs, transcript) = session.chat(&mut Source, &rounds, 9).unwrap();
+    assert_eq!((runs.len(), transcript.len()), (2, 8 + 2 * 10));
+    assert_eq!((runs[0].first, &runs[0].tokens[..], runs[1].first), (501, &PROMPTED[..], 801));
+    assert_eq!((&transcript[..6], transcript[6], &transcript[16..18]), (&PROMPT[..], 501, &[700, 800][..]));
+    assert_eq!((ARM.load(Ordering::Relaxed), LAST_DRAFT_MODE.load(Ordering::Relaxed)), (88, 2));
+    for (rounds, count) in [(vec![], 9), (vec![vec![]], 9), (vec![vec![100]], 0), (vec![vec![100; 123]], 9), (vec![vec![100]], usize::MAX)] {
+        assert!(matches!(session.chat(&mut Source, &rounds, count), Err(Error::InvalidPrompt)));
+    }
+    SKIPPED.store(0, Ordering::Relaxed);
     assert!(matches!(session.reference(&mut Source, &[], 9), Err(Error::InvalidPrompt)));
     assert!(matches!(session.reference(&mut Source, &PROMPT, 126), Err(Error::InvalidPrompt)));
     assert!(matches!(session.generate(&mut Source, engine::Qkv::Control, &[], 9), Err(Error::InvalidPrompt)));
