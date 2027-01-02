@@ -1445,8 +1445,10 @@ Lines, in this order:
   rate is zero for the side that does not run, as are `gpu`, `threads`
   and `round`.
 - `bits shape= input= order=serial|tree words= differ= first= gpu_word=
-  cpu_word=`: 16 lines. `differ`, `first` and both words are zero when
-  every word matches.
+  cpu_word= nan_differ=`: 16 lines. `differ`, `first` and both words are
+  zero when every word matches. Where both sides store a NaN with other
+  bits, the word counts in `nan_differ` only and does not decide: no model
+  value is a NaN.
 - `split shape= threads= cpu_rows= rows= unit=ns repeats= min_ns= ...
   max_ns= wrong_words=`: 28 lines. `threads` and `cpu_rows` are zero for
   the GPU alone, `cpu_rows` also beside idle workers, and `wrong_words`
@@ -1462,8 +1464,10 @@ Lines, in this order:
   orders. The split uses the order that matched, or the serial one.
 
 The limits were fixed before any run: a split is pursued only if a
-handover costs less than 20 us, every word matches, and the best split is
-faster than the GPU alone in the same run.
+handover costs less than 20 us, every word matches, and the best split plus
+that handover is faster than the GPU alone in the same run. The handover is
+added because both are one submission here, while inside a larger list only
+the split needs the extra cut.
 
 The run takes about 20 s, mostly the rate windows, and an alarm ends it
 after 120 s. It holds about 200 MB of shared memory. The workers take the

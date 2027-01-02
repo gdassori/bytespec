@@ -420,7 +420,9 @@ int main(void) {
     fflush(stdout);
 
     // 3. Bits. One whole product on the GPU against both reduction orders
-    // of the twin, word by word. A difference is a result.
+    // of the twin, word by word. A difference is a result. Both sides may
+    // store a NaN with other bits: those words are counted apart and do not
+    // decide, because no model value is a NaN.
     ze_command_list_handle_t whole[SHAPES];
     for (int shape = 0; shape < SHAPES; ++shape) {
         whole[shape] = new_list();
@@ -437,16 +439,18 @@ int main(void) {
         for (order = 0; order < 2; ++order) {
             memcpy(twin, arena, out*sizeof(float));
             cpu_rows(twin, shape, shape == DENSE ? 0 : IDS, 0, shape_rows[shape]);
-            uint32_t n = 0, first = 0, mine = 0, theirs = 0;
+            uint32_t n = 0, nans = 0, first = 0, mine = 0, theirs = 0;
             for (uint32_t i = 0; i < words; ++i) {
                 uint32_t g, c;
                 memcpy(&g, arena + out + i, 4);
                 memcpy(&c, twin + out + i, 4);
-                if (g != c && !n++) { first = i; theirs = g; mine = c; }
+                if (g == c) continue;
+                if (isnan(arena[out + i]) && isnan(twin[out + i])) { ++nans; continue; }
+                if (!n++) { first = i; theirs = g; mine = c; }
             }
             differ[order] += n;
-            printf("bits shape=%s input=%s order=%s words=%u differ=%u first=%u gpu_word=0x%08x cpu_word=0x%08x\n",
-                   shape_name[shape], input_name[kind], order ? "tree" : "serial", words, n, first, theirs, mine);
+            printf("bits shape=%s input=%s order=%s words=%u differ=%u first=%u gpu_word=0x%08x cpu_word=0x%08x nan_differ=%u\n",
+                   shape_name[shape], input_name[kind], order ? "tree" : "serial", words, n, first, theirs, mine, nans);
         }
     }
     order = differ[BS_CPU_SERIAL] && !differ[BS_CPU_TREE] ? BS_CPU_TREE : BS_CPU_SERIAL;
@@ -575,6 +579,9 @@ int main(void) {
     const int64_t trip_extra = (int64_t)medians[TRIP] - (int64_t)medians[LATER];
     printf("handover_events ok=%u\n", events);
     // The limits fixed before any run. A negative extra cost is possible.
+    // Alone and split are both one submission here. Inside a larger list a
+    // split also pays one of the extra costs, so it wins only if its best
+    // time plus that cost is below the time of the GPU alone.
     printf("limit two_list_extra_ns=%" PRId64 " event_trip_extra_ns=%" PRId64 " events=%u bits_match=%d order=%s",
            two_extra, events ? trip_extra : 0, events, bits_ok, order ? "tree" : "serial");
     for (int shape = 0; shape < SHAPES; ++shape)
