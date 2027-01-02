@@ -10,19 +10,31 @@ const trials = v => v.samples.length ? `${v.samples.length} ${v.samples.length =
 const PHASES = {verify: "GPU verification", draft: "MTP proposals", serial: "Final serial steps", cache: "MTP cache update", input: "Input preparation", other: "Other"};
 // ByteSpec, llama.cpp on Vulkan, llama.cpp on the processor.
 const FEATURES = [
+  ["This model on this laptop"],
   ["Runs this ternary model", 1, 1, 1],
-  ["Runs other models", 0, 1, 1],
   ["Computes on this laptop's GPU", 1, 1, 0],
-  ["Runs on other GPUs", 0, 1, 0],
   ["Uses the GPU's matrix units (XMX) on this laptop", 0, 0, 0],
   ["Can use the model's draft head (MTP)", 1, 1, 1],
   ["Keeps full 32-bit values in all products with ternary weights", 1, 0, 0],
-  ["Can use a 16-bit cache", 1, 1, 1],
+  ["Can store its attention cache in 16 bits", 1, 1, 1],
+  ["Long prompts"],
   ["Reads more than 3 prompt tokens at a time", 0, 1, 1],
+  ["Keeps a prompt it has read, so the next request can skip it", 0, 1, 1],
+  ["Saves that prompt cache to disk", 0, 1, 1],
   ["Contexts longer than 2,048 tokens", 0, 1, 1],
+  ["Everyday use"],
+  ["Takes text and returns text, from a command line", 0, 1, 1],
+  ["Server with an OpenAI-compatible API", 0, 1, 1],
+  ["Stops when the answer is finished", 0, 1, 1],
   ["Random sampling", 0, 1, 1],
-  ["Ready to use, with a command line and a server", 0, 1, 1]];
-let data = [], range = "all", selected = 0;
+  ["Chat templates and tool calls", 0, 1, 1],
+  ["Output that follows a grammar or a JSON schema", 0, 1, 1],
+  ["Several requests at the same time", 0, 1, 1],
+  ["Other models and systems"],
+  ["Runs other models", 0, 1, 1],
+  ["Runs on other GPUs", 0, 1, 0],
+  ["Runs on Windows and macOS", 0, 1, 1]];
+let data = [], longRuns = [], range = "all", selected = 0;
 
 // A missing value is always shown as a dash, never as an empty cell.
 const NONE = '<span class="none">–</span>';
@@ -37,11 +49,11 @@ function controlText(v) {
 }
 
 function stats() {
-  const last = data.at(-1), best = data.reduce((a, b) => b.tok_s > a.tok_s ? b : a);
-  const items = [["Latest version", fix(last.tok_s), "tok/s", `${pr(last)}, ${trials(last)}`],
-    ["Best median", fix(best.tok_s), "tok/s", best === last ? "Set by the latest version" : `${pr(best)}, ${day(best.date)}`],
-    ["Time per token", fix(1000 / last.tok_s), "ms", "Complete generation"]];
-  if (last.verify_ms) items.push(["GPU verification", fix(last.verify_ms), "ms", "Per verification block"]);
+  const last = data.at(-1), best = data.reduce((a, b) => b.tok_s > a.tok_s ? b : a), long = longRuns.at(-1);
+  const items = [["Short test, latest version", fix(last.tok_s), "tok/s", `${pr(last)}, ${trials(last)}`],
+    ["Short test, best median", fix(best.tok_s), "tok/s", best === last ? "Set by the latest version" : `${pr(best)}, ${day(best.date)}`]];
+  if (long) items.push(["Long test, generation", fix(mid(long.decode_tok_s)), "tok/s", `#${long.pr}, after a long prompt`],
+    ["Long test, prompt reading", fix(mid(long.prefill_tok_s), 1), "tok/s", `${fix(mid(long.first_token_s), 1)} s before the first token`]);
   $("#stats").innerHTML = items.map(([a, b, u, c]) => `<div><span>${a}</span><b>${b}</b><em>${u}</em><small>${esc(c)}</small></div>`).join("");
   $("#period").textContent = `${day(data[0].date)} to ${day(last.date)}`;
 }
@@ -178,33 +190,49 @@ function comparisons() {
   comparison(usable[0]);
 }
 
-function trends() {
-  const sets = [["GPU verification", "ms per block", v => v.verify_ms, 1],
-    ["MTP proposals", "ms per block", v => v.phases_ms && v.speculation?.blocks ? v.phases_ms.draft / v.speculation.blocks : null, 1],
-    ["Peak system memory", "GB", v => v.memory_bytes?.peak_use ? v.memory_bytes.peak_use / 1e9 : null, 1]];
-  $("#trends").innerHTML = sets.map(([name, unit]) => `<figure><figcaption><b>${name}</b> <span>${unit}</span></figcaption><div></div></figure>`).join("");
+// Small line charts by version, from zero. A point is [value, lowest trial, highest trial] or null.
+function lines(target, sets, versions) {
+  target.innerHTML = sets.map(([name, unit]) => `<figure><figcaption><b>${name}</b> <span>${unit}</span></figcaption><div></div></figure>`).join("");
   const tip = $("#tip");
   sets.forEach(([name, unit, get, digits], k) => {
-    const view = $$("#trends figure > div")[k], points = data.map(v => [v, get(v)]).filter(p => p[1]);
+    const view = target.querySelectorAll("figure > div")[k], points = versions.map(v => [v, get(v)]).filter(p => p[1]);
     if (!points.length) { view.textContent = "Not measured"; return; }
-    const W = view.clientWidth || 320, H = 170, left = 30, right = 40, high = Math.max(...points.map(p => p[1])), step = niceStep(high), max = Math.ceil(high / step) * step;
-    const X = i => left + i * (W - left - right) / Math.max(1, points.length - 1), Y = y => 140 - y / max * 125;
+    const few = points.length <= 6, last = points.length - 1, side = few ? 44 : 0;
+    const W = view.clientWidth || 320, H = 170, left = 30, right = few ? 0 : 40, high = Math.max(...points.map(p => p[1][2])), step = niceStep(high), max = Math.ceil(high / step) * step;
+    const X = i => last ? left + side + i * (W - left - right - 2 * side) / last : (left + W - right) / 2, Y = y => 140 - y / max * 125, value = i => points[i][1][0];
     let s = "";
     for (let t = 0; t <= max + step / 100; t += step) s += `<line class="grid" x1="${left}" x2="${W - right}" y1="${Y(t)}" y2="${Y(t)}"/><text x="${left - 6}" y="${Y(t) + 4}" text-anchor="end">${fix(t, 0)}</text>`;
-    const last = points.length - 1;
-    s += `<polyline class="line gpu" points="${points.map((p, i) => `${X(i)},${Y(p[1])}`).join(" ")}"/><circle class="dot gpu" r="4.5" cx="${X(last)}" cy="${Y(points[last][1])}"/>
-      <text class="value" x="${X(last) + 8}" y="${Y(points[last][1]) + 5}">${fix(points[last][1], digits)}</text><text x="${left}" y="162">${pr(points[0][0])}</text><text x="${X(last)}" y="162" text-anchor="end">${pr(points[last][0])}</text><circle class="dot gpu mark" r="5" visibility="hidden"/>`;
-    view.innerHTML = `<svg viewBox="0 0 ${W} ${H}" height="${H}" role="img" aria-label="${name}, ${unit}: from ${fix(points[0][1], digits)} in ${pr(points[0][0])} to ${fix(points[last][1], digits)} in ${pr(points[last][0])}">${s}</svg>`;
+    s += `<polyline class="line gpu" points="${points.map((p, i) => `${X(i)},${Y(value(i))}`).join(" ")}"/>`;
+    // With few versions, every point has its value and name.
+    points.forEach(([v, [, low, top]], i) => {
+      if (!few && i !== last) return;
+      s += `<line class="whisker gpu" x1="${X(i)}" x2="${X(i)}" y1="${Y(top)}" y2="${Y(low)}"/><circle class="dot gpu" r="4.5" cx="${X(i)}" cy="${Y(value(i))}"/>` +
+        (few ? `<text class="value" x="${X(i)}" y="${Y(value(i)) + 22}" text-anchor="middle">${fix(value(i), digits)}</text>` : `<text class="value" x="${X(i) + 8}" y="${Y(value(i)) + 5}">${fix(value(i), digits)}</text>`);
+    });
+    (few ? points.map((_, i) => i) : [0, last]).forEach(i => { s += `<text x="${X(i)}" y="162" text-anchor="${few ? "middle" : i ? "end" : "start"}">${pr(points[i][0])}</text>`; });
+    s += '<circle class="dot gpu mark" r="5" visibility="hidden"/>';
+    view.innerHTML = `<svg viewBox="0 0 ${W} ${H}" height="${H}" role="img" aria-label="${name}, ${unit}: from ${fix(value(0), digits)} in ${pr(points[0][0])} to ${fix(value(last), digits)} in ${pr(points[last][0])}">${s}</svg>`;
     const mark = view.querySelector(".mark");
     view.onpointermove = e => {
-      const box = view.getBoundingClientRect(), i = Math.max(0, Math.min(last, Math.round((e.clientX - box.left - left) / ((W - left - right) / Math.max(1, last)))));
-      mark.setAttribute("cx", X(i)); mark.setAttribute("cy", Y(points[i][1])); mark.setAttribute("visibility", "visible");
-      tip.innerHTML = `<b>${fix(points[i][1], digits)} ${unit}</b>${pr(points[i][0])}, ${esc(points[i][0].title)}`; tip.hidden = false;
+      const box = view.getBoundingClientRect(), i = Math.max(0, Math.min(last, Math.round((e.clientX - box.left - X(0)) / (last ? X(1) - X(0) : 1)))), [v, [y, low, top]] = points[i];
+      mark.setAttribute("cx", X(i)); mark.setAttribute("cy", Y(y)); mark.setAttribute("visibility", "visible");
+      tip.innerHTML = `<b>${fix(y, digits)} ${unit.split(",")[0]}</b>${pr(v)}${v.title ? `, ${esc(v.title)}` : ""}${top > low ? `<br>Range ${fix(low, digits)} to ${fix(top, digits)}` : ""}`; tip.hidden = false;
       tip.style.left = Math.max(8, Math.min(innerWidth - tip.offsetWidth - 8, box.left + X(i) - tip.offsetWidth / 2)) + "px";
-      tip.style.top = box.top + Y(points[i][1]) + 16 + "px";
+      tip.style.top = box.top + Y(y) + 16 + "px";
     };
     view.onpointerleave = () => { tip.hidden = true; mark.setAttribute("visibility", "hidden"); };
   });
+}
+
+function trends() {
+  const one = y => y ? [y, y, y] : null, all = a => [mid(a), Math.min(...a), Math.max(...a)];
+  lines($("#trends"), [["GPU verification", "ms per block", v => one(v.verify_ms), 1],
+    ["MTP proposals", "ms per block", v => one(v.phases_ms && v.speculation?.blocks ? v.phases_ms.draft / v.speculation.blocks : 0), 1],
+    ["Peak system memory", "GB", v => one(v.memory_bytes?.peak_use / 1e9), 1]], data);
+  if (longRuns.length) lines($("#long-lines"), [["Generating 256 tokens", "tok/s, higher is better", r => all(r.decode_tok_s), 2],
+    ["Reading the prompt", "tok/s, higher is better", r => all(r.prefill_tok_s), 1],
+    ["Wait for the first token", "seconds, lower is better", r => all(r.first_token_s), 1],
+    ["Whole test", "seconds, lower is better", r => all(r.total_s), 1]], longRuns);
 }
 
 function engines(others, runs) {
@@ -223,7 +251,7 @@ function engines(others, runs) {
     row("Reading a prompt of 64 tokens", 0, o => o.short_prompt_tok_s)]);
   const mark = x => x ? `<td class="yes"><span aria-hidden="true">✓</span><span class="sr">yes</span></td>` : `<td class="no"><span aria-hidden="true">✗</span><span class="sr">no</span></td>`;
   $("#engine-features").innerHTML = table(["Feature", "ByteSpec", "llama.cpp, Vulkan", "llama.cpp, processor"],
-    FEATURES.map(([name, ...has]) => `<tr><td>${name}</td>${has.map(mark).join("")}</tr>`));
+    FEATURES.map(([name, ...has]) => !has.length ? `<tr class="group"><th colspan="4" scope="colgroup">${name}</th></tr>` : `<tr><td>${name}</td>${has.map(mark).join("")}</tr>`));
 }
 
 function costs() {
@@ -265,9 +293,6 @@ function log() {
 function longTests(runs) {
   $("#long-test").hidden = !runs.length;
   if (!runs.length) return;
-  const set = (title, hint, key, digits) => bars(title, hint, runs.map((r, i) => ({label: `#${r.pr}`, value: mid(r[key]), samples: r[key], old: i < runs.length - 1})), digits);
-  $("#long-bars").innerHTML = set("Reading the prompt", "tok/s, higher is better", "prefill_tok_s") + set("Wait for the first token", "seconds, lower is better", "first_token_s") +
-    set("Generating 256 tokens", "tok/s, higher is better", "decode_tok_s") + set("Whole test", "seconds, lower is better", "total_s");
   const top = Math.max(...runs.flatMap(r => r.section_tok_s));
   $("#long-parts").innerHTML = `<div class="columns">${[0, 1, 2, 3].map(k => `<div><div class="pair">${runs.map((r, i) => `<span><b>${fix(r.section_tok_s[k], 1)}</b><i class="${i < runs.length - 1 ? "old" : ""}" style="height:${(r.section_tok_s[k] / top * 120).toFixed(1)}px"></i><small>#${r.pr}</small></span>`).join("")}</div><p>Part ${k + 1}</p></div>`).join("")}</div>`;
   $("#long").innerHTML = table(["Date", "PR", "Configuration", "Prompt, tok/s", "Wait for first token, s", "Generation, tok/s", "Whole test, s", "Proposals accepted", "Trials", "Log"], runs.map(r => `<tr><td>${day(r.date)}</td><td class="left"><a href="${r.code}">#${r.pr}</a></td><td class="left"><code>${esc(r.configuration)}</code></td>
@@ -287,6 +312,18 @@ function setRange(value) {
   chart();
 }
 
+// Each page is a [data-page] element. The address holds the id of a page, or of something inside it.
+function route() {
+  const pages = $$("[data-page]"), target = document.getElementById(location.hash.slice(1)), page = target?.closest("[data-page]") || pages[0];
+  pages.forEach(p => { p.hidden = p !== page; });
+  $$("nav a").forEach(a => a.hash === "#" + page.id ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current"));
+  document.title = `${page.querySelector("h1").textContent} | ByteSpec`;
+  $("#tip").hidden = true;
+  // Charts need the width of a visible page.
+  chart(); trends();
+  if (target && target !== page) target.scrollIntoView(); else scrollTo(0, 0);
+}
+
 function exportCSV() {
   const rows = [["PR", "Date", "tok/s", "ms/token", "Peak memory, bytes", "Change", "Note", "Protocol", "Trials", "Reviewed", "Runs"],
     ...data.map(v => [v.pr ?? "", v.date, v.tok_s, 1000 / v.tok_s, v.memory_bytes?.peak_use ?? "", v.title, v.note, v.protocol, v.samples.join(" "), v.reviewed, v.runs.map(r => r.url).join(" ")])];
@@ -296,19 +333,19 @@ function exportCSV() {
 }
 
 fetch("data.json").then(r => { if (!r.ok) throw Error(r.status); return r.json(); }).then(json => {
-  data = json.versions; selected = data.length - 1;
+  data = json.versions; longRuns = json.long_runs; selected = data.length - 1;
   $("#report").hidden = false;
-  stats(); comparisons(); costs(); memory(); longTests(json.long_runs); engines(json.other_engines, json.long_runs); milestones(); log(); chart(); trends();
-  $$("[data-jump]").forEach(b => b.onclick = () => { selected = +b.dataset.jump; setRange("all"); $("#progress").scrollIntoView(); });
+  stats(); comparisons(); costs(); memory(); longTests(json.long_runs); engines(json.other_engines, json.long_runs); milestones(); log();
+  $$("[data-jump]").forEach(b => b.onclick = () => { selected = +b.dataset.jump; setRange("all"); if (location.hash === "#progress") route(); else location.hash = "progress"; });
   $$("[data-range]").forEach(b => b.onclick = () => setRange(b.dataset.range));
   $$("[data-log]").forEach(b => b.onclick = () => {
     $$("[data-log]").forEach(o => o.setAttribute("aria-pressed", o === b));
     $$("#log tbody tr").forEach(r => r.hidden = b.dataset.log === "milestones" && r.dataset.milestone !== "true");
   });
   $("#export").onclick = exportCSV;
-  // The sections were hidden when the browser looked for the anchor.
-  if (location.hash.length > 1) document.getElementById(location.hash.slice(1))?.scrollIntoView();
+  addEventListener("hashchange", route);
+  route();
   $$(".scroll").forEach(e => { e.tabIndex = 0; e.setAttribute("role", "region"); e.setAttribute("aria-label", `Table: ${e.closest(".card").querySelector("h2").textContent}`); });
-  let width = $("#chart").clientWidth;
-  new ResizeObserver(() => { const w = $("#chart").clientWidth; if (w !== width) { width = w; chart(); trends(); } }).observe($("#chart"));
+  let width = $("#report").clientWidth;
+  new ResizeObserver(() => { const w = $("#report").clientWidth; if (w !== width) { width = w; chart(); trends(); } }).observe($("#report"));
 }).catch(() => { $("#error").hidden = false; });
