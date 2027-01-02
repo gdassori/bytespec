@@ -773,7 +773,9 @@ GPU and the processor read the same RAM when they run together? Splitting a
 verification between them can only pay if the sum is clearly above the GPU
 alone. The GPU reads 256 MiB with `stream_read`. Each of 1, 2, 4 or 6
 processor threads reads its own 128 MiB with AVX2, on the fastest processors
-first. The submitting thread has a processor of its own.
+first. The submitting thread has a processor of its own, the next
+one in that order. With six fast cores that is a slow one, in every case and
+in the GPU baseline too. The output lists the processors and their top clocks.
 
 Nine cases run in eight rounds with a rotating order: the GPU alone, the
 processor alone, and both. Every case lasts 250 ms, so the program takes

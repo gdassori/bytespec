@@ -3,6 +3,8 @@
 #define WINDOW_MS 4
 #define GPU_BYTES (1u << 20)
 #define CPU_BYTES (2u << 20)
+// Small build machines have fewer processors than the probe needs.
+#define REUSE_PROCESSORS
 #define main probe
 #include "../shared_rate.c"
 #undef main

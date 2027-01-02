@@ -94,8 +94,13 @@ static long max_khz(int cpu) {
 static void choose(int *cpus) {
     cpu_set_t set;
     if (sched_getaffinity(0, sizeof(set), &set)) fail("sched_getaffinity");
-    if (CPU_COUNT(&set) <= MOST) fail("Too few processors");
+    const cpu_set_t allowed = set;
     for (int n = 0; n <= MOST; ++n) {
+#ifdef REUSE_PROCESSORS
+        if (!CPU_COUNT(&set)) set = allowed;
+#else
+        if (CPU_COUNT(&allowed) <= MOST) fail("Too few processors");
+#endif
         int best = -1;
         for (int c = 0; c < CPU_SETSIZE; ++c)
             if (CPU_ISSET(c, &set) && (best < 0 || max_khz(c) > max_khz(best))) best = c;
@@ -194,7 +199,11 @@ int main(void) {
         if (x != out[g*LANES+l]) fail("The GPU read a wrong value");
     }
 
-    printf("{\"kind\":\"bytespec-shared-rate\",\"version\":1,\"unit\":\"GB/s\",\"window_ms\":%d,\"results\":[", WINDOW_MS);
+    printf("{\"kind\":\"bytespec-shared-rate\",\"version\":1,\"unit\":\"GB/s\",\"window_ms\":%d,\n\"processors\":[", WINDOW_MS);
+    // The last one submits the GPU work. The others read, in this order.
+    for (int i = 0; i <= MOST; ++i)
+        printf("%s{\"id\":%d,\"max_khz\":%ld}", i ? "," : "", cpus[i], max_khz(cpus[i]));
+    printf("],\n\"results\":[");
     for (int k = 0; k < CASES; ++k) {
         printf("%s\n{\"gpu\":%s,\"threads\":%d", k ? "," : "", cases[k].gpu ? "true" : "false", cases[k].threads);
         for (int side = 0; side < 2; ++side) {
