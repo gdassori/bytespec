@@ -1412,6 +1412,215 @@ kernel void reuse_gu2_wg32(global float *a, global const uint *p,
                           global const uint *members) {
     bs_reuse_gu(a, p, gate_lo, gate_hi, up_lo, up_hi, members, 1, 0, 2, 1);
 }
+// Opt-in candidates for the routed experts of a prompt window wider than
+// four positions. No list uses them and target.c has no operation number.
+//
+// `expert_items` groups the 8*batch slots of one layer. A slot leads an
+// item if the number of earlier slots with its expert is a multiple of
+// eight. Its four words then hold up to eight one-based slot numbers of
+// that expert in ascending order, sixteen bits each, zero padded. Every
+// other slot gets four zero words, so an expert that serves more than
+// eight positions has several items. p[0] is the selection, p[2] the
+// number of slots and p[20] is 2, the tag of this layout.
+__attribute__((reqd_work_group_size(16, 1, 1)))
+kernel void expert_items(global const float *a, global const uint *p, global uint *items) {
+    const uint slot = 16*get_group_id(0) + get_local_id(0), slots = p[2];
+    if (p[20] != 2 || !slots || slots > 2048 || slots % 8 || slot >= slots ||
+        get_group_id(1) || get_group_id(2)) return;
+    global const float *ids = a + p[0];
+    const float id = ids[slot];
+    uint words[4] = {0, 0, 0, 0};
+    if (id >= 0.0f && id < 256.0f && (float)(uint)id == id) {
+        uint earlier = 0;
+        for (uint i = 0; i < slot; ++i) earlier += ids[i] == id;
+        if (earlier % 8 == 0) {
+            uint count = 0;
+            for (uint i = slot; i < slots && count < 8; ++i) {
+                if (ids[i] != id) continue;
+                words[count/2] |= (i+1) << (16*(count%2));
+                ++count;
+            }
+        }
+    }
+    #pragma unroll 4
+    for (uint k = 0; k < 4; ++k) items[4*slot + k] = words[k];
+}
+
+BS_MAT_INLINE uint bs_item_member(global const uint *item, uint t) {
+    return (item[t/2] >> (16*(t%2))) & 0xffffu;
+}
+
+// The number of members of the item that `slot` leads, or zero. Members
+// belong to later positions in ascending order, select the expert of the
+// leader, and only zeros follow the last one.
+BS_MAT_INLINE uint bs_item_count(global const uint *item, uint slot, uint slots,
+                                 global const float *ids) {
+    if ((item[0] & 0xffffu) != slot+1) return 0;
+    const float id = ids[slot];
+    uint count = 1, previous = slot/8, ended = 0;
+    #pragma unroll 7
+    for (uint t = 1; t < 8; ++t) {
+        const uint member = bs_item_member(item, t);
+        if (!member) {
+            ended = 1;
+            continue;
+        }
+        if (ended || member > slots || (member-1)/8 <= previous || ids[member-1] != id) return 0;
+        previous = (member-1)/8;
+        ++count;
+    }
+    return count;
+}
+
+// One SIMD16 subgroup owns one row of one expert for `live` positions.
+// `n` is constant at each inlined call and at least `live`. The codes of
+// a block are loaded and decoded once. The chains of all members advance
+// together, each with the multiply, MAD, scale and reduction order of the
+// serial kernels, and each result goes to the address of its own slot.
+// A member beyond `live` repeats the input of the leader and stores nothing.
+BS_MAT_INLINE void bs_wide_row(global float *a, global const uint *p,
+                               global const uchar *gate, global const uchar *up, uint row,
+                               global const uint *item, uint live, const uint n,
+                               int gate_up, int pentary) {
+    const uint bytes = pentary ? 48 : 32, blocks = gate_up ? 16 : 4;
+    global const uchar *gs = gate + bytes*blocks, *us = up + bytes*blocks;
+    uint src[8], dst[8];
+    bs_gu_pair sums[8], parts[8];
+    #pragma unroll
+    for (uint t = 0; t < n; ++t) {
+        const uint slot = bs_item_member(item, t < live ? t : 0) - 1u;
+        src[t] = p[0] + (gate_up ? (slot/8)*2048 : slot*512);
+        dst[t] = slot*(gate_up ? 512 : 2048) + row;
+        sums[t].gate = sums[t].up = 0.0f;
+        parts[t] = sums[t];
+    }
+    uint next_g = intel_sub_group_block_read_uc(gate) |
+                  ((uint)intel_sub_group_block_read_uc(gate + 16) << 8);
+    if (pentary) next_g |= (uint)intel_sub_group_block_read_uc(gate + 32) << 16;
+    uint next_u = 0;
+    if (gate_up) {
+        next_u = intel_sub_group_block_read_uc(up) |
+                 ((uint)intel_sub_group_block_read_uc(up + 16) << 8);
+        if (pentary) next_u |= (uint)intel_sub_group_block_read_uc(up + 32) << 16;
+    }
+    #pragma unroll 1
+    for (uint b = 0; b < blocks; ++b) {
+        const uint g = next_g, u = next_u;
+        // The codes of the next block are in flight during this arithmetic.
+        if (b+1 < blocks) {
+            global const uchar *q = gate + bytes*(b+1);
+            next_g = intel_sub_group_block_read_uc(q) |
+                     ((uint)intel_sub_group_block_read_uc(q + 16) << 8);
+            if (pentary) next_g |= (uint)intel_sub_group_block_read_uc(q + 32) << 16;
+            if (gate_up) {
+                q = up + bytes*(b+1);
+                next_u = intel_sub_group_block_read_uc(q) |
+                         ((uint)intel_sub_group_block_read_uc(q + 16) << 8);
+                if (pentary) next_u |= (uint)intel_sub_group_block_read_uc(q + 32) << 16;
+            }
+        }
+        const float scale = pentary ? bs_half_load(gs + 2*b) : bs_t3_scale(gs[b]);
+        const float up_scale = !gate_up ? 0.0f : pentary ? bs_half_load(us + 2*b) : bs_t3_scale(us[b]);
+        #pragma unroll 8
+        for (uint j = 0; j < 8; ++j) {
+            const float wg = bs_gu_weight(g, j, pentary);
+            const float wu = gate_up ? bs_gu_weight(u, j, pentary) : 0.0f;
+            #pragma unroll
+            for (uint t = 0; t < n; ++t) {
+                // One read supplies column 128*b + 16*j + lane to each lane.
+                const float v = as_float(intel_sub_group_block_read(
+                    (global const uint *)(a + src[t] + 128*b + 16*j)));
+                parts[t].gate = !j ? wg*v : bs_mad16(wg, v, parts[t].gate);
+                if (gate_up) parts[t].up = !j ? wu*v : bs_mad16(wu, v, parts[t].up);
+            }
+        }
+        #pragma unroll
+        for (uint t = 0; t < n; ++t) {
+            sums[t].gate = fma(parts[t].gate, scale, sums[t].gate);
+            if (gate_up) sums[t].up = fma(parts[t].up, up_scale, sums[t].up);
+        }
+    }
+    #pragma unroll
+    for (uint t = 0; t < n; ++t) {
+        if (t >= live) continue;
+        const float y = sub_group_reduce_add(sums[t].gate);
+        const float z = gate_up ? sub_group_reduce_add(sums[t].up) : 0.0f;
+        if (!get_sub_group_local_id()) {
+            a[p[1] + dst[t]] = y;
+            if (gate_up) a[p[16] + dst[t]] = z;
+        }
+    }
+}
+
+// Items of three members run the code for four, and five to seven the
+// code for eight.
+BS_MAT_INLINE void bs_wide_dispatch(global float *a, global const uint *p,
+                                    global const uchar *g, global const uchar *u, uint row,
+                                    global const uint *item, uint live, int gate_up, int pentary) {
+    if (live == 1) bs_wide_row(a, p, g, u, row, item, live, 1, gate_up, pentary);
+    else if (live == 2) bs_wide_row(a, p, g, u, row, item, live, 2, gate_up, pentary);
+    else if (live <= 4) bs_wide_row(a, p, g, u, row, item, live, 4, gate_up, pentary);
+    else bs_wide_row(a, p, g, u, row, item, live, 8, gate_up, pentary);
+}
+
+// X and Y select one of the 512 rows. A group with Z index z visits the
+// slots z, z + G, z + 2G and so on, where G is the number of Z groups, and
+// projects the items that they lead. The parameters are those of
+// `reuse_gu` with 1 to 256 positions in p[4] and the tag 2 in p[20].
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(16, 1, 1)))
+kernel void wide_gu(global float *a, global const uint *p,
+                    global const uchar *gate_lo, global const uchar *gate_hi,
+                    global const uchar *up_lo, global const uchar *up_hi,
+                    global const uint *items) {
+    const uint row = get_group_id(0) + get_num_groups(0) * get_group_id(1);
+    const uint batch = p[4], stride = get_num_groups(2);
+    if (row >= 512 || !batch || batch > 256 || p[20] != 2 || p[2] != 2048 || p[3] != 512 ||
+        p[5] != 67 || p[6] != 528 || p[7] != 8 || p[10] || p[12] != 256 || p[14] != 800 ||
+        !p[11] || p[11] >= 256 || p[15] != 256-p[11]) return;
+    #pragma unroll 1
+    for (uint slot = get_group_id(2); slot < 8*batch; slot += stride) {
+        global const uint *item = items + 4*slot;
+        const uint live = bs_item_count(item, slot, 8*batch, a + p[8]);
+        if (!live) continue;
+        const float id = a[p[8] + slot];
+        if (!(id >= 0.0f && id < 256.0f) || (float)(uint)id != id) continue;
+        const float low = a[p[9] + (uint)id];
+        if (low == -1.0f) {
+            const float high = a[p[13] + (uint)id];
+            if (!(high >= 0.0f && high < (float)p[15]) || (float)(uint)high != high) continue;
+            const uint offset = ((uint)high * 512 + row) * 800;
+            bs_wide_dispatch(a, p, gate_hi + offset, up_hi + offset, row, item, live, 1, 1);
+        } else {
+            if (!(low >= 0.0f && low < (float)p[11]) || (float)(uint)low != low) continue;
+            const uint offset = ((uint)low * 512 + row) * 528;
+            bs_wide_dispatch(a, p, gate_lo + offset, up_lo + offset, row, item, live, 1, 0);
+        }
+    }
+}
+
+// The same for the 2,048 rows of the down projection, with the parameters
+// of `reuse_down`.
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(16, 1, 1)))
+kernel void wide_down(global float *a, global const uint *p, global const uchar *w,
+                      global const uint *items) {
+    const uint row = get_group_id(0) + get_num_groups(0) * get_group_id(1);
+    const uint batch = p[4], stride = get_num_groups(2);
+    if (row >= 2048 || !batch || batch > 256 || p[20] != 2 || p[2] != 512 || p[3] != 2048 ||
+        p[5] != 64 || p[6] != 200 || p[7] != 8 || p[10] != 1 || p[11] != 256 ||
+        p[12] != 256) return;
+    #pragma unroll 1
+    for (uint slot = get_group_id(2); slot < 8*batch; slot += stride) {
+        global const uint *item = items + 4*slot;
+        const uint live = bs_item_count(item, slot, 8*batch, a + p[8]);
+        if (!live) continue;
+        const float id = a[p[8] + slot];
+        if (!(id >= 0.0f && id < 256.0f) || (float)(uint)id != id) continue;
+        const float index = a[p[9] + (uint)id];
+        if (!(index >= 0.0f && index < 256.0f) || (float)(uint)index != index) continue;
+        global const uchar *base = w + ((uint)index * 2048 + row) * 200;
+        bs_wide_dispatch(a, p, base, base, row, item, live, 0, 1);
+    }
+}
 #undef BS_MAT_INLINE
 
 __attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(16, 1, 1)))

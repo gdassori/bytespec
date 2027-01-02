@@ -44,7 +44,10 @@ static uint narrow_reads, unaligned_reads;
 static uint active_lane, group[3], grid[3], result_index;
 static int filling;
 // Two compact B3 ranks, up to three members and four independent outputs.
-static float accumulators[2*3*4];
+#ifndef BS_ACCUMULATORS
+#define BS_ACCUMULATORS (2*3*4)
+#endif
+static float accumulators[BS_ACCUMULATORS];
 static float vload_half(uint i, const half *x);
 static float as_float(uint bits) {
     float value;

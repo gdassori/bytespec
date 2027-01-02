@@ -728,6 +728,53 @@ compiles both for the target GPU with 128 registers and no spill. No device
 has run them, so the timing is unknown. The memory probe times them against
 `dense3`.
 
+## Wide prompt experts
+
+`expert_items`, `wide_gu` and `wide_down` are the routed experts of a window
+wider than four positions. No list uses them, `target.c` has no operation
+number for them, and no device has run them.
+
+`expert_items` groups the `8*batch` slots of one layer, sixteen lanes per
+group. A slot leads an item if the number of earlier slots with its expert is
+a multiple of eight. Its four words then hold up to eight one-based slot
+numbers of that expert, sixteen bits each, in ascending order and zero
+padded. Every other slot gets zeros. An expert that serves more than eight
+positions therefore has several items, and each one decodes the weights again.
+
+`wide_gu` takes the parameters and buffers of `reuse_gu`, and `wide_down`
+those of `reuse_down`, with 1 to 256 positions in `p[4]`, the tag 2 in
+`p[20]` and the items in place of the membership words. X and Y select the
+row. A group with Z index z visits the slots z, z+G, z+2G and so on, where G
+is the number of Z groups of the launch, so the recorder chooses G freely and
+the grid does not depend on the routing. A kernel rejects an item unless its
+first member is the visited slot, the members belong to later positions in
+ascending order and all of them select the expert of the leader.
+
+One SIMD16 subgroup owns one row of one expert for all members of an item.
+It loads the codes of a block with block reads of sixteen bytes, one block
+ahead, and decodes each weight once. All members advance together through
+the eight multiply-adds of a block, and each reads its sixteen activations
+per step with one block read. Every member keeps the multiply, multiply-add,
+scale and reduction order of `route_gu` and `mat64` and stores at the address
+of its own slot, so the reduction over the slots is unchanged. The code exists
+for 1, 2, 4 and 8 members: an item of three runs the code for four, and five
+to seven the code for eight, with the spare chains repeating the leader and
+storing nothing.
+
+`tests/test_intel_expert_wide.py` compares the kernels on the CPU with the
+serial projections for windows of 1 to 64 positions, with every item size,
+experts split into several items, both tiers, overflowing sums and several
+values of G. It also checks the items against an independent grouping,
+malformed items, wrong shapes, load counts, and runs between inaccessible
+pages. The hosted build reports the load messages and registers of both
+projection kernels.
+
+The only routes of consecutive positions on record are the 64 positions of
+one greedy continuation in `reuse4.json`, which repeats a phrase. A layer
+there uses 16 distinct experts in a window of 3 (of 24 slots), 29 in 8,
+45 in 16, 65 in 32 and 95 in 64, which makes 48, 76 and 125 items for 16, 32
+and 64 positions. These counts are a single sample, not a property of prompts.
+
 ## Prefetch of the next fixed matrix
 
 The graph fixes the order of the mixer matrices. Mixer down reads 1.36 MB
