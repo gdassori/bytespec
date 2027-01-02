@@ -9,7 +9,9 @@
     "52802251841": "llama.cpp, listed under other_engines",
     "53263507484": "Long prompt test, listed under long_runs",
     "53252864085": "llama.cpp, listed under engine_sizes",
-    "53274454819": "Long prompt test, listed under long_runs"
+    "53274454819": "Long prompt test, listed under long_runs",
+    "53276693850": "Long prompt test, repeated by run 53278944178",
+    "53278944178": "Long prompt test, listed under long_runs"
   },
   "long_runs": [
     {
@@ -149,6 +151,36 @@
       ],
       "proposals": 202,
       "accepted": 153
+    },
+    {
+      "pr": 239,
+      "run": 53278944178,
+      "date": "2027-01-02",
+      "configuration": "narrow_mtp, all opt-in paths",
+      "prompt_tokens": 1000,
+      "decode_tokens": 256,
+      "prefill_tok_s": [
+        91.60971,
+        92.71009,
+        91.81446
+      ],
+      "first_token_s": [
+        10.916,
+        10.786,
+        10.892
+      ],
+      "decode_tok_s": [
+        35.17378,
+        35.1634,
+        34.80424
+      ],
+      "total_s": [
+        18.194,
+        18.067,
+        18.247
+      ],
+      "proposals": 202,
+      "accepted": 153
     }
   ],
   "other_engines": [
@@ -179,17 +211,17 @@
   ],
   "engine_sizes": {
     "run": 53252864085,
-    "bytespec_run": 53274454819,
+    "bytespec_run": 53278944178,
     "trials": 3,
     "rows": [
       {"test": "Short test: 64 tokens, no prompt", "processor": [null, null, 37.4], "vulkan": [null, null, 24.2]},
-      {"test": "64 token prompt", "bytespec": [55.0, 1.16, null], "processor": [124.7, 0.51, null], "vulkan": [60.8, 1.05, null]},
-      {"test": "512 token prompt", "bytespec": [52.9, 9.68, null], "processor": [162.8, 3.14, null], "vulkan": [183.0, 2.80, null]},
-      {"test": "Long test: 1,000 token prompt, 256 tokens", "bytespec": [54.3, 18.4, 32.9], "processor": [158.9, 6.30, 38.9], "vulkan": [212.9, 4.70, 23.6]},
+      {"test": "64 token prompt", "bytespec": [54.8, 1.17, null], "processor": [124.7, 0.51, null], "vulkan": [60.8, 1.05, null]},
+      {"test": "512 token prompt", "bytespec": [52.4, 9.77, null], "processor": [162.8, 3.14, null], "vulkan": [183.0, 2.80, null]},
+      {"test": "Long test: 1,000 token prompt, 256 tokens", "bytespec": [91.8, 10.9, 35.2], "processor": [158.9, 6.30, 38.9], "vulkan": [212.9, 4.70, 23.6]},
       {"test": "10,000 token prompt, 1,000 tokens", "processor": null, "vulkan": [177.2, 56.4, 22.2]},
-      {"test": "Chat, first message: 443 tokens", "bytespec": [null, 8.50, null], "processor": [null, 2.79, null], "vulkan": [null, 2.67, null]},
-      {"test": "Chat, next three messages: 48 or 49 tokens each", "bytespec": [null, 1.07, null], "processor": [null, 0.47, null], "vulkan": [null, 1.42, null]},
-      {"test": "Chat, all four answers: 128 tokens each", "bytespec": [null, null, 26.5], "processor": [null, null, 35.8], "vulkan": [null, null, 22.8]}
+      {"test": "Chat, first message: 443 tokens", "bytespec": [null, 5.04, null], "processor": [null, 2.79, null], "vulkan": [null, 2.67, null]},
+      {"test": "Chat, next three messages: 48 or 49 tokens each", "bytespec": [null, 0.70, null], "processor": [null, 0.47, null], "vulkan": [null, 1.42, null]},
+      {"test": "Chat, all four answers: 128 tokens each", "bytespec": [null, null, 29.4], "processor": [null, null, 35.8], "vulkan": [null, null, 22.8]}
     ],
     "agreement": [
       {"name": "llama.cpp, Vulkan, in 32-bit arithmetic", "same": 256, "of": 257},
