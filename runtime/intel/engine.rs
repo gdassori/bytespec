@@ -16,6 +16,8 @@ pub enum Qkv {
     Overlap = 85,
     NarrowBlock = 88,
     NarrowSplit = 90,
+    /// The narrow list with a prefetch of mixer up beside every mixer down.
+    Prefetch = 91,
     OverlapOnce = 86,
 }
 
@@ -44,6 +46,7 @@ pub enum PooledVerifier {
     Narrow,
     NarrowRouter,
     NarrowSplit,
+    Prefetch,
 }
 
 extern "C" {
@@ -166,6 +169,7 @@ impl<'a> Session<'a> {
                                    (Qkv::PoolSsm as u32, verifier), (Qkv::Overlap as u32, overlapped[0]),
                                    (Qkv::NarrowBlock as u32, overlapped[0]),
                                    (Qkv::NarrowSplit as u32, overlapped[0]),
+                                   (Qkv::Prefetch as u32, overlapped[0]),
                                    (Qkv::OverlapOnce as u32, overlapped[1])] {
             let (raw, count) = (target.0.as_ptr(), program.len() as u32);
             let fused = if keep != 0 && variant == PREFILL {
@@ -233,6 +237,7 @@ impl<'a> Session<'a> {
             PooledVerifier::Narrow => Qkv::NarrowBlock as u32,
             PooledVerifier::NarrowRouter => NARROW_ROUTER,
             PooledVerifier::NarrowSplit => Qkv::NarrowSplit as u32,
+            PooledVerifier::Prefetch => Qkv::Prefetch as u32,
         };
         self.prepare_mtp_pool();
         self.run_variant(gather, variant, 2)

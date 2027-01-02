@@ -697,6 +697,35 @@ column blocks is not implemented: the scales must be applied in block
 order by one thread, and handing it the block sums of the other threads
 moves more bytes through shared local memory than the row has weights.
 
+## Prefetch of the next fixed matrix
+
+The graph fixes the order of the mixer matrices. Mixer down reads 1.36 MB
+in 260 rows and leaves memory bandwidth unused, and the mixer up matrix of
+1,343,488 bytes is always the next projection. Mixer up cannot start
+earlier, because it consumes the result of mixer down. Its weights can.
+
+The opt-in `prefetch` list (91) is the `narrow_block` list with one more
+launch beside each of the 81 mixer down projections, with no barrier
+between them. `prefetch_lines` loads one byte of every 64-byte line of the
+mixer up matrix in the pool, in 165 SIMD16 subgroups with eight loads per
+lane. It adds the bytes and stores the sums in a private sink of 128 KiB,
+so the compiler keeps the loads. It reads no activation and writes nothing
+in the arena, so every result is bitwise identical by construction.
+`tests/test_intel_prefetch.py` checks on the CPU that each line of the
+matrix is loaded, that no load or store leaves its buffer, and that a
+mixer pair gives the same arena with and without the prefetch.
+`tests/prefetch_record.c` records the list with driver stubs: it is the
+narrow list, with the same barriers, plus the 81 launches.
+
+No device has run this list, so there is no timing. A gain needs three
+things that only the device can show: the loaded lines must stay in the L3
+cache across the barriers before mixer up, the extra launch must cost less
+than the read time it saves, and mixer down must not slow down. The driver
+programs each barrier to flush the HDC pipeline and the untyped data port,
+and does not request an L3 flush. The size of the L3 cache is not recorded
+here. The driver reads it from the kernel at run time, and
+`zeDeviceGetCacheProperties` reports it.
+
 ## Long contexts
 
 TG64 holds 65 context positions. `Target::load_context`, `Draft::load_context`
