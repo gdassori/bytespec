@@ -45,7 +45,7 @@ enum { BASELINE, PAIRED, TUNED, HALF_INPUT, KV16, RESTORE_SHARED, RESTORE_MIXER,
        TRIPLE_QKV2_S3072, TRIPLE_QKV2_S6144, TRIPLE_MIX_S2048, TRIPLE_MIX_S4096,
        TRIPLE_QGU_BLOCK, TRIPLE_QGU_S256, TRIPLE_JOIN_SHARED, TRIPLE_JOIN_ALL,
        TRIPLE_POOL_UP, TRIPLE_POOL_BOTH, TRIPLE_POOL_SHARED, TRIPLE_POOL_SSM,
-       TRIPLE_OVERLAP, TRIPLE_OVERLAP_ONCE, LISTS,
+       TRIPLE_OVERLAP, TRIPLE_OVERLAP_ONCE, TRIPLE_POOL_ROUTER, LISTS,
        MTP_FULL = LISTS, MTP_PRIME, MTP_QUAD_FULL, MTP_QUAD_PRIME, MTP_POOL_FULL, MTP_POOL_PRIME, ALL_LISTS };
 enum { MTP_PREFIX = 12, MTP_COMMANDS = 41, MTP_ROW = 1280, MTP_ROWS = 40960,
        MTP_HC_BYTES = HIDDEN*sizeof(float), MTP_FRAME_BYTES = MTP_ROW+3*MTP_HC_BYTES };
@@ -78,12 +78,12 @@ static int is_triple_trace(U variant) {
 
 static int is_triple(U variant) {
     return (variant >= TRIPLE_BASE && variant <= TRACE_TRIPLE_BOTH) ||
-           (variant >= TRIPLE_GU2 && variant <= TRIPLE_OVERLAP_ONCE);
+           (variant >= TRIPLE_GU2 && variant <= TRIPLE_POOL_ROUTER);
 }
 
 static int is_down4(U variant) {
     return variant == TRIPLE_DOWN4 || variant == TRACE_DOWN4 ||
-           (variant >= TRIPLE_SELECTIVE4 && variant <= TRIPLE_OVERLAP_ONCE);
+           (variant >= TRIPLE_SELECTIVE4 && variant <= TRIPLE_POOL_ROUTER);
 }
 
 static int is_fixed(U variant) {
@@ -91,13 +91,13 @@ static int is_fixed(U variant) {
 }
 
 static int is_selective(U variant) {
-    return variant >= TRIPLE_SELECTIVE && variant <= TRIPLE_OVERLAP_ONCE;
+    return variant >= TRIPLE_SELECTIVE && variant <= TRIPLE_POOL_ROUTER;
 }
 
 static int uses_fixed_delta(U variant) {
     return variant == TRIPLE_QKV_DELTA || variant == TRACE_QKV_DELTA ||
            variant == TRIPLE_DELTA_MIXER || variant == TRACE_DELTA_MIXER ||
-           variant == TRIPLE_GU_WG32 || (variant >= TRIPLE_DM_QKV_FIXED && variant <= TRIPLE_OVERLAP_ONCE);
+           variant == TRIPLE_GU_WG32 || (variant >= TRIPLE_DM_QKV_FIXED && variant <= TRIPLE_POOL_ROUTER);
 }
 
 static int is_block_gate_up(U variant) {
@@ -152,7 +152,7 @@ typedef struct {
     ze_kernel_handle_t kernels[KERNELS+1];
     Matrix matrices[MAX_MAT];
     void *signed_weights[MAX_MAT];
-    unsigned char *mix_pool, *extra_pool;
+    unsigned char *mix_pool, *extra_pool, *router_pool;
     void *pooled[MAX_MAT];
     U count, ordinal, hidden, winners, cursor, chosen, last_target, verifying, dispatches[ALL_LISTS];
     U mtp_perm, mtp_scores, mtp_updates, mtp_last_update, mtp_quad;
@@ -500,7 +500,7 @@ static int ssm_qkv(U width, U rows) {
 static U selective_tile(U variant, U width, U rows) {
     const int mixer_reads = variant == TRIPLE_MIXER_READS || variant == TRACE_MIXER_READS ||
                             variant == TRIPLE_DELTA_MIXER || variant == TRACE_DELTA_MIXER ||
-           variant == TRIPLE_GU_WG32 || (variant >= TRIPLE_DM_QKV_FIXED && variant <= TRIPLE_OVERLAP_ONCE);
+           variant == TRIPLE_GU_WG32 || (variant >= TRIPLE_DM_QKV_FIXED && variant <= TRIPLE_POOL_ROUTER);
     if (mixer_up(width, rows)) {
         if (variant == TRIPLE_MIX_S2048) return MIX_S2048;
         if (variant == TRIPLE_MIX_S4096) return MIX_S4096;
@@ -509,7 +509,7 @@ static U selective_tile(U variant, U width, U rows) {
     if (ssm_qkv(width, rows)) {
         if (variant == TRIPLE_QKV2_S3072 || variant == TRIPLE_MIX_S2048 || variant == TRIPLE_MIX_S4096 ||
             variant == TRIPLE_QGU_BLOCK || variant == TRIPLE_QGU_S256 ||
-            (variant >= TRIPLE_JOIN_SHARED && variant <= TRIPLE_OVERLAP_ONCE)) return QKV2_S3072;
+            (variant >= TRIPLE_JOIN_SHARED && variant <= TRIPLE_POOL_ROUTER)) return QKV2_S3072;
         if (variant == TRIPLE_QKV2_S6144) return QKV2_S6144;
         if (variant == TRIPLE_QKV4_ADJACENT) return QKV4_ADJACENT;
         if (variant == TRIPLE_QKV4_STRIPED) return QKV4_STRIPED;
@@ -707,6 +707,34 @@ static int extra_shape(U tag, Matrix m) {
 }
 
 // Keep the original mixer addresses identical across the three arms.
+// The overlap graph contains one FP16 expert router per layer. The
+// scalar FP32 shared gates also use ROUTER3 and keep their own bindings.
+static void prepare_router_pool(Engine *e, U n, const Command *commands) {
+    const size_t bytes = 2048u * 256u * sizeof(uint16_t);
+    U ids[LAYERS], used = 0;
+    unsigned char seen[MAX_MAT] = {0};
+    for (U i=0; i<n; ++i) {
+        if (commands[i].op != 16) continue;
+        const U id = commands[i].weight;
+        if (id >= e->count || id >= MAX_MAT) fail("Invalid router index");
+        const Matrix m = e->matrices[id];
+        if (m.kind != 1) continue;
+        if (used >= LAYERS || seen[id] || e->pooled[id] || !m.data ||
+            m.width != 2048 || m.rows != 256 || m.depth != 1 ||
+            m.stride != 2048u * sizeof(uint16_t)) fail("Invalid router pool layout");
+        seen[id] = 1;
+        ids[used++] = id;
+    }
+    if (used != LAYERS || e->router_pool) fail("Invalid router pool graph");
+    e->router_pool = shared_aligned(e, bytes * used, 2u*1024*1024);
+    for (U i=0; i<used; ++i) {
+        const U id = ids[i];
+        e->pooled[id] = e->router_pool + bytes*i;
+        memcpy(e->pooled[id], e->matrices[id].data, bytes);
+    }
+    fprintf(stderr, "router_pool_bytes=%zu routers=%u\n", bytes*used, used);
+}
+
 static void prepare_extra_pool(Engine *e, U n, const Command *commands) {
     if (e->extra_pool) return;
     size_t total = 0, offsets[MAX_MAT] = {0};
@@ -779,7 +807,7 @@ static int accesses_conflict(const Access *a, const Access *b) {
 enum { LEVEL = 8 };
 static int join_level(U variant, const Command *commands, U i, U *first) {
     const Command *c = commands+i;
-    if (variant < TRIPLE_OVERLAP || variant > TRIPLE_OVERLAP_ONCE || !i ||
+    if (variant < TRIPLE_OVERLAP || variant > TRIPLE_POOL_ROUTER || !i ||
         (!c->p[29] && !c->p[31])) {
         *first = i;
         return 0;
@@ -936,14 +964,16 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
                     fail("Missing half input producer");
             }
             data = op == DENSE3_SIGNED || planar_tile3(op) ? e->signed_weights[cmd->weight] : m.data;
-            if ((variant >= TRIPLE_POOL_UP && variant <= TRIPLE_OVERLAP_ONCE) && m.kind == 66 &&
+            if ((variant >= TRIPLE_POOL_UP && variant <= TRIPLE_POOL_ROUTER) && m.kind == 66 &&
                 (mixer_up(m.width, m.rows) || (variant >= TRIPLE_POOL_BOTH && mixer_down(m))))
                 data = e->pooled[cmd->weight];
-            if ((variant >= TRIPLE_POOL_SHARED && variant <= TRIPLE_OVERLAP_ONCE) &&
+            if ((variant >= TRIPLE_POOL_SHARED && variant <= TRIPLE_POOL_ROUTER) &&
                 (cmd->p[30] == 1 || (variant >= TRIPLE_POOL_SSM && cmd->p[30] == 2))) {
                 if (!extra_shape(cmd->p[30], m) || op != DENSE3) fail("Unexpected pool binding");
                 data = e->pooled[cmd->weight];
             }
+            if (variant == TRIPLE_POOL_ROUTER && op == ROUTER3 && m.kind == 1)
+                data = e->pooled[cmd->weight];
             if (variant == MTP_POOL_FULL || variant == MTP_POOL_PRIME)
                 data = e->pooled[cmd->weight];
             if (!data) fail("Missing projection data");
@@ -982,7 +1012,7 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
         }
         ZE(zeCommandListAppendLaunchKernel(list, kernel, &groups, NULL, 0, NULL));
     }
-    if (variant >= TRIPLE_JOIN_SHARED && variant <= TRIPLE_OVERLAP_ONCE) {
+    if (variant >= TRIPLE_JOIN_SHARED && variant <= TRIPLE_POOL_ROUTER) {
         if (!joined) fail("Empty sibling experiment");
         fprintf(stderr, "variant=%u joined_barriers=%u\n", variant, joined);
     }
@@ -1024,10 +1054,11 @@ U bs_record(Engine *e, U variant, U count, const Command *commands) {
         commands[0].op != EMBED || commands[count-1].op != WINNER ||
         e->lists[variant] || e->lists[MTP_FULL] || e->lists[MTP_PRIME]) fail("Invalid graph");
     cache_projections(e, variant, count, commands);
-    if (variant >= TRIPLE_POOL_UP && variant <= TRIPLE_OVERLAP_ONCE)
+    if (variant >= TRIPLE_POOL_UP && variant <= TRIPLE_POOL_ROUTER)
         prepare_mix_pool(e, count, commands);
-    if (variant >= TRIPLE_POOL_SHARED && variant <= TRIPLE_OVERLAP_ONCE)
+    if (variant >= TRIPLE_POOL_SHARED && variant <= TRIPLE_POOL_ROUTER)
         prepare_extra_pool(e, count, commands);
+    if (variant == TRIPLE_POOL_ROUTER) prepare_router_pool(e, count, commands);
     return record_list(e, variant, count, commands);
 }
 
@@ -1405,6 +1436,7 @@ void bs_destroy(Engine *e) {
         if (e->signed_weights[i]) ZE(zeMemFree(e->ctx, e->signed_weights[i]));
         ZE(zeMemFree(e->ctx, e->matrices[i].data));
     }
+    if (e->router_pool) ZE(zeMemFree(e->ctx, e->router_pool));
     if (e->mtp_pool) ZE(zeMemFree(e->ctx, e->mtp_pool));
     if (e->extra_pool) ZE(zeMemFree(e->ctx, e->extra_pool));
     if (e->mix_pool) ZE(zeMemFree(e->ctx, e->mix_pool));
