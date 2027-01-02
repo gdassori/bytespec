@@ -880,7 +880,7 @@ list if the arena has no room. `Target::schedule` lowers it for 16 positions, an
 | Operation | Window of 16 |
 | --- | --- |
 | `embed`, `op0` to `op7`, `op10` | same kernel, one Y group per position |
-| dense U27_1 | `dense_r2w8`: two rows per subgroup, half of the row groups and two Z groups of 8 positions |
+| dense U27_1 | `dense_r2w8`: two rows per subgroup, half of the row groups and two Z groups of 8 positions; `dense_w8`, one row per subgroup, for at most 512 rows |
 | router, FP32 and binary16 | new `router_wide`, one Z group per position |
 | routed experts | `expert_items`, `wide_gu`, `wide_down`, 32 Z groups |
 | `op8` history | same kernel, 16 steps: a step only reads rows that no later step has replaced |
@@ -1017,7 +1017,7 @@ the command that follows the first of them:
 
 | Class | Commands |
 | --- | --- |
-| `dense` | `dense_r2w8` |
+| `dense` | `dense_r2w8`, `dense_w8` |
 | `router` | `router_wide` |
 | `experts` | `expert_items`, `wide_gu`, `wide_down` |
 | `attention` | `op11`, and the two launches in the place of `op12` |
@@ -1099,23 +1099,28 @@ kernel, and each subgroup has only two blocks of weights for 4,096
 multiply-adds, so its cost is the start of 8,192 subgroups and no kernel
 here lowers it.
 
-`bs_record_wide` therefore records three arms of the list, each with its
-twin, and `bs_wide_arm` selects one. They differ only in the dense kernel
-and its grid, and all write the same bits:
+Run 53290460363 compared three arms of the list, which differed only in
+the dense kernel and wrote the same bits. Medians of three prompt
+readings, and ms per position on the twin:
 
-| Arm | Dense kernels |
-| --- | --- |
-| 0 | `dense_r2w8` everywhere, as before |
-| 1 | `dense_w8` for at most 512 rows, `dense_r2w8` otherwise |
-| 2 | `dense_w16` everywhere, the choice before `dense_r2w8` |
+| Dense kernels | tok/s | mixer down | QKV | mixer up | shared |
+| --- | --- | --- | --- | --- | --- |
+| `dense_r2w8` everywhere | 92.4 | 0.70 | 1.31 | 0.67 | 0.32 |
+| `dense_w8` for at most 512 rows, `dense_r2w8` otherwise | 95.3 | 0.43 | 1.30 | 0.67 | 0.30 |
+| `dense_w16` everywhere | 92.4 | 0.61 | 1.41 | 0.73 | 0.34 |
 
-The milestone benchmark reads the prompt three times on each arm, in a
-rotating order, and prints `wide_arm trial=... arm=... prefill_wall_ns=...
-prefill_queue_ns=... prefill_tok_s=...`. It then prints one `wide_shapes
-arm=...` line per arm, so one run gives the ticks of every shape under
-each kernel. Arm 0 stays the default and eight-position verification does
-not change. `tests/wide_record.c` checks that the other arms repeat arm 0
-launch by launch but for the dense kernel and grid. No device has run them.
+The wide list now records the second choice only, and the arms, their
+trials and the `wide_arm` lines are gone. The `wide_shapes` line keeps its
+format with `arm=1`. Eight-position verification does not change.
+
+The list of a group of 128 positions keeps `dense_r2w8` for every shape.
+`dense_w8` won where two rows per subgroup left threads idle, and a group
+has 16 groups of positions: 2,080 subgroups for mixer down and 4,096 for
+512 rows, so no shape leaves a thread idle. Where the threads were full
+at 16 positions, `dense_r2w8` was 7 to 8 percent faster than `dense_w16`
+for QKV and mixer up, and `dense_w8` reads every activation twice as often
+per row. No run has compared them at 128 positions: the `layers_shapes`
+line is the check.
 
 A kernel for mixer up is not written. It would give one subgroup eight
 rows for eight positions: the 16 activation words of a position are read
@@ -1134,7 +1139,8 @@ expert read can lower it. The opt-in group list (GUI-248) therefore sends
 
 **Data flow.** The group list is the program of the wide list lowered for
 128 positions (`Target::load_layers`, `bs_record_group`). Every command of
-a layer is launched once for the whole group, with the kernels of arm 0:
+a layer is launched once for the whole group, with the kernels of a window
+and `dense_r2w8` for every dense projection:
 the grid of a dense projection has 16 groups of eight positions in the
 place of two, the router one Z group per position, the small operations
 128 Y groups. `expert_items` groups the 1,024 slots of the layer, and
@@ -1170,7 +1176,7 @@ eight slots. So every float has the same operands in the same order, and
 the rows are the same bits. `tests/test_intel_window.py` runs the history
 and the memory of a group against eight windows, `tests/test_intel_attention.py`
 the group attention against `op12`, and `tests/group_record.c` checks that
-the list repeats arm 0 of the wide list command by command.
+the list repeats the wide list command by command.
 
 **Tail and chats.** A group is read while 128 positions and one more
 follow. The rest of the prompt goes through windows of 16 and the B3

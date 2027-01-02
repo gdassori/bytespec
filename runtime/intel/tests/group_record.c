@@ -1,7 +1,7 @@
 // Record the wide prompt list and then the list of a prompt group in
 // layer-major order (GUI-248) from one synthetic graph, lowered for 16 and
 // for 128 positions, with driver stubs. Compile like wide_record.c. The
-// group list must repeat arm 0 of the wide list command by command, on the
+// group list must repeat the wide list command by command, on the
 // grids of 128 positions, with rows above the base arena.
 #include <assert.h>
 #include <sys/wait.h>
@@ -14,7 +14,7 @@ enum { DOWN = 0, UP = 80, SHARED = 160, SSM = 280, QKV = 310, BLOCK, KEY, OUTPUT
        // recurrence steps and selection lie behind the caches.
        WIDE = 1000000, HIGH = ARENA+2*SPAN, GX = HIGH+GROUP_WIDTH*(HIDDEN+2048), GY = GX+GROUP_WIDTH*8192,
        STEPS = GY+GROUP_WIDTH*12288, CHOICE = STEPS+GROUP_WIDTH*4096, TOP = CHOICE+8*GROUP_WIDTH,
-       LISTS_MADE = 2*WIDE_ARMS+2, LOGS = 2*MAX_OP };
+       LISTS_MADE = 4, LOGS = 2*MAX_OP };
 static Engine engine;
 static unsigned char frames[WINDOW*FRAME], raw[GROUP_WIDTH*FRAME], zero[12288*1312];
 static float *arena, hidden[GROUP_WIDTH*HIDDEN+1];
@@ -332,8 +332,12 @@ int main(void) {
         assert(l->barriers == at+1 && l->args[0] == arena && l->p == engine.group_params + i*PARAMS);
         for (U j=0; j<PARAMS; ++j)
             if (j != 6 && j != 11 && j != 12 && j != 14 && j != 20) assert(l->p[j] == cmd->p[j]);
-        // The kernel and the group size of the wide list, but for attention.
-        if (cmd->op != 12) assert(l->name == old->name && l->size == old->size && l->x == (cmd->op == GROUP ? 64 : old->x));
+        // The kernel and the group size of the wide list, but for attention
+        // and for the dense kernel of few rows, which a group does not need.
+        const int dense = cmd->op == 16 && !cmd->p[7] && m.kind == 66;
+        if (dense && m.rows <= 512) assert(!strcmp(old->name, "dense_w8") && old->x == m.rows && old->z == 2);
+        else if (cmd->op != 12)
+            assert(l->name == old->name && l->size == old->size && l->x == (cmd->op == GROUP ? 64 : old->x));
         if (cmd->op == 16 && !cmd->p[7] && m.kind == 66) {
             assert(!strcmp(l->name, "dense_r2w8") && l->x == (m.rows+1)/2 && l->y == 1 && l->z == 16);
         } else if (cmd->op == 16 && !cmd->p[7]) {

@@ -3,7 +3,7 @@
 mod guard;
 pub mod milestone;
 pub mod record;
-use b3::{draft::Draft, engine::{Graph, Session, Qkv, WIDE_ARMS}, model::Model, overlap::overlap, prism::Basis, target::Target};
+use b3::{draft::Draft, engine::{Graph, Session, Qkv}, model::Model, overlap::overlap, prism::Basis, target::Target};
 use std::{env, io, process::ExitCode};
 
 use b3::engine::PooledVerifier;
@@ -257,25 +257,6 @@ fn milestone(root: &std::path::Path, prompt: &[u32], prompt_sha256: &str) -> io:
         }
         text += &milestone::rows_record(trial, &run);
     }
-    // The prompt on each arm of the wide list (GUI-248), in an order that
-    // rotates with the trial. Nothing is decoded.
-    (session.wide, session.rows) = (true, false);
-    for trial in 0..3 {
-        for step in 0..WIDE_ARMS {
-            let arm = (step + trial as u32) % WIDE_ARMS;
-            eprintln!("milestone trial {trial}, wide arm {arm}");
-            session.wide_arm(arm)?;
-            let run = session.generate(&mut model.gather, Qkv::NarrowBlock, prompt, 0).map_err(|_| invalid())?;
-            let available = guard::available_kib()?;
-            if let Some(last) = memory.last_mut() { *last = available.min(*last); }
-            if run.first != reference[0] {
-                eprintln!("milestone trial {trial}, wide arm {arm}: another first token");
-                return Err(invalid());
-            }
-            text += &milestone::arm_record(trial, arm, &run);
-        }
-    }
-    session.wide_arm(0)?;
     (session.wide, session.rows) = (false, false);
     // Last of all, and timed by nothing: where the wide windows spend their
     // time. The timestamps slow this pass, so it only splits the queue time.
@@ -288,18 +269,7 @@ fn milestone(root: &std::path::Path, prompt: &[u32], prompt_sha256: &str) -> io:
         return Err(invalid());
     }
     text += &milestone::profile_record(&profile);
-    text += &milestone::shapes_record(0, &profile);
-    for arm in 1..WIDE_ARMS {
-        eprintln!("wide profile, arm {arm}");
-        session.wide_arm(arm)?;
-        let (run, profile) = session.profile_wide(&mut model.gather, Qkv::NarrowBlock, prompt).map_err(|_| invalid())?;
-        if run.first != reference[0] || profile.windows == 0 {
-            eprintln!("wide profile, arm {arm}: another first token or no window");
-            return Err(invalid());
-        }
-        text += &milestone::shapes_record(arm, &profile);
-    }
-    session.wide_arm(0)?;
+    text += &milestone::shapes_record(1, &profile);
     // The same prompt with the draft rows of each window on their twin.
     eprintln!("rows profile");
     let (run, rows) = session.profile_rows(&mut model.gather, Qkv::NarrowBlock, prompt).map_err(|_| invalid())?;

@@ -242,7 +242,9 @@ pub fn profile_record(p: &WideProfile) -> String {
 
 /// The windows of `profile_record` by shape: ticks and launches per window
 /// of each dense shape, the router and the three expert launches, then of
-/// every other operation that the list launches, by its number.
+/// every other operation that the list launches, by its number. `arm` names
+/// the dense kernels: 1, `dense_w8` for at most 512 rows, since the run
+/// that compared three arms.
 pub fn shapes_record(arm: u32, p: &WideProfile) -> String {
     format!("wide_shapes arm={arm} windows={} queue_ns={}", p.windows, p.queue_ns)
         + &shapes(&p.shape_ticks, &p.shape_launches)
@@ -278,12 +280,6 @@ pub fn layers_record(trial: usize, run: &Run) -> String {
 pub fn layers_profile_record(p: &LayersProfile) -> String {
     format!("layers_shapes groups={} positions={} queue_ns={}", p.groups, p.groups as usize * GROUP, p.queue_ns)
         + &shapes(&p.ticks, &p.launches)
-}
-
-/// One timed reading of the prompt on an arm of the wide list (GUI-248).
-pub fn arm_record(trial: usize, arm: u32, run: &Run) -> String {
-    format!("wide_arm trial={trial} arm={arm} prefill_wall_ns={} prefill_queue_ns={} prefill_tok_s={:.5}\n",
-            run.first_token_ns, run.prefill_queue_ns, rate(PROMPT, run.first_token_ns))
 }
 
 /// One untimed pass over the prompt with the draft rows of every window on
@@ -464,9 +460,6 @@ mod tests {
         (shape_ticks[30], shape_launches[30]) = (88, 1);
         let p = WideProfile { windows: 62, queue_ns: 9, ticks: [1, 2, 3, 4, 5, 6], launches: [7, 8, 9, 10, 11, 12],
                               shape_ticks, shape_launches };
-        assert_eq!(arm_record(2, 1, &run(&[3])),
-                   "wide_arm trial=2 arm=1 prefill_wall_ns=5000000000 prefill_queue_ns=4000000000 \
-                    prefill_tok_s=200.00000\n");
         assert_eq!(shapes_record(2, &p),
                    "wide_shapes arm=2 windows=62 queue_ns=9 qkv_ticks=1 qkv_launches=20 mixer_down_ticks=2 mixer_down_launches=21 \
                     mixer_up_ticks=3 mixer_up_launches=22 ssm_ticks=4 ssm_launches=23 shared_ticks=5 shared_launches=24 \
