@@ -601,6 +601,53 @@ fn accepted_ingress_rows_match_the_fallback_repair_trace() {
 }
 
 #[test]
+fn staged_proposal_rows_preserve_rejected_and_committed_frames() {
+    #[derive(Default)]
+    struct Staged {
+        pending: Vec<u32>,
+        completed: usize,
+    }
+    impl Gather for Staged {
+        type Error = ();
+        fn frame(&mut self, history: &[u32], dst: &mut Frame) -> Result<(), ()> {
+            Source.frame(history, dst)
+        }
+        fn row(&mut self, token: u32, dst: &mut Row) -> Result<(), ()> {
+            Source.row(token, dst)
+        }
+        fn stage_row<'a>(&mut self, token: u32, frame: &'a mut Frame, _scratch: &'a mut Row)
+            -> Result<&'a Row, ()>
+        {
+            let row: &mut Row = (&mut frame[..1280]).try_into().unwrap();
+            Source.row(token, row)?;
+            self.pending.push(token);
+            Ok(row)
+        }
+        fn finish_staged_frame(&mut self, history: &[u32], dst: &mut Frame) -> Result<(), ()> {
+            let token = *history.last().unwrap();
+            assert_eq!(self.pending.remove(0), token);
+            assert_eq!(u32::from_ne_bytes(dst[..4].try_into().unwrap()), token);
+            self.completed += 1;
+            Source.frame(history, dst)
+        }
+    }
+    let (mut control_target, mut control_draft) = (Mock::default(), Mock::default());
+    let control = run(&mut control_target, &mut control_draft).unwrap();
+    let (mut target, mut draft) = (Mock::default(), Mock::default());
+    let mut gather = Staged::default();
+    let result = unsafe {
+        decode(ptr::from_mut(&mut target).cast(), ptr::from_mut(&mut draft).cast(),
+               &mut [[0; 3456]; 3], &mut [0; 1280], &mut gather)
+    }.unwrap();
+    assert!(control.matches_replay(&result));
+    assert_eq!(draft.calls, control_draft.calls);
+    assert!(!target.bad && !draft.bad);
+    assert!(gather.pending.is_empty());
+    assert_eq!(gather.completed, control.steps.iter().map(|s| s.batch - 1).sum::<usize>());
+    assert!(gather.completed > 0);
+}
+
+#[test]
 fn rejects_invalid_commit_before_repair() {
     let mut target = Mock { bad: true, ..Mock::default() };
     let mut draft = Mock::default();
