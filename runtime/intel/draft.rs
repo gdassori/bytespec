@@ -250,6 +250,18 @@ fn block_40_program() -> io::Result<()> {
     assert_eq!(g.program[1].weight, g.program[2].weight);
     assert_eq!(g.program[11].op, 11);
     assert_eq!(g.program[39].params[5], 40960);
+    // A prime ends at command 11. Its query projection (8) and the rotated
+    // queries of command 11 are scratch that only command 12 reads, after
+    // both have run in the same step: the query-free rows may skip them.
+    let (q, rot) = (g.program[8].params[1], g.program[11].params[5]);
+    assert_eq!((g.program[11].params[0], &g.program[12].params[..2]), (q, &[rot, q][..]));
+    let (keys, x) = (g.program[11].params[6], g.program[8].params[0]);
+    assert_eq!((g.program[9].params[0], g.program[10].params[0]), (x, x));
+    for (at, n) in [(q, 8192), (rot, 4096)] {
+        let apart = |s: u32, len: u32| s + len <= at || at + n <= s;
+        assert!(apart(x, 2048) && apart(g.program[9].params[1], 512) && apart(g.program[10].params[1], 512));
+        assert!(apart(g.hidden, 8192 * 4) && apart(g.winners, 512 * 4) && apart(keys, 2 * 65 * 512));
+    }
     // The draft keeps a long context inside its base arena.
     let wide = Draft::load_context(&file, &dir, 1280)?;
     assert_eq!(wide.arena.extra(), 0);

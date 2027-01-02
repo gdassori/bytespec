@@ -880,7 +880,7 @@ list if the arena has no room. `Target::schedule` lowers it for 16 positions, an
 | Operation | Window of 16 |
 | --- | --- |
 | `embed`, `op0` to `op7`, `op10` | same kernel, one Y group per position |
-| dense U27_1 | `dense_r2w8`: two rows per subgroup, half of the row groups and two Z groups of 8 positions |
+| dense U27_1 | `dense_r2w8`: two rows per subgroup, half of the row groups and two Z groups of 8 positions; `dense_w8`, one row per subgroup, for at most 512 rows |
 | router, FP32 and binary16 | new `router_wide`, one Z group per position |
 | routed experts | `expert_items`, `wide_gu`, `wide_down`, 32 Z groups |
 | `op8` history | same kernel, 16 steps: a step only reads rows that no later step has replaced |
@@ -952,6 +952,35 @@ cursor, the token row in the frame buffer and the arena are as after 16
 calls of `bs_mtp_step`, so the rows, and a chat that continues, do not
 change. Rows outside a wide window, the seed and the tail keep today's path.
 
+The rows are query-free. Run 53290460363 has 0.895 ms per row, and 0.352 ms
+of it is command 8, the query projection (8,192 rows of 2,048 weights). A
+prime ends at command 11 and never attends, so nothing uses its queries.
+Where `mtp_prime_layout` holds, the condition of the query-free prime
+list, the rows list omits command 8 and gives command 11 to `mtp_kv_prime`,
+which runs the two KV groups of `op11` with the same code. Every row then
+has 11 launches, and its keys and values are the same bits. Two scratch
+spans now keep older floats: the 8,192 query outputs of command 8 and
+the 4,096 rotated queries of command 11. Only command 12 reads them, and
+only in a full draft step, after commands 8 and 11 of that step have
+written both; `mtp_prime_layout` requires that they meet no input of the
+key and value projections, no norm gain, cache, hidden row or winner.
+Otherwise the list keeps the query. `draft.rs` checks the readers of both
+spans in the program, and `tests/test_intel_kv.py` the kernel against `op11`.
+
+Commands 1 and 4 take 0.158 and 0.169 ms a row for 33.5e6 and 2.1e6
+multiply-adds. They are the ingress (`mat8_quad`, 2,048 rows of 4,096
+weights for four lanes) and the attention mixer down (`mat8`, 260 rows of
+8,192). The Q8 kernels gather one byte and one activation per lane for
+every 16 columns, and every command of the prime fits about 0.3 us per such
+step and subgroup, times the waves of 1,024 threads: command 1 has 256
+steps in two waves, command 4 has 512 steps and leaves 764 threads idle
+(derived from the ticks of one run). A prime lowered for 16 rows would
+fill them: about 43 us a row for command 4 and half of the 46 us of the
+key and value projections, but nothing for command 1, which is full.
+It is not written: `mat8` takes one or two positions, so it needs a
+draft program lowered for 16 rows, 16 sets of scratch, and a Q8 kernel
+over positions with its CPU test. The estimate is 0.2 ms a row.
+
 The arithmetic and the launches of a row are unchanged, and each row gains
 one launch, so this saves only the 15 submissions and waits of a window
 and their host work. The shapes of the prime give 57e6 multiply-adds per
@@ -988,7 +1017,7 @@ the command that follows the first of them:
 
 | Class | Commands |
 | --- | --- |
-| `dense` | `dense_r2w8` |
+| `dense` | `dense_r2w8`, `dense_w8` |
 | `router` | `router_wide` |
 | `experts` | `expert_items`, `wide_gu`, `wide_down` |
 | `attention` | `op11`, and the two launches in the place of `op12` |
@@ -1044,7 +1073,7 @@ it. The line `rows_profile windows=... rows=... queue_ns=...
 stage_ticks=... c0_ticks=... ... c11_ticks=...` holds the ticks of the
 stage launch and of each of the twelve prime commands, summed over all
 rows. Command 2 is folded into command 1 by the quad ingress and stays at
-zero. Both passes run after every trial. `tests/wide_record.c` and
+zero, and so does command 8 of query-free rows. Both passes run after every trial. `tests/wide_record.c` and
 `tests/mtp_host.c` check the classes, the twin and the sums with driver
 stubs. No device has run them.
 
@@ -1070,23 +1099,28 @@ kernel, and each subgroup has only two blocks of weights for 4,096
 multiply-adds, so its cost is the start of 8,192 subgroups and no kernel
 here lowers it.
 
-`bs_record_wide` therefore records three arms of the list, each with its
-twin, and `bs_wide_arm` selects one. They differ only in the dense kernel
-and its grid, and all write the same bits:
+Run 53290460363 compared three arms of the list, which differed only in
+the dense kernel and wrote the same bits. Medians of three prompt
+readings, and ms per position on the twin:
 
-| Arm | Dense kernels |
-| --- | --- |
-| 0 | `dense_r2w8` everywhere, as before |
-| 1 | `dense_w8` for at most 512 rows, `dense_r2w8` otherwise |
-| 2 | `dense_w16` everywhere, the choice before `dense_r2w8` |
+| Dense kernels | tok/s | mixer down | QKV | mixer up | shared |
+| --- | --- | --- | --- | --- | --- |
+| `dense_r2w8` everywhere | 92.4 | 0.70 | 1.31 | 0.67 | 0.32 |
+| `dense_w8` for at most 512 rows, `dense_r2w8` otherwise | 95.3 | 0.43 | 1.30 | 0.67 | 0.30 |
+| `dense_w16` everywhere | 92.4 | 0.61 | 1.41 | 0.73 | 0.34 |
 
-The milestone benchmark reads the prompt three times on each arm, in a
-rotating order, and prints `wide_arm trial=... arm=... prefill_wall_ns=...
-prefill_queue_ns=... prefill_tok_s=...`. It then prints one `wide_shapes
-arm=...` line per arm, so one run gives the ticks of every shape under
-each kernel. Arm 0 stays the default and eight-position verification does
-not change. `tests/wide_record.c` checks that the other arms repeat arm 0
-launch by launch but for the dense kernel and grid. No device has run them.
+The wide list now records the second choice only, and the arms, their
+trials and the `wide_arm` lines are gone. The `wide_shapes` line keeps its
+format with `arm=1`. Eight-position verification does not change.
+
+The list of a group of 128 positions keeps `dense_r2w8` for every shape.
+`dense_w8` won where two rows per subgroup left threads idle, and a group
+has 16 groups of positions: 2,080 subgroups for mixer down and 4,096 for
+512 rows, so no shape leaves a thread idle. Where the threads were full
+at 16 positions, `dense_r2w8` was 7 to 8 percent faster than `dense_w16`
+for QKV and mixer up, and `dense_w8` reads every activation twice as often
+per row. No run has compared them at 128 positions: the `layers_shapes`
+line is the check.
 
 A kernel for mixer up is not written. It would give one subgroup eight
 rows for eight positions: the 16 activation words of a position are read
@@ -1094,6 +1128,68 @@ once for eight rows, and 1,024 subgroups of 32,768 multiply-adds replace
 8,192 of 4,096. The sixteen code words of the rows and the eight
 accumulators per row do not fit in 128 registers at once by estimate, so the rows
 would run in two halves of four, each with the order of `mat66`.
+
+### Prompt groups in layer-major order
+
+At 16 positions a layer reads about 102 distinct routed experts, 263 MB
+per position over the 40 layers, and that read alone takes 3.5 ms of the
+3.76 ms that the experts cost (run 53285117473). Only more positions per
+expert read can lower it. The opt-in group list (GUI-248) therefore sends
+128 positions, eight windows, through layer 0, then layer 1, and so on.
+
+**Data flow.** The group list is the program of the wide list lowered for
+128 positions (`Target::load_layers`, `bs_record_group`). Every command of
+a layer is launched once for the whole group, with the kernels of a window
+and `dense_r2w8` for every dense projection:
+the grid of a dense projection has 16 groups of eight positions in the
+place of two, the router one Z group per position, the small operations
+128 Y groups. `expert_items` groups the 1,024 slots of the layer, and
+`wide_gu` and `wide_down` read an expert once for every eight positions
+that select it: about 257 items per layer under uniform routing, where
+eight windows have 816. The item format holds up to 2,048 slots, so no
+expert kernel is new. Only two things differ from a window:
+
+- `attention_scores_group` and `attention_values_group` are the code of the
+  wide attention kernels with 128 score slots, on a scratch of their own.
+- `delta16_wide` takes at most 16 steps, and after 16 steps its state is
+  back in the rollback slot it started from. A recurrence therefore runs
+  as eight launches of 16 steps on consecutive rows.
+
+**What persists.** Nothing is kept per window: between the router and the
+reduction of a layer the rows of all 128 positions stay in the scratch of
+the group program, as those of 16 do today. The program has 128 hidden and
+n-gram rows (1.31 M floats) and eight times the scratch of a window plus
+a margin (about 6.9 M floats), all above the position rows of the arena,
+so no offset of another program moves. With the attention scratch (12.6 M
+floats), the items, parameters, frames and the host rows this is about
+90 MB, against a peak of 16.2 GB in the long test.
+
+**Order.** The state of a position depends on earlier positions in three
+places, and each keeps its order. The history (`op8`) takes 128 steps in
+one launch, in position order. The memory takes the eight launches above,
+each behind a barrier. The K/V rows of all 128 positions are appended
+before the scores launch, and position `t` reads only the rows up to its
+own, as in a window. Everything else is computed per position from rows
+of that position, by the same kernel and chain as in a window, and the
+eight experts of a position are summed by the same reduction over its own
+eight slots. So every float has the same operands in the same order, and
+the rows are the same bits. `tests/test_intel_window.py` runs the history
+and the memory of a group against eight windows, `tests/test_intel_attention.py`
+the group attention against `op12`, and `tests/group_record.c` checks that
+the list repeats the wide list command by command.
+
+**Tail and chats.** A group is read while 128 positions and one more
+follow. The rest of the prompt goes through windows of 16 and the B3
+lists as before, so a prompt below 130 tokens never uses the list. Chats
+keep windows of 16: `resume` ignores the option. The draft rows of a
+group are primed in its eight windows, in the same order.
+
+`Session::layers` is off by default. The milestone benchmark runs three
+trials after everything else and prints `layers trial=... prefill_wall_ns=...
+prefill_queue_ns=... draft_ns=... prefill_tok_s=...`, then one untimed pass
+on the twin of the list: `layers_shapes groups=... positions=...
+queue_ns=...` with the classes of `wide_shapes`, per group. No device has
+run the list. The eight-position build does not record it.
 
 ### Profile of a decode block
 

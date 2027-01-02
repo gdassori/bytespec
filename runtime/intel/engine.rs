@@ -62,6 +62,9 @@ extern "C" {
     fn bs_record(engine: *mut c_void, variant: u32, count: u32, program: *const Command) -> u32;
     fn bs_record_prefill(engine: *mut c_void, variant: u32, keep: u32, count: u32, program: *const Command) -> u32;
     fn bs_record_wide(engine: *mut c_void, hidden: u32, count: u32, program: *const Command) -> u32;
+    fn bs_record_group(engine: *mut c_void, hidden: u32, count: u32, program: *const Command) -> u32;
+    fn bs_group_profile(engine: *mut c_void, on: u32);
+    fn bs_group_profile_read(engine: *mut c_void, ticks: *mut u64, launches: *mut u32) -> u32;
     fn bs_mtp_record_both(engine: *mut c_void, prime: u32, count: u32, program: *const Command) -> u32;
     fn bs_reset(engine: *mut c_void, initial: *const f32, count: usize, variant: u32);
     fn bs_mtp_prepare_pool(engine: *mut c_void) -> usize;
@@ -69,7 +72,6 @@ extern "C" {
     fn bs_mtp_record_rows(engine: *mut c_void) -> u32;
     fn bs_wide_profile(engine: *mut c_void, on: u32);
     fn bs_wide_profile_read(engine: *mut c_void, ticks: *mut u64, launches: *mut u32) -> u32;
-    fn bs_wide_arm(engine: *mut c_void, arm: u32);
     fn bs_wide_shapes_read(engine: *mut c_void, ticks: *mut u64, launches: *mut u32) -> u32;
     fn bs_rows_profile(engine: *mut c_void, on: u32);
     fn bs_rows_profile_read(engine: *mut c_void, ticks: *mut u64) -> u32;
@@ -142,8 +144,6 @@ pub struct WideProfile {
     pub shape_launches: [u32; SHAPES],
 }
 
-/// Arms of the wide list, see `Session::wide_arm`.
-pub const WIDE_ARMS: u32 = 3;
 
 /// Shape classes of `WideProfile`: eleven named ones and twenty operations.
 pub const SHAPES: usize = 31;
@@ -175,6 +175,16 @@ pub struct BlockProfile {
     pub launches: [u32; 10],
 }
 
+/// Where the groups of one pass in layer-major order spent their time
+/// (GUI-248), by the shape classes of `WideProfile`: `ticks` are summed
+/// over `groups`, `launches` are those of one group of `GROUP` positions.
+pub struct LayersProfile {
+    pub groups: u32,
+    pub queue_ns: u64,
+    pub ticks: [u64; SHAPES],
+    pub launches: [u32; SHAPES],
+}
+
 /// Queue times of two lists that launch a kernel of one thread as often as
 /// a decode block launches any kernel: `wall_ns[0]` with the barriers of
 /// the block, `wall_ns[1]` with one barrier at the end.
@@ -203,6 +213,11 @@ pub struct Session<'a> {
     /// submission. Off by default. The rows do not change.
     pub rows: bool,
     recorded_rows: bool,
+    /// With `wide`, read the prompt in groups of 128 positions in
+    /// layer-major order while one fits (GUI-248). Off by default, and
+    /// only after `record_layers`. The rows do not change.
+    pub layers: bool,
+    recorded_layers: bool,
 }
 
 impl<'a> Session<'a> {
@@ -287,7 +302,8 @@ impl<'a> Session<'a> {
             }
         }
         Ok(Self { target, draft, initial: main.initial, mtp_initial: mtp.initial, device, capacity, copy: 0,
-                  wide: false, recorded_wide: false, rows: false, recorded_rows: false })
+                  wide: false, recorded_wide: false, rows: false, recorded_rows: false,
+                  layers: false, recorded_layers: false })
     }
 
     /// Record the opt-in headless list for prompt windows of 16 positions:
@@ -306,12 +322,31 @@ impl<'a> Session<'a> {
         Ok(())
     }
 
+    /// Record the opt-in list for prompt groups of 128 positions, after
+    /// `record_wide`: `program` is `Target::schedule` for 128 positions of
+    /// a target from `Target::load_layers`, and `hidden` its `group_hidden`.
+    ///
+    /// # Safety
+    /// As for `record_wide`.
+    pub unsafe fn record_layers(&mut self, hidden: u32, program: &[Command]) -> io::Result<()> {
+        if !self.recorded_wide || self.recorded_layers || !(2..=4096).contains(&program.len())
+            || bs_record_group(self.target.0.as_ptr(), hidden, program.len() as u32, program.as_ptr()) != 40
+        {
+            return Err(invalid());
+        }
+        self.recorded_layers = true;
+        Ok(())
+    }
+
     /// Whether this run batches the draft rows. Records their list on the
     /// first use, after the pooled draft lists and outside the timed interval.
     fn batch_rows(&mut self) -> bool {
         if !(self.wide && self.rows) { return false; }
         if !self.recorded_rows {
-            self.recorded_rows = unsafe { bs_mtp_record_rows(self.draft.0.as_ptr()) } == 12 * super::WINDOW as u32;
+            // A stage and the prime of each row, with or without its query.
+            let launches = unsafe { bs_mtp_record_rows(self.draft.0.as_ptr()) };
+            self.recorded_rows = [11, 12].contains(&(launches / super::WINDOW as u32))
+                && launches % super::WINDOW as u32 == 0;
         }
         self.recorded_rows
     }
@@ -431,6 +466,7 @@ impl<'a> Session<'a> {
         if best && self.prepare_mtp_pool() == 0 { return Err(Error::InvalidPrompt); }
         let rows = self.batch_rows();
         if self.wide && self.rows && !rows { return Err(Error::InvalidPrompt); }
+        if self.layers && !(self.wide && self.recorded_layers) { return Err(Error::InvalidPrompt); }
         let begin = std::time::Instant::now();
         unsafe {
             bs_reset(target, self.initial.as_ptr(), self.initial.len(), mode as u32);
@@ -439,7 +475,9 @@ impl<'a> Session<'a> {
             let row = bs_frames(draft, size_of::<Row>() as u32).cast::<Row>();
             assert!(!frames.is_null() && !row.is_null());
             let reset_ns = begin.elapsed().as_nanos();
-            let run = if self.wide {
+            let run = if self.layers {
+                super::generate_layers(target, draft, &mut *frames, &mut *row, gather, prompt, count, self.copy, rows)?
+            } else if self.wide {
                 super::generate_wide(target, draft, &mut *frames, &mut *row, gather, prompt, count, self.copy, rows)?
             } else {
                 super::generate_copying(target, draft, &mut *frames, &mut *row, gather, prompt, count,
@@ -447,15 +485,6 @@ impl<'a> Session<'a> {
             };
             Ok(Run { reset_ns, ..run })
         }
-    }
-
-    /// Select the dense kernels of the wide windows that follow (GUI-248):
-    /// 0 is `dense_r2w8` everywhere, 1 gives matrices of at most 512 rows
-    /// `dense_w8`, 2 is `dense_w16` everywhere. All compute the same rows.
-    pub fn wide_arm(&mut self, arm: u32) -> io::Result<()> {
-        if !self.recorded_wide || arm >= WIDE_ARMS { return Err(invalid()); }
-        unsafe { bs_wide_arm(self.target.0.as_ptr(), arm) };
-        Ok(())
     }
 
     /// Read `prompt` once as `generate` does with `wide`, on a twin of the
@@ -482,6 +511,28 @@ impl<'a> Session<'a> {
         let mut ticks = [0; 6];
         ticks.copy_from_slice(&sums[..6]);
         Ok((run?, WideProfile { windows, queue_ns: sums[6], ticks, launches, shape_ticks, shape_launches }))
+    }
+
+    /// Read `prompt` once as `generate` does with `layers`, with its groups
+    /// on a twin of the group list that has a GPU timestamp before every
+    /// command (GUI-248). Never a timed run. The rest of the prompt runs
+    /// the plain lists.
+    pub fn profile_layers<G: Gather>(&mut self, gather: &mut G, mode: Qkv, prompt: &[u32])
+        -> Result<(Run, LayersProfile), Error<G::Error>>
+    {
+        if !self.recorded_layers { return Err(Error::InvalidPrompt); }
+        let target = self.target.0.as_ptr();
+        let before = (self.wide, self.rows, self.layers);
+        (self.wide, self.rows, self.layers) = (true, false, true);
+        unsafe { bs_group_profile(target, 1) };
+        let run = self.generate(gather, mode, prompt, 0);
+        let (mut sums, mut launches) = ([0u64; SHAPES + 1], [0u32; SHAPES]);
+        let groups = unsafe { bs_group_profile_read(target, sums.as_mut_ptr(), launches.as_mut_ptr()) };
+        unsafe { bs_group_profile(target, 0) };
+        (self.wide, self.rows, self.layers) = before;
+        let mut ticks = [0; SHAPES];
+        ticks.copy_from_slice(&sums[..SHAPES]);
+        Ok((run?, LayersProfile { groups, queue_ns: sums[SHAPES], ticks, launches }))
     }
 
     /// Read `prompt` once as `generate` does with `wide` and `rows`, with

@@ -24,6 +24,8 @@ pub const SLOTS: u32 = 65;
 pub const MAX_CONTEXT: u32 = 2048;
 /// Positions of a wide prompt window (WINDOW in target.c).
 pub const WINDOW: usize = if cfg!(verify8) { 8 } else { 16 };
+/// Positions of a prompt group in layer-major order (GROUP in target.c).
+pub const GROUP: usize = 128;
 pub(crate) const ROLLBACK: u32 = if cfg!(verify8) { 8 } else { 4 };
 type Hidden = [f32; 8192];
 type Frame = [u8; 3456];
@@ -36,6 +38,7 @@ extern "C" {
                   ids: *mut u32, hidden: *mut f32, accepted: *mut u32) -> u64;
     fn bs_prefill(e: *mut c_void, batch: u32, raw: *const u8, ids: *mut u32, hidden: *mut f32) -> u64;
     fn bs_prefill_wide(e: *mut c_void, raw: *const u8, hidden: *mut f32) -> u64;
+    fn bs_prefill_group(e: *mut c_void, raw: *const u8, hidden: *mut f32) -> u64;
     fn bs_mtp_step(e: *mut c_void, pos: u32, prime: u32, raw: *const u8,
                    hc: *const f32, id: *mut u32, out: *mut f32) -> u64;
     fn bs_mtp_prime_rows(e: *mut c_void, pos: u32, rows: *const u8, hc: *const f32) -> u64;
@@ -117,7 +120,7 @@ pub unsafe fn generate<G: Gather>(
     row: &mut Row, gather: &mut G, prompt: &[u32], count: usize,
     headless: bool,
 ) -> Result<Run, Error<G::Error>> {
-    run_inner(target,draft,frames,row,gather,prompt,count,headless,None,None,0,false,false)
+    run_inner(target,draft,frames,row,gather,prompt,count,headless,None,None,0,false,false,false)
 }
 
 /// The two tokens that followed the latest earlier occurrence of the last
@@ -147,7 +150,7 @@ pub unsafe fn generate_copying<G: Gather>(
     row: &mut Row, gather: &mut G, prompt: &[u32], count: usize,
     headless: bool, order: usize,
 ) -> Result<Run, Error<G::Error>> {
-    run_inner(target,draft,frames,row,gather,prompt,count,headless,None,None,order,false,false)
+    run_inner(target,draft,frames,row,gather,prompt,count,headless,None,None,order,false,false,false)
 }
 
 /// As `generate_copying` with headless windows, but the wide list reads the
@@ -165,7 +168,23 @@ pub unsafe fn generate_wide<G: Gather>(
     target: *mut c_void, draft: *mut c_void, frames: &mut [Frame; 3],
     row: &mut Row, gather: &mut G, prompt: &[u32], count: usize, order: usize, rows: bool,
 ) -> Result<Run, Error<G::Error>> {
-    run_inner(target,draft,frames,row,gather,prompt,count,true,None,None,order,true,rows)
+    run_inner(target,draft,frames,row,gather,prompt,count,true,None,None,order,true,rows,false)
+}
+
+/// As `generate_wide`, but in layer-major order (GUI-248): while a group of
+/// `GROUP` positions and one more position follow, the group list reads
+/// them, every layer once for all of them. The rest of the prompt goes
+/// through the wide windows and the B3 lists as before. With `rows`, the
+/// draft rows of a group are primed in its windows of `WINDOW` positions.
+///
+/// # Safety
+/// As for `generate_wide`. The target also needs its group list.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn generate_layers<G: Gather>(
+    target: *mut c_void, draft: *mut c_void, frames: &mut [Frame; 3],
+    row: &mut Row, gather: &mut G, prompt: &[u32], count: usize, order: usize, rows: bool,
+) -> Result<Run, Error<G::Error>> {
+    run_inner(target,draft,frames,row,gather,prompt,count,true,None,None,order,true,rows,true)
 }
 
 /// Where a conversation stands: how many context positions both engines hold,
@@ -190,7 +209,7 @@ pub unsafe fn resume<G: Gather>(
     row: &mut Row, gather: &mut G, history: &[u32], count: usize,
     headless: bool, past: &mut Past, order: usize, wide: bool, rows: bool,
 ) -> Result<Run, Error<G::Error>> {
-    run_inner(target,draft,frames,row,gather,history,count,headless,None,Some(past),order,wide,rows)
+    run_inner(target,draft,frames,row,gather,history,count,headless,None,Some(past),order,wide,rows,false)
 }
 
 /// Run one TG64 trial. Reset both engines before retrying any error.
@@ -211,7 +230,7 @@ unsafe fn decode_inner<G: Gather>(
     row: &mut Row, gather: &mut G, states: Option<&mut Vec<Hidden>>,
 ) -> Result<Trial, Error<G::Error>> {
     let Run { first, tokens, steps, elapsed_ns, warm_ns, start_ns, .. } =
-        run_inner(target,draft,frames,row,gather,&[SEED],COUNT,false,states,None,0,false,false)?;
+        run_inner(target,draft,frames,row,gather,&[SEED],COUNT,false,states,None,0,false,false,false)?;
     Ok(Trial { first, tokens: tokens.try_into().unwrap(), steps, elapsed_ns, warm_ns, start_ns })
 }
 
@@ -220,16 +239,17 @@ unsafe fn run_inner<G: Gather>(
     target: *mut c_void, draft: *mut c_void, frames: &mut [Frame; 3],
     row: &mut Row, gather: &mut G, prompt: &[u32], count: usize,
     headless: bool, mut states: Option<&mut Vec<Hidden>>, past: Option<&mut Past>, order: usize,
-    wide: bool, rows: bool,
+    wide: bool, rows: bool, layers: bool,
 ) -> Result<Run, Error<G::Error>> {
     // The last prompt token sits at context position `base`.
     let base = prompt.len().checked_sub(1).ok_or(Error::InvalidPrompt)?;
     let read = past.as_ref().map_or(0, |p| p.read);
-    if read > base || (rows && !wide) { return Err(Error::InvalidPrompt); }
+    if read > base || ((rows || layers) && !wide) { return Err(Error::InvalidPrompt); }
+    let widest = if layers { GROUP } else { WINDOW };
     let mut batch: Vec<Row> = vec![[0; 1280]; if rows { WINDOW } else { 0 }];
     // A wide window returns WINDOW states and reads frames of the host.
-    let mut history: Vec<Hidden> = vec![[0.; 8192]; if wide { WINDOW } else { 3 }];
-    let mut window: Vec<Frame> = vec![[0; 3456]; if wide { WINDOW } else { 0 }];
+    let mut history: Vec<Hidden> = vec![[0.; 8192]; if wide { widest } else { 3 }];
+    let mut window: Vec<Frame> = vec![[0; 3456]; if wide { widest } else { 0 }];
     let mut tentative: [Hidden; 2] = [[0.; 8192]; 2];
     let mut steps = Vec::with_capacity(count);
     let mut tokens = vec![0; count];
@@ -255,18 +275,21 @@ unsafe fn run_inner<G: Gather>(
         if !skip && first >= VOCAB {
             return Err(Error::InvalidToken);
         }
-        if rows && n == WINDOW {
+        if rows && n >= WINDOW {
             // Every row of a wide window precedes the last prompt token.
             // One submission primes them in the order of the loop below.
+            // A group is primed window by window, in the same order.
             let before = monotonic_ns();
-            for (j, row) in batch.iter_mut().enumerate() {
-                gather.row(prompt[at + j + 1], row).map_err(Error::Gather)?;
+            for first in (0..n).step_by(WINDOW) {
+                for (j, row) in batch.iter_mut().enumerate() {
+                    gather.row(prompt[at + first + j + 1], row).map_err(Error::Gather)?;
+                }
+                bs_mtp_prime_rows(draft, (at + first) as u32, batch.as_ptr().cast(), history[first..].as_ptr().cast());
             }
-            bs_mtp_prime_rows(draft, at as u32, batch.as_ptr().cast(), history.as_ptr().cast());
             let spent = monotonic_ns() - before;
             if first_token_ns.is_none() { draft_ns += spent; } else { late_draft_ns += spent; }
         }
-        for (j, state) in history.iter().take(if rows && n == WINDOW { 0 } else { n }).enumerate() {
+        for (j, state) in history.iter().take(if rows && n >= WINDOW { 0 } else { n }).enumerate() {
             if at + j < base {
                 let before = monotonic_ns();
                 gather.row(prompt[at + j + 1], row).map_err(Error::Gather)?;
@@ -280,11 +303,14 @@ unsafe fn run_inner<G: Gather>(
         at += n;
         if at > base { break; }
         if wide && at + WINDOW <= base {
-            n = WINDOW;
-            for (j, frame) in window.iter_mut().enumerate() {
+            // A whole group if one fits, else a window.
+            n = if layers && at + GROUP <= base { GROUP } else { WINDOW };
+            for (j, frame) in window.iter_mut().take(n).enumerate() {
                 gather.frame(&inputs[..at + 1 + j], frame).map_err(Error::Gather)?;
             }
-            prefill_queue_ns += bs_prefill_wide(target, window.as_ptr().cast(), history.as_mut_ptr().cast());
+            let (frames, rows) = (window.as_ptr().cast(), history.as_mut_ptr().cast());
+            prefill_queue_ns += if n == GROUP { bs_prefill_group(target, frames, rows) }
+                                else { bs_prefill_wide(target, frames, rows) };
             (skip, first) = (true, u32::MAX);
             continue;
         }

@@ -1,6 +1,6 @@
 //! Qwen4 target graph. Offsets use FP32 arena elements, not bytes.
 use super::{arena::Arena, draft::scalar, engine::Command, gguf::Directory, prism::Basis,
-            projection::{Projection, Recorder}, tiers, MAX_CONTEXT, SLOTS, VOCAB, WINDOW};
+            projection::{Projection, Recorder}, tiers, GROUP, MAX_CONTEXT, SLOTS, VOCAB, WINDOW};
 use std::{fs::File, io};
 
 fn bad() -> io::Error {
@@ -21,6 +21,12 @@ pub struct Target {
     pub wide: Vec<Command>,
     pub wide_hidden: u32,
     pub wide_lookup: u32,
+    /// The same layers for a group of GROUP positions (GUI-248), with rows
+    /// and scratch above the position rows. Empty unless `load_layers`
+    /// recorded them.
+    pub group: Vec<Command>,
+    pub group_hidden: u32,
+    pub group_lookup: u32,
     /// Scratch for the transforms of the overlapped schedule.
     pub private: u32,
     pub capacity: u32,
@@ -231,7 +237,7 @@ impl Target {
     /// Record the graph for `capacity` context positions. Attention stays
     /// dense, which is exact only while every position fits the indexer.
     pub fn load_context(file: &File, dir: &Directory, basis: &Basis, capacity: u32) -> io::Result<Self> {
-        Self::record(file, dir, basis, capacity, false)
+        Self::record(file, dir, basis, capacity, false, false)
     }
 
     /// As `load_context` for a long context, with a third program for prompt
@@ -240,10 +246,22 @@ impl Target {
     /// still fit below the states.
     pub fn load_wide(file: &File, dir: &Directory, basis: &Basis, capacity: u32) -> io::Result<Self> {
         if capacity == SLOTS { return Err(bad()); }
-        Self::record(file, dir, basis, capacity, true)
+        Self::record(file, dir, basis, capacity, true, false)
     }
 
-    fn record(file: &File, dir: &Directory, basis: &Basis, capacity: u32, window: bool) -> io::Result<Self> {
+    /// As `load_wide`, with a fourth program for groups of GROUP positions.
+    /// Every operation of a layer then covers the whole group, so the group
+    /// passes through the layers in layer-major order. Its rows and scratch
+    /// lie above the position rows and add to `Arena::extra`. The other
+    /// programs keep their offsets. Not for the eight-position build.
+    pub fn load_layers(file: &File, dir: &Directory, basis: &Basis, capacity: u32) -> io::Result<Self> {
+        if capacity == SLOTS || cfg!(verify8) { return Err(bad()); }
+        Self::record(file, dir, basis, capacity, true, true)
+    }
+
+    fn record(file: &File, dir: &Directory, basis: &Basis, capacity: u32, window: bool, layers: bool)
+        -> io::Result<Self>
+    {
         if !(SLOTS..=MAX_CONTEXT).contains(&capacity) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput,
                 format!("context capacity {capacity} is outside {SLOTS}..={MAX_CONTEXT}")));
@@ -311,9 +329,23 @@ impl Target {
             if n!=b.r.weights.len() || states!=b.r.arena.states().len()
                 || b.r.arena.initial().len()!=used+(8192+2048)*WINDOW { return Err(bad()); }
         }
+        let (mut group, mut group_hidden, mut group_lookup) = (Vec::new(), 0, 0);
+        if layers {
+            // Every temporary holds one row per position, so a group needs
+            // the scratch of a window eight times, and a margin.
+            let (states, scratch) = (b.r.arena.states().len(), b.r.arena.scratch_peak() / WINDOW * GROUP + 65536);
+            group_hidden = b.r.arena.high("group/hidden", 8192*GROUP)?;
+            group_lookup = b.r.arena.high("group/lookup", 2048*GROUP)?;
+            b.r.arena.lift(scratch)?;
+            (b.hidden, b.lookup) = (group_hidden, group_lookup);
+            group = b.record(GROUP as u32, false)?;
+            if n!=b.r.weights.len() || states!=b.r.arena.states().len() || group.len()!=wide.len() {
+                return Err(bad());
+            }
+        }
         let private = b.r.arena.private(super::overlap::PRIVATE as usize)?;
         Ok(Self { arena:b.r.arena, hidden,lookup,winners,weights:b.r.weights,serial,triple,wide,wide_hidden,
-                  wide_lookup,private,capacity,top_k:top })
+                  wide_lookup,group,group_hidden,group_lookup,private,capacity,top_k:top })
     }
 }
 
@@ -510,6 +542,42 @@ fn records_all_layers_in_both_widths() -> io::Result<()> {
             assert!(state || inside(w,&rows) || w.0>=top || (w.0>=low && w.0+w.1<=top), "op {}",c.op);
         }
     }
+    // The group program repeats the window program with 128 positions, on
+    // rows and scratch above the position rows. Nothing else moves.
+    let layers=Target::load_layers(&file,&dir,&Basis::default(),128)?;
+    assert_eq!((layers.arena.initial(),layers.arena.states(),&layers.weights,layers.private),
+               (window.arena.initial(),window.arena.states(),&window.weights,window.private));
+    for (list,old) in [(&layers.serial,&window.serial),(&layers.triple,&window.triple),(&layers.wide,&window.wide)] {
+        assert!(list.iter().map(fields).eq(old.iter().map(fields)));
+    }
+    let high=top as usize+window.arena.extra();
+    assert_eq!((layers.group_hidden as usize,layers.group_lookup as usize),(high,high+128*8192));
+    let scratch=layers.arena.extra()-window.arena.extra()-128*(8192+2048);
+    // The watermark of `window` includes the private scratch taken last.
+    assert_eq!(scratch,(window.arena.scratch_peak()-super::overlap::PRIVATE as usize)/16*128+65536);
+    assert_eq!(layers.group.len(),layers.wide.len());
+    for (a,b) in layers.group.iter().zip(&layers.wide) {
+        assert_eq!((a.op,a.x,a.weight,a.y*if b.y==1 {1} else {16},a.z*if b.z==1 {1} else {16}),
+                   (b.op,b.x,b.weight,b.y*if b.y==1 {1} else {128},b.z*if b.z==1 {1} else {128}));
+        match a.op {
+            16 => assert_eq!((a.params[4],b.params[4]),(128,16)),
+            8 => assert_eq!((a.params[9],b.params[9],a.params[3]),(128,16,b.params[3])),
+            9 => assert_eq!((a.params[11],b.params[11],a.params[6]),(128,16,b.params[6])),
+            11 => assert_eq!(a.params[6..8],b.params[6..8]),
+            13 => assert_eq!((a.params[6],a.params[1]),(b.params[6],layers.group_hidden)),
+            _ => {}
+        }
+        // It writes states, its rows and its scratch, and reads nothing
+        // of the other programs but states and constants.
+        let (reads,writes)=spans(a,layers.capacity);
+        assert!(reads.iter().chain(&writes).all(|s| s.0>=2 && (s.0+s.1) as usize<=top as usize+layers.arena.extra()));
+        for w in &writes {
+            let state=layers.arena.states().iter().any(|&(at,n)| inside(w,&(at,n as u32)));
+            assert!(state || w.0>=top, "op {}",a.op);
+        }
+        assert!(reads.iter().all(|s| (s.0+s.1) as usize<=layers.arena.initial().len() || s.0>=top));
+    }
+    assert!(Target::load_layers(&file,&dir,&Basis::default(),65).is_err());
     let error=Target::load_context(&file,&dir,&Basis::default(),129).err().unwrap();
     assert!(error.to_string().contains("exceeds attention.indexer.top_k 128"));
     for capacity in [0,64,2049] {

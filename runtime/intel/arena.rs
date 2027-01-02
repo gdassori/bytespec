@@ -15,6 +15,9 @@ pub struct Arena {
     slots: BTreeMap<String, (u32, usize, bool)>,
     states: Vec<(u32, usize)>,
     extra: usize,
+    /// Scratch that was moved above the position rows: its first float.
+    lifted: Option<usize>,
+    ceiling: usize,
 }
 
 impl Default for Arena {
@@ -26,6 +29,8 @@ impl Default for Arena {
             slots: BTreeMap::new(),
             states: Vec::new(),
             extra: 0,
+            lifted: None,
+            ceiling: LIMIT,
         }
     }
 }
@@ -44,9 +49,10 @@ impl Arena {
 
     pub fn scratch(&mut self, width: usize, batch: usize, count: usize) -> io::Result<u32> {
         let n = width.checked_mul(batch).and_then(|v| v.checked_mul(count)).ok_or_else(invalid)?;
-        if n == 0 || n > self.top - self.initial.len() { return Err(invalid()); }
+        let base = self.lifted.unwrap_or(self.initial.len());
+        if n == 0 || n > self.top - base { return Err(invalid()); }
         self.top -= n;
-        self.floor = self.floor.min(self.top);
+        if self.lifted.is_none() { self.floor = self.floor.min(self.top); }
         Ok(self.top as u32)
     }
 
@@ -66,7 +72,21 @@ impl Arena {
         Ok(self.floor as u32)
     }
 
-    pub fn recycle(&mut self) { self.top = LIMIT; }
+    pub fn recycle(&mut self) { self.top = self.ceiling; }
+
+    /// The most scratch that any program has held in the base arena.
+    pub fn scratch_peak(&self) -> usize { LIMIT - self.floor }
+
+    /// Give the programs recorded from here on `n` floats of scratch above
+    /// the position rows, which the engine adds as `extra`. The base arena
+    /// and the scratch of the earlier programs keep their place.
+    pub fn lift(&mut self, n: usize) -> io::Result<()> {
+        let start = LIMIT + self.extra;
+        if n == 0 || self.lifted.is_some() || n > u32::MAX as usize - start { return Err(invalid()); }
+        self.extra += n;
+        (self.lifted, self.ceiling, self.top) = (Some(start), start + n, start + n);
+        Ok(())
+    }
 
     pub fn state(&mut self, name: &str, n: usize) -> io::Result<u32> {
         if let Some(&(offset, size, state)) = self.slots.get(name) {
@@ -130,6 +150,26 @@ fn scratch_reuse_preserves_old_programs() {
     assert!(arena.high("kv", 4).is_err());
     assert!(arena.high("huge", u32::MAX as usize - LIMIT - 7).is_err());
     assert_eq!((arena.extra(), arena.initial().len(), arena.states().len()), (8, used, 1));
+}
+
+#[test]
+fn lifted_scratch_leaves_the_base_arena() {
+    let mut arena = Arena::default();
+    assert_eq!(arena.scratch(100, 1, 1).unwrap() as usize, LIMIT - 100);
+    arena.recycle();
+    assert_eq!(arena.high("rows", 50).unwrap() as usize, LIMIT);
+    let used = arena.initial().len();
+    arena.lift(30).unwrap();
+    assert!(arena.lift(30).is_err());
+    assert_eq!(arena.extra(), 80);
+    assert_eq!(arena.scratch(5, 2, 2).unwrap() as usize, LIMIT + 60);
+    assert!(arena.scratch(11, 1, 1).is_err());
+    assert_eq!(arena.temporary(10, 1, 1).unwrap() as usize, LIMIT + 50);
+    arena.recycle();
+    assert_eq!(arena.scratch(30, 1, 1).unwrap() as usize, LIMIT + 50);
+    // The watermark of the earlier programs does not move.
+    assert_eq!(arena.private(40).unwrap() as usize, LIMIT - 140);
+    assert_eq!(arena.initial().len(), used);
 }
 
 #[test]

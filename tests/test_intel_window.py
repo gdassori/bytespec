@@ -152,6 +152,61 @@ class WindowTests(unittest.TestCase):
         for broken in ("history", "memory"):
             self.recurrent(broken)
 
+    def test_a_group_of_128_positions_matches_eight_windows(self):
+        """The layer-major prompt path (GUI-248): the history of 128
+        positions in one launch and the memory in eight launches of 16
+        steps on consecutive rows, against eight windows of 16."""
+        rng = Random(2481)
+        d, groups, heads, taps, count = 128, 16, 32, 4, 128
+        inner, channels = heads*d, (2*groups + heads)*d
+        stride = channels + 40
+        a = Layout()
+        coeff, ring = a.take(taps*channels), a.take((taps + 2)*channels)
+        bias, rate, memory = a.take(heads), a.take(heads), a.take(4*inner*d)
+        qkv, beta = a.take(count*stride), a.take(count*2*heads)
+        conv, raw = a.take(count*channels), a.take(count*inner)
+        initial = array("f", bytes(4*a.size))
+        initial[coeff:ring] = noise(rng, taps*channels, 0.5)
+        initial[bias:rate] = noise(rng, heads, 2)
+        initial[rate:memory] = array("f", (rng.uniform(-1, 0) for _ in range(heads)))
+        rows = (0, groups*d, inner - 1)
+        for slot in range(4):
+            for row in rows:
+                start = memory + (slot*inner + row)*d
+                initial[start:start+d] = noise(rng, d, 2)
+        inputs = [(noise(rng, stride, 0.5), noise(rng, 2*heads, 0.5)) for _ in range(count)]
+        first = 5
+
+        def run(arena, start, n, parts):
+            for j in range(n):
+                arena[qkv + j*stride:qkv + (j+1)*stride] = inputs[start + j][0]
+                arena[beta + j*2*heads:beta + (j+1)*2*heads] = inputs[start + j][1]
+            arena[0], arena[1] = first + start, (first + start) % 4
+            at = arena.buffer_info()[0]
+            self.execute(8, 2*groups + heads, 1, at,
+                         (U*32)(qkv, stride, coeff, ring, conv, d, groups, heads, taps, n, bits(1e-5)))
+            for part in range(parts):
+                k = 16*part
+                delta = (U*32)(conv + k*channels, beta + k*2*heads, beta + heads + k*2*heads, 2*heads,
+                               bias, rate, memory, raw + k*inner, d, groups, heads, 16)
+                for row in rows:
+                    self.row(3, row, at, delta)
+            return [arena[conv + j*channels:conv + (j+1)*channels] +
+                    array("f", (arena[raw + j*inner + row] for row in rows)) for j in range(n)]
+
+        for broken in (False, True):
+            group, windows = initial[:], initial[:]
+            if broken:
+                windows[memory + (first % 4)*inner*d] += 1.0
+            outputs = run(group, 0, count, 8), []
+            for start in range(0, count, 16):
+                outputs[1].extend(run(windows, start, 16, 1))
+            equal = all(x.tobytes() == y.tobytes() for x, y in zip(*outputs))
+            for at, n in ((ring, (taps + 2)*channels), (memory, 4*inner*d)):
+                equal &= group[at:at+n].tobytes() == windows[at:at+n].tobytes()
+                self.assertNotEqual(group[at:at+n].tobytes(), initial[at:at+n].tobytes())
+            self.assertEqual(equal, not broken)
+
     def test_wrong_recurrence_shape_is_inactive(self):
         p = (U*32)()
         p[3] = 32

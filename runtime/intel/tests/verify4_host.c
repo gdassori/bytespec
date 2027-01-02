@@ -9,7 +9,7 @@ _Static_assert(GROUP_DOWN4 == 110 && GROUP_GU2_BLOCK == 111, "Expert kernel ABI 
 _Static_assert(MAT8_QUAD == 112 && DELTA16_B3 == 113 && TILE3_PLANES_BLOCK == 114 && GROUP_GU_WG32 == 115 && QKV4_ADJACENT == 116 && QKV4_STRIPED == 117 && QKV2_S3072 == 118 && QKV2_S6144 == 119 && MIX_S2048 == 120 && MIX_S4096 == 121 && GROUP_GU_S256 == 122 && DENSE3_BLOCK == 123 && ROUTER3_BLOCK == 124 && DENSE3_SPLIT == 125 && PREFETCH_LINES == 126 && MTP_KV_PRIME_KERNEL == 127 && ATTENTION_SCORES == 128 && ATTENTION_VALUES == 129, "Draft kernel ABI changed");
 _Static_assert(DENSE_W8 == 130 && DENSE_W16 == 131 && EXPERT_ITEMS == 132 && WIDE_GU == 133 && WIDE_DOWN == 134 &&
                DELTA16_WIDE == 135 && ROUTER_WIDE == 136 && ATTENTION_SCORES_WIDE == 137 &&
-               ATTENTION_VALUES_WIDE == 138 && MTP_STAGE == 139 && DENSE_R2W8 == 140 && KERNELS == DENSE_R2W8, "Wide kernel ABI changed");
+               ATTENTION_VALUES_WIDE == 138 && MTP_STAGE == 139 && DENSE_R2W8 == 140 && ATTENTION_SCORES_GROUP == 141 && KERNELS == ATTENTION_VALUES_GROUP, "Wide kernel ABI changed");
 _Static_assert(TILE3_QKV == 108 && TILE3_MIXER == 109, "Fixed kernel ABI changed");
 _Static_assert(REUSE_TRIPLE == 22 && REUSE_PAIR == 23, "Verification ABI changed");
 _Static_assert(TRIPLE_BASE == 24 && TRIPLE_DOWN2 == 25 && TRIPLE_SIGNED == 26 &&
@@ -35,7 +35,7 @@ _Static_assert(QUAD_DELTA == 32 && QUAD_BOTH == 33 && TRACE_QUAD_BOTH == 34 &&
                TRIPLE_QKV4_ADJACENT == 71 && TRIPLE_QKV4_STRIPED == 72 && TRIPLE_QKV2_S3072 == 73 && TRIPLE_QKV2_S6144 == 74 && TRIPLE_MIX_S2048 == 75 && TRIPLE_MIX_S4096 == 76 && TRIPLE_QGU_BLOCK == 77 && TRIPLE_QGU_S256 == 78 && TRIPLE_JOIN_SHARED == 79 && TRIPLE_JOIN_ALL == 80 && TRIPLE_POOL_UP == 81 && TRIPLE_POOL_BOTH == 82 && TRIPLE_POOL_SHARED == 83 && TRIPLE_POOL_SSM == 84 && TRIPLE_OVERLAP == 85 && TRIPLE_OVERLAP_ONCE == 86 && TRIPLE_POOL_ROUTER == 87 && TRIPLE_NARROW_BLOCK == 88 && TRIPLE_NARROW_ROUTER == 89 && TRIPLE_NARROW_SPLIT == 90 && TRIPLE_PREFETCH == 91 && TRIPLE_ATTENTION == 92 && LISTS == 93 && MTP_FULL == LISTS &&
                MTP_PRIME == LISTS+1 && MTP_QUAD_FULL == LISTS+2 &&
                MTP_QUAD_PRIME == LISTS+3 && MTP_POOL_FULL == LISTS+4 &&
-               MTP_POOL_PRIME == LISTS+5 && MTP_POOL_KV_PRIME == LISTS+6 && HEADLESS == LISTS+7 && HEADLESS_ATTENTION == LISTS+8 && WIDE16 == LISTS+9 && MTP_PRIME_ROWS == LISTS+10 && WIDE16_TRACE == LISTS+11 && BLOCK_TRACE == LISTS+12 && MTP_ROWS_TRACE == LISTS+13 && WIDE_ARM2_TRACE == LISTS+17 && ALL_LISTS == LISTS+18, "Quad and draft lists overlap");
+               MTP_POOL_PRIME == LISTS+5 && MTP_POOL_KV_PRIME == LISTS+6 && HEADLESS == LISTS+7 && HEADLESS_ATTENTION == LISTS+8 && WIDE16 == LISTS+9 && MTP_PRIME_ROWS == LISTS+10 && WIDE16_TRACE == LISTS+11 && BLOCK_TRACE == LISTS+12 && MTP_ROWS_TRACE == LISTS+13 && GROUP128 == LISTS+14 && ALL_LISTS == LISTS+16, "Quad and draft lists overlap");
 
 static Engine engine;
 static float arena[ARENA], hidden[4*HIDDEN+1];
@@ -148,15 +148,15 @@ static void verify(U width, U committed) {
 static void delta_geometry(U width) {
     Command c = {.op=9, .x=4096, .y=1, .z=1,
                  .p={2, 32770, 32802, 64, 33026, 33058, 33090, ARENA-width*4096, 128, 16, 32, width}};
-    check_delta16(&c, width);
-    MUST_FAIL(c.op = DELTA16; check_delta16(&c, width));
-    MUST_FAIL(c.x--; check_delta16(&c, width));
-    MUST_FAIL(c.y++; check_delta16(&c, width));
-    MUST_FAIL(c.z++; check_delta16(&c, width));
-    MUST_FAIL(c.p[11] = 7-width; check_delta16(&c, width));
-    MUST_FAIL(c.p[11] = 2; check_delta16(&c, 2));
+    check_delta16(&c, width, ARENA);
+    MUST_FAIL(c.op = DELTA16; check_delta16(&c, width, ARENA));
+    MUST_FAIL(c.x--; check_delta16(&c, width, ARENA));
+    MUST_FAIL(c.y++; check_delta16(&c, width, ARENA));
+    MUST_FAIL(c.z++; check_delta16(&c, width, ARENA));
+    MUST_FAIL(c.p[11] = 7-width; check_delta16(&c, width, ARENA));
+    MUST_FAIL(c.p[11] = 2; check_delta16(&c, 2, ARENA));
     for (U i=0; i<12; ++i) {
-        MUST_FAIL(c.p[i] = UINT32_MAX; check_delta16(&c, width));
+        MUST_FAIL(c.p[i] = UINT32_MAX; check_delta16(&c, width, ARENA));
     }
     // Each operand must fit through the last head of the last position,
     // even when the other half of a fused control row is not read.
@@ -168,9 +168,9 @@ static void delta_geometry(U width) {
             if (i == 3) continue;
             Command edge = c;
             edge.p[i] = ARENA-lengths[i];
-            check_delta16(&edge, width);
-            MUST_FAIL(edge.p[i]++; check_delta16(&edge, width));
-            MUST_FAIL(edge.p[i] = 1; check_delta16(&edge, width));
+            check_delta16(&edge, width, ARENA);
+            MUST_FAIL(edge.p[i]++; check_delta16(&edge, width, ARENA));
+            MUST_FAIL(edge.p[i] = 1; check_delta16(&edge, width, ARENA));
         }
     }
 }
@@ -996,7 +996,7 @@ static void long_context(void) {
     MUST_FAIL(bs_context(NULL, 131, 0));
     MUST_FAIL(bs_context(&fresh, SLOTS-1, 0));
     MUST_FAIL(bs_context(&fresh, MAX_CONTEXT+1, 0));
-    MUST_FAIL(bs_context(&fresh, 131, 131*ROW_FLOATS+1));
+    MUST_FAIL(bs_context(&fresh, 131, 131*ROW_FLOATS+GROUP_EXTRA+1));
     MUST_FAIL(bs_context(&engine, 131, 0)); // Lists are already recorded.
     assert(context_rows(&fresh) == SLOTS);
     bs_context(&fresh, 131, 0);
