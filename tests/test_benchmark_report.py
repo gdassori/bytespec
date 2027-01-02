@@ -215,6 +215,19 @@ class LongRunTest(unittest.TestCase):
             self.assertIn(str(source["run"]), engine["url"])
         self.assertEqual(build.other_engines({}), [])
 
+    def test_engine_sizes_are_complete(self):
+        curated = json.loads((build.ROOT / "versions.json").read_text(encoding="utf-8"))
+        sizes = build.engine_sizes(curated)
+        self.assertIn(str(curated["engine_sizes"]["run"]), curated["excluded"])
+        self.assertIn(str(curated["engine_sizes"]["run"]), sizes["url"])
+        self.assertNotIn("run", sizes)
+        for row in sizes["rows"]:
+            for side in ("processor", "vulkan"):
+                self.assertTrue(row[side] is None or len(row[side]) == 3)
+        for answer in sizes["agreement"]:
+            self.assertLessEqual(answer["same"], answer["of"])
+        self.assertIsNone(build.engine_sizes({}))
+
     def test_page_ids_are_unique_and_links_resolve(self):
         page = (build.ROOT / "web" / "index.html").read_text(encoding="utf-8")
         ids = re.findall(r' id="([^"]+)"', page)

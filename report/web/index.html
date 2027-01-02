@@ -60,13 +60,19 @@
     <div class="plots" id="engine-bars"></div>
     <h3>Without the draft model</h3>
     <div class="scroll" id="engine-serial"></div>
+    <h3>More sizes, and a chat</h3>
+    <p class="sub">llama.cpp only, in <a id="size-link">one later session</a>, median of three trials. We have not measured ByteSpec on these sizes yet, except for the short and long tests above. Each chat message continues the conversation, so llama.cpp reads only the new text. A dash means that we did not run the test, or that it is too short to give a useful number.</p>
+    <div class="scroll" id="engine-sizes"></div>
+    <h3>How much the answers differ</h3>
+    <p class="sub">We gave llama.cpp the 1,000 token prompt and ByteSpec's own answer, and asked at each of its 257 positions which token it would choose next. This is one text, and it uses ByteSpec as the reference. A different choice is not necessarily a worse one.</p>
+    <div class="scroll" id="engine-agreement"></div>
     <h3>How we measured</h3>
     <ul>
       <li>We mean the llama.cpp version made for this model. Both programs used the same laptop, the same two model files, the same input tokens and the same number of output tokens.</li>
       <li>A search of about an hour chose the best llama.cpp settings. <span id="engine-settings"></span> The charts show the median of six trials. The row without the draft model has two trials.</li>
-      <li>The programs ran in different sessions. The ByteSpec long test is older than its latest version. A session with more sizes and a chat is next.</li>
-      <li><b>The arithmetic differs.</b> llama.cpp rounds part of its values to 8 bits, and ByteSpec does not. With that rounding turned off, llama.cpp on Vulkan fell to about 6 tok/s. We have not measured how the rounding affects quality.</li>
-      <li><b>The answers differ.</b> After the long prompt, the first 37 tokens from the processor and the first 7 from Vulkan match those of ByteSpec. A different answer is not necessarily a worse one.</li>
+      <li>The programs ran in different sessions. The ByteSpec long test is older than its latest version.</li>
+      <li><b>The arithmetic differs.</b> llama.cpp rounds part of its values to 8 bits, and ByteSpec does not. Set to 32-bit arithmetic, llama.cpp on Vulkan fell to about 5 tok/s in the short test and 4 in the long one. We have not measured how the rounding affects quality.</li>
+      <li><b>The written answers differ.</b> After the long prompt, the first 37 tokens from the processor and the first 7 from Vulkan match those of ByteSpec. After the first different token, each answer goes its own way.</li>
     </ul>
   </section>
 
