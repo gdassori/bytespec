@@ -206,6 +206,7 @@ class LongRunTest(unittest.TestCase):
             self.assertIn(str(source["run"]), curated["excluded"])
             self.assertNotIn(source["run"], short)
             self.assertGreater(engine["prompt_tokens"], 0)
+            self.assertGreater(engine["short_prompt_tok_s"], 0)
             self.assertIn(str(source["run"]), engine["url"])
         self.assertEqual(build.other_engines({}), [])
 

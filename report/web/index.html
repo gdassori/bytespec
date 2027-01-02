@@ -56,9 +56,17 @@
     <details><summary>Show the numbers</summary><div class="scroll" id="compare"></div></details></section>
 
   <section class="card" id="engines"><h2>Against llama.cpp</h2>
-    <p class="sub">This is not a fair comparison yet. The llama.cpp numbers are from 30 December, on the same laptop with the same model files, but with an older version of its fork for this model and without its draft model. Its prompt had 512 tokens, ours has 1,000. A test with its current version is being prepared.</p>
+    <p class="sub">We mean the llama.cpp version made for this model. Both programs ran on this laptop with the same model files. llama.cpp was measured once, on 30 December, with an older version. We are preparing a test of its current version with its best settings.</p>
+    <h3>Comparable: no draft model on either side</h3>
     <div class="plots" id="engine-bars"></div>
-    <p class="hint">In this data, ByteSpec generates faster with its draft model and about as fast as llama.cpp on Vulkan without it. <b>It reads prompts more slowly than llama.cpp on Vulkan.</b></p></section>
+    <p class="hint">Not identical even here: llama.cpp was fed random tokens, ByteSpec its own text, and the arithmetic differs (see the last table). A difference this small between ByteSpec and Vulkan does not show which one is faster.</p>
+    <h3>Not comparable yet</h3>
+    <p class="sub">A row compares two programs only if both have a number.</p>
+    <div class="scroll" id="engine-gaps"></div>
+    <p class="hint"><b>Reading prompts is our weak point.</b> The lengths differ, so we cannot give an exact ratio, but llama.cpp on Vulkan is at least twice as fast at both lengths we measured.</p>
+    <h3>What each program has</h3>
+    <div class="scroll" id="engine-features"></div>
+    <p class="hint">✓ yes, ✗ no. For llama.cpp this describes the version we are about to test, from its source code and documentation. We have not tried every item.</p></section>
 
   <section class="card" id="tests"><h2>What is measured</h2>
     <h3>Short test, used for every version since PR 118</h3>
