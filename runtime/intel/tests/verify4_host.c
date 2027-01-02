@@ -6,7 +6,7 @@
 
 _Static_assert(ARENA == 66u*1024*1024, "Four recurrent state slots must fit");
 _Static_assert(GROUP_DOWN4 == 110 && GROUP_GU2_BLOCK == 111, "Expert kernel ABI changed");
-_Static_assert(MAT8_QUAD == 112 && DELTA16_B3 == 113 && TILE3_PLANES_BLOCK == 114 && GROUP_GU_WG32 == 115 && QKV4_ADJACENT == 116 && QKV4_STRIPED == 117 && QKV2_S3072 == 118 && QKV2_S6144 == 119 && MIX_S2048 == 120 && MIX_S4096 == 121 && GROUP_GU_S256 == 122 && DENSE3_BLOCK == 123 && ROUTER3_BLOCK == 124 && MTP_KV_PRIME_KERNEL == 127 && KERNELS == MTP_KV_PRIME_KERNEL, "Draft kernel ABI changed");
+_Static_assert(MAT8_QUAD == 112 && DELTA16_B3 == 113 && TILE3_PLANES_BLOCK == 114 && GROUP_GU_WG32 == 115 && QKV4_ADJACENT == 116 && QKV4_STRIPED == 117 && QKV2_S3072 == 118 && QKV2_S6144 == 119 && MIX_S2048 == 120 && MIX_S4096 == 121 && GROUP_GU_S256 == 122 && DENSE3_BLOCK == 123 && ROUTER3_BLOCK == 124 && DENSE3_SPLIT == 125 && PREFETCH_LINES == 126 && MTP_KV_PRIME_KERNEL == 127 && KERNELS == MTP_KV_PRIME_KERNEL, "Draft kernel ABI changed");
 _Static_assert(TILE3_QKV == 108 && TILE3_MIXER == 109, "Fixed kernel ABI changed");
 _Static_assert(REUSE_TRIPLE == 22 && REUSE_PAIR == 23, "Verification ABI changed");
 _Static_assert(TRIPLE_BASE == 24 && TRIPLE_DOWN2 == 25 && TRIPLE_SIGNED == 26 &&
@@ -29,7 +29,7 @@ _Static_assert(QUAD_DELTA == 32 && QUAD_BOTH == 33 && TRACE_QUAD_BOTH == 34 &&
                TRIPLE_MIXER_READS == 64 && TRACE_MIXER_READS == 65 &&
                TRIPLE_DELTA_MIXER == 66 && TRACE_DELTA_MIXER == 67 &&
                TRIPLE_GU_WG32 == 68 && TRIPLE_DM_QKV_FIXED == 69 && TRIPLE_DM_QKV_BLOCK == 70 &&
-               TRIPLE_QKV4_ADJACENT == 71 && TRIPLE_QKV4_STRIPED == 72 && TRIPLE_QKV2_S3072 == 73 && TRIPLE_QKV2_S6144 == 74 && TRIPLE_MIX_S2048 == 75 && TRIPLE_MIX_S4096 == 76 && TRIPLE_QGU_BLOCK == 77 && TRIPLE_QGU_S256 == 78 && TRIPLE_JOIN_SHARED == 79 && TRIPLE_JOIN_ALL == 80 && TRIPLE_POOL_UP == 81 && TRIPLE_POOL_BOTH == 82 && TRIPLE_POOL_SHARED == 83 && TRIPLE_POOL_SSM == 84 && TRIPLE_OVERLAP == 85 && TRIPLE_OVERLAP_ONCE == 86 && TRIPLE_POOL_ROUTER == 87 && TRIPLE_NARROW_BLOCK == 88 && TRIPLE_NARROW_ROUTER == 89 && LISTS == 90 && MTP_FULL == LISTS &&
+               TRIPLE_QKV4_ADJACENT == 71 && TRIPLE_QKV4_STRIPED == 72 && TRIPLE_QKV2_S3072 == 73 && TRIPLE_QKV2_S6144 == 74 && TRIPLE_MIX_S2048 == 75 && TRIPLE_MIX_S4096 == 76 && TRIPLE_QGU_BLOCK == 77 && TRIPLE_QGU_S256 == 78 && TRIPLE_JOIN_SHARED == 79 && TRIPLE_JOIN_ALL == 80 && TRIPLE_POOL_UP == 81 && TRIPLE_POOL_BOTH == 82 && TRIPLE_POOL_SHARED == 83 && TRIPLE_POOL_SSM == 84 && TRIPLE_OVERLAP == 85 && TRIPLE_OVERLAP_ONCE == 86 && TRIPLE_POOL_ROUTER == 87 && TRIPLE_NARROW_BLOCK == 88 && TRIPLE_NARROW_ROUTER == 89 && TRIPLE_NARROW_SPLIT == 90 && TRIPLE_PREFETCH == 91 && LISTS == 92 && MTP_FULL == LISTS &&
                MTP_PRIME == LISTS+1 && MTP_QUAD_FULL == LISTS+2 &&
                MTP_QUAD_PRIME == LISTS+3 && MTP_POOL_FULL == LISTS+4 &&
                MTP_POOL_PRIME == LISTS+5 && MTP_POOL_KV_PRIME == LISTS+6 && HEADLESS == LISTS+7 && ALL_LISTS == LISTS+8, "Quad and draft lists overlap");
@@ -98,7 +98,7 @@ static const unsigned char *upload(void) {
     if (engine.chosen == QUAD_BOTH || engine.chosen == TRACE_QUAD_BOTH ||
         engine.chosen == TRACE_QUAD_DELTA) bytes = 4*FRAME;
     else if ((engine.chosen >= TRIPLE_BASE && engine.chosen <= TRACE_TRIPLE_BOTH) ||
-             (engine.chosen >= TRIPLE_GU2 && engine.chosen <= TRIPLE_NARROW_ROUTER)) bytes = 3*FRAME;
+             (engine.chosen >= TRIPLE_GU2 && engine.chosen <= TRIPLE_PREFETCH)) bytes = 3*FRAME;
     else return raw;
     unsigned char *direct = bs_frames(&engine, bytes);
     assert(direct == frames);
@@ -397,7 +397,7 @@ static void qkv_cache(void) {
             cache_projections(&test, v, 1, &c);
             if (v == TRIPLE_SIBLINGS || v == TRACE_SIBLINGS ||
                 v == TRIPLE_QKV_PLANES || v == TRACE_QKV_PLANES || v == TRIPLE_QKV_READS ||
-                v == TRIPLE_DELTA_MIXER || v == TRACE_DELTA_MIXER || v == TRIPLE_GU_WG32 || (v >= TRIPLE_DM_QKV_FIXED && v <= TRIPLE_NARROW_ROUTER)) packed = 1;
+                v == TRIPLE_DELTA_MIXER || v == TRACE_DELTA_MIXER || v == TRIPLE_GU_WG32 || (v >= TRIPLE_DM_QKV_FIXED && v <= TRIPLE_PREFETCH)) packed = 1;
             assert(qkv_allocations == packed && bs_signed_bytes(&test) == packed*sizeof(src));
             assert(test.signed_weights[0] == (packed ? qkv_dst : NULL));
             assert(test.matrices[0].data == src);
@@ -549,10 +549,10 @@ static void selective_geometry(void) {
         U p[PARAMS] = {2, ARENA-3*m.rows, m.width, m.rows, 3, m.kind};
         U op = shapes[i].op;
         assert(triple_projection(TRIPLE_FUSED3, m, p) == (op == TILE3_PLANES ? TILE3_BLOCK : op));
-        for (U v=TRIPLE_SELECTIVE; v<= TRIPLE_NARROW_ROUTER; ++v) {
+        for (U v=TRIPLE_SELECTIVE; v<= TRIPLE_PREFETCH; ++v) {
             U expected = op;
             const int mixer = v == TRIPLE_MIXER_READS || v == TRACE_MIXER_READS ||
-                              v == TRIPLE_DELTA_MIXER || v == TRACE_DELTA_MIXER || v == TRIPLE_GU_WG32 || (v >= TRIPLE_DM_QKV_FIXED && v <= TRIPLE_NARROW_ROUTER);
+                              v == TRIPLE_DELTA_MIXER || v == TRACE_DELTA_MIXER || v == TRIPLE_GU_WG32 || (v >= TRIPLE_DM_QKV_FIXED && v <= TRIPLE_PREFETCH);
             if (mixer && op == TILE3_PLANES) expected = TILE3_PLANES_BLOCK;
             if (m.width == 256 && m.rows == 8192) {
                 if (v == TRIPLE_MIX_S2048) expected = MIX_S2048;
@@ -564,7 +564,7 @@ static void selective_geometry(void) {
                     v == TRIPLE_GU2_BLOCK || v == TRACE_GU2_BLOCK) expected = TILE3_PLANES;
                 if (mixer) expected = TILE3_PLANES;
                 if (v == TRIPLE_QKV2_S3072 || v == TRIPLE_MIX_S2048 || v == TRIPLE_MIX_S4096 ||
-                    v == TRIPLE_QGU_BLOCK || v == TRIPLE_QGU_S256 || (v >= TRIPLE_JOIN_SHARED && v <= TRIPLE_NARROW_ROUTER)) expected = QKV2_S3072;
+                    v == TRIPLE_QGU_BLOCK || v == TRIPLE_QGU_S256 || (v >= TRIPLE_JOIN_SHARED && v <= TRIPLE_PREFETCH)) expected = QKV2_S3072;
                 if (v == TRIPLE_QKV2_S6144) expected = QKV2_S6144;
                 if (v == TRIPLE_QKV4_ADJACENT) expected = QKV4_ADJACENT;
                 if (v == TRIPLE_QKV4_STRIPED) expected = QKV4_STRIPED;
@@ -1087,6 +1087,71 @@ static void router_pool_layout(void) {
               prepare_router_pool(&test, LAYERS, commands));
 }
 
+// The prefetch beside a mixer down names the mixer up that follows it,
+// stays inside that matrix and uses parameter rows above the program.
+static void prefetch_rules(void) {
+    static Engine test;
+    static U rows[ALL_LISTS*MAX_OP*PARAMS];
+    static unsigned char up_data[8192*164];
+    const U v = TRIPLE_PREFETCH;
+    test.params = rows;
+    test.count = 4;
+    test.matrices[0] = (Matrix){up_data, 66, 8192, 260, 1, 5248};
+    test.matrices[1] = (Matrix){up_data, 66, 256, 8192, 1, 164};
+    test.matrices[2] = (Matrix){up_data, 66, 8192, 256, 1, 5248};
+    test.matrices[3] = (Matrix){up_data, 1, 2048, 256, 1, 4096};
+    test.pooled[1] = up_data;
+    Command c[6] = {{.op=0}, {.op=16, .weight=0}, {.op=1}, {.op=4}, {.op=16, .weight=1}, {.op=2}};
+    assert(prefetch_target(&test, v, 6, c, 1) == c+4);
+    c[1].weight = 2; // The output head has 256 rows.
+    assert(prefetch_target(&test, v, 6, c, 1) == c+4);
+    assert(prefetch_target(&test, v, 5, c, 1) == c+4);
+    // Only mixer down commands of the prefetch list get a target.
+    for (U i=0; i<6; ++i) if (i != 1) assert(!prefetch_target(&test, v, 6, c, i));
+    for (U other=0; other<LISTS; ++other)
+        if (other != v) assert(!prefetch_target(&test, other, 6, c, 1));
+    c[1].weight = 3;
+    assert(!prefetch_target(&test, v, 6, c, 1));
+    c[1].weight = 4;
+    assert(!prefetch_target(&test, v, 6, c, 1));
+    c[1].weight = 0;
+    // Anything else between the two mixers is a schedule error.
+    MUST_FAIL(prefetch_target(&test, v, 4, c, 1));
+    MUST_FAIL(c[2].op = 4; prefetch_target(&test, v, 6, c, 1));
+    MUST_FAIL(c[3].op = 1; prefetch_target(&test, v, 6, c, 1));
+    MUST_FAIL(c[4].op = 9; prefetch_target(&test, v, 6, c, 1));
+    MUST_FAIL(c[4].weight = 0; prefetch_target(&test, v, 6, c, 1));
+    MUST_FAIL(c[4].weight = 3; prefetch_target(&test, v, 6, c, 1));
+    MUST_FAIL(c[4].weight = 4; prefetch_target(&test, v, 6, c, 1));
+    MUST_FAIL(test.pooled[1] = NULL; prefetch_target(&test, v, 6, c, 1));
+    MUST_FAIL(test.matrices[1].stride++; prefetch_target(&test, v, 6, c, 1));
+    MUST_FAIL(test.matrices[1].depth++; prefetch_target(&test, v, 6, c, 1));
+    MUST_FAIL(test.matrices[1].kind = 68; prefetch_target(&test, v, 6, c, 1));
+
+    // Line starts 0, 64, ... and one more load for the last byte.
+    assert(prefetch_groups(1) == 1 && prefetch_groups(64) == 1 && prefetch_groups(64*126) == 1);
+    assert(prefetch_groups(64*126+1) == 1 && prefetch_groups(64*127) == 1);
+    assert(prefetch_groups(64*127+1) == 2 && prefetch_groups(sizeof(up_data)) == 165);
+    assert(prefetch_groups(PREFETCH_BYTES) == PREFETCH_GROUPS+1);
+    MUST_FAIL(prefetch_groups(0));
+    MUST_FAIL(prefetch_groups((size_t)PREFETCH_BYTES+1));
+
+    // 81 prefetches of a 1,535-command list take the top 81 rows.
+    for (U index=0; index<2*LAYERS+1; ++index) {
+        const U *q = prefetch_params(&test, v, 1535, index, c+4);
+        assert(q == rows + (v*MAX_OP + MAX_OP-1-index)*PARAMS);
+        assert(q[0] == sizeof(up_data) && q[1] == 165);
+        for (U j=2; j<PARAMS; ++j) assert(!q[j]);
+    }
+    assert(prefetch_params(&test, v, MAX_OP-1, 0, c+4));
+    MUST_FAIL(prefetch_params(&test, v, MAX_OP, 0, c+4));
+    MUST_FAIL(prefetch_params(&test, v, MAX_OP-1, 1, c+4));
+    MUST_FAIL(prefetch_params(&test, v, 2, MAX_OP, c+4));
+    // A matrix too large for the sink is rejected, not truncated.
+    MUST_FAIL(test.matrices[1].rows = PREFETCH_BYTES/164+1; prefetch_params(&test, v, 1535, 0, c+4));
+    MUST_FAIL(test.matrices[1].rows = PREFETCH_BYTES/164; prefetch_params(&test, v, 1535, 0, c+4));
+}
+
 static void prime_layout(void) {
     Engine e = {.hidden=2, .winners=9000};
     Command c[MTP_PREFIX] = {0};
@@ -1115,6 +1180,7 @@ static void prime_layout(void) {
 int main(void) {
     prime_layout();
     router_pool_layout();
+    prefetch_rules();
     overlap_rules();
     Matrix shared_gate = {.kind=66, .depth=1, .width=2048, .rows=512};
     // Only the narrow list rebinds, and only these three projections.
@@ -1131,12 +1197,26 @@ int main(void) {
     assert(uses_router_pool(TRIPLE_NARROW_ROUTER) && !uses_router_pool(narrow));
     assert(narrow_block(TRIPLE_NARROW_ROUTER, ROUTER3, router, 0) == ROUTER3_BLOCK);
     assert(narrow_block(TRIPLE_NARROW_ROUTER, DENSE3, down, 0) == DENSE3_BLOCK);
-    for (U v=0; v<LISTS; ++v) if (v != narrow && v != TRIPLE_NARROW_ROUTER)
+    // The split list differs from it only in both mixer down shapes.
+    const U split = TRIPLE_NARROW_SPLIT;
+    assert(narrow_block(split, DENSE3, down, 0) == DENSE3_SPLIT);
+    assert(narrow_block(split, DENSE3, (Matrix){.kind=66, .depth=1, .width=8192, .rows=256}, 0) == DENSE3_SPLIT);
+    assert(narrow_block(split, DENSE3, shared_gate, 1) == DENSE3_BLOCK);
+    assert(narrow_block(split, DENSE3, shared_gate, 0) == DENSE3);
+    assert(narrow_block(split, ROUTER3, router, 0) == ROUTER3_BLOCK);
+    assert(narrow_block(split, TILE3_PLANES_BLOCK, down, 0) == TILE3_PLANES_BLOCK);
+    // The prefetch list keeps all three rebindings of the narrow list.
+    assert(narrow_block(TRIPLE_PREFETCH, DENSE3, down, 0) == DENSE3_BLOCK);
+    assert(narrow_block(TRIPLE_PREFETCH, DENSE3, shared_gate, 1) == DENSE3_BLOCK);
+    assert(narrow_block(TRIPLE_PREFETCH, ROUTER3, router, 0) == ROUTER3_BLOCK);
+    assert(narrow_block(TRIPLE_PREFETCH, DENSE3, shared_gate, 0) == DENSE3);
+    for (U v=0; v<LISTS; ++v) if (!uses_narrow(v))
         assert(narrow_block(v, DENSE3, down, 1) == DENSE3 && narrow_block(v, ROUTER3, router, 0) == ROUTER3);
     U level = 0;
     const Command joined[2] = {{.op=16, .p={1000, 20000, 2048, 256, 3, 1}},
                                {.op=16, .p={1000, 30000, 2048, 512, 3, 66, [29]=1}}};
     assert(join_level(narrow, joined, 1, &level) && !level);
+    assert(join_level(split, joined, 1, &level) && !level);
     assert(extra_shape(1, shared_gate) && !extra_shape(2, shared_gate));
     assert(extra_shape(2, (Matrix){.kind=66, .depth=1, .width=4096, .rows=2048}));
     assert(!extra_shape(3, shared_gate));
@@ -1166,11 +1246,11 @@ int main(void) {
         U expected = (v == QUAD_DELTA || v == QUAD_BOTH ||
                       v == TRACE_QUAD_BOTH || v == TRACE_QUAD_DELTA) ? 4 :
                      (v >= TRIPLE_BASE && v <= TRACE_TRIPLE_BOTH) ||
-                     (v >= TRIPLE_GU2 && v <= TRIPLE_NARROW_ROUTER) ? 3 : 0;
+                     (v >= TRIPLE_GU2 && v <= TRIPLE_PREFETCH) ? 3 : 0;
         assert(delta16_width(v) == expected);
         assert(uses_fixed_delta(v) == (v == TRIPLE_QKV_DELTA || v == TRACE_QKV_DELTA ||
-                                       v == TRIPLE_DELTA_MIXER || v == TRACE_DELTA_MIXER || v == TRIPLE_GU_WG32 || (v >= TRIPLE_DM_QKV_FIXED && v <= TRIPLE_NARROW_ROUTER)));
-        int qkv = (v >= TRIPLE_QKV_READS && v <= TRIPLE_NARROW_ROUTER) ||
+                                       v == TRIPLE_DELTA_MIXER || v == TRACE_DELTA_MIXER || v == TRIPLE_GU_WG32 || (v >= TRIPLE_DM_QKV_FIXED && v <= TRIPLE_PREFETCH)));
+        int qkv = (v >= TRIPLE_QKV_READS && v <= TRIPLE_PREFETCH) ||
                   uses_fixed_delta(v) || v == TRIPLE_QKV_PLANES || v == TRACE_QKV_PLANES ||
                   v == TRIPLE_QKV_TILE || v == TRACE_QKV_TILE ||
                   v == TRIPLE_GU2_BLOCK || v == TRACE_GU2_BLOCK;
@@ -1221,7 +1301,7 @@ int main(void) {
         assert(is_trace(v) == (v == TRACE_SIBLINGS || v == TRACE_FIXED || v == TRACE_DOWN4));
         mixed_rejections(v, 3);
     }
-    for (U v=TRIPLE_SELECTIVE; v<= TRIPLE_NARROW_ROUTER; ++v) {
+    for (U v=TRIPLE_SELECTIVE; v<= TRIPLE_PREFETCH; ++v) {
         assert(triple_mode(v) == TRIPLE_FUSED3 && !is_fixed(v));
         assert(is_trace(v) == (v == TRACE_SELECTIVE || v == TRACE_SELECTIVE4 ||
                                v == TRACE_QKV_PLANES || v == TRACE_QKV_TILE || v == TRACE_GU2_BLOCK ||

@@ -3,7 +3,9 @@
     "52949097747": "Repeat of the KV comparison, already covered by PR 129",
     "52955960900": "Ideal-input verification, repeated by run 52956911310",
     "52959845146": "Known-token replay of expert reuse",
-    "53233809494": "Long prompt test, listed under long_runs"
+    "53233809494": "Long prompt test, listed under long_runs",
+    "53237359186": "Long prompt test, listed under long_runs",
+    "52802251841": "llama.cpp, listed under other_engines"
   },
   "long_runs": [
     {
@@ -13,11 +15,88 @@
       "configuration": "overlap",
       "prompt_tokens": 1000,
       "decode_tokens": 256,
-      "prefill_tok_s": [44.16344, 44.2257, 44.14272],
-      "first_token_s": [22.679, 22.64, 22.67],
-      "decode_tok_s": [28.1151, 28.28407, 28.50198],
+      "prefill_tok_s": [
+        44.16344,
+        44.2257,
+        44.14272
+      ],
+      "first_token_s": [
+        22.679,
+        22.64,
+        22.67
+      ],
+      "decode_tok_s": [
+        28.1151,
+        28.28407,
+        28.50198
+      ],
+      "total_s": [
+        31.785,
+        31.691,
+        31.652
+      ],
+      "section_tok_s": [
+        26.36964,
+        29.70342,
+        28.13096,
+        28.98924
+      ],
       "proposals": 202,
       "accepted": 153
+    },
+    {
+      "pr": 219,
+      "run": 53237359186,
+      "date": "2027-01-02",
+      "configuration": "overlap",
+      "prompt_tokens": 1000,
+      "decode_tokens": 256,
+      "prefill_tok_s": [
+        49.86537,
+        49.3711,
+        49.39713
+      ],
+      "first_token_s": [
+        20.088,
+        20.283,
+        20.26
+      ],
+      "decode_tok_s": [
+        28.2565,
+        29.06871,
+        28.90945
+      ],
+      "total_s": [
+        29.148,
+        29.09,
+        29.115
+      ],
+      "section_tok_s": [
+        27.27044,
+        29.92213,
+        28.84918,
+        29.84425
+      ],
+      "proposals": 202,
+      "accepted": 153
+    }
+  ],
+  "other_engines": [
+    {
+      "name": "llama.cpp, Vulkan",
+      "run": 52802251841,
+      "generation_tok_s": 14.43096,
+      "prompt_tok_s": 120.59323,
+      "short_prompt_tok_s": 102.14953,
+      "prompt_tokens": 512
+    },
+    {
+      "name": "llama.cpp, 6 CPU threads",
+      "run": 52802251841,
+      "generation_tok_s": 7.41335,
+      "prompt_tok_s": 16.10281,
+      "short_prompt_tok_s": 18.77664,
+      "prompt_tokens": 512
     }
   ],
   "versions": [
@@ -705,6 +784,32 @@
       "protocol": "B3",
       "panel": "mtp",
       "arm": "narrow_mtp"
+    },
+    {
+      "pr": 220,
+      "runs": [
+        53238270440,
+        53238359834
+      ],
+      "title": "Block reads and router pool together",
+      "note": "First test of the two changes together, over two sessions. The combination won only 6 of 12 paired comparisons against block reads alone, so it shows no clear gain. The version with block reads alone stays our reference.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp",
+      "arm": "narrow_router_mtp"
+    },
+    {
+      "pr": 218,
+      "runs": [
+        53240972512,
+        53241015428
+      ],
+      "title": "Mixer rows split by position",
+      "note": "Each of the three checked positions runs in its own GPU thread for one group of matrices. It won only 6 of 12 paired comparisons against the reference, so it shows no gain and stays off. The reference is block reads alone.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp",
+      "arm": "narrow_split_mtp"
     }
   ]
 }

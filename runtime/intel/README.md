@@ -675,6 +675,57 @@ checks that on the CPU. No device has run these kernels yet, so there is no
 timing. The hosted build prints the load messages of all four kernels. A
 gain needs fewer gathers than the control in the inner loop and no spills.
 
+### One subgroup per position for mixer down
+
+Mixer down is the only one of these projections that launches alone: the
+router and the shared gate and up already overlap each other and fill the
+hardware threads. The three positions of a row are separate outputs with
+separate sums, so they can run in different threads without any exchange
+of values. The opt-in `narrow_split` list is the `narrow_block` list with
+`dense3_split` on the 81 mixer down projections. Its grid has three Z
+layers, one per position, so 780 subgroups run instead of 260. Each one
+reads one input vector and repeats, for its position, the multiply-adds,
+scale order and reduction of `dense3`. The outputs are bitwise identical,
+and `tests/test_intel_narrow.py` also checks that seven injected faults
+are caught.
+
+The cost is that every subgroup unpacks the row again, so a launch
+requests each weight three times and decodes it three times. The kernel
+can only win if the 260 threads of the control leave execution units idle
+while they wait for loads. No device has run it. A split of a row by
+column blocks is not implemented: the scales must be applied in block
+order by one thread, and handing it the block sums of the other threads
+moves more bytes through shared local memory than the row has weights.
+
+## Prefetch of the next fixed matrix
+
+The graph fixes the order of the mixer matrices. Mixer down reads 1.36 MB
+in 260 rows and leaves memory bandwidth unused, and the mixer up matrix of
+1,343,488 bytes is always the next projection. Mixer up cannot start
+earlier, because it consumes the result of mixer down. Its weights can.
+
+The opt-in `prefetch` list (91) is the `narrow_block` list with one more
+launch beside each of the 81 mixer down projections, with no barrier
+between them. `prefetch_lines` loads one byte of every 64-byte line of the
+mixer up matrix in the pool, in 165 SIMD16 subgroups with eight loads per
+lane. It adds the bytes and stores the sums in a private sink of 128 KiB,
+so the compiler keeps the loads. It reads no activation and writes nothing
+in the arena, so every result is bitwise identical by construction.
+`tests/test_intel_prefetch.py` checks on the CPU that each line of the
+matrix is loaded, that no load or store leaves its buffer, and that a
+mixer pair gives the same arena with and without the prefetch.
+`tests/prefetch_record.c` records the list with driver stubs: it is the
+narrow list, with the same barriers, plus the 81 launches.
+
+No device has run this list, so there is no timing. A gain needs three
+things that only the device can show: the loaded lines must stay in the L3
+cache across the barriers before mixer up, the extra launch must cost less
+than the read time it saves, and mixer down must not slow down. The driver
+programs each barrier to flush the HDC pipeline and the untyped data port,
+and does not request an L3 flush. The size of the L3 cache is not recorded
+here. The driver reads it from the kernel at run time, and
+`zeDeviceGetCacheProperties` reports it.
+
 ## Long contexts
 
 TG64 holds 65 context positions. `Target::load_context`, `Draft::load_context`

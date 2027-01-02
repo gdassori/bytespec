@@ -105,6 +105,12 @@ def long_runs(curated):
             for r in curated.get("long_runs", [])]
 
 
+def other_engines(curated):
+    """Results of other programs, entered by hand from their own benchmark output."""
+    return [{**{k: v for k, v in r.items() if k != "run"}, "url": f"{PRIVATE}/actions/runs/{r['run']}"}
+            for r in curated.get("other_engines", [])]
+
+
 def build(records, output):
     loaded = {int(p.stem): json.loads(p.read_text(encoding="utf-8")) for p in records.glob("*.json")}
     curated = json.loads((ROOT / "versions.json").read_text(encoding="utf-8"))
@@ -112,9 +118,8 @@ def build(records, output):
     if not entries:
         raise ValueError("No measurements to publish")
     shutil.copytree(ROOT / "web", output, dirs_exist_ok=True)
-    (output / "data.json").write_text(json.dumps({"versions": entries, "long_runs": long_runs(curated)},
-                                                     separators=(",", ":")),
-                                      encoding="utf-8")
+    data = {"versions": entries, "long_runs": long_runs(curated), "other_engines": other_engines(curated)}
+    (output / "data.json").write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
     print(f"{len(entries)} versions, latest {entries[-1]['tok_s']:.2f} tok/s")
     return entries
 

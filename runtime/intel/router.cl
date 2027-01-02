@@ -134,3 +134,26 @@ kernel void router3_block(global float *a, global const uint *p, global const uc
         out[2*p[3]] = r2;
     }
 }
+
+// Opt-in B3 candidate: bring a packed matrix into the cache before the
+// kernel that reads it starts. It runs beside a kernel with few rows and
+// loads one byte of every 64-byte line: offsets 0, 64 and so on, then the
+// last byte, which covers the final line of a matrix that starts off a
+// line boundary. Each lane issues eight loads. p[0] is the size of the
+// matrix in bytes and p[1] the number of groups. The sums go to a sink of
+// sixteen words per group that no other kernel reads. The stores keep the
+// loads alive, and no result depends on them.
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(16, 1, 1)))
+kernel void prefetch_lines(global uint *sink, global const uint *p, global const uchar *w) {
+    const uint bytes = p[0], g = get_group_id(0), lane = get_sub_group_local_id();
+    // At most 2,048 groups: the sink holds that many, and 16 MiB need one more.
+    if (!bytes || p[1] > 2048u || p[1] != ((bytes-1)/64 + 129)/128 ||
+        g >= p[1] || get_group_id(1) || get_group_id(2)) return;
+    uint sum = 0;
+    #pragma unroll 8
+    for (uint i = 0; i < 8; ++i) {
+        const uint at = 64u*(16u*(8u*g + i) + lane);
+        sum += w[at < bytes ? at : bytes-1];
+    }
+    sink[16u*g + lane] = sum;
+}

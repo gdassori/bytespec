@@ -19,7 +19,7 @@ enum { ARENA = 66u*1024*1024, FRAME = 3456, HIDDEN = 8192, VOCAB = 248320,
        GROUP_DOWN4 = 110, GROUP_GU2_BLOCK = 111, MAT8_QUAD = 112,
        DELTA16_B3 = 113, TILE3_PLANES_BLOCK = 114, GROUP_GU_WG32 = 115, QKV4_ADJACENT = 116, QKV4_STRIPED = 117,
        QKV2_S3072 = 118, QKV2_S6144 = 119, MIX_S2048 = 120, MIX_S4096 = 121, GROUP_GU_S256 = 122,
-       DENSE3_BLOCK = 123, ROUTER3_BLOCK = 124, MTP_KV_PRIME_KERNEL = 127, KERNELS = MTP_KV_PRIME_KERNEL,
+       DENSE3_BLOCK = 123, ROUTER3_BLOCK = 124, DENSE3_SPLIT = 125, PREFETCH_LINES = 126, MTP_KV_PRIME_KERNEL = 127, KERNELS = MTP_KV_PRIME_KERNEL,
        SIGNED_LIMIT = 1536u*1024*1024,
        LAYERS = 40, ROUTE_WORDS = 64*LAYERS,
        SLOTS = 65, MAX_CONTEXT = 2048, ROW_FLOATS = HIDDEN + 2*512*LAYERS,
@@ -46,7 +46,8 @@ enum { BASELINE, PAIRED, TUNED, HALF_INPUT, KV16, RESTORE_SHARED, RESTORE_MIXER,
        TRIPLE_QKV2_S3072, TRIPLE_QKV2_S6144, TRIPLE_MIX_S2048, TRIPLE_MIX_S4096,
        TRIPLE_QGU_BLOCK, TRIPLE_QGU_S256, TRIPLE_JOIN_SHARED, TRIPLE_JOIN_ALL,
        TRIPLE_POOL_UP, TRIPLE_POOL_BOTH, TRIPLE_POOL_SHARED, TRIPLE_POOL_SSM,
-       TRIPLE_OVERLAP, TRIPLE_OVERLAP_ONCE, TRIPLE_POOL_ROUTER, TRIPLE_NARROW_BLOCK, TRIPLE_NARROW_ROUTER, LISTS,
+       TRIPLE_OVERLAP, TRIPLE_OVERLAP_ONCE, TRIPLE_POOL_ROUTER, TRIPLE_NARROW_BLOCK, TRIPLE_NARROW_ROUTER,
+       TRIPLE_NARROW_SPLIT, TRIPLE_PREFETCH, LISTS,
        MTP_FULL = LISTS, MTP_PRIME, MTP_QUAD_FULL, MTP_QUAD_PRIME, MTP_POOL_FULL, MTP_POOL_PRIME,
        MTP_POOL_KV_PRIME, HEADLESS, ALL_LISTS };
 enum { MTP_PREFIX = 12, MTP_COMMANDS = 41, MTP_ROW = 1280, MTP_ROWS = 40960,
@@ -80,12 +81,12 @@ static int is_triple_trace(U variant) {
 
 static int is_triple(U variant) {
     return (variant >= TRIPLE_BASE && variant <= TRACE_TRIPLE_BOTH) ||
-           (variant >= TRIPLE_GU2 && variant <= TRIPLE_NARROW_ROUTER);
+           (variant >= TRIPLE_GU2 && variant <= TRIPLE_PREFETCH);
 }
 
 static int is_down4(U variant) {
     return variant == TRIPLE_DOWN4 || variant == TRACE_DOWN4 ||
-           (variant >= TRIPLE_SELECTIVE4 && variant <= TRIPLE_NARROW_ROUTER);
+           (variant >= TRIPLE_SELECTIVE4 && variant <= TRIPLE_PREFETCH);
 }
 
 static int is_fixed(U variant) {
@@ -93,13 +94,13 @@ static int is_fixed(U variant) {
 }
 
 static int is_selective(U variant) {
-    return variant >= TRIPLE_SELECTIVE && variant <= TRIPLE_NARROW_ROUTER;
+    return variant >= TRIPLE_SELECTIVE && variant <= TRIPLE_PREFETCH;
 }
 
 static int uses_fixed_delta(U variant) {
     return variant == TRIPLE_QKV_DELTA || variant == TRACE_QKV_DELTA ||
            variant == TRIPLE_DELTA_MIXER || variant == TRACE_DELTA_MIXER ||
-           variant == TRIPLE_GU_WG32 || (variant >= TRIPLE_DM_QKV_FIXED && variant <= TRIPLE_NARROW_ROUTER);
+           variant == TRIPLE_GU_WG32 || (variant >= TRIPLE_DM_QKV_FIXED && variant <= TRIPLE_PREFETCH);
 }
 
 static int is_block_gate_up(U variant) {
@@ -155,6 +156,7 @@ typedef struct {
     Matrix matrices[MAX_MAT];
     void *signed_weights[MAX_MAT];
     unsigned char *mix_pool, *extra_pool, *router_pool;
+    U *prefetch_sink;
     void *pooled[MAX_MAT];
     U count, ordinal, hidden, winners, cursor, chosen, last_target, verifying, dispatches[ALL_LISTS];
     U mtp_perm, mtp_scores, mtp_updates, mtp_last_update, mtp_quad;
@@ -331,6 +333,8 @@ static ze_kernel_handle_t get_kernel(Engine *e, U op) {
         else if (op == MAT8_QUAD) strcpy(name, "mat8_quad");
         else if (op == DENSE3_BLOCK) strcpy(name, "dense3_block");
         else if (op == ROUTER3_BLOCK) strcpy(name, "router3_block");
+        else if (op == DENSE3_SPLIT) strcpy(name, "dense3_split");
+        else if (op == PREFETCH_LINES) strcpy(name, "prefetch_lines");
         else if (op == MTP_KV_PRIME_KERNEL) strcpy(name, "mtp_kv_prime");
         else if (op >= MAT_BASE) snprintf(name, sizeof(name), "mat%u", op-MAT_BASE);
         else snprintf(name, sizeof(name), "op%u", op);
@@ -506,7 +510,7 @@ static int ssm_qkv(U width, U rows) {
 static U selective_tile(U variant, U width, U rows) {
     const int mixer_reads = variant == TRIPLE_MIXER_READS || variant == TRACE_MIXER_READS ||
                             variant == TRIPLE_DELTA_MIXER || variant == TRACE_DELTA_MIXER ||
-           variant == TRIPLE_GU_WG32 || (variant >= TRIPLE_DM_QKV_FIXED && variant <= TRIPLE_NARROW_ROUTER);
+           variant == TRIPLE_GU_WG32 || (variant >= TRIPLE_DM_QKV_FIXED && variant <= TRIPLE_PREFETCH);
     if (mixer_up(width, rows)) {
         if (variant == TRIPLE_MIX_S2048) return MIX_S2048;
         if (variant == TRIPLE_MIX_S4096) return MIX_S4096;
@@ -515,7 +519,7 @@ static U selective_tile(U variant, U width, U rows) {
     if (ssm_qkv(width, rows)) {
         if (variant == TRIPLE_QKV2_S3072 || variant == TRIPLE_MIX_S2048 || variant == TRIPLE_MIX_S4096 ||
             variant == TRIPLE_QGU_BLOCK || variant == TRIPLE_QGU_S256 ||
-            (variant >= TRIPLE_JOIN_SHARED && variant <= TRIPLE_NARROW_ROUTER)) return QKV2_S3072;
+            (variant >= TRIPLE_JOIN_SHARED && variant <= TRIPLE_PREFETCH)) return QKV2_S3072;
         if (variant == TRIPLE_QKV2_S6144) return QKV2_S6144;
         if (variant == TRIPLE_QKV4_ADJACENT) return QKV4_ADJACENT;
         if (variant == TRIPLE_QKV4_STRIPED) return QKV4_STRIPED;
@@ -677,19 +681,67 @@ static int mixer_down(Matrix m) {
 // shared gate/up and binary16 router kernels. Grids and weights stay.
 // `shared` is the recorder tag of the shared expert projections.
 static int uses_narrow(U variant) {
-    return variant == TRIPLE_NARROW_BLOCK || variant == TRIPLE_NARROW_ROUTER;
+    return variant == TRIPLE_NARROW_BLOCK || variant == TRIPLE_NARROW_ROUTER ||
+           variant == TRIPLE_NARROW_SPLIT || variant == TRIPLE_PREFETCH;
 }
 
 static int uses_router_pool(U variant) {
     return variant == TRIPLE_POOL_ROUTER || variant == TRIPLE_NARROW_ROUTER;
 }
 
+// The split list is the narrow list with one subgroup per position of
+// each mixer down row. Only that projection launches alone.
 static U narrow_block(U variant, U op, Matrix m, int shared) {
     if (!uses_narrow(variant)) return op;
     if (op == ROUTER3 && m.kind == 1) return ROUTER3_BLOCK;
-    if (op == DENSE3 && (mixer_down(m) || (shared && m.width == 2048 && m.rows == 512)))
-        return DENSE3_BLOCK;
+    if (op == DENSE3 && mixer_down(m))
+        return variant == TRIPLE_NARROW_SPLIT ? DENSE3_SPLIT : DENSE3_BLOCK;
+    if (op == DENSE3 && shared && m.width == 2048 && m.rows == 512) return DENSE3_BLOCK;
     return op;
+}
+
+// The prefetch list is the narrow list with one more launch beside every
+// mixer down. That launch loads one byte of each 64-byte line of the mixer
+// up matrix that follows, while mixer down leaves memory bandwidth unused.
+// It writes only to its own sink, so it depends on no other command.
+enum { PREFETCH_LINE = 64, PREFETCH_LOADS = 8, PREFETCH_GROUPS = 2048,
+       PREFETCH_BYTES = 16u*1024*1024 };
+
+// One SIMD16 subgroup per group, PREFETCH_LOADS loads per lane. The load
+// after the last line start is the last byte of the matrix.
+static U prefetch_groups(size_t bytes) {
+    if (!bytes || bytes > PREFETCH_BYTES) fail("Invalid prefetch size");
+    const U loads = (U)((bytes-1)/PREFETCH_LINE) + 2, group = 16*PREFETCH_LOADS;
+    return (loads + group-1) / group;
+}
+
+// The mixer up projection to prefetch beside command `i`, or NULL. Between
+// a mixer down and its mixer up the graph has only the input transform.
+static const Command *prefetch_target(const Engine *e, U variant, U count,
+                                      const Command *commands, U i) {
+    const Command *c = commands+i;
+    if (variant != TRIPLE_PREFETCH || c->op != 16 || c->weight >= e->count ||
+        e->matrices[c->weight].kind != 66 || !mixer_down(e->matrices[c->weight])) return NULL;
+    if (count < 4 || i >= count-3 || c[1].op != 1 || c[2].op != 4 || c[3].op != 16 ||
+        c[3].weight >= e->count) fail("Missing prefetch target");
+    const Matrix m = e->matrices[c[3].weight];
+    if (m.kind != 66 || !mixer_up(m.width, m.rows) || m.depth != 1 ||
+        m.stride != packed_row_bytes(66, m.width) || !e->pooled[c[3].weight])
+        fail("Invalid prefetch target");
+    return c+3;
+}
+
+// Parameters of prefetch `index`: the size of the matrix and the launch
+// grid. They use the rows above the program, which no command owns.
+static U *prefetch_params(Engine *e, U variant, U count, U index, const Command *target) {
+    if (index >= MAX_OP || count > MAX_OP-1-index) fail("No room for prefetch parameters");
+    const Matrix m = e->matrices[target->weight];
+    U *q = e->params + (variant*MAX_OP + MAX_OP-1-index)*PARAMS;
+    memset(q, 0, PARAMS*sizeof(U));
+    q[0] = m.rows*m.stride;
+    q[1] = prefetch_groups((size_t)m.rows*m.stride);
+    if (q[1] > PREFETCH_GROUPS) fail("Invalid prefetch size");
+    return q;
 }
 
 static void prepare_mix_pool(Engine *e, U n, const Command *commands) {
@@ -835,7 +887,7 @@ static int accesses_conflict(const Access *a, const Access *b) {
 enum { LEVEL = 8 };
 static int join_level(U variant, const Command *commands, U i, U *first) {
     const Command *c = commands+i;
-    if (variant < TRIPLE_OVERLAP || variant > TRIPLE_NARROW_ROUTER || !i ||
+    if (variant < TRIPLE_OVERLAP || variant > TRIPLE_PREFETCH || !i ||
         (!c->p[29] && !c->p[31])) {
         *first = i;
         return 0;
@@ -910,7 +962,7 @@ static U record_list(Engine *e, U variant, U keep, U count, const Command *comma
     const int folded = (specialized && mode != TRIPLE_BASE) || quad_tiled;
     const U expected_tiles = folded ? 123u : 0u;
     U delta_count = 0, dense_count = 0, tile_count = 0, routers[2] = {0};
-    U joined = 0, level = 0, narrowed = 0;
+    U joined = 0, level = 0, narrowed = 0, split = 0, prefetched = 0;
     U qkv_count = 0, mixer_count = 0, block_count = 0;
     U fused = 0, grouped = 0, projected = 0, selection = 0;
     U *members = NULL;
@@ -1019,10 +1071,10 @@ static U record_list(Engine *e, U variant, U keep, U count, const Command *comma
                     fail("Missing half input producer");
             }
             data = op == DENSE3_SIGNED || planar_tile3(op) ? e->signed_weights[cmd->weight] : m.data;
-            if ((variant >= TRIPLE_POOL_UP && variant <= TRIPLE_NARROW_ROUTER) && m.kind == 66 &&
+            if ((variant >= TRIPLE_POOL_UP && variant <= TRIPLE_PREFETCH) && m.kind == 66 &&
                 (mixer_up(m.width, m.rows) || (variant >= TRIPLE_POOL_BOTH && mixer_down(m))))
                 data = e->pooled[cmd->weight];
-            if ((variant >= TRIPLE_POOL_SHARED && variant <= TRIPLE_NARROW_ROUTER) &&
+            if ((variant >= TRIPLE_POOL_SHARED && variant <= TRIPLE_PREFETCH) &&
                 (cmd->p[30] == 1 || (variant >= TRIPLE_POOL_SSM && cmd->p[30] == 2))) {
                 if (!extra_shape(cmd->p[30], m) || op != DENSE3) fail("Unexpected pool binding");
                 data = e->pooled[cmd->weight];
@@ -1034,6 +1086,7 @@ static U record_list(Engine *e, U variant, U keep, U count, const Command *comma
             if (!data) fail("Missing projection data");
             const U narrow_op = narrow_block(variant, op, m, cmd->p[30] == 1);
             narrowed += narrow_op != op;
+            split += narrow_op == DENSE3_SPLIT;
             op = narrow_op;
             p[6] = m.stride;
             p[11] = m.depth;
@@ -1044,6 +1097,7 @@ static U record_list(Engine *e, U variant, U keep, U count, const Command *comma
                 groups = (ze_group_count_t){12288/8, 1, 1};
             else if (tiled_triple(op) || op == TILE4) groups = tile_grid(m.rows);
             if (op == GROUP_DOWN2 || op == GROUP_DOWN4) multirow_down_grid(&groups, batch, m, op);
+            if (op == DENSE3_SPLIT) groups.groupCountZ = 3;
         } else if (op == 4 && p[7]) {
             if (variant != HALF_INPUT || p[7] != 1 || i+1 >= count ||
                 (cmd[1].op != DENSE66 && cmd[1].op != WIDE66) || !cmd[1].p[13])
@@ -1080,15 +1134,28 @@ static U record_list(Engine *e, U variant, U keep, U count, const Command *comma
             if (!join) ZE(zeCommandListAppendBarrier(headless, NULL, 0, NULL));
             ZE(zeCommandListAppendLaunchKernel(headless, kernel, &groups, NULL, 0, NULL));
         }
+        const Command *target = prefetch_target(e, variant, count, commands, i);
+        if (target) {
+            // No barrier: the prefetch runs in the level of mixer down.
+            U *q = prefetch_params(e, variant, count, prefetched++, target);
+            kernel = bind_kernel(e, PREFETCH_LINES, q, e->pooled[target->weight]);
+            ZE(zeKernelSetArgumentValue(kernel, 0, sizeof(e->prefetch_sink), &e->prefetch_sink));
+            groups = (ze_group_count_t){q[1], 1, 1};
+            ZE(zeCommandListAppendLaunchKernel(list, kernel, &groups, NULL, 0, NULL));
+        }
     }
-    if (variant >= TRIPLE_JOIN_SHARED && variant <= TRIPLE_NARROW_ROUTER) {
+    if (variant >= TRIPLE_JOIN_SHARED && variant <= TRIPLE_PREFETCH) {
         if (!joined) fail("Empty sibling experiment");
         fprintf(stderr, "variant=%u joined_barriers=%u\n", variant, joined);
     }
     // Each layer has a router, two mixers and a shared gate and up.
     // The output head adds one mixer.
-    if (narrowed != (uses_narrow(variant) ? 5u*LAYERS+1 : 0u))
+    if (narrowed != (uses_narrow(variant) ? 5u*LAYERS+1 : 0u) ||
+        split != (variant == TRIPLE_NARROW_SPLIT ? 2u*LAYERS+1 : 0u))
         fail("Incomplete narrow schedule");
+    // Every mixer down has its mixer up as the next projection.
+    if (prefetched != (variant == TRIPLE_PREFETCH ? 2u*LAYERS+1 : 0u))
+        fail("Incomplete prefetch schedule");
     if (reuse && projected != LAYERS) fail("Incomplete grouped expert schedule");
     if (delta_width && delta_count != 30) fail("Incomplete SIMD16 recurrence schedule");
     if (specialized && (dense_count != 415 || tile_count != expected_tiles ||
@@ -1131,15 +1198,17 @@ static void cache_projections(Engine *e, U variant, U count, const Command *comm
 }
 
 static U record_target(Engine *e, U variant, U keep, U count, const Command *commands) {
-    if (!e || !commands || variant >= LISTS || count < 2 || count > MAX_OP ||
-        commands[0].op != EMBED || commands[count-1].op != WINNER ||
+    if (!e || !commands || variant >= LISTS ||
+        count < 2 || count > MAX_OP || commands[0].op != EMBED || commands[count-1].op != WINNER ||
         e->lists[variant] || e->lists[MTP_FULL] || e->lists[MTP_PRIME]) fail("Invalid graph");
     cache_projections(e, variant, count, commands);
-    if (variant >= TRIPLE_POOL_UP && variant <= TRIPLE_NARROW_ROUTER)
+    if (variant >= TRIPLE_POOL_UP && variant <= TRIPLE_PREFETCH)
         prepare_mix_pool(e, count, commands);
-    if (variant >= TRIPLE_POOL_SHARED && variant <= TRIPLE_NARROW_ROUTER)
+    if (variant >= TRIPLE_POOL_SHARED && variant <= TRIPLE_PREFETCH)
         prepare_extra_pool(e, count, commands);
     if (uses_router_pool(variant)) prepare_router_pool(e, count, commands);
+    if (variant == TRIPLE_PREFETCH && !e->prefetch_sink)
+        e->prefetch_sink = shared(e, PREFETCH_GROUPS*16*sizeof(U));
     return record_list(e, variant, keep, count, commands);
 }
 
@@ -1565,6 +1634,7 @@ void bs_destroy(Engine *e) {
     if (e->mtp_pool) ZE(zeMemFree(e->ctx, e->mtp_pool));
     if (e->extra_pool) ZE(zeMemFree(e->ctx, e->extra_pool));
     if (e->mix_pool) ZE(zeMemFree(e->ctx, e->mix_pool));
+    if (e->prefetch_sink) ZE(zeMemFree(e->ctx, e->prefetch_sink));
     ZE(zeMemFree(e->ctx, e->arena));
     ZE(zeMemFree(e->ctx, e->frames));
     ZE(zeMemFree(e->ctx, e->params));
