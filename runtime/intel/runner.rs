@@ -87,7 +87,7 @@ fn milestone(root: &std::path::Path, prompt: &[u32], prompt_sha256: &str) -> io:
     let mut first = None;
     for trial in 0..3 {
         eprintln!("milestone trial {trial}");
-        let run = session.generate(&mut model.gather, F, prompt, DECODE).map_err(|_| invalid())?;
+        let run = session.generate(&mut model.gather, Qkv::Overlap, prompt, DECODE).map_err(|_| invalid())?;
         if let Err(reason) = milestone::check(&run, &reference, first.as_ref(), target.top_k as usize) {
             eprintln!("milestone trial {trial}: {reason}");
             return Err(invalid());
