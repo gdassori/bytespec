@@ -107,6 +107,13 @@ pub fn records(trial: usize, run: &Run, output_sha256: &str, peak_rss_bytes: u64
     out
 }
 
+/// The 257 generated token IDs, so that the text can be read after the run.
+/// Every checked trial returns the same ones.
+pub fn output_record(run: &Run) -> String {
+    let ids: Vec<_> = std::iter::once(run.first).chain(run.tokens.iter().copied()).map(|id| id.to_string()).collect();
+    format!("output tokens={} ids={}\n", ids.len(), ids.join(","))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -144,6 +151,13 @@ mod tests {
         assert!(prompt(&bytes[..3996]).is_err() && prompt(&bytes[..3999]).is_err());
         bytes.extend([0; 4]);
         assert!(prompt(&bytes).is_err() && prompt(&[]).is_err());
+    }
+
+    #[test]
+    fn output_lists_every_generated_token() {
+        let text = output_record(&run(&[3]));
+        let ids = text.strip_prefix("output tokens=257 ids=999,1000,").unwrap().strip_suffix(",1255\n").unwrap();
+        assert_eq!(ids.split(',').count(), 254);
     }
 
     #[test]
