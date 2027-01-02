@@ -116,14 +116,15 @@ pub fn check_chat(runs: &[Run], rounds: &[Vec<u32>], winners: &[u32], earlier: O
 
 /// One line per message: the tokens that were new, with the last one of the
 /// previous answer, the wait for the first token and the decode speed.
-pub fn chat_records(trial: usize, runs: &[Run], rounds: &[Vec<u32>]) -> String {
+/// `name` is the record name: `chat`, or `best_chat` with every opt-in path.
+pub fn chat_records(name: &str, trial: usize, runs: &[Run], rounds: &[Vec<u32>]) -> String {
     let (mut out, mut context) = (String::new(), 0);
     for (i, (run, round)) in runs.iter().zip(rounds).enumerate() {
         context += round.len();
         let wall = run.elapsed_ns + run.warm_ns - run.first_token_ns;
         let accepted: usize = run.steps.iter().map(|s| s.committed - 1).sum();
         let proposed: usize = run.steps.iter().map(|s| s.batch - 1).sum();
-        writeln!(out, "chat trial={trial} message={i} new_tokens={} context={context} first_token_ns={} tokens={CHAT} \
+        writeln!(out, "{name} trial={trial} message={i} new_tokens={} context={context} first_token_ns={} tokens={CHAT} \
                        decode_wall_ns={wall} decode_tok_s={:.5} accepted={accepted} proposed={proposed}",
                  round.len() + usize::from(i > 0), run.reset_ns + run.first_token_ns, rate(CHAT, wall)).unwrap();
         context += CHAT + 1;
@@ -219,6 +220,16 @@ pub fn wide_record(trial: usize, position: usize, run: &Run) -> String {
             run.first_token_ns, run.prefill_queue_ns, rate(PROMPT, run.first_token_ns))
 }
 
+/// One checked trial with every opt-in path at once: wide prompt windows,
+/// the attention kernels for long contexts and copied proposals.
+pub fn best_record(trial: usize, position: usize, run: &Run) -> String {
+    let wall = run.elapsed_ns + run.warm_ns - run.first_token_ns;
+    let blocks = |copied| run.steps.iter().filter(move |s| s.batch == 3 && s.copied == copied).count();
+    format!("best trial={trial} position={position} prefill_wall_ns={} prefill_tok_s={:.5} \
+             decode_wall_ns={wall} decode_tok_s={:.5} copied_blocks={} drafted_blocks={}\n",
+            run.first_token_ns, rate(PROMPT, run.first_token_ns), rate(DECODE, wall), blocks(true), blocks(false))
+}
+
 /// The 257 generated token IDs, so that the text can be read after the run.
 /// Every checked trial returns the same ones.
 pub fn output_record(run: &Run) -> String {
@@ -306,6 +317,15 @@ mod tests {
         assert_eq!(wide_record(2, 3, &run(&[3])),
                    "wide trial=2 position=3 prefill_wall_ns=5000000000 prefill_queue_ns=4000000000 \
                     prefill_tok_s=200.00000\n");
+    }
+
+    #[test]
+    fn best_record_has_both_speeds_and_the_kind_of_each_block() {
+        let mut best = run(&[3]);
+        best.steps[0].copied = true;
+        assert_eq!(best_record(1, 0, &best),
+                   "best trial=1 position=0 prefill_wall_ns=5000000000 prefill_tok_s=200.00000 \
+                    decode_wall_ns=2000000100 decode_tok_s=127.99999 copied_blocks=1 drafted_blocks=84\n");
     }
 
     #[test]
@@ -445,7 +465,7 @@ mod tests {
     #[test]
     fn chat_records_count_the_unread_token() {
         let (runs, rounds, _) = chat(&[3]);
-        let text = chat_records(1, &runs, &rounds);
+        let text = chat_records("chat", 1, &runs, &rounds);
         let lines: Vec<_> = text.lines().collect();
         assert_eq!(lines.len(), 4);
         assert_eq!(lines[0], "chat trial=1 message=0 new_tokens=443 context=443 first_token_ns=5000000050 tokens=128 \

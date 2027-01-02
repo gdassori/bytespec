@@ -121,9 +121,15 @@ fn milestone(root: &std::path::Path, prompt: &[u32], prompt_sha256: &str) -> io:
         // The wide prompt list runs after the control, and before it in the
         // second trial. The other runs keep their positions.
         order.insert(if trial == 1 { 2 } else { 3 }, (false, Qkv::NarrowBlock, true));
+        // All three together always run last, so the others keep their
+        // positions and a slowdown over time counts against them.
+        order.push((true, Qkv::LongAttention, true));
         for (position, (copying, list, wide)) in order.into_iter().enumerate() {
             let long = matches!(list, Qkv::LongAttention);
-            if wide {
+            let best = copying && long && wide;
+            if best {
+                eprintln!("milestone trial {trial}, every opt-in path");
+            } else if wide {
                 eprintln!("milestone trial {trial}, prompt windows of {}", b3::WINDOW);
             } else {
                 eprintln!("milestone trial {trial}, copying {copying}, long attention {long}");
@@ -136,7 +142,7 @@ fn milestone(root: &std::path::Path, prompt: &[u32], prompt_sha256: &str) -> io:
             session.copy = 0;
             let available = guard::available_kib()?;
             match memory.last_mut() {
-                // The wide runs keep the number of samples of the memory record.
+                // These runs keep the number of samples of the memory record.
                 Some(last) if wide => *last = available.min(*last),
                 _ => memory.push(available),
             }
@@ -148,7 +154,9 @@ fn milestone(root: &std::path::Path, prompt: &[u32], prompt_sha256: &str) -> io:
                 eprintln!("milestone trial {trial}: {reason}");
                 return Err(invalid());
             }
-            if wide {
+            if best {
+                text += &milestone::best_record(trial, position, &run);
+            } else if wide {
                 text += &milestone::wide_record(trial, position, &run);
             } else if long {
                 text += &milestone::attention_record(trial, position, &run);
@@ -178,7 +186,8 @@ fn milestone(root: &std::path::Path, prompt: &[u32], prompt_sha256: &str) -> io:
     let mut chat: Option<(Vec<b3::Run>, Vec<u32>)> = None;
     for trial in 0..3 {
         eprintln!("chat trial {trial}");
-        let (runs, transcript) = session.chat(&mut model.gather, &rounds, milestone::CHAT).map_err(|_| invalid())?;
+        let (runs, transcript) = session.chat(&mut model.gather, Qkv::NarrowBlock, &rounds, milestone::CHAT)
+            .map_err(|_| invalid())?;
         memory.push(guard::available_kib()?);
         let winners = match &chat {
             Some((_, winners)) => winners.clone(),
@@ -191,8 +200,26 @@ fn milestone(root: &std::path::Path, prompt: &[u32], prompt_sha256: &str) -> io:
             eprintln!("chat trial {trial}: {reason}");
             return Err(invalid());
         }
-        text += &milestone::chat_records(trial, &runs, &rounds);
+        text += &milestone::chat_records("chat", trial, &runs, &rounds);
         chat.get_or_insert((runs, winners));
+    }
+    // The same chat with every opt-in path. Copying may change the blocks, so
+    // these trials are compared with the serial pass and with each other.
+    let (_, winners) = chat.ok_or_else(invalid)?;
+    let mut earlier: Option<Vec<b3::Run>> = None;
+    (session.copy, session.wide) = (milestone::COPY, true);
+    for trial in 0..3 {
+        eprintln!("chat trial {trial}, every opt-in path");
+        let (runs, _) = session.chat(&mut model.gather, Qkv::LongAttention, &rounds, milestone::CHAT)
+            .map_err(|_| invalid())?;
+        let available = guard::available_kib()?;
+        if let Some(last) = memory.last_mut() { *last = available.min(*last); }
+        if let Err(reason) = milestone::check_chat(&runs, &rounds, &winners, earlier.as_deref()) {
+            eprintln!("chat trial {trial}, every opt-in path: {reason}");
+            return Err(invalid());
+        }
+        text += &milestone::chat_records("best_chat", trial, &runs, &rounds);
+        earlier.get_or_insert(runs);
     }
     text += &milestone::memory_record(memory_before, &memory).ok_or_else(invalid)?;
     guard::finish(&core_guard,&table_guard)?;
