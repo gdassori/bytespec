@@ -645,6 +645,19 @@
       "protocol": "B3",
       "panel": "mtp",
       "arm": "pool_mtp"
+    },
+    {
+      "pr": 213,
+      "runs": [
+        53231937957,
+        53231973901
+      ],
+      "title": "Router weights in one allocation",
+      "note": "The 40 small matrices that choose the experts now share one allocation. This won 10 of 12 paired comparisons and saved about 1.2 ms of checking per verification block, for 40 MiB more memory. It was tested without the draft model pool, so the two gains have not been measured together.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp",
+      "arm": "pool_router"
     }
   ]
 }
