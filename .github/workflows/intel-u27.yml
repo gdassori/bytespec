@@ -142,6 +142,17 @@ jobs:
             "$root/tests/shared_rate_host.c" -lm -o shared_rate_host
           ./shared_rate_host | python3 -c 'import json, sys; r = json.load(sys.stdin); assert len(r["processors"]) == 7 and len(r["results"]) == 9'
           if WRONG_GPU=1 ./shared_rate_host; then exit 1; fi
+          cc -std=c11 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror -pthread \
+            "$root/tests/split_probe_host.c" -lm -o split_probe_host
+          ./split_probe_host > split.txt
+          test "$(grep -c '^rate ' split.txt)" = 28 && test "$(grep -c '^split ' split.txt)" = 28
+          test "$(grep -c '^bits .* differ=0 ' split.txt)" -ge 8 && test "$(grep -c '^handover name=' split.txt)" = 7
+          grep -q '^limit .* events=1 bits_match=1 order=serial ' split.txt
+          WRONG_GPU=1 ./split_probe_host > split.txt
+          grep -q '^bits shape=dense3_signed_2048 input=random order=serial words=768 differ=1 first=5 ' split.txt
+          grep -q '^limit .* bits_match=0 ' split.txt
+          NO_EVENTS=1 ./split_probe_host > split.txt
+          grep -q '^handover_events ok=0' split.txt && test "$(grep -c '^handover name=' split.txt)" = 2
           cc -std=c11 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror -fopenmp \
             -ffunction-sections -fdata-sections -Wl,--gc-sections "$root/tests/wide_record.c" \
             -lm -o wide_record
@@ -236,6 +247,10 @@ jobs:
             "$root/shared_rate.c" target.o -lze_loader -lm -o bytespec-shared-rate
           ldd ./bytespec-shared-rate
           sha256sum ./bytespec-shared-rate
+          cc -std=c11 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror -pthread -Wl,-z,noexecstack \
+            "$root/split_probe.c" target.o -lze_loader -lm -o bytespec-split-probe
+          ldd ./bytespec-split-probe
+          sha256sum ./bytespec-split-probe
           # Keep the larger rollback arena and eight-position list out of the normal worker.
           mkdir verify8
           (
@@ -276,6 +291,12 @@ jobs:
         with:
           name: bytespec-shared-rate-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/intel-target/bytespec-shared-rate
+          if-no-files-found: error
+          retention-days: 3
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: bytespec-split-probe-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/intel-target/bytespec-split-probe
           if-no-files-found: error
           retention-days: 3
       - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
