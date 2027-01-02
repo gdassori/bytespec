@@ -576,6 +576,7 @@
         53215264257
       ],
       "title": "Independent projections without barriers",
+      "milestone": "No barriers",
       "note": "Projections that read the same input and write separate outputs can now overlap. Removing 90 barriers won 10 of 12 paired comparisons and saved about 1.5 ms per verification block.",
       "backend": "gpu",
       "protocol": "B3",
@@ -589,6 +590,7 @@
         53218313144
       ],
       "title": "Mixer weights in one allocation",
+      "milestone": "Weight pool",
       "note": "The weights of both mixers sit in one 2 MiB aligned allocation instead of one allocation per matrix. This won all 12 paired comparisons and saved about 4.7 ms per verification block.",
       "backend": "gpu",
       "protocol": "B3",
@@ -615,6 +617,7 @@
         53224272380
       ],
       "title": "Shared and routed experts run together",
+      "milestone": "Parallel experts",
       "note": "The shared expert now overlaps with the router and the routed experts, which removes 240 more barriers per verification block. It won all 12 paired comparisons. Sharing identical input transforms as well gave no consistent further gain.",
       "backend": "gpu",
       "protocol": "B3",
@@ -640,6 +643,7 @@
         53228886432
       ],
       "title": "Draft model weights in one allocation",
+      "milestone": "Draft pool",
       "note": "The 20 matrices of the draft model now share one allocation too. This won 11 of 12 paired comparisons and saved about 1.5 ms of draft time per verification block. The separate copy takes 941 MiB more memory in this test.",
       "backend": "gpu",
       "protocol": "B3",
@@ -658,6 +662,20 @@
       "protocol": "B3",
       "panel": "mtp",
       "arm": "pool_router"
+    },
+    {
+      "pr": 215,
+      "runs": [
+        53232663998,
+        53232721900
+      ],
+      "title": "Block reads for the small matrices",
+      "milestone": "Narrow block reads",
+      "note": "The mixer output, the shared expert inputs and the router now read their weights in whole blocks, one step ahead of the calculation. This won 11 of 12 paired comparisons and saved about 1.9 ms per verification block. It was tested without the router and draft model pools.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp",
+      "arm": "narrow_block"
     }
   ]
 }

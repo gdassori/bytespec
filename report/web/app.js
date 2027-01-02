@@ -76,11 +76,16 @@ function chart() {
   const labels = [];
   const room = (x, y, w) => labels.every(l => Math.abs(l.x - x) > (l.w + w) / 2 + 10 || Math.abs(l.y - y) > 42);
   [...new Set([last, best, ...shown.map((_, k) => last - k).filter(i => data[i].milestone)])].filter(i => i >= first).forEach(i => {
-    const v = data[i], name = v.milestone || "", w = Math.max(44, name.length * 7), y = Y(v.tok_s) - 22;
+    const v = data[i], name = v.milestone || "", w = Math.max(44, name.length * 7), py = Y(v.tok_s);
     const x = Math.min(W - w / 2, Math.max(left + w / 2, X(i)));
-    const blocked = data.some((o, j) => j >= first && j !== i && Math.abs(X(j) - x) < w / 2 && Y(o.tok_s) < Y(v.tok_s) - 8);
-    if (!room(x, y, w) || (blocked && i !== last && i !== best)) return;
+    const near = data.map((o, j) => j >= first && j !== i && Math.abs(X(j) - x) < w / 2 + 6 ? Y(o.tok_s) : null).filter(q => q !== null);
+    // Above the point if nothing is there, else below it with a short line.
+    const above = near.every(q => q >= py - 8) || i === last || i === best;
+    const below = [44, 66, 88, 110].find(d => py + d < bottom - 6 && near.every(q => q < py + d - 34) && room(x, py + d, w));
+    const y = above && room(x, py - 22, w) ? py - 22 : name && below ? py + below : null;
+    if (y === null) return;
     labels.push({x, y, w});
+    if (y > py) s += `<line class="leader" x1="${X(i)}" x2="${X(i)}" y1="${py + 9}" y2="${y - 30}"/>`;
     s += `<text class="value" x="${x}" y="${y - (name ? 15 : 0)}" text-anchor="middle">${fix(v.tok_s)}</text>${name ? `<text class="name" x="${x}" y="${y}" text-anchor="middle">${esc(name)}</text>` : ""}`;
   });
   const every = Math.ceil((narrow ? 48 : 40) / dx);
@@ -167,7 +172,13 @@ function log() {
     <td class="text"><button type="button" data-jump="${i}">${esc(v.title)}</button>${v.reviewed ? "" : '<span class="tag">Not reviewed</span>'}<small>${esc(v.note)}${controlText(v)}</small></td>
     <td><b>${fix(v.tok_s)}</b></td><td>${v.memory_bytes?.peak_use ? fix(v.memory_bytes.peak_use / 1e9, 1) : ""}</td><td class="left">${esc(v.protocol)}${trials(v) ? ", " + trials(v) : ""}<br>${v.runs.map(r => `<a href="${r.url}">${r.id}</a>`).join("<br>")}</td></tr>`).reverse();
   $("#log").innerHTML = table(["Date, UTC", "PR", "Change", "tok/s", "Peak GB", "Measurement"], rows, [1, 2, 5]);
-  $$("[data-jump]").forEach(b => b.onclick = () => { selected = +b.dataset.jump; setRange("all"); $("#progress").scrollIntoView(); });
+}
+
+function milestones() {
+  const rows = data.map((v, i) => v.milestone ? `<li><div><b>${fix(v.tok_s)}</b><em>tok/s</em><span class="sub">${pr(v)}, ${day(v.date)}</span></div>
+    <div><h3><button type="button" data-jump="${i}">${esc(v.milestone)}</button></h3><p>${esc(v.title === v.milestone ? "" : v.title + ". ")}${esc(v.note)}</p></div></li>` : "").reverse();
+  $("#milestones").hidden = !rows.some(Boolean);
+  $("#milestone-list").innerHTML = rows.join("");
 }
 
 function setRange(value) {
@@ -187,7 +198,8 @@ function exportCSV() {
 fetch("data.json").then(r => { if (!r.ok) throw Error(r.status); return r.json(); }).then(json => {
   data = json.versions; selected = data.length - 1;
   $("#report").hidden = false;
-  stats(); comparison(data.at(-1)); costs(); memory(); log(); chart();
+  stats(); comparison(data.at(-1)); costs(); memory(); milestones(); log(); chart();
+  $$("[data-jump]").forEach(b => b.onclick = () => { selected = +b.dataset.jump; setRange("all"); $("#progress").scrollIntoView(); });
   $$("[data-range]").forEach(b => b.onclick = () => setRange(b.dataset.range));
   $$("[data-log]").forEach(b => b.onclick = () => {
     $$("[data-log]").forEach(o => o.setAttribute("aria-pressed", o === b));
