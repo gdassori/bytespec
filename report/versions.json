@@ -673,7 +673,7 @@
         53231973901
       ],
       "title": "Router weights in one allocation",
-      "note": "The 40 small matrices that choose the experts now share one allocation. This won 10 of 12 paired comparisons and saved about 1.2 ms of checking per verification block, for 40 MiB more memory. It was tested without the draft model pool, so the two gains have not been measured together.",
+      "note": "The 40 small matrices that choose the experts now share one allocation. This won 10 of 12 paired comparisons and saved about 1.2 ms of checking per verification block, for 40 MiB more memory. This comparison used the original draft allocations.",
       "backend": "gpu",
       "protocol": "B3",
       "panel": "mtp",
@@ -687,11 +687,24 @@
       ],
       "title": "Block reads for the small matrices",
       "milestone": "Narrow block reads",
-      "note": "The mixer output, the shared expert inputs and the router now read their weights in whole blocks, one step ahead of the calculation. This won 11 of 12 paired comparisons and saved about 1.9 ms per verification block. It was tested without the router and draft model pools.",
+      "note": "The mixer output, the shared expert inputs and the router now read their weights in whole blocks, one step ahead of the calculation. This won 11 of 12 paired comparisons and saved about 1.9 ms per verification block. This comparison used the original router and draft allocations.",
       "backend": "gpu",
       "protocol": "B3",
       "panel": "mtp",
       "arm": "narrow_block"
+    },
+    {
+      "pr": 216,
+      "runs": [
+        53234919864,
+        53234960299
+      ],
+      "title": "Block reads with the draft weight pool",
+      "note": "All three configurations in this test use the draft weight pool. Adding the block reads won 10 of 12 paired comparisons and saved about 2.3 ms per verification block. Adding the router pool instead won all 12 and saved about 1.6 ms. Block reads and the router pool have not been tested together.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp",
+      "arm": "narrow_mtp"
     }
   ]
 }

@@ -47,12 +47,12 @@
       <li>"Best median" is the highest of many measurements, so luck is part of it.</li>
     </ul>
     <h3>Long test, run by hand</h3>
-    <p class="sub">It reads a prompt of 1,000 tokens, an original story with a request to summarize it, and then generates 256 tokens. This is closer to real use, but it is still one text.</p>
+    <p class="sub">It reads a prompt of 1,000 tokens, an original story with a request to summarize it, and then generates a first token and 256 additional tokens after it. This is closer to real use, but it is still one text.</p>
     <div class="scroll" id="long"></div>
     <ul>
       <li>The wait for the first token is long because the program reads only three prompt tokens at a time.</li>
-      <li>Generation is measured on its own, after that wait.</li>
-      <li>We read the summary of the first run. It was accurate, but it stopped in the middle of a sentence at the limit of 256 tokens. This is not a quality test.</li>
+      <li>Generation speed covers the 256 additional tokens. The first one belongs to the wait.</li>
+      <li>We read the summary of the first run. It was accurate, but it stopped in the middle of a sentence at the fixed generation limit. This is not a quality test.</li>
     </ul>
     <h3>What "same output" means</h3>
     <ul>
