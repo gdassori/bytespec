@@ -91,25 +91,29 @@ fn milestone(root: &std::path::Path, prompt: &[u32], prompt_sha256: &str) -> io:
     let mut text = milestone::header(prompt_sha256, capacity, target.top_k);
     let mut first = None;
     for trial in 0..3 {
-        eprintln!("milestone trial {trial}");
-        let run = session.generate(&mut model.gather, Qkv::NarrowBlock, prompt, DECODE).map_err(|_| invalid())?;
-        memory.push(guard::available_kib()?);
-        if let Err(reason) = milestone::check(&run, reference, first.as_ref(), target.top_k as usize) {
-            eprintln!("milestone trial {trial}: {reason}");
-            return Err(invalid());
+        // Each trial runs with the draft alone and with copied proposals. The
+        // order alternates, so that a slow drift does not favour one of them.
+        for copying in if trial == 1 { [true, false] } else { [false, true] } {
+            eprintln!("milestone trial {trial}, copying {copying}");
+            session.copy = if copying { milestone::COPY } else { 0 };
+            let run = session.generate(&mut model.gather, Qkv::NarrowBlock, prompt, DECODE).map_err(|_| invalid())?;
+            session.copy = 0;
+            memory.push(guard::available_kib()?);
+            let checked = match &first {
+                Some(control) if copying => milestone::check_copy(&run, reference, control, target.top_k as usize),
+                _ => milestone::check(&run, reference, first.as_ref(), target.top_k as usize),
+            };
+            if let Err(reason) = checked {
+                eprintln!("milestone trial {trial}: {reason}");
+                return Err(invalid());
+            }
+            if copying {
+                text += &milestone::copy_record(trial, milestone::COPY, &run);
+            } else {
+                text += &milestone::records(trial, &run, &sha256(&milestone::output(&run))?, peak_rss()?);
+                first.get_or_insert(run);
+            }
         }
-        text += &milestone::records(trial, &run, &sha256(&milestone::output(&run))?, peak_rss()?);
-        let first = &*first.get_or_insert(run);
-        // The same work again with copied proposals, right after its control.
-        session.copy = milestone::COPY;
-        let run = session.generate(&mut model.gather, Qkv::NarrowBlock, prompt, DECODE).map_err(|_| invalid())?;
-        session.copy = 0;
-        memory.push(guard::available_kib()?);
-        if let Err(reason) = milestone::check_copy(&run, reference, first, target.top_k as usize) {
-            eprintln!("milestone copy trial {trial}: {reason}");
-            return Err(invalid());
-        }
-        text += &milestone::copy_record(trial, milestone::COPY, &run);
     }
     if let Some(run) = &first { text += &milestone::output_record(run); }
     for tokens in LENGTHS {
