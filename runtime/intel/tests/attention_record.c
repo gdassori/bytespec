@@ -2,7 +2,7 @@
 // driver stubs. Compile like down_record.c. The attention list must be the
 // narrow list with attention_scores, a barrier and attention_values in the
 // place of every op12, in the list and in its headless twin. The attention
-// list also has a twin with one timestamp per level for the block profile
+// list also has a twin with one timestamp per level plus score midpoints for the block profile
 // (GUI-165), which must leave the list as it was. Needs about 700 MB for
 // the pools.
 #include <assert.h>
@@ -122,7 +122,11 @@ ze_result_t zeCommandQueueExecuteCommandLists(ze_command_queue_handle_t queue, U
     ++submitted;
     if (*lists != engine.lists[BLOCK_TRACE]) return ZE_RESULT_SUCCESS;
     ++traced;
-    for (U i=0; i<stamps[TWIN]; ++i) engine.timestamps[i] = 1000 + TICKS*i;
+    // Cross a 32-bit counter wrap and give scores and values distinct durations.
+    for (U i=0; i<stamps[TWIN]; ++i) engine.timestamps[i] = UINT32_MAX - 2u + TICKS*i;
+    for (U i=0; i<launches[TWIN]; ++i)
+        if (!strcmp(logs[TWIN][i].name, "attention_values"))
+            ++engine.timestamps[logs[TWIN][i].stamps-1];
     return ZE_RESULT_SUCCESS;
 }
 
@@ -381,17 +385,16 @@ int main(void) {
     }
     // The profile twin launches what the list launches, with the same
     // bindings. Each barrier of the list that opens a level became a
-    // barrier, a timestamp and a barrier; the one before the values stays.
+    // barrier, a timestamp and a barrier; the score/value boundary is timed too.
     const U levels = barriers[2]-1-ATTENTION_LAYERS;
-    assert(launches[TWIN] == launches[2] && stamps[TWIN] == levels+1 && last[TWIN] == 't');
-    assert(barriers[TWIN] == 2*levels+ATTENTION_LAYERS+1);
-    for (U i=0, inner=0; i<launches[2]; ++i) {
+    assert(launches[TWIN] == launches[2] && stamps[TWIN] == levels+ATTENTION_LAYERS+1 && last[TWIN] == 't');
+    assert(barriers[TWIN] == 2*(levels+ATTENTION_LAYERS)+1);
+    for (U i=0; i<launches[2]; ++i) {
         const Launch *l = logs[TWIN]+i, *full = logs[2]+i;
-        inner += !strcmp(l->name, "attention_values");
         assert(!strcmp(l->name, full->name) && l->size == full->size);
         assert(l->x == full->x && l->y == full->y && l->z == full->z);
         assert(!memcmp(l->p, full->p, sizeof(l->p)) && !memcmp(l->args, full->args, sizeof(l->args)));
-        assert(l->stamps == full->barriers-inner && l->barriers == 2*l->stamps+inner);
+        assert(l->stamps == full->barriers && l->barriers == 2*l->stamps);
     }
     // Levels and launches of each class in this graph: the shared gate and
     // up are its only joined launches, and no router is joined with them.
@@ -413,7 +416,7 @@ int main(void) {
     // and the plain list in mode 2. Shorter steps and prompt windows never do.
     U drafts[2] = {0, 0}, ids[3], accepted;
     engine.props.timestampValidBits = 32;
-    engine.timestamps = calloc(MAX_OP+1, sizeof(uint64_t));
+    engine.timestamps = calloc(MAX_OP+ATTENTION_LAYERS+1, sizeof(uint64_t));
     assert(engine.timestamps);
     engine.chosen = TRIPLE_ATTENTION;
     engine.cursor = engine.verifying = 1;
@@ -435,8 +438,12 @@ int main(void) {
     assert(submitted == 6 && traced == 2 && engine.cursor == 17 && engine.last_target == KV16);
     assert(bs_block_profile_read(&engine, blocks, queue, ticks, per_level, per_launch) == levels);
     assert(blocks[0] == 2 && !blocks[1] && !queue[1]);
-    for (U c=0; c<BLOCK_CLASSES; ++c) assert(ticks[c] == 2u*TICKS*want_levels[c]);
+    for (U c=0; c<BLOCK_CLASSES; ++c)
+        assert(ticks[c] == 2u*TICKS*(want_levels[c] + (c == BLOCK_ATTENTION ? ATTENTION_LAYERS : 0)));
+    assert(engine.score_ticks == 2u*(TICKS+1)*ATTENTION_LAYERS);
+    assert(engine.value_ticks == 2u*(TICKS-1)*ATTENTION_LAYERS);
     bs_block_profile(&engine, 2);
+    assert(!engine.score_ticks && !engine.value_ticks);
     bs_verify4(&engine, 3, drafts, block, ids, NULL, &accepted);
     assert(submitted == 7 && traced == 2 && engine.last_target == TRIPLE_ATTENTION);
     assert(bs_block_profile_read(&engine, blocks, queue, ticks, per_level, per_launch) == levels);
