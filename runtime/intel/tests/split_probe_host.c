@@ -2,11 +2,23 @@
 // with the processor twins, so its times are not those of a GPU and its
 // bits match by construction. WRONG_GPU=1 flips one stored bit, and
 // NO_EVENTS=1 is a driver whose lists never signal the host.
+// Built with SUSTAIN it runs the sustained mode, where BREAK_WORKER=1 is
+// a worker that fails and STUB_TREE=1 a GPU with the tree order.
+#define TEST_FAULTS
 // FULL_SIZE keeps the sizes of the device run, to check its memory.
 #ifndef FULL_SIZE
 #define WINDOW_MS 3
+// The sustained list needs rows that hold the input of the next product.
+#ifdef SUSTAIN
+#define DENSE_ROWS 2048
+#else
 #define DENSE_ROWS 256
+#endif
 #define DENSE_MATRICES 3
+#define ARM_MS 150
+#define SHORT_MS 60
+#define SUSTAIN_LIMIT_S 60
+#define WAIT_TIMEOUT_NS UINT64_C(20000000)
 #define EXPERTS 16
 #define HANDOVERS 40
 #define ROUNDS 2
@@ -26,7 +38,7 @@ typedef struct { const char *name; uint32_t size; void *args[6]; } Kernel;
 typedef struct { int kind; Kernel kernel; ze_group_count_t grid; int *event; uint64_t *dst; } Op;
 typedef struct { Op ops[OPS]; uint32_t count, closed; } List;
 static Kernel kernels[3];
-static int event_state[2], queues[2];
+static int event_state[2 + 2*DENSE_MATRICES], queues[2], pools;
 // The list that waits for the host, and the command it waits at.
 static List *waiting;
 static uint32_t waiting_at;
@@ -127,12 +139,13 @@ STUB(zeCommandListClose, ze_command_list_handle_t l) { ((List *)l)->closed = 1; 
 STUB(zeEventPoolCreate, ze_context_handle_t c, const ze_event_pool_desc_t *d, uint32_t n, ze_device_handle_t *v,
      ze_event_pool_handle_t *o) {
     (void)c;
-    if (d->flags != ZE_EVENT_POOL_FLAG_HOST_VISIBLE || d->count != 2 || n != 1 || !*v) fail("Unexpected event pool");
+    if (d->flags != ZE_EVENT_POOL_FLAG_HOST_VISIBLE || (d->count != 2 && d->count != 2*DENSE_MATRICES) || n != 1 ||
+        !*v || pools++) fail("Unexpected event pool");
     *o = (void *)event_state;
     DONE;
 }
 STUB(zeEventCreate, ze_event_pool_handle_t p, const ze_event_desc_t *d, ze_event_handle_t *o) {
-    if ((void *)p != event_state || d->index > 1 || d->signal != ZE_EVENT_SCOPE_FLAG_HOST ||
+    if ((void *)p != event_state || d->index >= sizeof(event_state)/sizeof(*event_state) || d->signal != ZE_EVENT_SCOPE_FLAG_HOST ||
         d->wait != ZE_EVENT_SCOPE_FLAG_HOST) fail("Unexpected event");
     *o = (void *)&event_state[d->index];
     DONE;
@@ -156,10 +169,12 @@ static void run_kernel(const Op *op) {
     }
     float *a = k->args[0];
     const uint32_t *p = k->args[1];
-    if (k->size != 16 || a != arena) fail("Unexpected product");
+    if (k->size != 16) fail("Unexpected product");
     if (!strcmp(k->name, "dense3_signed")) {
         const uint32_t rows = g.groupCountX < p[3] ? g.groupCountX : p[3];
-        if (g.groupCountZ != 1 || !bs_cpu_dense3(a, p, k->args[2], 0, rows, 1, BS_CPU_SERIAL)) fail("Unexpected dense3");
+        // STUB_TREE=1 is a GPU that adds the lanes in tree order.
+        if (g.groupCountZ != 1 || !bs_cpu_dense3(a, p, k->args[2], 0, rows, 1, getenv("STUB_TREE") ? BS_CPU_TREE : BS_CPU_SERIAL))
+            fail("Unexpected dense3");
         if (getenv("WRONG_GPU") && rows > 5) {
             uint32_t bits;
             memcpy(&bits, a + p[1] + 5, 4);
@@ -170,7 +185,7 @@ static void run_kernel(const Op *op) {
     }
     // route_gu on its ternary path, with the guards of the kernel.
     const unsigned char *gate = k->args[2], *up = k->args[4];
-    if (p[4] != 1 || p[5] != 67 || p[10] || !p[7] || g.groupCountZ > p[7] || p[2] % 512 || !k->args[3] || !k->args[5])
+    if (a != arena || p[4] != 1 || p[5] != 67 || p[10] || !p[7] || g.groupCountZ > p[7] || p[2] % 512 || !k->args[3] || !k->args[5])
         fail("Unexpected route_gu");
     for (uint32_t slot = 0; slot < g.groupCountZ; ++slot) {
         const float id = a[p[8] + slot];
@@ -229,4 +244,4 @@ STUB(zeEventHostSignal, ze_event_handle_t e) {
     DONE;
 }
 
-int main(void) { return probe(); }
+int main(int argc, char **argv) { return probe(argc, argv); }
