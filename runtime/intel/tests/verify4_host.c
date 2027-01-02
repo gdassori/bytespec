@@ -181,6 +181,9 @@ static _Alignas(64) unsigned char mixer_dst[8192*SIGNED_STRIDE];
 static _Alignas(64) unsigned char qkv_dst[12288*1312];
 static U allocations, plane_allocations, mixer_allocations, qkv_allocations;
 
+enum { ROUTER_BYTES = 2048*256*2 };
+static unsigned char router_src[LAYERS][ROUTER_BYTES];
+static _Alignas(2097152) unsigned char router_dst[LAYERS*ROUTER_BYTES];
 static float grown;
 static void *freed;
 
@@ -193,7 +196,13 @@ ze_result_t zeMemFree(ze_context_handle_t ctx, void *ptr) {
 ze_result_t zeMemAllocShared(ze_context_handle_t ctx, const ze_device_mem_alloc_desc_t *device,
                              const ze_host_mem_alloc_desc_t *host, size_t bytes, size_t alignment,
                              ze_device_handle_t dev, void **ptr) {
-    assert(!ctx && !dev && device && host && alignment == 64);
+    assert(!ctx && !dev && device && host);
+    if (bytes == sizeof(router_dst)) {
+        assert(alignment == 2097152);
+        *ptr = router_dst;
+        return ZE_RESULT_SUCCESS;
+    }
+    assert(alignment == 64);
     if (bytes == sizeof(float)*((size_t)ARENA+7)) {
         *ptr = &grown;
     } else if (bytes == sizeof(qkv_dst)) {
@@ -1003,7 +1012,37 @@ static void long_context(void) {
     engine.context = 0;
 }
 
+static void router_pool_layout(void) {
+    static Engine test;
+    test.count = LAYERS + 1;
+    test.props.maxMemAllocSize = sizeof(router_dst);
+    Command commands[LAYERS+1] = {0};
+    // Reverse the index order so the test also checks the binding map.
+    for (U i=0; i<LAYERS; ++i) {
+        memset(router_src[i], i+1, ROUTER_BYTES);
+        test.matrices[i] = (Matrix){router_src[i], 1, 2048, 256, 1, 4096};
+        commands[i] = (Command){.op=16, .weight=LAYERS-1-i};
+    }
+    test.matrices[LAYERS] = (Matrix){router_src[0], 0, 2048, 1, 1, 8192};
+    commands[LAYERS] = (Command){.op=16, .weight=LAYERS};
+    MUST_FAIL(prepare_router_pool(&test, LAYERS-1, commands));
+    MUST_FAIL(commands[1].weight = commands[0].weight; prepare_router_pool(&test, LAYERS, commands));
+    MUST_FAIL(commands[0].weight = test.count; prepare_router_pool(&test, LAYERS, commands));
+    MUST_FAIL(test.matrices[0].depth++; prepare_router_pool(&test, LAYERS, commands));
+    MUST_FAIL(test.matrices[0].stride--; prepare_router_pool(&test, LAYERS, commands));
+    MUST_FAIL(test.props.maxMemAllocSize--; prepare_router_pool(&test, LAYERS, commands));
+    prepare_router_pool(&test, LAYERS+1, commands);
+    assert(test.router_pool == router_dst && !test.pooled[LAYERS]);
+    for (U i=0; i<LAYERS; ++i) {
+        assert(test.matrices[i].data == router_src[i]);
+        assert(test.pooled[i] == router_dst + (LAYERS-1-i)*ROUTER_BYTES);
+        assert(!memcmp(test.pooled[i], router_src[i], ROUTER_BYTES));
+    }
+    MUST_FAIL(prepare_router_pool(&test, LAYERS, commands));
+}
+
 int main(void) {
+    router_pool_layout();
     overlap_rules();
     Matrix shared_gate = {.kind=66, .depth=1, .width=2048, .rows=512};
     assert(extra_shape(1, shared_gate) && !extra_shape(2, shared_gate));
