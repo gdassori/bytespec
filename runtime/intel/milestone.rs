@@ -1,0 +1,222 @@
+//! Milestone benchmark records: a 1,000-token prompt, then 256 decoded tokens.
+//! Every interval comes from the run. This module does not measure anything.
+//! Build it against the b3 library: rustc --edition=2021 --test --extern b3=libb3.rlib milestone.rs
+use b3::{Run, Step, VOCAB};
+use std::fmt::Write as _;
+
+pub const PROMPT: usize = 1000;
+/// Tokens after the first prediction, which belongs to the prefill.
+pub const DECODE: usize = 256;
+const SECTION: usize = 64;
+
+type Checked<T> = Result<T, &'static str>;
+
+fn require(ok: bool, message: &'static str) -> Checked<()> {
+    if ok { Ok(()) } else { Err(message) }
+}
+
+/// Exactly 1,000 little-endian token IDs below the vocabulary size.
+pub fn prompt(bytes: &[u8]) -> Checked<Vec<u32>> {
+    require(bytes.len() == 4 * PROMPT, "the prompt file must hold exactly 4000 bytes")?;
+    let ids: Vec<_> = bytes.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+    require(ids.iter().all(|&id| id < VOCAB), "a prompt token is outside the vocabulary")?;
+    Ok(ids)
+}
+
+/// The first prediction and the decoded tokens, as hashed for output_sha256.
+pub fn output(run: &Run) -> Vec<u8> {
+    std::iter::once(run.first).chain(run.tokens.iter().copied()).flat_map(u32::to_le_bytes).collect()
+}
+
+/// Context positions that attention can see, rejected proposals included.
+/// The last input of a block sits at position `prompt - 1 + cursor + batch`.
+pub fn visible(prompt: usize, steps: &[Step]) -> usize {
+    prompt + steps.iter().map(|s| s.cursor + s.batch).max().unwrap_or(0)
+}
+
+fn same_trace(a: &Run, b: &Run) -> bool {
+    a.first == b.first && a.tokens == b.tokens && a.steps.len() == b.steps.len()
+        && a.steps.iter().zip(&b.steps).all(|(x, y)| {
+            x.cursor == y.cursor && x.batch == y.batch && x.committed == y.committed
+                && x.proposals == y.proposals && x.winners == y.winners
+        })
+}
+
+/// Accept a trial only if it repeats the serial reference and, after the
+/// first trial, the same blocks. `limit` bounds the visible positions.
+pub fn check(run: &Run, reference: &[u32], earlier: Option<&Run>, limit: usize) -> Checked<()> {
+    require(reference.len() == DECODE + 1 && run.tokens.len() == DECODE, "unexpected token count")?;
+    require(run.first == reference[0] && run.tokens == reference[1..],
+            "speculative tokens differ from the serial reference")?;
+    require(reference.iter().all(|&id| id < VOCAB), "a token is outside the vocabulary")?;
+    let mut cursor = 0;
+    for s in &run.steps {
+        let batch = if DECODE - cursor >= 3 { 3 } else { 1 };
+        require(s.cursor == cursor && s.batch == batch && (1..=batch).contains(&s.committed),
+                "blocks do not follow the committed cursor")?;
+        let n = s.committed;
+        require(cursor + n <= DECODE && s.winners[..n] == run.tokens[cursor..cursor + n]
+                && s.proposals[..n - 1] == s.winners[..n - 1]
+                && (n == batch || s.proposals[n - 1] != s.winners[n - 1]),
+                "a block does not commit its matching prefix")?;
+        cursor += n;
+    }
+    require(cursor == DECODE, "blocks do not cover the decoded tokens")?;
+    require(visible(PROMPT, &run.steps) <= limit, "visible positions exceed the dense attention limit")?;
+    require(run.first_token_ns > 0 && run.first_token_ns <= run.warm_ns && run.elapsed_ns > 0
+            && u128::from(run.draft_ns) <= run.warm_ns && u128::from(run.prefill_queue_ns) <= run.first_token_ns,
+            "inconsistent intervals")?;
+    require(earlier.map_or(true, |first| same_trace(first, run)), "trials differ")
+}
+
+pub fn header(prompt_sha256: &str, capacity: u32, top_k: u32) -> String {
+    format!("milestone prompt_sha256={prompt_sha256} prompt_tokens={PROMPT} decode_tokens={DECODE} \
+             capacity={capacity} top_k={top_k} arm=overlap\n")
+}
+
+fn rate(tokens: usize, ns: u128) -> f64 {
+    tokens as f64 * 1e9 / ns as f64
+}
+
+/// The prefill, four decode sections and the total of one checked trial.
+/// A block belongs to the section that holds its first token, so a section
+/// can commit a few tokens more or fewer than 64.
+pub fn records(trial: usize, run: &Run, output_sha256: &str, peak_rss_bytes: u64) -> String {
+    let mut out = String::new();
+    // The prefill ends when the host knows the first token. The draft rows
+    // of a final full window and the decode loop follow on the decode clock.
+    let prefill = run.first_token_ns;
+    writeln!(out, "prefill trial={trial} wall_ns={prefill} queue_ns={} draft_ns={} tok_s={:.5} first_token_ns={}",
+             run.prefill_queue_ns, run.draft_ns, rate(PROMPT, prefill), run.reset_ns + prefill).unwrap();
+    for section in 0..DECODE / SECTION {
+        let blocks = || run.steps.iter().filter(move |s| s.cursor / SECTION == section);
+        let start = blocks().next().map_or(section * SECTION, |s| s.cursor);
+        let tokens: usize = blocks().map(|s| s.committed).sum();
+        let wall: u128 = blocks().map(|s| s.wall_ns).sum();
+        let queue: u64 = blocks().map(|s| s.verify_ns).sum();
+        let accepted: usize = blocks().map(|s| s.committed - 1).sum();
+        let proposed: usize = blocks().map(|s| s.batch - 1).sum();
+        writeln!(out, "decode trial={trial} section={section} start_token={start} tokens={tokens} wall_ns={wall} \
+                       queue_ns={queue} accepted={accepted} proposed={proposed} tok_s={:.5}",
+                 rate(tokens, wall)).unwrap();
+    }
+    let wall = run.elapsed_ns + run.warm_ns - run.first_token_ns;
+    writeln!(out, "total trial={trial} decode_wall_ns={wall} decode_tok_s={:.5} output_sha256={output_sha256} \
+                   peak_rss_bytes={peak_rss_bytes}", rate(DECODE, wall)).unwrap();
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Token i is 1000+i. Blocks commit the given counts in turn.
+    fn run(commits: &[usize]) -> Run {
+        let tokens: Vec<u32> = (0..DECODE as u32).map(|i| 1000 + i).collect();
+        let (mut steps, mut cursor) = (Vec::new(), 0);
+        while cursor < DECODE {
+            let batch = if DECODE - cursor >= 3 { 3 } else { 1 };
+            let committed = commits[steps.len() % commits.len()].min(batch);
+            let mut s = Step { cursor, batch, committed, verify_ns: 7, wall_ns: 10, ..Step::default() };
+            for j in 0..batch {
+                s.winners[j] = if j < committed { tokens[cursor + j] } else { 5 };
+                if j + 1 < batch { s.proposals[j] = if j + 1 < committed { s.winners[j] } else { 9 }; }
+            }
+            steps.push(s);
+            cursor += committed;
+        }
+        Run { first: 999, tokens, steps, elapsed_ns: 2_000_000_000, warm_ns: 5_000_000_100, start_ns: 1,
+              first_token_ns: 5_000_000_000, prefill_queue_ns: 4_000_000_000, draft_ns: 600, reset_ns: 50 }
+    }
+
+    fn reference() -> Vec<u32> { (999..1000 + DECODE as u32).collect() }
+
+    #[test]
+    fn prompt_must_be_exact() {
+        let mut bytes: Vec<u8> = (0..PROMPT as u32).flat_map(|i| (i * 248).to_le_bytes()).collect();
+        assert_eq!(prompt(&bytes).unwrap()[999], 999 * 248);
+        bytes[3996..].copy_from_slice(&(VOCAB - 1).to_le_bytes());
+        assert_eq!(prompt(&bytes).unwrap()[999], VOCAB - 1);
+        bytes[3996..].copy_from_slice(&VOCAB.to_le_bytes());
+        assert!(prompt(&bytes).is_err());
+        bytes[3996..].copy_from_slice(&7u32.to_le_bytes());
+        assert!(prompt(&bytes[..3996]).is_err() && prompt(&bytes[..3999]).is_err());
+        bytes.extend([0; 4]);
+        assert!(prompt(&bytes).is_err() && prompt(&[]).is_err());
+    }
+
+    #[test]
+    fn accepts_only_the_reference_and_repeated_blocks() {
+        let first = run(&[3, 1, 2]);
+        assert_eq!(check(&first, &reference(), None, 1256), Ok(()));
+        assert_eq!(check(&run(&[3, 1, 2]), &reference(), Some(&first), 1256), Ok(()));
+        // Every block reads up to three inputs past the prompt. The serial
+        // tail keeps the last one at position 1255, so 1256 are visible.
+        for commits in [&[3][..], &[1], &[2, 3], &[1, 1, 3]] {
+            assert_eq!(visible(PROMPT, &run(commits).steps), 1256);
+        }
+        assert_eq!(visible(PROMPT, &[]), PROMPT);
+        // A rejected proposal was still visible to the verifier.
+        let rejected = Step { cursor: 10, batch: 3, committed: 1, ..Step::default() };
+        assert_eq!(visible(PROMPT, &[rejected]), PROMPT + 13);
+        assert_eq!(check(&first, &reference(), None, 1255), Err("visible positions exceed the dense attention limit"));
+        assert_eq!(check(&run(&[1]), &reference(), Some(&first), 1256), Err("trials differ"));
+        let mut wrong = reference();
+        wrong[200] += 1;
+        assert!(check(&first, &wrong, None, 1256).is_err());
+        wrong = reference();
+        wrong[0] += 1;
+        assert!(check(&first, &wrong, None, 1256).is_err());
+        assert!(check(&first, &reference()[..256], None, 1256).is_err());
+        let broken = |edit: fn(&mut Run)| {
+            let mut r = run(&[3, 1, 2]);
+            edit(&mut r);
+            check(&r, &reference(), None, 1256)
+        };
+        assert!(broken(|r| r.steps[1].cursor += 1).is_err());
+        assert!(broken(|r| r.steps[0].batch = 1).is_err());
+        assert!(broken(|r| r.steps[0].committed = 2).is_err());
+        assert!(broken(|r| r.steps[0].proposals[0] += 1).is_err());
+        assert!(broken(|r| r.steps[1].proposals[0] = r.steps[1].winners[0]).is_err());
+        assert!(broken(|r| r.steps[0].winners[2] += 1).is_err());
+        assert!(broken(|r| { r.steps.pop(); }).is_err());
+        assert!(broken(|r| r.tokens[7] = VOCAB).is_err());
+        assert!(broken(|r| r.first_token_ns = r.warm_ns + 1).is_err());
+        assert!(broken(|r| r.elapsed_ns = 0).is_err());
+        assert!(broken(|r| r.draft_ns = u64::MAX).is_err());
+        assert!(broken(|r| r.prefill_queue_ns += 1_000_000_001).is_err());
+    }
+
+    #[test]
+    fn records_split_blocks_by_their_first_token() {
+        assert_eq!(header("ab", 1256, 2048), "milestone prompt_sha256=ab prompt_tokens=1000 decode_tokens=256 \
+                                              capacity=1256 top_k=2048 arm=overlap\n");
+        assert_eq!(output(&run(&[3])).len(), 4 * 257);
+        assert_eq!(output(&run(&[3]))[..8], [231, 3, 0, 0, 232, 3, 0, 0]);
+        // Blocks of three start at 0, 3, ..., 63. The block at 63 belongs to
+        // the first section, so the sections hold 66, 63, 63 and 64 tokens.
+        let text = records(2, &run(&[3]), "cd", 77);
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines, [
+            "prefill trial=2 wall_ns=5000000000 queue_ns=4000000000 draft_ns=600 tok_s=200.00000 first_token_ns=5000000050",
+            "decode trial=2 section=0 start_token=0 tokens=66 wall_ns=220 queue_ns=154 accepted=44 proposed=44 tok_s=300000000.00000",
+            "decode trial=2 section=1 start_token=66 tokens=63 wall_ns=210 queue_ns=147 accepted=42 proposed=42 tok_s=300000000.00000",
+            "decode trial=2 section=2 start_token=129 tokens=63 wall_ns=210 queue_ns=147 accepted=42 proposed=42 tok_s=300000000.00000",
+            "decode trial=2 section=3 start_token=192 tokens=64 wall_ns=220 queue_ns=154 accepted=42 proposed=42 tok_s=290909090.90909",
+            "total trial=2 decode_wall_ns=2000000100 decode_tok_s=127.99999 output_sha256=cd peak_rss_bytes=77",
+        ]);
+        // Rejections change the split but never count a token twice.
+        for commits in [&[1][..], &[2, 3, 1], &[3, 3, 1]] {
+            let text = records(0, &run(commits), "", 0);
+            let field = |line: &str, key: &str| line.split(' ').find_map(|f| f.strip_prefix(key))
+                .unwrap().parse::<usize>().unwrap();
+            let decode: Vec<_> = text.lines().filter(|l| l.starts_with("decode ")).collect();
+            assert_eq!(decode.len(), 4);
+            assert_eq!(decode.iter().map(|l| field(l, "tokens=")).sum::<usize>(), DECODE);
+            for (i, line) in decode.iter().enumerate() {
+                assert!((i * 64..i * 64 + 3).contains(&field(line, "start_token=")));
+                assert!(field(line, "accepted=") <= field(line, "proposed="));
+            }
+        }
+    }
+}
