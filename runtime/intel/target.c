@@ -62,9 +62,14 @@ enum { BASELINE, PAIRED, TUNED, HALF_INPUT, KV16, RESTORE_SHARED, RESTORE_MIXER,
        TRIPLE_OVERLAP, TRIPLE_OVERLAP_ONCE, TRIPLE_POOL_ROUTER, TRIPLE_NARROW_BLOCK, TRIPLE_NARROW_ROUTER,
        TRIPLE_NARROW_SPLIT, TRIPLE_PREFETCH, TRIPLE_ATTENTION, LISTS,
        MTP_FULL = LISTS, MTP_PRIME, MTP_QUAD_FULL, MTP_QUAD_PRIME, MTP_POOL_FULL, MTP_POOL_PRIME,
-       MTP_POOL_KV_PRIME, HEADLESS, HEADLESS_ATTENTION, WIDE16, MTP_PRIME_ROWS, WIDE16_TRACE, ALL_LISTS };
+       MTP_POOL_KV_PRIME, HEADLESS, HEADLESS_ATTENTION, WIDE16, MTP_PRIME_ROWS, WIDE16_TRACE, BLOCK_TRACE, ALL_LISTS };
 // Operation classes of the wide profile (GUI-248), and the queue time after them.
 enum { WIDE_DENSE, WIDE_ROUTER, WIDE_EXPERTS, WIDE_ATTENTION, WIDE_STATE, WIDE_SMALL, WIDE_CLASSES };
+// Level classes of the block profile (GUI-165), in rising precedence: a
+// level of joined launches takes the highest class among them. The router
+// level holds the shared gate and up, the expert gate/up level the shared down.
+enum { BLOCK_SMALL, BLOCK_STATE, BLOCK_DENSE, BLOCK_ROUTER, BLOCK_MIXER, BLOCK_QKV, BLOCK_ATTENTION,
+       BLOCK_EXPERT_DOWN, BLOCK_EXPERT_GU, BLOCK_HEAD, BLOCK_CLASSES };
 enum { MTP_PREFIX = 12, MTP_COMMANDS = 41, MTP_ROW = 1280, MTP_ROWS = 40960,
        MTP_HC_BYTES = HIDDEN*sizeof(float), MTP_FRAME_BYTES = MTP_ROW+3*MTP_HC_BYTES };
 _Static_assert(MTP_FRAME_BYTES >= WINDOW*FRAME && MTP_ROW % 64 == 0 && sizeof(float) == 4,
@@ -183,6 +188,12 @@ typedef struct {
     U wide_profile, wide_windows, wide_launches[WIDE_CLASSES];
     unsigned char wide_class[MAX_OP];
     uint64_t wide_ticks[WIDE_CLASSES+1];
+    // The profile of the decode list: 1 runs the twin with timestamps, 2
+    // only adds the queue time of the plain list. Then the class and the
+    // launches of each level, and the sums over `block_count[mode-1]` blocks.
+    U block_mode, block_now, block_levels, block_count[2];
+    unsigned char block_class[MAX_OP], block_launches[MAX_OP];
+    uint64_t block_ticks[BLOCK_CLASSES], block_queue[2];
     Command mtp_prefix[MTP_PREFIX], mtp_program[MTP_COMMANDS];
     unsigned char *mtp_pool;
     size_t mtp_pool_bytes;
@@ -1028,6 +1039,15 @@ static U record_list(Engine *e, U variant, U keep, U count, const Command *comma
     ze_command_list_handle_t list, headless = NULL;
     ZE(zeCommandListCreate(e->ctx, e->dev, &desc, &list));
     if (keep) ZE(zeCommandListCreate(e->ctx, e->dev, &desc, &headless));
+    // The decode list has a twin with one timestamp per level (GUI-165).
+    ze_command_list_handle_t twin = NULL;
+    U head = count;
+    if (variant == TRIPLE_ATTENTION) {
+        ZE(zeCommandListCreate(e->ctx, e->dev, &desc, &twin));
+        // Only the output head follows the last injection.
+        while (head && commands[head-1].op != 3) --head;
+        e->block_levels = 0;
+    }
     for (U round=0; round<rounds; ++round) for (U i=0; i<count; i++) {
         if (rounds > 1 && !i) {
             const ze_group_count_t all = {HIDDEN/128, 1, 1};
@@ -1195,6 +1215,25 @@ static U record_list(Engine *e, U variant, U keep, U count, const Command *comma
         const int join = !tracing && (independent || join_projection(variant, commands, i));
         if (join) ++joined;
         else ZE(zeCommandListAppendBarrier(list, NULL, 0, NULL));
+        if (twin) {
+            if (!join) {
+                ZE(zeCommandListAppendBarrier(twin, NULL, 0, NULL));
+                ZE(zeCommandListAppendWriteGlobalTimestamp(twin, e->timestamps+e->block_levels, NULL, 0, NULL));
+                ZE(zeCommandListAppendBarrier(twin, NULL, 0, NULL));
+                e->block_class[e->block_levels] = BLOCK_SMALL;
+                e->block_launches[e->block_levels++] = 0;
+            }
+            const U width = cmd->p[2], rows = cmd->p[3];
+            const U class = i >= head ? BLOCK_HEAD :
+                cmd->op == ROUTE_GU ? BLOCK_EXPERT_GU : cmd->op == 11 || cmd->op == 12 ? BLOCK_ATTENTION :
+                cmd->op == 8 || cmd->op == 9 || cmd->op == 13 || cmd->op == 14 ? BLOCK_STATE :
+                cmd->op != 16 ? BLOCK_SMALL : cmd->p[7] ? BLOCK_EXPERT_DOWN :
+                cmd->p[5] != 66 ? BLOCK_ROUTER : ssm_qkv(width, rows) ? BLOCK_QKV :
+                mixer_up(width, rows) || (width == 8192 && rows <= 260) ? BLOCK_MIXER : BLOCK_DENSE;
+            unsigned char *level = e->block_class + e->block_levels-1;
+            if (class > *level) *level = (unsigned char)class;
+            e->block_launches[e->block_levels-1] += 1 + (op == ATTENTION_VALUES);
+        }
         if (tracing) {
             ZE(zeCommandListAppendWriteGlobalTimestamp(list, e->timestamps+i, NULL, 0, NULL));
             ZE(zeCommandListAppendBarrier(list, NULL, 0, NULL));
@@ -1207,8 +1246,11 @@ static U record_list(Engine *e, U variant, U keep, U count, const Command *comma
             scores = bind_kernel(e, ATTENTION_SCORES, p, e->attention);
             ZE(zeCommandListAppendLaunchKernel(list, scores, &grid, NULL, 0, NULL));
             ZE(zeCommandListAppendBarrier(list, NULL, 0, NULL));
+            ZE(zeCommandListAppendLaunchKernel(twin, scores, &grid, NULL, 0, NULL));
+            ZE(zeCommandListAppendBarrier(twin, NULL, 0, NULL));
         }
         ZE(zeCommandListAppendLaunchKernel(list, kernel, &groups, NULL, 0, NULL));
+        if (twin) ZE(zeCommandListAppendLaunchKernel(twin, kernel, &groups, NULL, 0, NULL));
         if (i < keep) {
             if (!join) ZE(zeCommandListAppendBarrier(headless, NULL, 0, NULL));
             if (scores) {
@@ -1257,6 +1299,12 @@ static U record_list(Engine *e, U variant, U keep, U count, const Command *comma
     if (tracing) ZE(zeCommandListAppendWriteGlobalTimestamp(list, e->timestamps+count, NULL, 0, NULL));
     ZE(zeCommandListClose(list));
     e->lists[variant] = list;
+    if (twin) {
+        ZE(zeCommandListAppendBarrier(twin, NULL, 0, NULL));
+        ZE(zeCommandListAppendWriteGlobalTimestamp(twin, e->timestamps+e->block_levels, NULL, 0, NULL));
+        ZE(zeCommandListClose(twin));
+        e->lists[BLOCK_TRACE] = twin;
+    }
     e->dispatches[variant] = rounds*(count - (U)quad_ingress - (U)kv_prime + (rounds > 1));
     if (keep) {
         ZE(zeCommandListAppendBarrier(headless, NULL, 0, NULL));
@@ -1715,7 +1763,17 @@ static uint64_t consume(Engine *e, U selected, U batch, const unsigned char *raw
     else memcpy(e->frames, raw, batch*FRAME);
     e->arena[0] = (float)e->cursor;
     e->arena[1] = (float)(e->cursor % ROLLBACK);
-    uint64_t elapsed = submit(e, selected);
+    const U mode = e->block_now;
+    e->block_now = 0;
+    uint64_t elapsed = submit(e, mode == 1 ? BLOCK_TRACE : selected);
+    if (mode) {
+        // A profiled decode block: the twin computes the same values.
+        const uint64_t mask = UINT64_MAX >> (64-e->props.timestampValidBits);
+        if (mode == 1) for (U i=0; i<e->block_levels; ++i)
+            e->block_ticks[e->block_class[i]] += (e->timestamps[i+1]-e->timestamps[i]) & mask;
+        e->block_queue[mode-1] += elapsed;
+        ++e->block_count[mode-1];
+    }
     e->last_target = selected;
     return elapsed;
 }
@@ -1894,6 +1952,8 @@ uint64_t bs_verify4(Engine *e, U batch, const U *drafts, const unsigned char *ra
         if (drafts[i] >= VOCAB) fail("Invalid proposal ID");
         proposals[i] = drafts[i];
     }
+    // Only full decode blocks of the attention list are profiled.
+    e->block_now = batch == 3 && e->chosen == TRIPLE_ATTENTION ? e->block_mode : 0;
     uint64_t elapsed = predict(e, batch, raw, ids);
     U committed = 1;
     while (committed < batch && ids[committed-1] == proposals[committed-1]) ++committed;
@@ -1985,6 +2045,90 @@ U bs_wide_profile_read(Engine *e, uint64_t *ticks, U *launches) {
     memcpy(ticks, e->wide_ticks, sizeof(e->wide_ticks));
     memcpy(launches, e->wide_launches, sizeof(e->wide_launches));
     return e->wide_windows;
+}
+
+// Opt-in profile of the decode list (GUI-165), never for a timed run. With
+// `mode` 1 every verified block of three on the attention list runs the
+// twin with a timestamp per level, with 2 it runs the plain list and only
+// its queue time is added. Either one clears the sums; 0 turns it off.
+void bs_block_profile(Engine *e, U mode) {
+    const U bits = e ? e->props.timestampValidBits : 0;
+    if (!e || mode > 2 || !e->lists[BLOCK_TRACE] || !bits || bits > 64) fail("Invalid block profile");
+    e->block_mode = mode;
+    if (!mode) return;
+    memset(e->block_count, 0, sizeof(e->block_count));
+    memset(e->block_queue, 0, sizeof(e->block_queue));
+    memset(e->block_ticks, 0, sizeof(e->block_ticks));
+}
+
+// `blocks` and `queue` receive the traced and then the plain blocks and
+// their queue time in nanoseconds, `ticks` the timestamp ticks of each
+// level class over the traced blocks, `levels` and `launches` the levels
+// and launches of each class in one block. Returns the levels of a block.
+U bs_block_profile_read(Engine *e, U *blocks, uint64_t *queue, uint64_t *ticks, U *levels, U *launches) {
+    if (!e || !blocks || !queue || !ticks || !levels || !launches || !e->lists[BLOCK_TRACE])
+        fail("Invalid block profile read");
+    memcpy(blocks, e->block_count, sizeof(e->block_count));
+    memcpy(queue, e->block_queue, sizeof(e->block_queue));
+    memcpy(ticks, e->block_ticks, sizeof(e->block_ticks));
+    memset(levels, 0, BLOCK_CLASSES*sizeof(U));
+    memset(launches, 0, BLOCK_CLASSES*sizeof(U));
+    for (U i=0; i<e->block_levels; ++i) {
+        ++levels[e->block_class[i]];
+        launches[e->block_class[i]] += e->block_launches[i];
+    }
+    return e->block_levels;
+}
+
+// The fixed cost of the launches and barriers of a decode block (GUI-165).
+// Two lists launch a kernel of one thread as often as the block launches
+// any kernel: one with the barriers of the block at the same places, one
+// with a single barrier at its end. They alternate, and `wall` receives
+// `samples` queue times of the first and then of the second, in
+// nanoseconds. Every launch counts in a word of its own. Returns the
+// launches and stores the barriers of the first list.
+U bs_launch_cost(Engine *e, U samples, uint64_t *wall, U *barriers) {
+    if (!e || !samples || samples > 64 || !wall || !barriers || !e->lists[BLOCK_TRACE])
+        fail("Invalid launch cost");
+    U launches = 0;
+    for (U i=0; i<e->block_levels; ++i) launches += e->block_launches[i];
+    ze_kernel_desc_t kd = {.stype=ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName="dispatch_marker"};
+    ze_kernel_handle_t kernel;
+    ZE(zeKernelCreate(e->module, &kd, &kernel));
+    ZE(zeKernelSetGroupSize(kernel, 1, 1, 1));
+    U *counter = shared(e, launches*sizeof(U));
+    memset(counter, 0, launches*sizeof(U));
+    ze_command_list_desc_t desc = {.stype=ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC,
+                                   .commandQueueGroupOrdinal=e->ordinal};
+    ze_command_list_handle_t lists[2];
+    const ze_group_count_t one = {1,1,1};
+    *barriers = 1;
+    for (U joined=0; joined<2; ++joined) {
+        ZE(zeCommandListCreate(e->ctx, e->dev, &desc, &lists[joined]));
+        U *word = counter;
+        for (U i=0; i<e->block_levels; ++i) for (U j=0; j<e->block_launches[i]; ++j, ++word) {
+            // The attention values wait for their scores inside a level.
+            const int inner = j && e->block_class[i] == BLOCK_ATTENTION;
+            if (!joined && (!j || inner)) {
+                ZE(zeCommandListAppendBarrier(lists[joined], NULL, 0, NULL));
+                ++*barriers;
+            }
+            ZE(zeKernelSetArgumentValue(kernel, 0, sizeof(word), &word));
+            ZE(zeCommandListAppendLaunchKernel(lists[joined], kernel, &one, NULL, 0, NULL));
+        }
+        ZE(zeCommandListAppendBarrier(lists[joined], NULL, 0, NULL));
+        ZE(zeCommandListClose(lists[joined]));
+    }
+    for (U i=0; i<2*(samples+2); ++i) {
+        const uint64_t start = now_ns();
+        ZE(zeCommandQueueExecuteCommandLists(e->queue, 1, &lists[i & 1u], NULL));
+        if (i >= 4) wall[(i & 1u)*samples + i/2-2] = now_ns()-start;
+    }
+    for (U i=0; i<launches; ++i) if (counter[i] != 2*(samples+2)) fail("Lost launch");
+    for (U joined=0; joined<2; ++joined) ZE(zeCommandListDestroy(lists[joined]));
+    ZE(zeKernelDestroy(kernel));
+    ZE(zeMemFree(e->ctx, counter));
+    return launches;
 }
 
 // Read only completed, synchronous validation replays. The worker hashes

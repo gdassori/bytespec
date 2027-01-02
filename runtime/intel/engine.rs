@@ -69,6 +69,10 @@ extern "C" {
     fn bs_mtp_record_rows(engine: *mut c_void) -> u32;
     fn bs_wide_profile(engine: *mut c_void, on: u32);
     fn bs_wide_profile_read(engine: *mut c_void, ticks: *mut u64, launches: *mut u32) -> u32;
+    fn bs_block_profile(engine: *mut c_void, mode: u32);
+    fn bs_block_profile_read(engine: *mut c_void, blocks: *mut u32, queue: *mut u64, ticks: *mut u64,
+                             levels: *mut u32, launches: *mut u32) -> u32;
+    fn bs_launch_cost(engine: *mut c_void, samples: u32, wall: *mut u64, barriers: *mut u32) -> u32;
     fn bs_mtp_cache(engine: *mut c_void, plane: u32, rows: u32) -> *const u8;
     fn bs_mtp_reset_mode(engine: *mut c_void, initial: *const f32, count: usize, quad: u32);
     fn bs_frames(engine: *mut c_void, bytes: u32) -> *mut u8;
@@ -126,6 +130,32 @@ pub struct WideProfile {
     pub queue_ns: u64,
     pub ticks: [u64; 6],
     pub launches: [u32; 6],
+}
+
+/// Where the verified blocks of three of one decode spent their time
+/// (GUI-165). A level is what the list launches between two barriers, and
+/// takes the class of its heaviest launch: small operations, recurrence and
+/// state, other dense projections, router with the shared gate and up,
+/// mixer, QKV, attention, expert down, expert gate/up with the shared down,
+/// and the output head. `ticks` are GPU timestamp ticks summed over
+/// `blocks[0]` blocks on the twin list, `levels` and `launches` count one
+/// block. `queue_ns` is the queue time of those blocks and of the
+/// `blocks[1]` blocks of the same decode on the plain list.
+pub struct BlockProfile {
+    pub blocks: [u32; 2],
+    pub queue_ns: [u64; 2],
+    pub ticks: [u64; 10],
+    pub levels: [u32; 10],
+    pub launches: [u32; 10],
+}
+
+/// Queue times of two lists that launch a kernel of one thread as often as
+/// a decode block launches any kernel: `wall_ns[0]` with the barriers of
+/// the block, `wall_ns[1]` with one barrier at the end.
+pub struct LaunchCost {
+    pub launches: u32,
+    pub barriers: u32,
+    pub wall_ns: [Vec<u64>; 2],
 }
 
 pub struct Session<'a> {
@@ -414,6 +444,45 @@ impl<'a> Session<'a> {
         let mut ticks = [0; 6];
         ticks.copy_from_slice(&sums[..6]);
         Ok((run?, WideProfile { windows, queue_ns: sums[6], ticks, launches }))
+    }
+
+    /// Decode as `generate` does on `Qkv::LongAttention`, twice: first with
+    /// the queue time of every verified block of three summed, then with
+    /// those blocks on a twin list with a GPU timestamp before each level
+    /// (GUI-165). The twin keeps the joined launches of a level together
+    /// and computes the same values, but its timestamps and barriers slow
+    /// it, so this is a profile and never a timed run.
+    pub fn profile_block<G: Gather>(&mut self, gather: &mut G, prompt: &[u32], count: usize)
+        -> Result<([Run; 2], BlockProfile), Error<G::Error>>
+    {
+        let target = self.target.0.as_ptr();
+        let mut p = BlockProfile { blocks: [0; 2], queue_ns: [0; 2], ticks: [0; 10], levels: [0; 10], launches: [0; 10] };
+        let mut pass = |session: &mut Self, mode: u32| {
+            unsafe { bs_block_profile(target, mode) };
+            let run = session.generate(gather, Qkv::LongAttention, prompt, count);
+            let (mut blocks, mut queue) = ([0u32; 2], [0u64; 2]);
+            unsafe {
+                bs_block_profile_read(target, blocks.as_mut_ptr(), queue.as_mut_ptr(), p.ticks.as_mut_ptr(),
+                                      p.levels.as_mut_ptr(), p.launches.as_mut_ptr());
+                bs_block_profile(target, 0);
+            }
+            let at = mode as usize - 1;
+            (p.blocks[at], p.queue_ns[at]) = (blocks[at], queue[at]);
+            run
+        };
+        let plain = pass(self, 2)?;
+        let traced = pass(self, 1)?;
+        Ok(([plain, traced], p))
+    }
+
+    /// Time the launch control of a decode block, after the last model step.
+    pub fn launch_cost(&mut self) -> LaunchCost {
+        const SAMPLES: usize = 11;
+        let (mut wall, mut barriers) = ([0u64; 2 * SAMPLES], 0);
+        let launches = unsafe {
+            bs_launch_cost(self.target.0.as_ptr(), SAMPLES as u32, wall.as_mut_ptr(), &mut barriers)
+        };
+        LaunchCost { launches, barriers, wall_ns: [wall[..SAMPLES].to_vec(), wall[SAMPLES..].to_vec()] }
     }
 
     /// A conversation on the lists of `mode`, which is `Qkv::NarrowBlock` or

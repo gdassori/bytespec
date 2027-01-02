@@ -47,6 +47,9 @@ struct Mock {
     /// The wide profile is on, and the windows it has seen.
     profile: bool,
     profiled: u32,
+    /// The mode of the block profile, and the blocks of three seen in 1 and 2.
+    block_mode: u32,
+    block_seen: [u32; 2],
 }
 
 // A model that repeats 600..=606 for ever. Other tokens count up.
@@ -98,6 +101,7 @@ unsafe extern "C" fn bs_mtp_prime_rows(e: *mut c_void, pos: u32, rows: *const u8
 unsafe extern "C" fn bs_verify4(e: *mut c_void, batch: u32, drafts: *const u32, raw: *const u8,
                                 ids: *mut u32, hidden: *mut f32, accepted: *mut u32) -> u64 {
     let target = &mut *e.cast::<Mock>();
+    if batch == 3 && target.block_mode != 0 { target.block_seen[target.block_mode as usize - 1] += 1; }
     let pos = target.cursor;
     let token = raw.cast::<u32>().read_unaligned();
     if target.cyclic {
@@ -578,6 +582,44 @@ unsafe extern "C" fn bs_wide_profile(e: *mut c_void, on: u32) {
     if m.profile { m.profiled = 0; }
 }
 
+// Turning the block profile on clears its sums.
+#[no_mangle]
+unsafe extern "C" fn bs_block_profile(e: *mut c_void, mode: u32) {
+    let m = &mut *e.cast::<Mock>();
+    m.bad |= mode > 2;
+    m.block_mode = mode;
+    if mode != 0 { m.block_seen = [0; 2]; }
+}
+
+// Class i takes i+1 ticks a traced block, in 20+i levels and 40+i launches.
+// A traced block takes 7 ns and a plain one 5 ns.
+#[no_mangle]
+unsafe extern "C" fn bs_block_profile_read(e: *mut c_void, blocks: *mut u32, queue: *mut u64, ticks: *mut u64,
+                                           levels: *mut u32, launches: *mut u32) -> u32 {
+    let m = &*e.cast::<Mock>();
+    for (i, ns) in [7, 5].into_iter().enumerate() {
+        *blocks.add(i) = m.block_seen[i];
+        *queue.add(i) = ns * u64::from(m.block_seen[i]);
+    }
+    for i in 0..10 {
+        *ticks.add(i) = (i as u64 + 1) * u64::from(m.block_seen[0]);
+        *levels.add(i) = 20 + i as u32;
+        *launches.add(i) = 40 + i as u32;
+    }
+    245
+}
+
+// Sample i takes 100+i ns with barriers and 10+i ns without.
+#[no_mangle]
+unsafe extern "C" fn bs_launch_cost(_: *mut c_void, samples: u32, wall: *mut u64, barriers: *mut u32) -> u32 {
+    for i in 0..samples as usize {
+        *wall.add(i) = 100 + i as u64;
+        *wall.add(samples as usize + i) = 10 + i as u64;
+    }
+    *barriers = 30;
+    50
+}
+
 // Class i takes i+1 ticks a window and 10+i launches, a window 16 ns.
 #[no_mangle]
 unsafe extern "C" fn bs_wide_profile_read(e: *mut c_void, ticks: *mut u64, launches: *mut u32) -> u32 {
@@ -820,6 +862,20 @@ fn session_records_both_widths_resets_and_releases() {
     assert_eq!((profile.windows, profile.queue_ns, profile.ticks, profile.launches),
                (2, 32, [2, 4, 6, 8, 10, 12], [10, 11, 12, 13, 14, 15]));
     assert!(!session.wide && session.rows);
+    // The block profile decodes twice on the attention list, first plain
+    // and then traced, with the tokens of any other run, and turns itself off.
+    let ([plain, traced], blocks) = session.profile_block(&mut Source, &long_prompt, 9).unwrap();
+    assert_eq!(ARM.load(Ordering::Relaxed), 92);
+    assert_eq!((plain.first, &plain.tokens, traced.first, &traced.tokens),
+               (wide.first, &wide.tokens, wide.first, &wide.tokens));
+    let seen = plain.steps.iter().filter(|s| s.batch == 3).count() as u32;
+    assert!(seen > 0);
+    assert_eq!((blocks.blocks, blocks.queue_ns), ([seen; 2], [7 * u64::from(seen), 5 * u64::from(seen)]));
+    assert_eq!((blocks.ticks[0], blocks.ticks[9], blocks.levels[9], blocks.launches[0]),
+               (u64::from(seen), 10 * u64::from(seen), 29, 40));
+    let cost = session.launch_cost();
+    assert_eq!((cost.launches, cost.barriers, cost.wall_ns[0].len(), cost.wall_ns[0][10], cost.wall_ns[1][0]),
+               (50, 30, 11, 110, 10));
     session.wide = true;
     let after = session.generate(&mut Source, engine::Qkv::NarrowBlock, &long_prompt, 9).unwrap();
     assert_eq!((after.first, &after.tokens, after.prefill_queue_ns), (wide.first, &wide.tokens, wide.prefill_queue_ns));

@@ -1,19 +1,21 @@
 // Record the narrow and the attention list of one synthetic B3 graph with
 // driver stubs. Compile like down_record.c. The attention list must be the
 // narrow list with attention_scores, a barrier and attention_values in the
-// place of every op12, in the list and in its headless twin. Needs about
-// 700 MB for the pools.
+// place of every op12, in the list and in its headless twin. The attention
+// list also has a twin with one timestamp per level for the block profile
+// (GUI-165), which must leave the list as it was. Needs about 700 MB for
+// the pools.
 #include <assert.h>
 #include <sys/wait.h>
 #include "../target.c"
 
 enum { DOWN = 0, UP = 81, SHARED = 162, SSM = 282, QKV = 312, BLOCK, OTHER, SCORE, ROUTER,
        GATE_LO, GATE_HI, UP_LO, UP_HI, EXPERT_DOWN, MATRICES, X = 2, Y = 100000,
-       ROWS = 1256, KEYS = ARENA, SPAN = ROWS*256, LOGS = 4 };
+       ROWS = 1256, KEYS = ARENA, SPAN = ROWS*256, LOGS = 5, TWIN = 4 };
 static Engine engine;
 static U params[ALL_LISTS*MAX_OP*PARAMS], routes[ROUTE_WORDS];
-static unsigned char raw[4*FRAME], zero[12288*1312];
-static float arena[16];
+static unsigned char raw[4*FRAME], block[3*FRAME], zero[12288*1312];
+static float arena[65536];
 static Command commands[MAX_OP];
 static U count, keep, created, recorded;
 static size_t scratch_bytes;
@@ -27,12 +29,24 @@ static Kernel kernels[KERNELS+1];
 
 typedef struct {
     const char *name;
-    U size, barriers, x, y, z, p[PARAMS];
+    U size, barriers, stamps, x, y, z, p[PARAMS];
     void *args[7];
 } Launch;
 // One log per command list, in the order of creation.
 static Launch logs[LOGS][MAX_OP];
-static U launches[LOGS], barriers[LOGS], closed[LOGS];
+static U launches[LOGS], barriers[LOGS], closed[LOGS], stamps[LOGS];
+static char last[LOGS];
+// The lists that the queue ran, and the ticks between two timestamps.
+static U submitted, traced;
+enum { TICKS = 5 };
+// The two lists of the launch control: their launches, barriers and runs,
+// the barriers before each launch of the first and the word of each launch.
+static U control, control_lists, control_runs, control_launches[2], control_barriers[2];
+static U control_order[MAX_OP], *control_words[2][MAX_OP];
+
+static int control_of(ze_command_list_handle_t list) {
+    return (uintptr_t)list > LOGS ? (int)((uintptr_t)list-LOGS-1) : -1;
+}
 
 ze_result_t zeKernelCreate(ze_module_handle_t module, const ze_kernel_desc_t *desc,
                            ze_kernel_handle_t *handle) {
@@ -57,7 +71,13 @@ ze_result_t zeKernelSetArgumentValue(ze_kernel_handle_t handle, U i, size_t size
 
 ze_result_t zeCommandListCreate(ze_context_handle_t ctx, ze_device_handle_t dev,
                                 const ze_command_list_desc_t *desc, ze_command_list_handle_t *list) {
-    assert(!ctx && !dev && desc->commandQueueGroupOrdinal == engine.ordinal && recorded < LOGS);
+    assert(!ctx && !dev && desc->commandQueueGroupOrdinal == engine.ordinal);
+    if (control) {
+        assert(control_lists < 2);
+        *list = (ze_command_list_handle_t)(uintptr_t)(LOGS + ++control_lists);
+        return ZE_RESULT_SUCCESS;
+    }
+    assert(recorded < LOGS);
     *list = (ze_command_list_handle_t)(uintptr_t)++recorded;
     return ZE_RESULT_SUCCESS;
 }
@@ -71,24 +91,59 @@ static U log_of(ze_command_list_handle_t list) {
 ze_result_t zeCommandListAppendBarrier(ze_command_list_handle_t list, ze_event_handle_t event,
                                       U waits, ze_event_handle_t *wait) {
     assert(!event && !waits && !wait);
+    if (control_of(list) >= 0) {
+        ++control_barriers[control_of(list)];
+        return ZE_RESULT_SUCCESS;
+    }
     ++barriers[log_of(list)];
+    last[log_of(list)] = 'b';
     return ZE_RESULT_SUCCESS;
 }
 
 ze_result_t zeCommandListAppendWriteGlobalTimestamp(ze_command_list_handle_t list, uint64_t *dst,
                  ze_event_handle_t event, U waits, ze_event_handle_t *wait) {
-    (void)list; (void)dst; (void)event; (void)waits; (void)wait;
-    abort();
+    // Always between two barriers, and in order.
+    const U at = log_of(list);
+    assert(!event && !waits && !wait && dst == engine.timestamps + stamps[at]++ && last[at] == 'b');
+    last[at] = 't';
+    return ZE_RESULT_SUCCESS;
+}
+
+ze_result_t zeCommandQueueExecuteCommandLists(ze_command_queue_handle_t queue, U n,
+                 ze_command_list_handle_t *lists, ze_fence_handle_t fence) {
+    assert(!queue && n == 1 && !fence);
+    if (control_of(*lists) >= 0) {
+        // The lists alternate, and every launch counts in its own word.
+        const int c = control_of(*lists);
+        assert(c == (int)(control_runs++ & 1u));
+        for (U i=0; i<control_launches[c]; ++i) ++*control_words[c][i];
+        return ZE_RESULT_SUCCESS;
+    }
+    ++submitted;
+    if (*lists != engine.lists[BLOCK_TRACE]) return ZE_RESULT_SUCCESS;
+    ++traced;
+    for (U i=0; i<stamps[TWIN]; ++i) engine.timestamps[i] = 1000 + TICKS*i;
+    return ZE_RESULT_SUCCESS;
 }
 
 ze_result_t zeCommandListAppendLaunchKernel(ze_command_list_handle_t list, ze_kernel_handle_t handle,
                   const ze_group_count_t *groups, ze_event_handle_t event, U waits, ze_event_handle_t *wait) {
     assert(!event && !waits && !wait);
+    const Kernel *marker = (const Kernel *)handle;
+    if (control_of(list) >= 0) {
+        const int c = control_of(list);
+        assert(!strcmp(marker->name, "dispatch_marker") && marker->size == 1 && control_launches[c] < MAX_OP);
+        assert(groups->groupCountX == 1 && groups->groupCountY == 1 && groups->groupCountZ == 1);
+        if (!c) control_order[control_launches[c]] = control_barriers[c];
+        control_words[c][control_launches[c]++] = marker->args[0];
+        return ZE_RESULT_SUCCESS;
+    }
     const U at = log_of(list);
-    assert(launches[at] < MAX_OP);
+    assert(launches[at] < MAX_OP && last[at] != 't');
+    last[at] = 'l';
     const Kernel *k = (const Kernel *)handle;
     Launch *l = logs[at] + launches[at]++;
-    *l = (Launch){k->name, k->size, barriers[at], groups->groupCountX, groups->groupCountY,
+    *l = (Launch){k->name, k->size, barriers[at], stamps[at], groups->groupCountX, groups->groupCountY,
                   groups->groupCountZ, {0}, {0}};
     memcpy(l->args, k->args, sizeof(l->args));
     // Parameter rows are list-local, so keep the words they point to.
@@ -97,6 +152,7 @@ ze_result_t zeCommandListAppendLaunchKernel(ze_command_list_handle_t list, ze_ke
 }
 
 ze_result_t zeCommandListClose(ze_command_list_handle_t list) {
+    if (control_of(list) >= 0) return ZE_RESULT_SUCCESS;
     closed[log_of(list)] = 1;
     return ZE_RESULT_SUCCESS;
 }
@@ -109,6 +165,42 @@ ze_result_t zeMemAllocShared(ze_context_handle_t ctx, const ze_device_mem_alloc_
     scratch_bytes = bytes;
     return ZE_RESULT_SUCCESS;
 }
+
+ze_result_t zeCommandQueueSynchronize(ze_command_queue_handle_t queue, uint64_t timeout) {
+    (void)queue; (void)timeout;
+    abort();
+}
+
+ze_result_t zeCommandListDestroy(ze_command_list_handle_t list) {
+    assert(control_of(list) >= 0);
+    return ZE_RESULT_SUCCESS;
+}
+
+ze_result_t zeKernelDestroy(ze_kernel_handle_t handle) {
+    assert(!strcmp(((Kernel *)handle)->name, "dispatch_marker"));
+    return ZE_RESULT_SUCCESS;
+}
+
+ze_result_t zeMemFree(ze_context_handle_t ctx, void *ptr) {
+    assert(!ctx);
+    free(ptr);
+    return ZE_RESULT_SUCCESS;
+}
+
+// A call in a child that must exit.
+#define MUST_FAIL(call) do { \
+    fflush(stdout); \
+    const pid_t child = fork(); \
+    assert(child >= 0); \
+    if (!child) { \
+        assert(freopen("/dev/null", "w", stderr)); \
+        call; \
+        _Exit(0); \
+    } \
+    int status; \
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status)); \
+    assert(WEXITSTATUS(status) == EXIT_FAILURE); \
+} while (0)
 
 static void matrix(U id, U kind, U width, U rows, U depth) {
     assert(id == engine.count && id < MATRICES);
@@ -269,7 +361,8 @@ int main(void) {
     assert(bs_record_prefill(&engine, TRIPLE_ATTENTION, keep, count, commands) == LAYERS);
     assert(engine.attention && (void *)engine.attention != (void *)arena);
     assert(scratch_bytes == 144*2048*sizeof(float) && ATTENTION_SCRATCH == 144*MAX_CONTEXT);
-    assert(recorded == 4 && closed[2] && closed[3]);
+    assert(recorded == LOGS && closed[2] && closed[3] && closed[TWIN]);
+    assert((uintptr_t)engine.lists[BLOCK_TRACE] == TWIN+1 && !(stamps[0] | stamps[1] | stamps[2] | stamps[3]));
     // Both twins stay, and the first one keeps its base.
     assert((uintptr_t)engine.lists[HEADLESS] == 2 && (uintptr_t)engine.lists[HEADLESS_ATTENTION] == 4);
     assert(engine.headless_base == TRIPLE_NARROW_BLOCK);
@@ -286,12 +379,91 @@ int main(void) {
         assert(!strcmp(l->name, full->name) && l->x == full->x && l->y == full->y && l->z == full->z);
         assert(l->args[1] == full->args[1] && l->args[2] == full->args[2]);
     }
+    // The profile twin launches what the list launches, with the same
+    // bindings. Each barrier of the list that opens a level became a
+    // barrier, a timestamp and a barrier; the one before the values stays.
+    const U levels = barriers[2]-1-ATTENTION_LAYERS;
+    assert(launches[TWIN] == launches[2] && stamps[TWIN] == levels+1 && last[TWIN] == 't');
+    assert(barriers[TWIN] == 2*levels+ATTENTION_LAYERS+1);
+    for (U i=0, inner=0; i<launches[2]; ++i) {
+        const Launch *l = logs[TWIN]+i, *full = logs[2]+i;
+        inner += !strcmp(l->name, "attention_values");
+        assert(!strcmp(l->name, full->name) && l->size == full->size);
+        assert(l->x == full->x && l->y == full->y && l->z == full->z);
+        assert(!memcmp(l->p, full->p, sizeof(l->p)) && !memcmp(l->args, full->args, sizeof(l->args)));
+        assert(l->stamps == full->barriers-inner && l->barriers == 2*l->stamps+inner);
+    }
+    // Levels and launches of each class in this graph: the shared gate and
+    // up are its only joined launches, and no router is joined with them.
+    U blocks[2], per_level[BLOCK_CLASSES], per_launch[BLOCK_CLASSES];
+    uint64_t queue[2], ticks[BLOCK_CLASSES];
+    const U head = count-keep;
+    const U want_levels[BLOCK_CLASSES] = {[BLOCK_SMALL]=6*LAYERS+2, [BLOCK_STATE]=30, [BLOCK_DENSE]=30+2*LAYERS,
+        [BLOCK_ROUTER]=2*LAYERS, [BLOCK_MIXER]=4*LAYERS, [BLOCK_QKV]=30, [BLOCK_ATTENTION]=2*ATTENTION_LAYERS,
+        [BLOCK_EXPERT_DOWN]=LAYERS, [BLOCK_EXPERT_GU]=LAYERS, [BLOCK_HEAD]=head};
+    assert(bs_block_profile_read(&engine, blocks, queue, ticks, per_level, per_launch) == levels);
+    for (U c=0; c<BLOCK_CLASSES; ++c) {
+        const U more = c == BLOCK_DENSE ? LAYERS : c == BLOCK_ATTENTION ? ATTENTION_LAYERS : 0;
+        assert(per_level[c] == want_levels[c] && per_launch[c] == want_levels[c]+more);
+        assert(!ticks[c]);
+    }
+    assert(!blocks[0] && !blocks[1] && !queue[0] && !queue[1]);
+
+    // Verified blocks of three run the twin only while the profile is on,
+    // and the plain list in mode 2. Shorter steps and prompt windows never do.
+    U drafts[2] = {0, 0}, ids[3], accepted;
+    engine.props.timestampValidBits = 32;
+    engine.timestamps = calloc(MAX_OP+1, sizeof(uint64_t));
+    assert(engine.timestamps);
+    engine.chosen = TRIPLE_ATTENTION;
+    engine.cursor = engine.verifying = 1;
+    MUST_FAIL(bs_block_profile(&engine, 3));
+    MUST_FAIL(bs_block_profile(NULL, 1));
+    MUST_FAIL(engine.lists[BLOCK_TRACE] = NULL; bs_block_profile(&engine, 1));
+    MUST_FAIL(engine.props.timestampValidBits = 0; bs_block_profile(&engine, 1));
+    MUST_FAIL(bs_block_profile_read(&engine, blocks, queue, NULL, per_level, per_launch));
+    bs_verify4(&engine, 3, drafts, block, ids, NULL, &accepted);
+    assert(submitted == 1 && !traced && accepted == 3 && engine.cursor == 4);
+    bs_block_profile(&engine, 1);
+    bs_verify4(&engine, 3, drafts, block, ids, NULL, &accepted);
+    bs_verify4(&engine, 3, drafts, block, ids, NULL, &accepted);
+    bs_prefill(&engine, 3, block, ids, NULL);
+    bs_prefill(&engine, 3, block, NULL, NULL);
+    // A serial step runs the single-position list.
+    engine.lists[KV16] = engine.lists[TRIPLE_NARROW_BLOCK];
+    bs_verify4(&engine, 1, NULL, block, ids, NULL, &accepted);
+    assert(submitted == 6 && traced == 2 && engine.cursor == 17 && engine.last_target == KV16);
+    assert(bs_block_profile_read(&engine, blocks, queue, ticks, per_level, per_launch) == levels);
+    assert(blocks[0] == 2 && !blocks[1] && !queue[1]);
+    for (U c=0; c<BLOCK_CLASSES; ++c) assert(ticks[c] == 2u*TICKS*want_levels[c]);
+    bs_block_profile(&engine, 2);
+    bs_verify4(&engine, 3, drafts, block, ids, NULL, &accepted);
+    assert(submitted == 7 && traced == 2 && engine.last_target == TRIPLE_ATTENTION);
+    assert(bs_block_profile_read(&engine, blocks, queue, ticks, per_level, per_launch) == levels);
+    assert(!blocks[0] && blocks[1] == 1 && !queue[0] && !ticks[BLOCK_QKV]);
+    bs_block_profile(&engine, 0);
+    bs_verify4(&engine, 3, drafts, block, ids, NULL, &accepted);
+    assert(submitted == 8 && traced == 2 && blocks[1] == 1);
+    assert(bs_block_profile_read(&engine, blocks, queue, ticks, per_level, per_launch) == levels && blocks[1] == 1);
+
+    // The launch control repeats the launches of the block: once with its
+    // barriers, once with one barrier, in lists of their own.
+    U cost_barriers = 0;
+    uint64_t wall[6];
+    MUST_FAIL(bs_launch_cost(&engine, 0, wall, &cost_barriers));
+    MUST_FAIL(bs_launch_cost(&engine, 3, NULL, &cost_barriers));
+    control = 1;
+    assert(bs_launch_cost(&engine, 3, wall, &cost_barriers) == launches[2]);
+    assert(cost_barriers == barriers[2] && control_lists == 2 && control_runs == 10);
+    assert(control_launches[0] == launches[2] && control_launches[1] == launches[2]);
+    assert(control_barriers[0] == barriers[2] && control_barriers[1] == 1);
+    for (U i=0; i<launches[2]; ++i) assert(control_order[i] == logs[2][i].barriers);
     // TG64 needs five subgroups per position of the block and KV head.
     engine.context = 0;
     assert(attention_grid(&engine, 3).groupCountX == 5);
     engine.context = 2048;
     assert(attention_grid(&engine, 3).groupCountX == 128);
-    printf("Attention list: %u launches, %u attention layers, %u barriers, twin of %u\n",
-           launches[2], ATTENTION_LAYERS, barriers[2], launches[3]);
+    printf("Attention list: %u launches, %u attention layers, %u barriers, twin of %u, %u levels\n",
+           launches[2], ATTENTION_LAYERS, barriers[2], launches[3], levels);
     return 0;
 }
