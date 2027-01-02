@@ -2,8 +2,24 @@
   "excluded": {
     "52949097747": "Repeat of the KV comparison, already covered by PR 129",
     "52955960900": "Ideal-input verification, repeated by run 52956911310",
-    "52959845146": "Known-token replay of expert reuse"
+    "52959845146": "Known-token replay of expert reuse",
+    "53233809494": "Long prompt test, listed under long_runs"
   },
+  "long_runs": [
+    {
+      "pr": 217,
+      "run": 53233809494,
+      "date": "2027-01-02",
+      "configuration": "overlap",
+      "prompt_tokens": 1000,
+      "decode_tokens": 256,
+      "prefill_tok_s": [44.16344, 44.2257, 44.14272],
+      "first_token_s": [22.679, 22.64, 22.67],
+      "decode_tok_s": [28.1151, 28.28407, 28.50198],
+      "proposals": 202,
+      "accepted": 153
+    }
+  ],
   "versions": [
     {
       "pr": 71,
@@ -576,6 +592,7 @@
         53215264257
       ],
       "title": "Independent projections without barriers",
+      "milestone": "No barriers",
       "note": "Projections that read the same input and write separate outputs can now overlap. Removing 90 barriers won 10 of 12 paired comparisons and saved about 1.5 ms per verification block.",
       "backend": "gpu",
       "protocol": "B3",
@@ -589,6 +606,7 @@
         53218313144
       ],
       "title": "Mixer weights in one allocation",
+      "milestone": "Weight pool",
       "note": "The weights of both mixers sit in one 2 MiB aligned allocation instead of one allocation per matrix. This won all 12 paired comparisons and saved about 4.7 ms per verification block.",
       "backend": "gpu",
       "protocol": "B3",
@@ -615,11 +633,78 @@
         53224272380
       ],
       "title": "Shared and routed experts run together",
+      "milestone": "Parallel experts",
       "note": "The shared expert now overlaps with the router and the routed experts, which removes 240 more barriers per verification block. It won all 12 paired comparisons. Sharing identical input transforms as well gave no consistent further gain.",
       "backend": "gpu",
       "protocol": "B3",
       "panel": "mtp",
       "arm": "overlap"
+    },
+    {
+      "pr": 210,
+      "runs": [
+        53225232150
+      ],
+      "title": "Longer contexts, same speed",
+      "note": "The program can now hold up to 2,048 positions instead of 65. This run repeats the 64-token test with the new code and shows no visible slowdown.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp",
+      "arm": "overlap"
+    },
+    {
+      "pr": 212,
+      "runs": [
+        53228846260,
+        53228886432
+      ],
+      "title": "Draft model weights in one allocation",
+      "milestone": "Draft pool",
+      "note": "The 20 matrices of the draft model now share one allocation too. This won 11 of 12 paired comparisons and saved about 1.5 ms of draft time per verification block. The separate copy takes 941 MiB more memory in this test.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp",
+      "arm": "pool_mtp"
+    },
+    {
+      "pr": 213,
+      "runs": [
+        53231937957,
+        53231973901
+      ],
+      "title": "Router weights in one allocation",
+      "note": "The 40 small matrices that choose the experts now share one allocation. This won 10 of 12 paired comparisons and saved about 1.2 ms of checking per verification block, for 40 MiB more memory. This comparison used the original draft allocations.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp",
+      "arm": "pool_router"
+    },
+    {
+      "pr": 215,
+      "runs": [
+        53232663998,
+        53232721900
+      ],
+      "title": "Block reads for the small matrices",
+      "milestone": "Narrow block reads",
+      "note": "The mixer output, the shared expert inputs and the router now read their weights in whole blocks, one step ahead of the calculation. This won 11 of 12 paired comparisons and saved about 1.9 ms per verification block. This comparison used the original router and draft allocations.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp",
+      "arm": "narrow_block"
+    },
+    {
+      "pr": 216,
+      "runs": [
+        53234919864,
+        53234960299
+      ],
+      "title": "Block reads with the draft weight pool",
+      "note": "All three configurations in this test use the draft weight pool. Adding the block reads won 10 of 12 paired comparisons and saved about 2.3 ms per verification block. Adding the router pool instead won all 12 and saved about 1.6 ms. Block reads and the router pool have not been tested together.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp",
+      "arm": "narrow_mtp"
     }
   ]
 }
