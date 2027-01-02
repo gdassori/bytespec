@@ -123,7 +123,8 @@ pub struct Session<'a> {
     /// Context tokens that must repeat before `generate` copies what
     /// followed them in place of a draft. Zero, the default, never copies.
     pub copy: usize,
-    /// Read prompts in windows of 16 positions on the PREFILL arm. Off by
+    /// Read prompts in windows of 16 positions on the PREFILL and
+    /// ATTENTION arms. Off by
     /// default, and only after `record_wide`.
     pub wide: bool,
     recorded_wide: bool,
@@ -340,7 +341,7 @@ impl<'a> Session<'a> {
         let target = self.target.0.as_ptr();
         let draft = self.draft.0.as_ptr();
         let best = self.capacity != SLOTS && matches!(mode as u32, PREFILL | ATTENTION);
-        if self.wide && !(self.recorded_wide && mode as u32 == PREFILL) { return Err(Error::InvalidPrompt); }
+        if self.wide && !(self.recorded_wide && best) { return Err(Error::InvalidPrompt); }
         // Allocated on the first use, outside the timed interval.
         if best && self.prepare_mtp_pool() == 0 { return Err(Error::InvalidPrompt); }
         let begin = std::time::Instant::now();
@@ -361,16 +362,18 @@ impl<'a> Session<'a> {
         }
     }
 
-    /// A conversation on the fastest lists. Each round adds its tokens, then
+    /// A conversation on the lists of `mode`, which is `Qkv::NarrowBlock` or
+    /// `Qkv::LongAttention`. `copy` and `wide` apply as in `generate`. Each round adds its tokens, then
     /// `count` tokens follow the first prediction. The engines are reset once,
     /// so a round reads only what is new. Returns the runs and the transcript.
-    pub fn chat<G: Gather>(&mut self, gather: &mut G, rounds: &[Vec<u32>], count: usize)
+    pub fn chat<G: Gather>(&mut self, gather: &mut G, mode: Qkv, rounds: &[Vec<u32>], count: usize)
         -> Result<(Vec<Run>, Vec<u32>), Error<G::Error>>
     {
         let total = rounds.iter().try_fold(0usize, |sum, r| sum.checked_add(r.len())?.checked_add(count)?.checked_add(1))
             .unwrap_or(usize::MAX);
         // The last token of the last reply is never read.
-        if self.capacity == SLOTS || count == 0 || rounds.iter().any(Vec::is_empty)
+        if self.capacity == SLOTS || !matches!(mode as u32, PREFILL | ATTENTION)
+            || (self.wide && !self.recorded_wide) || count == 0 || rounds.iter().any(Vec::is_empty)
             || !(1..=self.capacity as usize + 1).contains(&total) || self.prepare_mtp_pool() == 0
         {
             return Err(Error::InvalidPrompt);
@@ -383,7 +386,7 @@ impl<'a> Session<'a> {
             history.extend_from_slice(round);
             unsafe {
                 if i == 0 {
-                    bs_reset(target, self.initial.as_ptr(), self.initial.len(), PREFILL);
+                    bs_reset(target, self.initial.as_ptr(), self.initial.len(), mode as u32);
                     bs_mtp_reset_mode(draft, self.mtp_initial.as_ptr(), self.mtp_initial.len(), 2);
                 }
                 let frames = bs_frames(target, size_of::<[Frame; 3]>() as u32).cast::<[Frame; 3]>();
@@ -391,7 +394,7 @@ impl<'a> Session<'a> {
                 assert!(!frames.is_null() && !row.is_null());
                 let reset_ns = begin.elapsed().as_nanos();
                 let run = super::resume(target, draft, &mut *frames, &mut *row, gather, &history, count,
-                                        true, &mut past)?;
+                                        true, &mut past, self.copy, self.wide)?;
                 history.push(run.first);
                 history.extend_from_slice(&run.tokens);
                 runs.push(Run { reset_ns, ..run });

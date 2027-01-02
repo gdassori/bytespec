@@ -993,6 +993,8 @@ Each record is one line of `key=value` pairs after its name:
     output    tokens ids
     prompt_length trial tokens wall_ns queue_ns draft_ns tok_s
     chat      trial message new_tokens context first_token_ns tokens decode_wall_ns decode_tok_s accepted proposed
+    best      trial position prefill_wall_ns prefill_tok_s decode_wall_ns decode_tok_s copied_blocks drafted_blocks
+    best_chat the fields of chat
     memory    samples before_kib lowest_kib peak_use_bytes
 
 - `chat` is one line per message of a fixed conversation, run three times:
@@ -1005,6 +1007,12 @@ Each record is one line of `key=value` pairs after its name:
   Every answer must match it, and the chats must use the same blocks. The
   token IDs are in `prompts/chat-ids.txt`. The llama.cpp benchmark uses the
   same user messages, but each program continues from its own answers.
+- `best` and `best_chat` repeat the long test and the chat with every opt-in
+  path at once: wide prompt windows, the attention kernels for long contexts
+  and copied proposals. Every token must equal the serial reference. Copying
+  can change the blocks, so those of `best_chat` are compared only among its
+  own trials. Each `best` run comes last in its trial, so a slowdown over
+  time counts against it. Both keep the number of memory samples.
 - The prefill clock starts after both engines are reset and stops when the
   host knows the first token after the prompt. `wall_ns` is that interval
   and `tok_s` divides the 1,000 prompt tokens by it. `queue_ns` is the part

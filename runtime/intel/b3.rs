@@ -173,18 +173,19 @@ pub struct Past {
 
 /// As `generate`, but keep what the engines have already read. `history` is the
 /// whole conversation: every earlier prompt and reply, then the new tokens.
-/// The last token of a reply was never an input, so it is read here.
+/// The last token of a reply was never an input, so it is read here. `order`
+/// and `wide` are those of `generate_copying` and `generate_wide`.
 ///
 /// # Safety
-/// As for `generate`. Unless `past` is the default, the engines must be as the
+/// As for `generate` and, with `wide`, `generate_wide`. Unless `past` is the default, the engines must be as the
 /// call that filled it left them, and `history` must start with its tokens.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn resume<G: Gather>(
     target: *mut c_void, draft: *mut c_void, frames: &mut [Frame; 3],
     row: &mut Row, gather: &mut G, history: &[u32], count: usize,
-    headless: bool, past: &mut Past,
+    headless: bool, past: &mut Past, order: usize, wide: bool,
 ) -> Result<Run, Error<G::Error>> {
-    run_inner(target,draft,frames,row,gather,history,count,headless,None,Some(past),0,false)
+    run_inner(target,draft,frames,row,gather,history,count,headless,None,Some(past),order,wide)
 }
 
 /// Run one TG64 trial. Reset both engines before retrying any error.
