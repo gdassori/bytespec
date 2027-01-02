@@ -615,7 +615,7 @@
         53224272380
       ],
       "title": "Shared and routed experts run together",
-      "note": "The shared expert now overlaps with the router and the routed experts, which removes 240 more barriers per verification block. It won all 12 paired comparisons. Sharing identical input transforms as well did not add a further gain.",
+      "note": "The shared expert now overlaps with the router and the routed experts, which removes 240 more barriers per verification block. It won all 12 paired comparisons. Sharing identical input transforms as well gave no consistent further gain.",
       "backend": "gpu",
       "protocol": "B3",
       "panel": "mtp",
