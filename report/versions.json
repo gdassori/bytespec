@@ -805,7 +805,7 @@
         53241015428
       ],
       "title": "Mixer rows split by position",
-      "note": "Each of the three checked positions runs in its own GPU thread for one group of matrices. It won only 5 of 12 paired comparisons against the reference, so it shows no gain and stays off. The reference is block reads alone.",
+      "note": "Each of the three checked positions runs in its own GPU thread for one group of matrices. It won only 6 of 12 paired comparisons against the reference, so it shows no gain and stays off. The reference is block reads alone.",
       "backend": "gpu",
       "protocol": "B3",
       "panel": "mtp",
