@@ -568,6 +568,58 @@
       "protocol": "B3",
       "panel": "mtp",
       "arm": "qkv2_s3072"
+    },
+    {
+      "pr": 200,
+      "runs": [
+        53214821156,
+        53215264257
+      ],
+      "title": "Independent projections without barriers",
+      "note": "Projections that read the same input and write separate outputs can now overlap. Removing 90 barriers won 10 of 12 paired comparisons and saved about 1.5 ms per verification block.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp",
+      "arm": "join_all"
+    },
+    {
+      "pr": 203,
+      "runs": [
+        53217865354,
+        53218313144
+      ],
+      "title": "Mixer weights in one allocation",
+      "note": "The weights of both mixers sit in one 2 MiB aligned allocation instead of one allocation per matrix. This won all 12 paired comparisons and saved about 4.7 ms per verification block.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp",
+      "arm": "pool_both"
+    },
+    {
+      "pr": 204,
+      "runs": [
+        53219935313,
+        53220368891
+      ],
+      "title": "Shared expert and SSM output weights in the pool",
+      "note": "The shared expert and the SSM output projection now use the same allocation as the mixers. Together they won all 12 paired comparisons and saved about 2.7 ms per verification block. Most of the gain comes from the shared expert.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp",
+      "arm": "pool_ssm"
+    },
+    {
+      "pr": 206,
+      "runs": [
+        53223829595,
+        53224272380
+      ],
+      "title": "Shared and routed experts run together",
+      "note": "The shared expert now overlaps with the router and the routed experts, which removes 240 more barriers per verification block. It won all 12 paired comparisons. Sharing identical input transforms as well gave no consistent further gain.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp",
+      "arm": "overlap"
     }
   ]
 }
