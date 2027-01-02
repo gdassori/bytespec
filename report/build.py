@@ -111,6 +111,17 @@ def other_engines(curated):
             for r in curated.get("other_engines", [])]
 
 
+def engine_sizes(curated):
+    """One session of the other programs on more prompt sizes and a chat, entered by hand."""
+    sizes = curated.get("engine_sizes")
+    if not sizes:
+        return sizes
+    # The ByteSpec cells are fixed numbers, so they name their own run and not the latest one.
+    pr, = (r["pr"] for r in curated["long_runs"] if r["run"] == sizes["bytespec_run"])
+    return {**{k: v for k, v in sizes.items() if k not in ("run", "bytespec_run")}, "bytespec_pr": pr,
+            "url": f"{PRIVATE}/actions/runs/{sizes['run']}", "bytespec_url": f"{PRIVATE}/actions/runs/{sizes['bytespec_run']}"}
+
+
 def build(records, output):
     loaded = {int(p.stem): json.loads(p.read_text(encoding="utf-8")) for p in records.glob("*.json")}
     curated = json.loads((ROOT / "versions.json").read_text(encoding="utf-8"))
@@ -118,7 +129,8 @@ def build(records, output):
     if not entries:
         raise ValueError("No measurements to publish")
     shutil.copytree(ROOT / "web", output, dirs_exist_ok=True)
-    data = {"versions": entries, "long_runs": long_runs(curated), "other_engines": other_engines(curated)}
+    data = {"versions": entries, "long_runs": long_runs(curated), "other_engines": other_engines(curated),
+            "engine_sizes": engine_sizes(curated)}
     (output / "data.json").write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
     print(f"{len(entries)} versions, latest {entries[-1]['tok_s']:.2f} tok/s")
     return entries

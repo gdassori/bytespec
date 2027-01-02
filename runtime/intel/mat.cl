@@ -655,6 +655,69 @@ kernel void dense3_split(global float *a, global const uint *p, global const uch
     if (!get_local_id(0)) a[p[1] + position*rows + row] = y;
 }
 
+// Opt-in candidate for prompt windows wider than three positions. One
+// SIMD16 subgroup owns one row for `count` consecutive positions, and Z
+// selects the group of positions. The codes of a block are decoded once
+// and reused by every position. Each position keeps its own accumulator
+// with the multiply, MAD, scale and reduction order of mat66, so a result
+// does not depend on the number of positions computed next to it.
+// The codes of the next block are loaded before the current arithmetic.
+BS_MAT_INLINE void bs_dense_wide(global float *a, global const uint *p,
+                                 global const uchar *w, const uint count) {
+    const uint row = get_group_id(0) + get_num_groups(0) * get_group_id(1);
+    const uint first = count * get_group_id(2);
+    const uint width = p[2], rows = p[3], batch = p[4], blocks = width / 128;
+    if (row >= rows || rows > 248320 || !batch || batch > 256 || batch % count ||
+        first >= batch || p[5] != 66 || p[6] != blocks*82 || p[7] || p[10] ||
+        p[11] != 1 || p[13] ||
+        (width != 256 && width != 512 && width != 2048 && width != 4096 && width != 8192)) return;
+    global const uchar *base = w + row*p[6], *scales = base + 80*blocks;
+    global const uint *x = (global const uint *)(a + p[0]) + first*width;
+    float sum[16];
+    #pragma unroll
+    for (uint t = 0; t < count; ++t) sum[t] = 0.0f;
+    uint next_lo = intel_sub_group_block_read((global const uint *)base);
+    uint next_hi = intel_sub_group_block_read_uc(base + 64);
+    float next_scale = bs_half_load(scales);
+    #pragma unroll 1
+    for (uint b = 0; b < blocks; ++b) {
+        const uint lo = next_lo, hi = next_hi << 4;
+        const float scale = next_scale;
+        if (b + 1 < blocks) {
+            next_lo = intel_sub_group_block_read((global const uint *)(base + 80*(b + 1)));
+            next_hi = intel_sub_group_block_read_uc(base + 80*(b + 1) + 64);
+            next_scale = bs_half_load(scales + 2*(b + 1));
+        }
+        float weight[8];
+        #pragma unroll 8
+        for (uint j = 0; j < 8; ++j) weight[j] = bs_u27_weight(lo, hi, j);
+        #pragma unroll
+        for (uint t = 0; t < count; ++t) {
+            // Component j of the read holds column 128*b + lane + 16*j.
+            const uint8 v = intel_sub_group_block_read8(x + t*width + 128*b);
+            float part = weight[0] * as_float(v[0]);
+            #pragma unroll 7
+            for (uint j = 1; j < 8; ++j) part = bs_mad16(weight[j], as_float(v[j]), part);
+            sum[t] = fma(part, scale, sum[t]);
+        }
+    }
+    #pragma unroll
+    for (uint t = 0; t < count; ++t) {
+        const float y = sub_group_reduce_add(sum[t]);
+        if (!get_local_id(0)) a[p[1] + (first + t)*rows + row] = y;
+    }
+}
+
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(16, 1, 1)))
+kernel void dense_w8(global float *a, global const uint *p, global const uchar *w) {
+    bs_dense_wide(a, p, w, 8);
+}
+
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(16, 1, 1)))
+kernel void dense_w16(global float *a, global const uint *p, global const uchar *w) {
+    bs_dense_wide(a, p, w, 16);
+}
+
 // Two SIMD16 subgroups own four rows. Within each subgroup, a single
 // activation load feeds both adjacent rows and six independent MAD chains.
 // The reductions remain private to each row and preserve FP32 block order.

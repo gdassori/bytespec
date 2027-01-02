@@ -48,6 +48,13 @@
     <h3>Generation speed along the text</h3>
     <p class="sub">The 256 tokens in four consecutive parts of 62 to 65 tokens, median of three trials. Part 1, the slowest, also has the lowest share of accepted proposals.</p>
     <div class="scroll" id="long-parts"></div>
+    <h3>What we learned from #230</h3>
+    <ul>
+      <li>The configuration that is fastest in the short test gives no gain here: 28.4 tok/s, against 28.9 in the older session of #219. Each block takes longer after a long prompt, and we are working on that.</li>
+      <li>Copying proposals from the prompt helped in all three pairs of trials, by 5 to 9 percent, with the same output. Its median is 30.0 tok/s. It is off by default and not part of the charts. This text repeats many names, so other texts can gain less.</li>
+      <li>The first trial read the prompt more slowly than the other two. We do not know why.</li>
+      <li>Peak memory use of the whole system was 16.3 GB.</li>
+    </ul>
     <h3>All long test results</h3>
     <div class="scroll" id="long"></div></section>
   </div>
@@ -60,13 +67,19 @@
     <div class="plots" id="engine-bars"></div>
     <h3>Without the draft model</h3>
     <div class="scroll" id="engine-serial"></div>
+    <h3>More sizes, and a chat</h3>
+    <p class="sub">Median of three trials. The llama.cpp results come from <a id="size-link">one later session</a>, and the ByteSpec results from <a id="size-own-link">one of its long tests</a>. "Processor" and "Vulkan" are llama.cpp. ByteSpec has not run the chat yet, and it cannot read 10,000 tokens. Each chat message continues the conversation, so llama.cpp reads only the new text. A dash means that these sessions did not measure it, or that it is too short to give a useful number.</p>
+    <div class="scroll" id="engine-sizes"></div>
+    <h3>How much the answers differ</h3>
+    <p class="sub">We gave llama.cpp the 1,000 token prompt and ByteSpec's own answer, and asked at each of its 257 positions which token it would choose next. This is one text, and it uses ByteSpec as the reference. A different choice is not necessarily a worse one.</p>
+    <div class="scroll" id="engine-agreement"></div>
     <h3>How we measured</h3>
     <ul>
       <li>We mean the llama.cpp version made for this model. Both programs used the same laptop, the same two model files, the same input tokens and the same number of output tokens.</li>
       <li>A search of about an hour chose the best llama.cpp settings. <span id="engine-settings"></span> The charts show the median of six trials. The row without the draft model has two trials.</li>
-      <li>The programs ran in different sessions. The ByteSpec long test is older than its latest version. A session with more sizes and a chat is next.</li>
-      <li><b>The arithmetic differs.</b> llama.cpp rounds part of its values to 8 bits, and ByteSpec does not. With that rounding turned off, llama.cpp on Vulkan fell to about 6 tok/s. We have not measured how the rounding affects quality.</li>
-      <li><b>The answers differ.</b> After the long prompt, the first 37 tokens from the processor and the first 7 from Vulkan match those of ByteSpec. A different answer is not necessarily a worse one.</li>
+      <li>The programs ran in different sessions.</li>
+      <li><b>The arithmetic differs.</b> llama.cpp rounds part of its values to 8 bits, and ByteSpec does not. Set to 32-bit arithmetic, llama.cpp on Vulkan fell to about 5 tok/s in the short test and 4 in the long one. We have not measured how the rounding affects quality.</li>
+      <li><b>The written answers differ.</b> After the long prompt, the first 37 tokens from the processor and the first 7 from Vulkan match those of ByteSpec. After the first different token, each answer goes its own way.</li>
     </ul>
   </section>
 

@@ -149,7 +149,7 @@ jobs:
           ocloc validate -file target.bin
           python3 "$root/check_target.py" target.bin
           ocloc disasm -file target.bin -dump disassembly
-          for kernel in mat8 mat67 control67 route_gu dense66 wide66 dense3 tile3 tile3_planes tile3_qkv tile3_mixer tile3_block tile4 router3 triple quad reuse_down reuse_down2 reuse_down4 reuse_gu reuse_gu2 dense3_block router3_block dense3_split; do
+          for kernel in mat8 mat67 control67 route_gu dense66 wide66 dense3 tile3 tile3_planes tile3_qkv tile3_mixer tile3_block tile4 router3 triple quad reuse_down reuse_down2 reuse_down4 reuse_gu reuse_gu2 dense3_block router3_block dense3_split dense_w8 dense_w16; do
             asm="disassembly/.text.$kernel.asm"
             test -s "$asm"
             awk -v kernel="$kernel" '
@@ -172,7 +172,7 @@ jobs:
               END { printf "%s: %d MAD and %d float multiply instructions\n", kernel, mad, mul }
             ' "disassembly/.text.$kernel.asm"
           done
-          for kernel in dense3 dense3_block dense3_split router3 router3_block prefetch_lines op12 attention_scores attention_values; do
+          for kernel in dense3 dense3_block dense3_split router3 router3_block prefetch_lines dense_w8 dense_w16 op12 attention_scores attention_values; do
             awk -v kernel="$kernel" '
               /load\.[a-z]+\.d[0-9]+/ { if (match($0, /load\.[a-z]+\.d[0-9]+(x[0-9]+t?)?/)) loads[substr($0, RSTART, RLENGTH)]++ }
               END { for (name in loads) printf "%s: %d %s\n", kernel, loads[name], name }

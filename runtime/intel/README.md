@@ -634,9 +634,16 @@ distinct matrices and on a set that fits in the 8 MiB cache. The results show
 whether the allocation causes the slow first read of small matrices, and how
 much of the expert time is arithmetic.
 
-It allocates about 1.9 GB, writes JSON to standard output and exits with an
+It allocates about 2.0 GB, writes JSON to standard output and exits with an
 error if an output is missing or differs between allocations. The synthetic
 sets are smaller than the real model, so the times are not decode throughput.
+
+Three more cases project 48 positions through eight 2048 by 2048 U27_1
+matrices: `wide_b3` runs `dense3` in sixteen windows of three positions,
+`wide_w8` and `wide_w16` run the wide prompt kernels once per matrix. All
+three must write the same bits. Each list holds 1.61e9 multiply-adds and
+21.5 MB of distinct weights, or 2.7 MB in the cached case, so the cached
+times give the arithmetic rate of each kernel with the weights out of the way.
 
 ## Overlapped feed-forward schedule
 
@@ -696,6 +703,30 @@ while they wait for loads. No device has run it. A split of a row by
 column blocks is not implemented: the scales must be applied in block
 order by one thread, and handing it the block sums of the other threads
 moves more bytes through shared local memory than the row has weights.
+
+## Wide prompt projections
+
+A prompt window reads every dense matrix once for three positions.
+`dense_w8` and `dense_w16` are the first kernels for wider windows. No list
+uses them yet, and `target.c` has no operation number for them.
+
+One SIMD16 subgroup owns one U27_1 row for 8 or 16 consecutive positions.
+X and Y select the row as in `dense3`, and Z selects the group of positions,
+so a window of `p[4]` positions needs `p[4]/8` or `p[4]/16` Z groups. The
+window must be a multiple of that count, at most 256. The codes of a block
+are decoded once and the codes of the next block are loaded before the
+arithmetic. Each position reads its 128 activations with one subgroup block
+read and keeps its own accumulator.
+
+For every position the multiply, the seven multiply-adds, the scale and the
+reduction follow the order of `mat66`, the serial projection. The result of
+a position therefore does not depend on the window width or on its place in
+the window. `tests/test_intel_wide.py` compares both kernels on the CPU with
+the serial projection, `dense3` and `triple`, checks wrong shapes and runs
+them between inaccessible pages. The hosted build
+compiles both for the target GPU with 128 registers and no spill. No device
+has run them, so the timing is unknown. The memory probe times them against
+`dense3`.
 
 ## Prefetch of the next fixed matrix
 
@@ -862,8 +893,8 @@ and the loader and each trial reject a model whose
 `attention.indexer.top_k` is smaller.
 
 The order is: model load, the two 65-token TG64 controls, a serial
-reference, three trials on the `narrow_mtp` arm, then the shorter prompts
-described below. The reference feeds the
+reference, three trials on the `narrow_mtp` arm, then the shorter prompts and the
+chat described below. The reference feeds the
 prompt and then its own output through the one-position FP16 list, 1256
 steps in all. At the roughly 71 ms per serial step seen on the device this
 takes about 90 s, plus about 9 s for the two controls. Every trial must
@@ -882,8 +913,19 @@ Each record is one line of `key=value` pairs after its name:
     total     trial decode_wall_ns decode_tok_s output_sha256 peak_rss_bytes
     output    tokens ids
     prompt_length trial tokens wall_ns queue_ns draft_ns tok_s
+    chat      trial message new_tokens context first_token_ns tokens decode_wall_ns decode_tok_s accepted proposed
     memory    samples before_kib lowest_kib peak_use_bytes
 
+- `chat` is one line per message of a fixed conversation, run three times:
+  a document of 400 tokens with a question, then three short messages. Every
+  answer has 128 tokens after its first prediction, and an end-of-text token
+  does not stop it. The engines are reset once, so a message reads only
+  `new_tokens`: its own tokens and the last one of the previous answer.
+  `context` is the length of the conversation before the answer. After the
+  first chat, one serial pass reads the whole transcript, about 1,100 steps.
+  Every answer must match it, and the chats must use the same blocks. The
+  token IDs are in `prompts/chat-ids.txt`. The llama.cpp benchmark uses the
+  same user messages, but each program continues from its own answers.
 - The prefill clock starts after both engines are reset and stops when the
   host knows the first token after the prompt. `wall_ns` is that interval
   and `tok_s` divides the 1,000 prompt tokens by it. `queue_ns` is the part

@@ -12,6 +12,8 @@ pub const DECODE: usize = 256;
 /// Shorter prompts: the first tokens of the same prompt, with no decoding.
 pub const LENGTHS: [usize; 2] = [64, 512];
 const SECTION: usize = 64;
+/// Generated tokens of each chat answer, after its first prediction.
+pub const CHAT: usize = 128;
 
 type Checked<T> = Result<T, &'static str>;
 
@@ -25,6 +27,17 @@ pub fn prompt(bytes: &[u8]) -> Checked<Vec<u32>> {
     let ids: Vec<_> = bytes.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
     require(ids.iter().all(|&id| id < VOCAB), "a prompt token is outside the vocabulary")?;
     Ok(ids)
+}
+
+/// The user messages of the chat, one line of token IDs each. Other programs
+/// run the same messages. See prompts/README.md.
+pub fn chat_rounds() -> Checked<Vec<Vec<u32>>> {
+    let rounds: Vec<Vec<u32>> = include_str!("prompts/chat-ids.txt").lines()
+        .map(|line| line.split(' ').map(|id| id.parse().unwrap_or(VOCAB)).collect()).collect();
+    require(rounds.len() == 4 && rounds.iter().flatten().all(|&id| id < VOCAB), "the chat messages are not valid")?;
+    let total: usize = rounds.iter().map(|r| r.len() + CHAT + 1).sum();
+    require(total <= PROMPT + DECODE + 1, "the chat does not fit the context")?;
+    Ok(rounds)
 }
 
 /// The first prediction and the decoded tokens, as hashed for output_sha256.
@@ -59,22 +72,63 @@ pub fn check(run: &Run, reference: &[u32], earlier: Option<&Run>, limit: usize) 
     require(run.first == reference[0] && run.tokens == reference[1..],
             "speculative tokens differ from the serial reference")?;
     require(reference.iter().all(|&id| id < VOCAB), "a token is outside the vocabulary")?;
+    check_blocks(run, DECODE)?;
+    require(visible(PROMPT, &run.steps) <= limit, "visible positions exceed the dense attention limit")?;
+    require(run.elapsed_ns > 0 && prefill_intervals(run), "inconsistent intervals")?;
+    require(earlier.map_or(true, |first| same_trace(first, run)), "trials differ")
+}
+
+/// Every block commits its matching prefix, and together they cover `count` tokens.
+fn check_blocks(run: &Run, count: usize) -> Checked<()> {
     let mut cursor = 0;
     for s in &run.steps {
-        let batch = if DECODE - cursor >= 3 { 3 } else { 1 };
+        let batch = if count - cursor >= 3 { 3 } else { 1 };
         require(s.cursor == cursor && s.batch == batch && (1..=batch).contains(&s.committed),
                 "blocks do not follow the committed cursor")?;
         let n = s.committed;
-        require(cursor + n <= DECODE && s.winners[..n] == run.tokens[cursor..cursor + n]
+        require(cursor + n <= count && s.winners[..n] == run.tokens[cursor..cursor + n]
                 && s.proposals[..n - 1] == s.winners[..n - 1]
                 && (n == batch || s.proposals[n - 1] != s.winners[n - 1]),
                 "a block does not commit its matching prefix")?;
         cursor += n;
     }
-    require(cursor == DECODE, "blocks do not cover the decoded tokens")?;
-    require(visible(PROMPT, &run.steps) <= limit, "visible positions exceed the dense attention limit")?;
-    require(run.elapsed_ns > 0 && prefill_intervals(run), "inconsistent intervals")?;
-    require(earlier.map_or(true, |first| same_trace(first, run)), "trials differ")
+    require(cursor == count, "blocks do not cover the decoded tokens")
+}
+
+/// Accept a chat only if every answer repeats one serial pass over the whole
+/// transcript. `winners[i]` is the serial prediction after transcript token `i`.
+pub fn check_chat(runs: &[Run], rounds: &[Vec<u32>], winners: &[u32], earlier: Option<&[Run]>) -> Checked<()> {
+    require(runs.len() == rounds.len(), "unexpected number of answers")?;
+    let mut end = 0;
+    for (run, round) in runs.iter().zip(rounds) {
+        end += round.len();
+        require(run.tokens.len() == CHAT && end + CHAT <= winners.len(), "unexpected token count")?;
+        require(run.first < VOCAB && run.first == winners[end - 1] && run.tokens == winners[end..end + CHAT],
+                "a chat answer differs from the serial reference")?;
+        check_blocks(run, CHAT)?;
+        require(run.elapsed_ns > 0 && prefill_intervals(run), "inconsistent intervals")?;
+        end += CHAT + 1;
+    }
+    require(winners.len() + 1 == end, "the serial reference does not cover the chat")?;
+    require(earlier.map_or(true, |e| e.len() == runs.len() && e.iter().zip(runs).all(|(a, b)| same_trace(a, b))),
+            "chats differ")
+}
+
+/// One line per message: the tokens that were new, with the last one of the
+/// previous answer, the wait for the first token and the decode speed.
+pub fn chat_records(trial: usize, runs: &[Run], rounds: &[Vec<u32>]) -> String {
+    let (mut out, mut context) = (String::new(), 0);
+    for (i, (run, round)) in runs.iter().zip(rounds).enumerate() {
+        context += round.len();
+        let wall = run.elapsed_ns + run.warm_ns - run.first_token_ns;
+        let accepted: usize = run.steps.iter().map(|s| s.committed - 1).sum();
+        let proposed: usize = run.steps.iter().map(|s| s.batch - 1).sum();
+        writeln!(out, "chat trial={trial} message={i} new_tokens={} context={context} first_token_ns={} tokens={CHAT} \
+                       decode_wall_ns={wall} decode_tok_s={:.5} accepted={accepted} proposed={proposed}",
+                 round.len() + usize::from(i > 0), run.reset_ns + run.first_token_ns, rate(CHAT, wall)).unwrap();
+        context += CHAT + 1;
+    }
+    out
 }
 
 /// Accept a shorter prompt only if it predicts the same first token as the
@@ -321,6 +375,69 @@ mod tests {
         assert!(check_length(&Run { draft_ns: 1_000_000_001, ..short(2064) }, 64, &winners).is_err());
         assert_eq!(length_record(1, 64, &good), "prompt_length trial=1 tokens=64 wall_ns=5000000000 \
                                                  queue_ns=4000000000 draft_ns=600 tok_s=12.80000\n");
+    }
+
+    // Message i has the lengths of the real chat. The serial winner after n
+    // transcript tokens is 2000+n, and the answers repeat it in blocks.
+    fn chat(commits: &[usize]) -> (Vec<Run>, Vec<Vec<u32>>, Vec<u32>) {
+        let rounds = chat_rounds().unwrap();
+        let (mut runs, mut end) = (Vec::new(), 0u32);
+        for round in &rounds {
+            end += round.len() as u32;
+            let tokens: Vec<u32> = (1..=CHAT as u32).map(|i| 2000 + end + i).collect();
+            let (mut steps, mut cursor) = (Vec::new(), 0);
+            while cursor < CHAT {
+                let batch = if CHAT - cursor >= 3 { 3 } else { 1 };
+                let committed = commits[steps.len() % commits.len()].min(batch);
+                let mut s = Step { cursor, batch, committed, ..Step::default() };
+                for j in 0..batch {
+                    s.winners[j] = if j < committed { tokens[cursor + j] } else { 5 };
+                    if j + 1 < batch { s.proposals[j] = if j + 1 < committed { s.winners[j] } else { 9 }; }
+                }
+                steps.push(s);
+                cursor += committed;
+            }
+            runs.push(Run { first: 2000 + end, tokens, steps, ..run(&[3]) });
+            end += CHAT as u32 + 1;
+        }
+        (runs, rounds, (1..end).map(|n| 2000 + n).collect())
+    }
+
+    #[test]
+    fn a_chat_must_match_one_serial_pass() {
+        let (runs, rounds, winners) = chat(&[3, 1, 2]);
+        assert_eq!(rounds.iter().map(Vec::len).collect::<Vec<_>>(), [443, 47, 48, 47]);
+        assert_eq!(check_chat(&runs, &rounds, &winners, None), Ok(()));
+        assert_eq!(check_chat(&runs, &rounds, &winners, Some(&runs)), Ok(()));
+        assert_eq!(check_chat(&runs, &rounds, &winners, Some(&chat(&[3]).0)), Err("chats differ"));
+        // A wrong serial token is found in the first and in the last answer.
+        for at in [442, 443, 570, winners.len() - CHAT - 1, winners.len() - 1] {
+            let mut wrong = winners.clone();
+            wrong[at] += 1;
+            assert!(check_chat(&runs, &rounds, &wrong, None).is_err(), "{at}");
+        }
+        assert!(check_chat(&runs, &rounds, &winners[..winners.len() - 1], None).is_err());
+        assert!(check_chat(&runs, &rounds, &[&winners[..], &[7]].concat(), None).is_err());
+        assert!(check_chat(&runs[..3], &rounds, &winners, None).is_err());
+        let mut broken = chat(&[3]).0;
+        broken[2].steps[0].cursor = 1;
+        assert!(check_chat(&broken, &rounds, &winners, None).is_err());
+        broken = chat(&[3]).0;
+        broken[3].elapsed_ns = 0;
+        assert!(check_chat(&broken, &rounds, &winners, None).is_err());
+    }
+
+    #[test]
+    fn chat_records_count_the_unread_token() {
+        let (runs, rounds, _) = chat(&[3]);
+        let text = chat_records(1, &runs, &rounds);
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0], "chat trial=1 message=0 new_tokens=443 context=443 first_token_ns=5000000050 tokens=128 \
+                              decode_wall_ns=2000000100 decode_tok_s=64.00000 accepted=84 proposed=84");
+        assert!(lines[1].starts_with("chat trial=1 message=1 new_tokens=48 context=619 "));
+        assert!(lines[2].starts_with("chat trial=1 message=2 new_tokens=49 context=796 "));
+        assert!(lines[3].starts_with("chat trial=1 message=3 new_tokens=48 context=972 "));
     }
 
     #[test]
