@@ -21,9 +21,10 @@ class RouterTests(unittest.TestCase):
                         "-Wno-unknown-pragmas", "-fno-strict-aliasing", "-fPIC", "-shared",
                         str(root / "router_host.c"), "-lm", "-o", str(lib)], check=True, timeout=30)
         cls.host = ct.CDLL(str(lib))
-        for name in ("simulate_router3", "simulate_triple", "invalid_router3"):
+        for name in ("simulate_router3", "simulate_triple", "invalid_router3",
+                     "simulate_router_wide", "simulate_serial", "invalid_router_wide"):
             fn = getattr(cls.host, name)
-            fn.argtypes = [ct.c_void_p, ct.c_uint32, ct.c_uint32] if name == "invalid_router3" else [ct.c_void_p]*3
+            fn.argtypes = [ct.c_void_p, ct.c_uint32, ct.c_uint32] if name.startswith("invalid") else [ct.c_void_p]*3
             fn.restype = None
 
     @staticmethod
@@ -78,3 +79,46 @@ class RouterTests(unittest.TestCase):
                     invalid = type(p).from_buffer_copy(p)
                     invalid[field] = value
                     self.host.invalid_router3(invalid, 0, 0)
+
+    def test_wide_windows_match_serial_and_router3(self):
+        rng = Random(248)
+        codes = array("H", (h for h in range(65536) if h & 0x7c00 != 0x7c00))
+        rng.shuffle(codes)
+        half_rows = (codes*9)[:2048*256].tobytes()
+        floats = struct.pack("<2048f", *(rng.uniform(-4, 4) for _ in range(2048)))
+        for kind, raw in enumerate((floats, half_rows)):
+            for batch in (1, 3, 16, 17):
+                with self.subTest(kind=kind, batch=batch):
+                    p = self.geometry(kind)
+                    rows = p[3]
+                    x, y = 12 + batch*rows + 9, 12
+                    p[0], p[1], p[4] = x, y, batch
+                    arena = (ct.c_float * (x + batch*2048))()
+                    arena[x:] = [rng.uniform(-2, 2) for _ in range(batch*2048)]
+                    # NaN patterns wherever a kernel may write.
+                    ct.memset(arena, 0xff, x*ct.sizeof(ct.c_float))
+                    reference = type(arena).from_buffer_copy(arena)
+                    for t in range(batch):
+                        one = type(p).from_buffer_copy(p)
+                        one[0], one[1], one[4] = x + t*2048, y + t*rows, 1
+                        self.host.simulate_serial(reference, one, raw)
+                    self.host.simulate_router_wide(arena, p, raw)
+                    self.assertTrue(all(map(math.isfinite, arena[y:y+batch*rows])))
+                    self.assertTrue(bytes(arena) == bytes(reference))
+                    if batch == 3:
+                        ct.memset(reference, 0xff, x*ct.sizeof(ct.c_float))
+                        self.host.simulate_router3(reference, p, raw)
+                        self.assertTrue(bytes(arena) == bytes(reference))
+
+    def test_wide_invalid_shapes_exit_before_loads(self):
+        for kind in (0, 1):
+            p = self.geometry(kind)
+            p[4] = 16
+            self.host.invalid_router_wide(p, p[3], 0)
+            self.host.invalid_router_wide(p, 0, 16)
+            for field, value in ((2, 1024), (3, 2), (4, 0), (4, 257), (5, 1-kind), (5, 66),
+                                 (6, p[6]-1), (7, 8), (10, 1), (11, 2), (13, 1)):
+                with self.subTest(kind=kind, field=field):
+                    invalid = type(p).from_buffer_copy(p)
+                    invalid[field] = value
+                    self.host.invalid_router_wide(invalid, 0, 0)

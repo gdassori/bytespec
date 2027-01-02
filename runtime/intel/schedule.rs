@@ -1,5 +1,5 @@
 //! Lower the fixed serial and triple schedules before entering the timed path.
-use super::{engine::Command, gguf::Directory, target::Target};
+use super::{engine::Command, gguf::Directory, target::Target, WINDOW};
 use std::io;
 
 fn bad() -> io::Error {
@@ -53,9 +53,9 @@ fn fuse(ops: &[Command], names: &[String], dir: &Directory, layer: u32,
         mats[i]=mat;
     }
     if depth[..2]!=depth[2..] || depth[0]+depth[1]!=256 { return Err(bad()); }
-    if batch==3 {
+    if batch!=1 {
         let mut group = Command {op:93,x:1,y:1,z:1,..Command::default()};
-        group.params[..3].copy_from_slice(&[route[1],layer,24]);
+        group.params[..3].copy_from_slice(&[route[1],layer,8*batch]);
         out.push(group);
     }
     if step==2 { out.push(ops[end-2]); }
@@ -113,9 +113,12 @@ fn siblings(ops: &[Command], names: &[String], out: &mut Vec<Command>) -> usize 
 
 impl Target {
     pub fn schedule(&self, dir: &Directory, batch:u32, scale:f32) -> io::Result<Vec<Command>> {
-        let ops=match batch {1=>&self.serial,3=>&self.triple,_=>return Err(bad())};
+        // A wide window has its own rows and no output head.
+        let window=batch as usize==WINDOW && !self.wide.is_empty();
+        let ops=match batch {1=>&self.serial,3=>&self.triple,_ if window=>&self.wide,_=>return Err(bad())};
+        let (hidden,lookup)=if window {(self.wide_hidden,self.wide_lookup)} else {(self.hidden,self.lookup)};
         let mut first=Command {op:17,x:16,y:batch,z:1,..Command::default()};
-        first.params[..3].copy_from_slice(&[self.hidden,self.lookup,scale.to_bits()]);
+        first.params[..3].copy_from_slice(&[hidden,lookup,scale.to_bits()]);
         let mut out=vec![first];
         let (mut i,mut layer,mut pairs,mut saved)=(0,0,0,0);
         while i<ops.len() {
@@ -159,6 +162,11 @@ impl Target {
                     _ => 0,
                 };
             }
+        }
+        if window {
+            let injections=out.iter().filter(|c| c.op==3).count();
+            if layer!=40 || pairs!=10 || injections!=80 || out.last().map(|c| c.op)!=Some(3) { return Err(bad()); }
+            return Ok(out);
         }
         let mut last=Command {op:18,x:1,y:batch,z:1,..Command::default()};
         last.params[0]=self.winners;
@@ -269,6 +277,54 @@ fn shared_transform_and_tier_indices() -> io::Result<()> {
         assert!(compact(&mut attend.clone(),Some(&attend),rows).is_err());
         assert!(compact(&mut attend,Some(&rotate),rows+1).is_err());
     }
+    Ok(())
+}
+
+#[test]
+fn lowers_a_window_of_sixteen_without_a_head() -> io::Result<()> {
+    use super::{arena::Arena, gguf::Tensor};
+    let op = |op, y, p: &[u32]| {
+        let mut c = Command { op, x:1, y, z:1, ..Command::default() };
+        c.params[..p.len()].copy_from_slice(p);
+        c
+    };
+    let mut dir=Directory { tensors:Default::default(),metadata:Default::default(),base:0 };
+    let (mut weights,mut wide)=(Vec::new(),Vec::new());
+    for layer in 0..40 {
+        if layer<10 {
+            wide.extend([op(11,16,&[0,0,0,0,0,0,900,900+131*512]),op(12,16,&[0,0,900,900+131*512])]);
+        }
+        wide.extend([op(3,16,&[70]),op(5,16,&[0,32,48,256,8])]);
+        for (i,s) in ["gate_exps","gate_exps_hi","up_exps","up_exps_hi"].iter().enumerate() {
+            let name=format!("blk.{layer}.ffn_{s}.weight");
+            let kind=if i%2==0 {67} else {64};
+            dir.tensors.insert(name.clone(),Tensor {shape:vec![2048,512,128],kind,bytes:0,offset:0});
+            let mut m=op(16,1,&[20,if i<2 {300} else {500},2048,512,16,kind,432,8,32,42,0]);
+            m.weight=weights.len() as u32;
+            weights.push(name);
+            wide.push(m);
+        }
+        wide.extend([op(6,128,&[300,500,900,512,512]),op(3,16,&[70])]);
+    }
+    let mut target=Target { arena:Arena::default(),hidden:2,lookup:40,winners:50,weights,serial:vec![],
+        triple:vec![],wide,wide_hidden:70,wide_lookup:80,private:0,capacity:131,top_k:131 };
+    let out=target.schedule(&dir,16,1.5)?;
+    // The rows of the window, every layer grouped for 128 slots, FP16
+    // caches and no winner selection.
+    assert_eq!((out[0].op,out[0].y,&out[0].params[..3]),(17,16,&[70,80,1.5f32.to_bits()][..]));
+    assert_eq!((out.len(),out.last().unwrap().op),(1+10*2+40*6,3));
+    let groups: Vec<_>=out.iter().filter(|c| c.op==93).map(|c| (c.params[0],c.params[1],c.params[2])).collect();
+    assert_eq!(groups,(0..40).map(|layer| (32,layer,128)).collect::<Vec<_>>());
+    assert_eq!(out.iter().filter(|c| c.op==89 && c.params[4]==16).count(),40);
+    assert!(out.iter().all(|c| !matches!(c.op,16|18|90|91) && c.params[30]==0));
+    assert!(out.iter().filter(|c| c.op==11).all(|c| c.params[7]==900+131*256 && c.params[14]==1));
+    assert!(out.iter().filter(|c| c.op==12).all(|c| c.params[3]==900+131*256 && c.params[8]==1));
+    // Only 16 positions, a recorded program and one that ends at an injection.
+    assert!(target.schedule(&dir,8,1.5).is_err() && target.schedule(&dir,4,1.5).is_err());
+    target.wide.pop();
+    assert!(target.schedule(&dir,16,1.5).is_err());
+    target.wide.clear();
+    assert!(target.schedule(&dir,16,1.5).is_err());
     Ok(())
 }
 

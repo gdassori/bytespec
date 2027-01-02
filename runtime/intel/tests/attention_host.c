@@ -77,6 +77,16 @@ void attention_long(uint context, uint batch, float *a, const uint *p, float *sc
     run_subgroups(values_entry, p[6], batch, 1, a, p, scratch);
 }
 
+static void wide_values_entry(float *a, const uint *p, float *scratch) {
+    attention_values_wide(a, p, scratch);
+}
+
+// The same two launches of a wide prompt window, as bs_record_wide records them.
+void attention_wide(uint context, uint batch, float *a, const uint *p, float *scratch) {
+    run_subgroups(attention_scores_wide, (context + 15) / 16, batch, p[7], a, p, scratch);
+    run_subgroups(wide_values_entry, p[6], batch, 1, a, p, scratch);
+}
+
 // `floats` floats that end at an inaccessible page.
 float *guarded(size_t floats) {
     const size_t page = (size_t)sysconf(_SC_PAGESIZE), bytes = floats*sizeof(float);

@@ -19,11 +19,18 @@
 // stripes of op12 folded by the tree of bs_sum, and a value component a
 // serial sum over the positions. The scale reads p[5] as in op12, before
 // any test of it, so that no compiler folds the reciprocal square root.
+//
+// attention_scores_wide and attention_values_wide are the same code for the
+// 16 positions of a wide prompt window, on a scratch of
+// BS_ATTENTION_WIDE_SCRATCH floats. The kernels for three positions do not
+// change: `slots` is a constant in each kernel.
 #define BS_ATTENTION_CONTEXT 2048u
-// Scores of 48 queries by position, then 16 floats per position and
-// (token, KV head): the scores of its eight heads and eight unused floats.
-#define BS_ATTENTION_PEAKS (48u * BS_ATTENTION_CONTEXT)
+// Scores of 16 queries per position of the window, by context position,
+// then 16 floats per context position and (token, KV head): the scores of
+// its eight heads and eight unused floats. That is 48 rows per position.
+#define BS_ATTENTION_PEAKS(slots) (16u * (slots) * BS_ATTENTION_CONTEXT)
 #define BS_ATTENTION_SCRATCH (144u * BS_ATTENTION_CONTEXT)
+#define BS_ATTENTION_WIDE_SCRATCH (768u * BS_ATTENTION_CONTEXT)
 #define BS_ATTENTION __attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(16, 1, 1))) kernel void
 #define BS_ATTENTION_INLINE static inline __attribute__((always_inline))
 
@@ -43,7 +50,8 @@ BS_ATTENTION_INLINE float bs_attention_half(uint bits) {
 // All loads of a 16-column step are issued before the first sum needs one.
 // Lanes past the last visible position repeat it and store nothing.
 BS_ATTENTION_INLINE void bs_attention_scores(global float *a, global const uint *p,
-                                             global float *scratch, float scale, const uint compact) {
+                                             global float *scratch, float scale, const uint compact,
+                                             const uint slots) {
     const uint d = p[5], heads = p[6], kv = p[7];
     const uint slot = get_group_id(1), group = get_group_id(2);
     const uint count = (uint)a[0] + slot + 1u;
@@ -69,7 +77,7 @@ BS_ATTENTION_INLINE void bs_attention_scores(global float *a, global const uint 
         }
     }
     if (i >= count) return;
-    global float *peaks = scratch + BS_ATTENTION_PEAKS + ((slot * kv + group) * BS_ATTENTION_CONTEXT + i) * 16u;
+    global float *peaks = scratch + BS_ATTENTION_PEAKS(slots) + ((slot * kv + group) * BS_ATTENTION_CONTEXT + i) * 16u;
     #pragma unroll
     for (uint h = 0; h < 8; ++h) {
         const float s = score[h] * scale;
@@ -83,20 +91,30 @@ BS_ATTENTION attention_scores(global float *a, global const uint *p, global floa
     const uint count = (uint)a[0] + (uint)get_group_id(1) + 1u;
     if (p[5] != 256u || p[6] != 8u * p[7] || get_group_id(2) >= p[7] || get_group_id(1) >= 3u ||
         count > BS_ATTENTION_CONTEXT || 16u * (uint)get_group_id(0) >= count) return;
-    if (p[8]) bs_attention_scores(a, p, scratch, scale, 1u);
-    else bs_attention_scores(a, p, scratch, scale, 0u);
+    if (p[8]) bs_attention_scores(a, p, scratch, scale, 1u, 3u);
+    else bs_attention_scores(a, p, scratch, scale, 0u, 3u);
+}
+
+BS_ATTENTION attention_scores_wide(global float *a, global const uint *p, global float *scratch) {
+    const float scale = rsqrt((float)p[5]);
+    const uint count = (uint)a[0] + (uint)get_group_id(1) + 1u;
+    if (p[5] != 256u || p[6] != 8u * p[7] || get_group_id(2) >= p[7] || get_group_id(1) >= 16u ||
+        count > BS_ATTENTION_CONTEXT || 16u * (uint)get_group_id(0) >= count) return;
+    if (p[8]) bs_attention_scores(a, p, scratch, scale, 1u, 16u);
+    else bs_attention_scores(a, p, scratch, scale, 0u, 16u);
 }
 
 // Four value rows are in flight at a time.
 BS_ATTENTION_INLINE void bs_attention_values(global float *a, global const uint *p,
-                                             global const float *scratch, const uint compact) {
+                                             global const float *scratch, const uint compact,
+                                             const uint slots) {
     const uint d = p[5], heads = p[6], kv = p[7];
     const uint slot = get_group_id(1), self = get_local_id(0);
     const uint group = (uint)get_group_id(0) / 8u, part = (uint)get_group_id(0) % 8u;
     const uint count = (uint)a[0] + slot + 1u;
     const uint query = slot * heads + 8u * group;
     global const uint *scores = (global const uint *)(scratch + query * BS_ATTENTION_CONTEXT);
-    global const uint *peaks = (global const uint *)(scratch + BS_ATTENTION_PEAKS +
+    global const uint *peaks = (global const uint *)(scratch + BS_ATTENTION_PEAKS(slots) +
                                                      (slot * kv + group) * BS_ATTENTION_CONTEXT * 16u);
     // Lane h follows the serial peak of head h. The upper lanes are unused.
     float peak = 0.0f;
@@ -200,12 +218,21 @@ BS_ATTENTION attention_values(global float *a, global const uint *p, global cons
     const uint count = (uint)a[0] + (uint)get_group_id(1) + 1u;
     if (p[5] != 256u || p[6] != 8u * p[7] || get_group_id(0) >= p[6] || get_group_id(1) >= 3u ||
         get_group_id(2) || count > BS_ATTENTION_CONTEXT) return;
-    if (p[8]) bs_attention_values(a, p, scratch, 1u);
-    else bs_attention_values(a, p, scratch, 0u);
+    if (p[8]) bs_attention_values(a, p, scratch, 1u, 3u);
+    else bs_attention_values(a, p, scratch, 0u, 3u);
+}
+
+BS_ATTENTION attention_values_wide(global float *a, global const uint *p, global const float *scratch) {
+    const uint count = (uint)a[0] + (uint)get_group_id(1) + 1u;
+    if (p[5] != 256u || p[6] != 8u * p[7] || get_group_id(0) >= p[6] || get_group_id(1) >= 16u ||
+        get_group_id(2) || count > BS_ATTENTION_CONTEXT) return;
+    if (p[8]) bs_attention_values(a, p, scratch, 1u, 16u);
+    else bs_attention_values(a, p, scratch, 0u, 16u);
 }
 
 #undef BS_ATTENTION_INLINE
 #undef BS_ATTENTION
+#undef BS_ATTENTION_WIDE_SCRATCH
 #undef BS_ATTENTION_SCRATCH
 #undef BS_ATTENTION_PEAKS
 #undef BS_ATTENTION_CONTEXT

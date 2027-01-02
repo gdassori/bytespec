@@ -211,6 +211,14 @@ pub fn attention_record(trial: usize, position: usize, run: &Run) -> String {
             blocks().count(), blocks().map(|s| s.verify_ns).sum::<u64>())
 }
 
+/// One checked trial that read the prompt on the wide list, in windows of 16
+/// positions: the wait for the first token, its queue time and the speed.
+/// Its tokens and blocks must equal those of the control.
+pub fn wide_record(trial: usize, position: usize, run: &Run) -> String {
+    format!("wide trial={trial} position={position} prefill_wall_ns={} prefill_queue_ns={} prefill_tok_s={:.5}\n",
+            run.first_token_ns, run.prefill_queue_ns, rate(PROMPT, run.first_token_ns))
+}
+
 /// The 257 generated token IDs, so that the text can be read after the run.
 /// Every checked trial returns the same ones.
 pub fn output_record(run: &Run) -> String {
@@ -291,6 +299,13 @@ mod tests {
         assert_eq!(attention_record(1, 0, &run(&[3])),
                    "attention trial=1 position=0 prefill_wall_ns=5000000000 prefill_queue_ns=4000000000 \
                     prefill_tok_s=200.00000 decode_wall_ns=2000000100 decode_tok_s=127.99999 blocks=85 block_queue_ns=595\n");
+    }
+
+    #[test]
+    fn wide_record_reports_the_prefill() {
+        assert_eq!(wide_record(2, 3, &run(&[3])),
+                   "wide trial=2 position=3 prefill_wall_ns=5000000000 prefill_queue_ns=4000000000 \
+                    prefill_tok_s=200.00000\n");
     }
 
     #[test]

@@ -76,9 +76,12 @@ fn milestone(root: &std::path::Path, prompt: &[u32], prompt_sha256: &str) -> io:
     model.gather.context(capacity as usize);
     let draft = Draft::load_context(&core, &model.core, capacity)?;
     let basis = Basis::load(&model.core)?;
-    let target = Target::load_context(&core, &model.core, &basis, capacity)?;
+    // The program for windows of 16 positions shares the arena. The load
+    // fails here, before any timing, if its rows and scratch do not fit.
+    let target = Target::load_wide(&core, &model.core, &basis, capacity)?;
     let serial = target.schedule(&model.core, 1, model.scale)?;
     let triple = target.schedule(&model.core, 3, model.scale)?;
+    let window = target.schedule(&model.core, b3::WINDOW as u32, model.scale)?;
     let [apart, once] = [false, true].map(|once| overlap(&triple, target.private, once));
     let (apart, once) = (apart?, once?);
     let weights: Vec<_> = target.weights.iter().map(String::as_str).collect();
@@ -92,6 +95,10 @@ fn milestone(root: &std::path::Path, prompt: &[u32], prompt_sha256: &str) -> io:
                                  capacity,target.arena.extra())?
     };
     if session.device[0]!=0x8086 { return Err(invalid()); }
+    unsafe { session.record_wide(target.wide_hidden, &window) }.map_err(|e| {
+        eprintln!("the prompt list for {} positions was not recorded", b3::WINDOW);
+        e
+    })?;
     // Memory is sampled between the runs, never inside a timed interval.
     let mut memory = vec![guard::available_kib()?];
     // The 65-token controls use the first slots of the long context.
@@ -108,15 +115,31 @@ fn milestone(root: &std::path::Path, prompt: &[u32], prompt_sha256: &str) -> io:
         // Each trial runs with the draft alone, with copied proposals and with
         // the attention kernels for long contexts. The order alternates, so
         // that a slow drift does not favour one of them.
-        let mut order = [(false, Qkv::NarrowBlock), (true, Qkv::NarrowBlock), (false, Qkv::LongAttention)];
+        let mut order = vec![(false, Qkv::NarrowBlock, false), (true, Qkv::NarrowBlock, false),
+                             (false, Qkv::LongAttention, false)];
         if trial == 1 { order.reverse(); }
-        for (position, (copying, list)) in order.into_iter().enumerate() {
+        // The wide prompt list runs after the control, and before it in the
+        // second trial. The other runs keep their positions.
+        order.insert(if trial == 1 { 2 } else { 3 }, (false, Qkv::NarrowBlock, true));
+        for (position, (copying, list, wide)) in order.into_iter().enumerate() {
             let long = matches!(list, Qkv::LongAttention);
-            eprintln!("milestone trial {trial}, copying {copying}, long attention {long}");
+            if wide {
+                eprintln!("milestone trial {trial}, prompt windows of {}", b3::WINDOW);
+            } else {
+                eprintln!("milestone trial {trial}, copying {copying}, long attention {long}");
+            }
             session.copy = if copying { milestone::COPY } else { 0 };
-            let run = session.generate(&mut model.gather, list, prompt, DECODE).map_err(|_| invalid())?;
+            session.wide = wide;
+            let run = session.generate(&mut model.gather, list, prompt, DECODE);
+            session.wide = false;
+            let run = run.map_err(|_| invalid())?;
             session.copy = 0;
-            memory.push(guard::available_kib()?);
+            let available = guard::available_kib()?;
+            match memory.last_mut() {
+                // The wide runs keep the number of samples of the memory record.
+                Some(last) if wide => *last = available.min(*last),
+                _ => memory.push(available),
+            }
             let checked = match &first {
                 Some(control) if copying => milestone::check_copy(&run, reference, control, target.top_k as usize),
                 _ => milestone::check(&run, reference, first.as_ref(), target.top_k as usize),
@@ -125,7 +148,9 @@ fn milestone(root: &std::path::Path, prompt: &[u32], prompt_sha256: &str) -> io:
                 eprintln!("milestone trial {trial}: {reason}");
                 return Err(invalid());
             }
-            if long {
+            if wide {
+                text += &milestone::wide_record(trial, position, &run);
+            } else if long {
                 text += &milestone::attention_record(trial, position, &run);
             } else if copying {
                 text += &milestone::copy_record(trial, milestone::COPY, &run);

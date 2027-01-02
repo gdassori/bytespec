@@ -61,6 +61,7 @@ extern "C" {
                  kind: u32, width: u32, rows: u32, depth: u32) -> u64;
     fn bs_record(engine: *mut c_void, variant: u32, count: u32, program: *const Command) -> u32;
     fn bs_record_prefill(engine: *mut c_void, variant: u32, keep: u32, count: u32, program: *const Command) -> u32;
+    fn bs_record_wide(engine: *mut c_void, hidden: u32, count: u32, program: *const Command) -> u32;
     fn bs_mtp_record_both(engine: *mut c_void, prime: u32, count: u32, program: *const Command) -> u32;
     fn bs_reset(engine: *mut c_void, initial: *const f32, count: usize, variant: u32);
     fn bs_mtp_prepare_pool(engine: *mut c_void) -> usize;
@@ -122,6 +123,10 @@ pub struct Session<'a> {
     /// Context tokens that must repeat before `generate` copies what
     /// followed them in place of a draft. Zero, the default, never copies.
     pub copy: usize,
+    /// Read prompts in windows of 16 positions on the PREFILL arm. Off by
+    /// default, and only after `record_wide`.
+    pub wide: bool,
+    recorded_wide: bool,
 }
 
 impl<'a> Session<'a> {
@@ -205,7 +210,24 @@ impl<'a> Session<'a> {
                 return Err(invalid());
             }
         }
-        Ok(Self { target, draft, initial: main.initial, mtp_initial: mtp.initial, device, capacity, copy: 0 })
+        Ok(Self { target, draft, initial: main.initial, mtp_initial: mtp.initial, device, capacity, copy: 0,
+                  wide: false, recorded_wide: false })
+    }
+
+    /// Record the opt-in headless list for prompt windows of 16 positions:
+    /// `program` is `Target::schedule` for 16 positions of a target from
+    /// `Target::load_wide`, and `hidden` its `wide_hidden`. Long contexts only.
+    ///
+    /// # Safety
+    /// As for `prepare`, with the weights and the arena of this session.
+    pub unsafe fn record_wide(&mut self, hidden: u32, program: &[Command]) -> io::Result<()> {
+        if self.capacity == SLOTS || self.recorded_wide || !(2..=4096).contains(&program.len())
+            || bs_record_wide(self.target.0.as_ptr(), hidden, program.len() as u32, program.as_ptr()) != 40
+        {
+            return Err(invalid());
+        }
+        self.recorded_wide = true;
+        Ok(())
     }
 
     pub fn trial<G: Gather>(&mut self, gather: &mut G) -> Result<Trial, Error<G::Error>> {
@@ -318,6 +340,7 @@ impl<'a> Session<'a> {
         let target = self.target.0.as_ptr();
         let draft = self.draft.0.as_ptr();
         let best = self.capacity != SLOTS && matches!(mode as u32, PREFILL | ATTENTION);
+        if self.wide && !(self.recorded_wide && mode as u32 == PREFILL) { return Err(Error::InvalidPrompt); }
         // Allocated on the first use, outside the timed interval.
         if best && self.prepare_mtp_pool() == 0 { return Err(Error::InvalidPrompt); }
         let begin = std::time::Instant::now();
@@ -328,8 +351,12 @@ impl<'a> Session<'a> {
             let row = bs_frames(draft, size_of::<Row>() as u32).cast::<Row>();
             assert!(!frames.is_null() && !row.is_null());
             let reset_ns = begin.elapsed().as_nanos();
-            let run = super::generate_copying(target, draft, &mut *frames, &mut *row, gather, prompt, count,
-                                              best, self.copy)?;
+            let run = if self.wide {
+                super::generate_wide(target, draft, &mut *frames, &mut *row, gather, prompt, count, self.copy)?
+            } else {
+                super::generate_copying(target, draft, &mut *frames, &mut *row, gather, prompt, count,
+                                        best, self.copy)?
+            };
             Ok(Run { reset_ns, ..run })
         }
     }
