@@ -382,6 +382,54 @@ fn records_all_layers_in_both_widths() -> io::Result<()> {
         }
     }
     assert_eq!(wide.serial.iter().filter(|c| c.op==12).count(),39);
+    // Nothing the output head writes reaches a later list: those spans are
+    // no state, hidden, constant or position row, and both widths write
+    // them before reading them. The decoder writes everything else.
+    let blocks=g.weights.iter().filter(|n| n.starts_with("blk.") || n.starts_with("output_hc_"))
+        .filter(|n| dir.tensors[*n].shape[0]%128==0).map(|n| (n.clone(),128)).collect();
+    let rotated=Target::load_context(&file,&dir,&Basis { blocks,..Basis::default() },128)?;
+    for (graph,head) in [(&g,&[0,16,1,16,2,16,16,15,18][..]),(&wide,&[0,16,1,16,2,16,16,15,18]),
+                         (&rotated,&[0,4,16,1,4,16,2,16,16,15,18])] {
+        let wrap=|ops: &[Command], y| {
+            let mut first=Command {op:17,x:16,y,z:1,..Command::default()};
+            first.params[..2].copy_from_slice(&[graph.hidden,graph.lookup]);
+            let mut last=Command {op:18,x:1,y,z:1,..Command::default()};
+            last.params[0]=graph.winners;
+            [&[first],ops,&[last]].concat()
+        };
+        let (triple,serial)=(wrap(&graph.triple,3),wrap(&graph.serial,1));
+        let names: Vec<_>=graph.weights.iter().map(String::as_str).collect();
+        let keep=super::schedule::head(&triple,&names)?;
+        assert_eq!(triple[keep..].iter().map(|c| c.op).collect::<Vec<_>>(),head);
+        let skipped: Vec<_>=triple[keep..].iter().flat_map(|c| spans(c,graph.capacity).1).collect();
+        assert_eq!(skipped.len(),head.len());
+        let meet=|a: &(u32,u32),b: &(u32,u32)| a.0<b.0+b.1 && b.0<a.0+a.1;
+        let base=graph.arena.initial().len() as u32;
+        for s in &skipped {
+            assert!(s.0==graph.winners || (s.0>=base && s.0+s.1<=top));
+            assert!(!meet(s,&(graph.hidden,3*8192)));
+            assert!(graph.arena.states().iter().all(|&(at,n)| !meet(s,&(at,n as u32))));
+            for program in [&triple[..],&triple[..keep],&serial] {
+                // Parts of the span that this list has not written yet.
+                let mut stale=vec![*s];
+                for c in program {
+                    let (reads,writes)=spans(c,graph.capacity);
+                    assert!(reads.iter().all(|r| stale.iter().all(|s| !meet(s,r))), "op {} reads the old head",c.op);
+                    for w in writes {
+                        stale=stale.iter().flat_map(|&(at,n)| {
+                            let (end,stop)=(at+n,w.0+w.1);
+                            if !meet(&(at,n),&w) { return vec![(at,n)]; }
+                            vec![(at,w.0.saturating_sub(at)),(stop.min(end),end.saturating_sub(stop))]
+                        }).filter(|s| s.1!=0).collect();
+                    }
+                }
+            }
+        }
+        // Every state is written by an operation that is kept.
+        for &(at,n) in graph.arena.states() {
+            assert!(triple[..keep].iter().any(|c| spans(c,graph.capacity).1.iter().any(|w| meet(w,&(at,n as u32)))));
+        }
+    }
     let error=Target::load_context(&file,&dir,&Basis::default(),129).err().unwrap();
     assert!(error.to_string().contains("exceeds attention.indexer.top_k 128"));
     for capacity in [0,64,2049] {
@@ -389,4 +437,47 @@ fn records_all_layers_in_both_widths() -> io::Result<()> {
         assert!(error.to_string().contains("outside 65..=2048"));
     }
     Ok(())
+}
+
+/// Arena spans that an operation of `record` reads and writes, as in ops.cl
+/// and io.cl. The expert mapping and the sign vectors are constants.
+#[cfg(test)]
+#[allow(clippy::type_complexity)]
+fn spans(c: &Command, rows: u32) -> (Vec<(u32,u32)>, Vec<(u32,u32)>) {
+    let p=&c.params;
+    let y=c.y;
+    match c.op {
+        0 => (vec![(p[0],y*8192),(p[2],8192)],vec![(p[1],y*8192)]),
+        1 => (vec![(p[0],y*p[3])],vec![(p[1],y*p[2])]),
+        2 => (vec![(p[0],y*8192),(p[1],y*8192)],vec![(p[2],y*2048)]),
+        3 => (vec![(p[0],y*8192),(p[1],y*2048),(p[2],y*260)],vec![(p[0],y*8192)]),
+        4 => (vec![(p[0],y*p[2])],vec![(p[1],y*p[2])]),
+        5 => (vec![(p[0],y*p[3])],vec![(p[1],y*p[4]),(p[2],y*p[4])]),
+        6 => (vec![(p[0],(y-1)*p[4]+p[3]),(p[1],(y-1)*p[4]+p[3])],vec![(p[2],y*p[3])]),
+        7 => (vec![(p[0],y*8*2048),(p[1],y*8),(p[2],y*2048),(p[3],y)],vec![(p[4],y*2048)]),
+        8 => { let n=(2*p[6]+p[7])*p[5];
+               (vec![(p[0],(p[9]-1)*p[1]+n),(p[2],p[8]*n),(p[3],(p[8]+2)*n)],
+                vec![(p[3],(p[8]+2)*n),(p[4],p[9]*n)]) }
+        9 => { let (inner,n)=(p[10]*p[8],p[11]);
+               (vec![(p[0],n*(2*p[9]*p[8]+inner)),(p[1],(n-1)*p[3]+p[10]),(p[2],(n-1)*p[3]+p[10]),
+                     (p[4],p[10]),(p[5],p[10]),(p[6],4*inner*p[8])],
+                vec![(p[6],4*inner*p[8]),(p[7],n*inner)]) }
+        10 => { let n=p[5]*p[6];
+                (vec![(p[0],y*n),(p[1],(y-1)*p[2]+n),(p[3],p[5])],vec![(p[4],y*n)]) }
+        11 => (vec![(p[0],y*8192),(p[1],y*512),(p[2],y*512),(p[3],256),(p[4],256)],
+               vec![(p[5],y*4096),(p[6],rows*512),(p[7],rows*512)]),
+        12 => (vec![(p[0],y*4096),(p[1],y*8192),(p[2],rows*512),(p[3],rows*512)],vec![(p[4],y*4096)]),
+        13 => (vec![(p[0],y*8192),(p[1],y*8192),(p[2],y*2048),(p[3],8192),(p[4],8192),(p[10],8192)],
+               vec![(p[5],y*8192),(p[6],rows*8192)]),
+        14 => (vec![(p[0],y*8192),(p[1],y*8192),(p[2],rows*8192),(p[3],8192*p[5])],vec![(p[0],y*8192)]),
+        15 => (vec![(p[0],y*p[5]),(p[1],y*(p[4]-p[5])),(p[2],p[4])],vec![(p[3],y*512)]),
+        16 => { let n=p[4]*p[7].max(1);
+                let input=if p[10]==0 {p[4]} else {n};
+                let mut reads=vec![(p[0],input*p[2])];
+                if p[7]!=0 { reads.push((p[8],n)); }
+                (reads,vec![(p[1],n*p[3])]) }
+        17 => (vec![],vec![(p[0],y*8192),(p[1],y*2048)]),
+        18 => (vec![(p[0],y*512)],vec![(p[0],y*512)]),
+        op => panic!("operation {op}"),
+    }
 }

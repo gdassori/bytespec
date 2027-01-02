@@ -98,15 +98,19 @@ pub struct Run {
 }
 
 /// Prefill `prompt`, then decode `count` tokens. The engines must hold at
-/// least `prompt.len() + count` context positions.
+/// least `prompt.len() + count` context positions. With `headless`, full
+/// windows before the last prompt token skip the output head.
 ///
 /// # Safety
 /// As for `decode`, with both engines recorded for that context capacity.
+/// `headless` needs a headless list of the selected target list.
+#[allow(clippy::too_many_arguments)]
 pub unsafe fn generate<G: Gather>(
     target: *mut c_void, draft: *mut c_void, frames: &mut [Frame; 3],
     row: &mut Row, gather: &mut G, prompt: &[u32], count: usize,
+    headless: bool,
 ) -> Result<Run, Error<G::Error>> {
-    run_inner(target,draft,frames,row,gather,prompt,count,None)
+    run_inner(target,draft,frames,row,gather,prompt,count,headless,None)
 }
 
 /// Run one TG64 trial. Reset both engines before retrying any error.
@@ -127,7 +131,7 @@ unsafe fn decode_inner<G: Gather>(
     row: &mut Row, gather: &mut G, states: Option<&mut Vec<Hidden>>,
 ) -> Result<Trial, Error<G::Error>> {
     let Run { first, tokens, steps, elapsed_ns, warm_ns, start_ns, .. } =
-        run_inner(target,draft,frames,row,gather,&[SEED],COUNT,states)?;
+        run_inner(target,draft,frames,row,gather,&[SEED],COUNT,false,states)?;
     Ok(Trial { first, tokens: tokens.try_into().unwrap(), steps, elapsed_ns, warm_ns, start_ns })
 }
 
@@ -135,7 +139,7 @@ unsafe fn decode_inner<G: Gather>(
 unsafe fn run_inner<G: Gather>(
     target: *mut c_void, draft: *mut c_void, frames: &mut [Frame; 3],
     row: &mut Row, gather: &mut G, prompt: &[u32], count: usize,
-    mut states: Option<&mut Vec<Hidden>>,
+    headless: bool, mut states: Option<&mut Vec<Hidden>>,
 ) -> Result<Run, Error<G::Error>> {
     // The last prompt token sits at context position `base`.
     let base = prompt.len().checked_sub(1).ok_or(Error::InvalidPrompt)?;
@@ -153,9 +157,10 @@ unsafe fn run_inner<G: Gather>(
     let (mut draft_ns, mut late_draft_ns, mut first_token_ns) = (0, 0, None);
     // Prompt inputs are known, so whole windows commit. Draft row q pairs
     // the verified state of position q with prompt token q+1.
-    let (mut at, mut n) = (0, 1);
+    let (mut at, mut n, mut skip) = (0, 1, false);
     loop {
-        if first >= VOCAB {
+        // A headless window has no prediction. The last window always has one.
+        if !skip && first >= VOCAB {
             return Err(Error::InvalidToken);
         }
         for (j, state) in history.iter().take(n).enumerate() {
@@ -176,8 +181,10 @@ unsafe fn run_inner<G: Gather>(
             gather.frame(&inputs[..at + 1 + j], frame).map_err(Error::Gather)?;
         }
         let mut ids = [u32::MAX; 3];
+        skip = headless && n == 3 && at + n <= base;
+        let winners = if skip { ptr::null_mut() } else { ids.as_mut_ptr() };
         prefill_queue_ns +=
-            bs_prefill(target, n as u32, frames.as_ptr().cast(), ids.as_mut_ptr(), history.as_mut_ptr().cast());
+            bs_prefill(target, n as u32, frames.as_ptr().cast(), winners, history.as_mut_ptr().cast());
         first = ids[n - 1];
         if at + n > base { first_token_ns = Some(warm.elapsed().as_nanos()); }
     }

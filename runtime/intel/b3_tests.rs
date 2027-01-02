@@ -32,6 +32,7 @@ struct Mock {
     calls: Vec<(u32, u32, u32, i32)>,
     bad: bool,
     pooled: bool,
+    headless: u32,
 }
 
 #[no_mangle]
@@ -95,10 +96,13 @@ unsafe extern "C" fn bs_verify4(e: *mut c_void, batch: u32, drafts: *const u32, 
 unsafe extern "C" fn bs_prefill(e: *mut c_void, batch: u32, raw: *const u8,
                                 ids: *mut u32, hidden: *mut f32) -> u64 {
     let target = &mut *e.cast::<Mock>();
+    // Only a full window can use the headless list, which returns no winner.
+    target.bad |= ids.is_null() && (batch != 3 || target.headless == 0);
+    if ids.is_null() && !target.recorded.is_empty() { SKIPPED.fetch_add(1, Ordering::Relaxed); }
     for j in 0..batch as usize {
         let input = raw.add(j * 3456).cast::<u32>().read_unaligned();
-        target.calls.push((batch, j as u32, input, 0));
-        *ids.add(j) = input + 1;
+        target.calls.push((batch, j as u32, input, ids.is_null() as i32));
+        if !ids.is_null() { *ids.add(j) = input + 1; }
         *hidden.add(j * 8192) = (input + 1) as f32;
     }
     4
@@ -129,7 +133,7 @@ fn prompt_prefill_commits_windows_and_primes_the_draft() {
     let mut gather = Prompted(Vec::new());
     let result = unsafe {
         generate(ptr::from_mut(&mut target).cast(), ptr::from_mut(&mut draft).cast(),
-                 &mut [[0; 3456]; 3], &mut [0; 1280], &mut gather, &PROMPT, 9)
+                 &mut [[0; 3456]; 3], &mut [0; 1280], &mut gather, &PROMPT, 9, false)
     }.unwrap();
     // One seed, a full window, then single positions for the prompt tail.
     assert_eq!(target.calls, [(3, 0, 100, 0), (3, 1, 200, 0), (3, 2, 300, 0),
@@ -160,7 +164,7 @@ fn prompt_prefill_commits_windows_and_primes_the_draft() {
     let (mut target, mut draft) = (Mock::default(), Mock::default());
     let result = unsafe {
         generate(ptr::from_mut(&mut target).cast(), ptr::from_mut(&mut draft).cast(),
-                 &mut [[0; 3456]; 3], &mut [0; 1280], &mut gather, &PROMPT[..4], 9)
+                 &mut [[0; 3456]; 3], &mut [0; 1280], &mut gather, &PROMPT[..4], 9, false)
     }.unwrap();
     assert_eq!((result.first, result.tokens[0], target.calls.len()), (301, 306, 3));
     // Its last two draft rows are primed after the first token is known.
@@ -171,9 +175,46 @@ fn prompt_prefill_commits_windows_and_primes_the_draft() {
                                   (3, 0, 301, 301), (4, 0, 302, -302)]);
     let empty = unsafe {
         generate(ptr::from_mut(&mut target).cast(), ptr::from_mut(&mut draft).cast(),
-                 &mut [[0; 3456]; 3], &mut [0; 1280], &mut gather, &[], 9)
+                 &mut [[0; 3456]; 3], &mut [0; 1280], &mut gather, &[], 9, false)
     };
     assert!(matches!(empty, Err(Error::InvalidPrompt)));
+}
+
+// Headless windows change neither the tokens nor any draft call. Every
+// window that holds the last prompt token keeps its prediction.
+#[test]
+fn prefill_skips_the_output_head_before_the_last_window() {
+    for (len, windows) in [(1, vec![]), (2, vec![(1, 0)]), (4, vec![(3, 0)]), (5, vec![(3, 1), (1, 0)]),
+                           (6, vec![(3, 1), (1, 0), (1, 0)]), (7, vec![(3, 1), (3, 0)]),
+                           (1000, [vec![(3, 1); 332], vec![(3, 0)]].concat())] {
+        let prompt: Vec<u32> = (0..len).map(|i| if i == 0 { SEED } else { 10 * i }).collect();
+        let run = |headless| {
+            let mut target = Mock { headless: 1, ..Mock::default() };
+            let mut draft = Mock::default();
+            let result = unsafe {
+                generate(ptr::from_mut(&mut target).cast(), ptr::from_mut(&mut draft).cast(),
+                         &mut [[0; 3456]; 3], &mut [0; 1280], &mut Prompted(Vec::new()), &prompt, 9, headless)
+            }.unwrap();
+            assert!(!target.bad && !draft.bad);
+            let seen: Vec<_> = target.calls.iter().filter(|c| c.1 == 0).map(|c| (c.0, c.3)).collect();
+            (seen, (result.first, result.tokens, result.prefill_queue_ns, draft.calls))
+        };
+        let (seen, short) = run(true);
+        assert_eq!(seen, windows);
+        assert_eq!(short.0, if len == 1 { 10 } else { prompt[len as usize - 1] + 1 });
+        assert_eq!(short.2, 1 + 4 * windows.len() as u64);
+        let (seen, full) = run(false);
+        assert!(seen.iter().all(|w| w.1 == 0) && seen.len() == windows.len());
+        assert_eq!(short, full);
+    }
+    // The last prediction is still validated, even if nothing is decoded.
+    let (mut target, mut draft) = (Mock { headless: 1, ..Mock::default() }, Mock::default());
+    let prompt = [SEED, 100, 200, 300, 400, 500, VOCAB - 1];
+    let result = unsafe {
+        generate(ptr::from_mut(&mut target).cast(), ptr::from_mut(&mut draft).cast(),
+                 &mut [[0; 3456]; 3], &mut [0; 1280], &mut Prompted(Vec::new()), &prompt, 0, true)
+    };
+    assert!(matches!(result, Err(Error::InvalidToken)));
 }
 
 fn run(target: &mut Mock, draft: &mut Mock) -> Result<Trial, Error<()>> {
@@ -215,6 +256,8 @@ use engine::{Command, Graph, Session};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 static LIVE: AtomicUsize = AtomicUsize::new(0);
+// Headless windows of the one test that owns a session.
+static SKIPPED: AtomicUsize = AtomicUsize::new(0);
 static ARM: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 #[no_mangle]
@@ -258,6 +301,15 @@ unsafe extern "C" fn bs_record(e: *mut c_void, arm: u32, count: u32, program: *c
 }
 
 #[no_mangle]
+unsafe extern "C" fn bs_record_prefill(e: *mut c_void, arm: u32, keep: u32, count: u32, program: *const Command) -> u32 {
+    let m = &mut *e.cast::<Mock>();
+    // Long contexts only, once, on the overlap list.
+    if CONTEXT.lock().unwrap().is_empty() || m.headless != 0 || arm != 85 { return 0; }
+    m.headless = keep;
+    bs_record(e, arm, count, program)
+}
+
+#[no_mangle]
 unsafe extern "C" fn bs_mtp_record_both(e: *mut c_void, prime: u32, count: u32, _: *const Command) -> u32 {
     (*e.cast::<Mock>()).recorded.push((prime, count));
     count - 1
@@ -269,7 +321,8 @@ unsafe extern "C" fn bs_reset(e: *mut c_void, _: *const f32, _: usize, arm: u32)
     let m = &mut *e.cast::<Mock>();
     m.cursor = 0;
     LAST_TARGET_MODE.store(arm as usize, Ordering::Relaxed);
-    let base = [(2, 2), (4, 2), (66, 3), (68, 3), (84, 3), (85, 3), (88, 3), (86, 3)];
+    let n = if m.headless == 0 { 3 } else { m.headless + 11 };
+    let base = [(2, 2), (4, 2), (66, 3), (68, 3), (84, 3), (85, n), (88, n), (86, 3)];
     let extra = m.recorded.strip_prefix(&base[..]);
     m.bad = !matches!(arm,66|68|84|85|86|87|88) ||
         !(extra == Some(&[(87, 3)][..]) || (arm != 87 && extra == Some(&[][..])));
@@ -303,9 +356,10 @@ unsafe extern "C" fn bs_frames(e: *mut c_void, bytes: u32) -> *mut u8 {
 #[test]
 fn session_records_both_widths_resets_and_releases() {
     let file = std::fs::File::open("/dev/null").unwrap();
-    let tensor = gguf::Tensor { kind: 66, offset: 0, bytes: 84, shape: vec![128] };
+    let tensor = || gguf::Tensor { kind: 66, offset: 0, bytes: 84, shape: vec![128] };
     let dir = gguf::Directory {
-        base: 0, tensors: [("weight".into(), tensor)].into(), metadata: Default::default(),
+        base: 0, metadata: Default::default(),
+        tensors: schedule::HEAD_NAMES.iter().chain(&["weight"]).map(|n| (n.to_string(), tensor())).collect(),
     };
     let commands = [Command::default(); 41];
     let prepare = |fused| unsafe {
@@ -376,13 +430,17 @@ fn session_records_both_widths_resets_and_releases() {
         serial
     };
     let (serial, short) = (kv16(131 * 256), kv16(16640));
-    let long = |capacity, extra| unsafe {
-        let main = Graph { hidden: 2, winners: 4, weights: &["weight"],
+    let overlapped = schedule::head_sample();
+    let sized = |apart: &[Command], capacity, extra| unsafe {
+        let main = Graph { hidden: 2, winners: 4, weights: &schedule::HEAD_NAMES,
                            initial: &[0.; 16], program: &serial };
         let mtp = Graph { weights: &["weight"; 20], program: &commands, ..main };
-        Session::prepare_context(&file, &dir, main, mtp, &commands[..3], [&commands[..3]; 2], 40, capacity, extra)
+        Session::prepare_context(&file, &dir, main, mtp, &commands[..3], [apart, &commands[..3]], 40, capacity, extra)
     };
+    let long = |capacity, extra| sized(&overlapped, capacity, extra);
     assert!(long(64, 0).is_err() && long(2049, 0).is_err() && long(65, 1).is_err());
+    // An unknown output head stops a long session before any engine exists.
+    assert!(sized(&overlapped[..overlapped.len() - 1], 131, 7).is_err());
     assert!(CONTEXT.lock().unwrap().is_empty());
     let mut session = long(131, 7).unwrap();
     assert!(matches!(session.router_trial(&mut Source), Err(Error::InvalidPrompt)));
@@ -397,6 +455,11 @@ fn session_records_both_widths_resets_and_releases() {
     assert_eq!(run.prefill_queue_ns, 1 + 3 * 4);
     assert!(run.draft_ns > 0 && u128::from(run.draft_ns) <= run.first_token_ns);
     assert_eq!(run.late_draft_ns, 0);
+    assert_eq!(SKIPPED.swap(0, Ordering::Relaxed), 0);
+    // The overlap arm runs the same prompt with one headless window.
+    let skipped = session.generate(&mut Source, engine::Qkv::Overlap, &PROMPT, 9).unwrap();
+    assert_eq!((skipped.first, &skipped.tokens, skipped.prefill_queue_ns), (run.first, &run.tokens, run.prefill_queue_ns));
+    assert_eq!(SKIPPED.swap(0, Ordering::Relaxed), 1);
     // The serial reference feeds each winner back through the one-position list.
     assert_eq!(session.reference(&mut Source, &PROMPT, 9).unwrap(), (501..=510).collect::<Vec<_>>());
     assert_eq!(ARM.load(Ordering::Relaxed), 4);

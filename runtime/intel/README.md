@@ -701,6 +701,19 @@ known. Each verified prompt state then primes the draft cache together with
 the next prompt token. Decoding continues as in TG64 from the last prompt
 position. Prefill runs one verifier list per three prompt tokens.
 
+Only the prediction after the last prompt token is used. Sessions above 65
+positions therefore record a second, headless list with the `overlap` list:
+the same commands up to the last decoder layer, without the output mixer,
+the vocabulary projections and the winner selection. `bs_prefill` runs it
+when the caller passes no array for the predictions. `Session::generate` does
+so on the `overlap` arm for every full window before the one that holds the
+last prompt token. That window, the first `bs_step` and single positions run
+complete lists. The head writes only scratch and the winner slots, and the
+headless call never reads those slots. `schedule.rs` accepts only the exact
+head layout, and the skipped commands still pass all recording checks.
+The list has no number of its own in the ABI. TG64 sessions do not record it.
+No device has run it yet, so there is no timing.
+
 ## Milestone benchmark
 
 `bytespec-b3 <config> --milestone <prompt.u32> --decode 256` runs a manual
@@ -745,7 +758,8 @@ Each record is one line of `key=value` pairs after its name:
   12-command draft list for each of the prompt tokens 2 to 998. These run
   between the target windows, so `wall_ns - draft_ns` is a prefill without
   the draft. `first_token_ns` adds the engine
-  reset to `wall_ns`.
+  reset to `wall_ns`. The first 332 of the 333 full windows use the headless
+  list, so their part of `queue_ns` has no output head.
 - The decode clock starts at the first token and stops after 256 more
   committed tokens. The first token does not count. The prompt is
   one token and 333 full windows, so its last two draft rows are prepared
