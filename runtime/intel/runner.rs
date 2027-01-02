@@ -4,11 +4,13 @@ pub mod record;
 use b3::{draft::Draft, engine::{Graph, Session, Qkv}, model::Model, overlap::overlap, prism::Basis, target::Target};
 use std::{env, io, process::ExitCode};
 
-use Qkv::{PoolSsm as C, Overlap as F, OverlapOnce as B};
+#[derive(Clone, Copy)]
+enum Arm { PoolSsm, Overlap, PoolMtp }
+use Arm::{PoolSsm as C, Overlap as F, PoolMtp as B};
 // Every ordering exactly once to balance position and drift.
-const ORDER: [Qkv; 18] = [C,F,B, B,F,C, F,B,C, C,B,F, B,C,F, F,C,B];
-fn label(mode: Qkv) -> &'static str {
-    match mode { Qkv::Control => "delta_mixer", Qkv::PoolBoth => "pool_both", C => "pool_ssm", F => "overlap", B => "overlap_once" }
+const ORDER: [Arm; 18] = [C,F,B, B,F,C, F,B,C, C,B,F, B,C,F, F,C,B];
+fn label(mode: Arm) -> &'static str {
+    match mode { C => "pool_ssm", F => "overlap", B => "pool_mtp" }
 }
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "failed B3 validation")
@@ -64,13 +66,18 @@ fn run() -> io::Result<()> {
     if replay.first!=reference[0] || replay.tokens!=reference[1..] { return Err(invalid()); }
     let mut state = Vec::new();
     if !session.state_matches(target.arena.states(), &mut state)? { return Err(invalid()); }
-    eprintln!("timing balanced overlap of the shared and routed experts");
+    eprintln!("draft_pool_bytes={}", session.prepare_mtp_pool());
+    let mut run_arm = |session: &mut Session<'_>, mode| match mode {
+        C => session.qkv_trial(&mut model.gather, Qkv::PoolSsm),
+        F => session.qkv_trial(&mut model.gather, Qkv::Overlap),
+        B => session.pooled_mtp_trial(&mut model.gather),
+    };
     let mut trials = Vec::new();
     let mut cpu_ns = Vec::new();
     for mode in ORDER {
         let wall_start = std::time::Instant::now();
         let before = thread_clock()?;
-        let trial = session.qkv_trial(&mut model.gather, mode).map_err(|_| invalid())?;
+        let trial = run_arm(&mut session, mode).map_err(|_| invalid())?;
         let used=thread_clock()?.checked_sub(before).ok_or_else(invalid)?;
         cpu_ns.push((used, wall_start.elapsed().as_nanos()));
         if !trial.matches_replay(&replay) || trial.elapsed_ns==0 { return Err(invalid()); }
@@ -78,7 +85,7 @@ fn run() -> io::Result<()> {
     }
     eprintln!("checking final replay and state spans");
     for mode in [C,F,B] {
-        let candidate=session.qkv_trial(&mut model.gather, mode).map_err(|_| invalid())?;
+        let candidate = run_arm(&mut session, mode).map_err(|_| invalid())?;
         if !candidate.matches_replay(&replay) || !session.state_matches(target.arena.states(), &mut state)? {
             return Err(invalid());
         }
@@ -91,8 +98,7 @@ fn run() -> io::Result<()> {
     eprintln!("validating timing records");
     write_evidence(&trials, &reference, teacher, serial.len(),
         ORDER.map(|arm| match arm {
-            C => triple.len(), F => apart.len(), B => once.len(),
-            Qkv::Control | Qkv::PoolBoth => triple.len(),
+            C => triple.len(), F | B => apart.len(),
         }), session.device[2])?;
     for (i, trial) in trials.iter().enumerate() {
         println!("trial={} arm={} submitting_thread_cpu_ns={} session_wall_ns={} thread_cpu_percent={:.2}",
