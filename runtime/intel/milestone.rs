@@ -87,7 +87,7 @@ pub fn check_length(run: &Run, tokens: usize, winners: &[u32]) -> Checked<()> {
 
 pub fn header(prompt_sha256: &str, capacity: u32, top_k: u32) -> String {
     format!("milestone prompt_sha256={prompt_sha256} prompt_tokens={PROMPT} decode_tokens={DECODE} \
-             capacity={capacity} top_k={top_k} arm=overlap\n")
+             capacity={capacity} top_k={top_k} arm=narrow_mtp\n")
 }
 
 fn rate(tokens: usize, ns: u128) -> f64 {
@@ -265,7 +265,7 @@ mod tests {
     #[test]
     fn records_split_blocks_by_their_first_token() {
         assert_eq!(header("ab", 1256, 2048), "milestone prompt_sha256=ab prompt_tokens=1000 decode_tokens=256 \
-                                              capacity=1256 top_k=2048 arm=overlap\n");
+                                              capacity=1256 top_k=2048 arm=narrow_mtp\n");
         assert_eq!(output(&run(&[3])).len(), 4 * 257);
         assert_eq!(output(&run(&[3]))[..8], [231, 3, 0, 0, 232, 3, 0, 0]);
         // Blocks of three start at 0, 3, ..., 63. The block at 63 belongs to

@@ -303,8 +303,8 @@ unsafe extern "C" fn bs_record(e: *mut c_void, arm: u32, count: u32, program: *c
 #[no_mangle]
 unsafe extern "C" fn bs_record_prefill(e: *mut c_void, arm: u32, keep: u32, count: u32, program: *const Command) -> u32 {
     let m = &mut *e.cast::<Mock>();
-    // Long contexts only, once, on the overlap list.
-    if CONTEXT.lock().unwrap().is_empty() || m.headless != 0 || arm != 85 { return 0; }
+    // Long contexts only, once, on the narrow list.
+    if CONTEXT.lock().unwrap().is_empty() || m.headless != 0 || arm != 88 { return 0; }
     m.headless = keep;
     bs_record(e, arm, count, program)
 }
@@ -453,14 +453,15 @@ fn session_records_both_widths_resets_and_releases() {
     let run = session.generate(&mut Source, engine::Qkv::Control, &PROMPT, 9).unwrap();
     assert_eq!((run.first, run.tokens.as_slice()), (501, &PROMPTED[..]));
     assert!(run.reset_ns > 0 && run.first_token_ns <= run.warm_ns);
-    assert_eq!(ARM.load(Ordering::Relaxed), 66);
+    assert_eq!((ARM.load(Ordering::Relaxed), LAST_DRAFT_MODE.load(Ordering::Relaxed)), (66, 1));
     // The prompt has five target lists of queue time 1 or 4 and five draft rows.
     assert_eq!(run.prefill_queue_ns, 1 + 3 * 4);
     assert!(run.draft_ns > 0 && u128::from(run.draft_ns) <= run.first_token_ns);
     assert_eq!(run.late_draft_ns, 0);
     assert_eq!(SKIPPED.swap(0, Ordering::Relaxed), 0);
-    // The overlap arm runs the same prompt with one headless window.
-    let skipped = session.generate(&mut Source, engine::Qkv::Overlap, &PROMPT, 9).unwrap();
+    // The narrow arm runs the same prompt with one headless window and the pooled draft.
+    let skipped = session.generate(&mut Source, engine::Qkv::NarrowBlock, &PROMPT, 9).unwrap();
+    assert_eq!((ARM.load(Ordering::Relaxed), LAST_DRAFT_MODE.load(Ordering::Relaxed)), (88, 2));
     assert_eq!((skipped.first, &skipped.tokens, skipped.prefill_queue_ns), (run.first, &run.tokens, run.prefill_queue_ns));
     assert_eq!(SKIPPED.swap(0, Ordering::Relaxed), 1);
     // The serial reference feeds each winner back through the one-position list.
@@ -470,7 +471,7 @@ fn session_records_both_widths_resets_and_releases() {
     let winners = session.serial_winners(&mut Source, &PROMPT, 9).unwrap();
     assert_eq!(winners, [&[10, 101, 201, 301, 401][..], &(501..=510).collect::<Vec<_>>()].concat());
     for n in 1..=PROMPT.len() {
-        let run = session.generate(&mut Source, engine::Qkv::Overlap, &PROMPT[..n], 0).unwrap();
+        let run = session.generate(&mut Source, engine::Qkv::NarrowBlock, &PROMPT[..n], 0).unwrap();
         assert_eq!(run.first, winners[n - 1]);
         assert!(run.tokens.is_empty() && run.steps.is_empty());
     }

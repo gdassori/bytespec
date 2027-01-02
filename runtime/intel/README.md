@@ -724,17 +724,18 @@ the next prompt token. Decoding continues as in TG64 from the last prompt
 position. Prefill runs one verifier list per three prompt tokens.
 
 Only the prediction after the last prompt token is used. Sessions above 65
-positions therefore record a second, headless list with the `overlap` list:
+positions therefore record a second, headless list with the narrow list (`narrow_mtp`):
 the same commands up to the last decoder layer, without the output mixer,
 the vocabulary projections and the winner selection. `bs_prefill` runs it
 when the caller passes no array for the predictions. `Session::generate` does
-so on the `overlap` arm for every full window before the one that holds the
+so on that arm for every full window before the one that holds the
 last prompt token. That window, the first `bs_step` and single positions run
 complete lists. The head writes only scratch and the winner slots, and the
 headless call never reads those slots. `schedule.rs` accepts only the exact
 head layout, and the skipped commands still pass all recording checks.
 The list has no number of its own in the ABI. TG64 sessions do not record it.
-No device has run it yet, so there is no timing.
+That arm also uses the pooled draft weights. They are packed before the clock starts.
+The device ran this path with the `overlap` list. The narrow list has not run with a prompt yet.
 
 ## Milestone benchmark
 
@@ -742,8 +743,8 @@ No device has run it yet, so there is no timing.
 long-context benchmark. Without these arguments the worker runs TG64 as
 before. The prompt file must hold exactly 4000 bytes: 1,000 little-endian
 u32 token IDs below the vocabulary size. `prompts/` holds source texts and
-the recipe to tokenize them. No long run has been made on a
-device yet, so there are no results.
+the recipe to tokenize them. The results are on the report page.
+Runs up to #219 used the `overlap` arm with separate draft allocations.
 
 The run uses 1256 context positions: 1,000 for the prompt and 256 for the
 inputs of the decoded tokens. The last decoded token reads position 1255.
@@ -753,7 +754,7 @@ and the loader and each trial reject a model whose
 `attention.indexer.top_k` is smaller.
 
 The order is: model load, the two 65-token TG64 controls, a serial
-reference, three trials on the `overlap` arm, then the shorter prompts
+reference, three trials on the `narrow_mtp` arm, then the shorter prompts
 described below. The reference feeds the
 prompt and then its own output through the one-position FP16 list, 1256
 steps in all. At the roughly 71 ms per serial step seen on the device this

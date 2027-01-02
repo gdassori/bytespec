@@ -46,7 +46,7 @@ fn peak_rss() -> io::Result<u64> {
         .map(|kb| kb * 1024).ok_or_else(invalid)
 }
 
-/// 1,000 prompt tokens, then 256 decoded tokens on the overlap arm, three
+/// 1,000 prompt tokens, then 256 decoded tokens on the fastest arm, three
 /// times, then the shorter prompts. Nothing is printed unless every trial
 /// repeats the serial reference.
 fn milestone(root: &std::path::Path, prompt: &[u32], prompt_sha256: &str) -> io::Result<()> {
@@ -92,7 +92,7 @@ fn milestone(root: &std::path::Path, prompt: &[u32], prompt_sha256: &str) -> io:
     let mut first = None;
     for trial in 0..3 {
         eprintln!("milestone trial {trial}");
-        let run = session.generate(&mut model.gather, Qkv::Overlap, prompt, DECODE).map_err(|_| invalid())?;
+        let run = session.generate(&mut model.gather, Qkv::NarrowBlock, prompt, DECODE).map_err(|_| invalid())?;
         memory.push(guard::available_kib()?);
         if let Err(reason) = milestone::check(&run, reference, first.as_ref(), target.top_k as usize) {
             eprintln!("milestone trial {trial}: {reason}");
@@ -105,7 +105,7 @@ fn milestone(root: &std::path::Path, prompt: &[u32], prompt_sha256: &str) -> io:
     for tokens in LENGTHS {
         for trial in 0..3 {
             eprintln!("prompt of {tokens} tokens, trial {trial}");
-            let run = session.generate(&mut model.gather, Qkv::Overlap, &prompt[..tokens], 0).map_err(|_| invalid())?;
+            let run = session.generate(&mut model.gather, Qkv::NarrowBlock, &prompt[..tokens], 0).map_err(|_| invalid())?;
             memory.push(guard::available_kib()?);
             if let Err(reason) = milestone::check_length(&run, tokens, &winners) {
                 eprintln!("prompt of {tokens} tokens, trial {trial}: {reason}");

@@ -33,7 +33,8 @@ pub struct Command {
 const POOL_ROUTER: u32 = 87;
 const NARROW_ROUTER: u32 = 89;
 /// Base of the headless prefill list, recorded for long contexts only.
-const PREFILL: u32 = Qkv::Overlap as u32;
+/// It is the fastest verifier list, and `generate` pairs it with the pooled draft.
+const PREFILL: u32 = Qkv::NarrowBlock as u32;
 
 /// TG64 verifier schedules with the same pooled draft and command count.
 #[derive(Clone, Copy)]
@@ -239,7 +240,8 @@ impl<'a> Session<'a> {
 
     /// Prefill `prompt` through the verifier lists, then decode `count`
     /// tokens after the first prediction. Both must fit the capacity. Full
-    /// windows before the last one skip the output head on the PREFILL arm.
+    /// windows before the last one skip the output head on the PREFILL arm,
+    /// which also uses the pooled draft weights.
     pub fn generate<G: Gather>(&mut self, gather: &mut G, mode: Qkv, prompt: &[u32], count: usize)
         -> Result<Run, Error<G::Error>>
     {
@@ -248,16 +250,19 @@ impl<'a> Session<'a> {
         }
         let target = self.target.0.as_ptr();
         let draft = self.draft.0.as_ptr();
+        let best = self.capacity != SLOTS && mode as u32 == PREFILL;
+        // Allocated on the first use, outside the timed interval.
+        if best && self.prepare_mtp_pool() == 0 { return Err(Error::InvalidPrompt); }
         let begin = std::time::Instant::now();
         unsafe {
             bs_reset(target, self.initial.as_ptr(), self.initial.len(), mode as u32);
-            bs_mtp_reset_mode(draft, self.mtp_initial.as_ptr(), self.mtp_initial.len(), 1);
+            bs_mtp_reset_mode(draft, self.mtp_initial.as_ptr(), self.mtp_initial.len(), if best { 2 } else { 1 });
             let frames = bs_frames(target, size_of::<[Frame; 3]>() as u32).cast::<[Frame; 3]>();
             let row = bs_frames(draft, size_of::<Row>() as u32).cast::<Row>();
             assert!(!frames.is_null() && !row.is_null());
             let reset_ns = begin.elapsed().as_nanos();
             let run = super::generate(target, draft, &mut *frames, &mut *row, gather, prompt, count,
-                                      self.capacity != SLOTS && mode as u32 == PREFILL)?;
+                                      best)?;
             Ok(Run { reset_ns, ..run })
         }
     }
