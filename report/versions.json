@@ -620,6 +620,31 @@
       "protocol": "B3",
       "panel": "mtp",
       "arm": "overlap"
+    },
+    {
+      "pr": 210,
+      "runs": [
+        53225232150
+      ],
+      "title": "Longer contexts, same speed",
+      "note": "The program can now hold up to 2,048 positions instead of 65. This run repeats the 64-token test with the new code and shows no visible slowdown.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp",
+      "arm": "overlap"
+    },
+    {
+      "pr": 212,
+      "runs": [
+        53228846260,
+        53228886432
+      ],
+      "title": "Draft model weights in one allocation",
+      "note": "The 20 matrices of the draft model now share one allocation too. This won 11 of 12 paired comparisons and saved about 1.5 ms of draft time per verification block. The separate copy takes 941 MiB more memory in this test.",
+      "backend": "gpu",
+      "protocol": "B3",
+      "panel": "mtp",
+      "arm": "pool_mtp"
     }
   ]
 }
