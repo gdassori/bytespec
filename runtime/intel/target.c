@@ -18,7 +18,8 @@ enum { ARENA = 66u*1024*1024, FRAME = 3456, HIDDEN = 8192, VOCAB = 248320,
        GROUP_GU2 = 106, TILE3_BLOCK = 107, TILE3_QKV = 108, TILE3_MIXER = 109,
        GROUP_DOWN4 = 110, GROUP_GU2_BLOCK = 111, MAT8_QUAD = 112,
        DELTA16_B3 = 113, TILE3_PLANES_BLOCK = 114, GROUP_GU_WG32 = 115, QKV4_ADJACENT = 116, QKV4_STRIPED = 117,
-       QKV2_S3072 = 118, QKV2_S6144 = 119, MIX_S2048 = 120, MIX_S4096 = 121, GROUP_GU_S256 = 122, KERNELS = GROUP_GU_S256,
+       QKV2_S3072 = 118, QKV2_S6144 = 119, MIX_S2048 = 120, MIX_S4096 = 121, GROUP_GU_S256 = 122,
+       DENSE3_BLOCK = 123, ROUTER3_BLOCK = 124, KERNELS = ROUTER3_BLOCK,
        SIGNED_LIMIT = 1536u*1024*1024,
        LAYERS = 40, ROUTE_WORDS = 64*LAYERS,
        SLOTS = 65, MAX_CONTEXT = 2048, ROW_FLOATS = HIDDEN + 2*512*LAYERS,
@@ -45,7 +46,7 @@ enum { BASELINE, PAIRED, TUNED, HALF_INPUT, KV16, RESTORE_SHARED, RESTORE_MIXER,
        TRIPLE_QKV2_S3072, TRIPLE_QKV2_S6144, TRIPLE_MIX_S2048, TRIPLE_MIX_S4096,
        TRIPLE_QGU_BLOCK, TRIPLE_QGU_S256, TRIPLE_JOIN_SHARED, TRIPLE_JOIN_ALL,
        TRIPLE_POOL_UP, TRIPLE_POOL_BOTH, TRIPLE_POOL_SHARED, TRIPLE_POOL_SSM,
-       TRIPLE_OVERLAP, TRIPLE_OVERLAP_ONCE, TRIPLE_POOL_ROUTER, LISTS,
+       TRIPLE_OVERLAP, TRIPLE_OVERLAP_ONCE, TRIPLE_POOL_ROUTER, TRIPLE_NARROW_BLOCK, LISTS,
        MTP_FULL = LISTS, MTP_PRIME, MTP_QUAD_FULL, MTP_QUAD_PRIME, MTP_POOL_FULL, MTP_POOL_PRIME, ALL_LISTS };
 enum { MTP_PREFIX = 12, MTP_COMMANDS = 41, MTP_ROW = 1280, MTP_ROWS = 40960,
        MTP_HC_BYTES = HIDDEN*sizeof(float), MTP_FRAME_BYTES = MTP_ROW+3*MTP_HC_BYTES };
@@ -78,12 +79,12 @@ static int is_triple_trace(U variant) {
 
 static int is_triple(U variant) {
     return (variant >= TRIPLE_BASE && variant <= TRACE_TRIPLE_BOTH) ||
-           (variant >= TRIPLE_GU2 && variant <= TRIPLE_POOL_ROUTER);
+           (variant >= TRIPLE_GU2 && variant <= TRIPLE_NARROW_BLOCK);
 }
 
 static int is_down4(U variant) {
     return variant == TRIPLE_DOWN4 || variant == TRACE_DOWN4 ||
-           (variant >= TRIPLE_SELECTIVE4 && variant <= TRIPLE_POOL_ROUTER);
+           (variant >= TRIPLE_SELECTIVE4 && variant <= TRIPLE_NARROW_BLOCK);
 }
 
 static int is_fixed(U variant) {
@@ -91,13 +92,13 @@ static int is_fixed(U variant) {
 }
 
 static int is_selective(U variant) {
-    return variant >= TRIPLE_SELECTIVE && variant <= TRIPLE_POOL_ROUTER;
+    return variant >= TRIPLE_SELECTIVE && variant <= TRIPLE_NARROW_BLOCK;
 }
 
 static int uses_fixed_delta(U variant) {
     return variant == TRIPLE_QKV_DELTA || variant == TRACE_QKV_DELTA ||
            variant == TRIPLE_DELTA_MIXER || variant == TRACE_DELTA_MIXER ||
-           variant == TRIPLE_GU_WG32 || (variant >= TRIPLE_DM_QKV_FIXED && variant <= TRIPLE_POOL_ROUTER);
+           variant == TRIPLE_GU_WG32 || (variant >= TRIPLE_DM_QKV_FIXED && variant <= TRIPLE_NARROW_BLOCK);
 }
 
 static int is_block_gate_up(U variant) {
@@ -326,6 +327,8 @@ static ze_kernel_handle_t get_kernel(Engine *e, U op) {
         else if (op == TILE3_BLOCK) strcpy(name, "tile3_block");
         else if (op == MTP_PAIR) strcpy(name, "mtp_pair");
         else if (op == MAT8_QUAD) strcpy(name, "mat8_quad");
+        else if (op == DENSE3_BLOCK) strcpy(name, "dense3_block");
+        else if (op == ROUTER3_BLOCK) strcpy(name, "router3_block");
         else if (op >= MAT_BASE) snprintf(name, sizeof(name), "mat%u", op-MAT_BASE);
         else snprintf(name, sizeof(name), "op%u", op);
         ze_kernel_desc_t desc = {.stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName=name};
@@ -500,7 +503,7 @@ static int ssm_qkv(U width, U rows) {
 static U selective_tile(U variant, U width, U rows) {
     const int mixer_reads = variant == TRIPLE_MIXER_READS || variant == TRACE_MIXER_READS ||
                             variant == TRIPLE_DELTA_MIXER || variant == TRACE_DELTA_MIXER ||
-           variant == TRIPLE_GU_WG32 || (variant >= TRIPLE_DM_QKV_FIXED && variant <= TRIPLE_POOL_ROUTER);
+           variant == TRIPLE_GU_WG32 || (variant >= TRIPLE_DM_QKV_FIXED && variant <= TRIPLE_NARROW_BLOCK);
     if (mixer_up(width, rows)) {
         if (variant == TRIPLE_MIX_S2048) return MIX_S2048;
         if (variant == TRIPLE_MIX_S4096) return MIX_S4096;
@@ -509,7 +512,7 @@ static U selective_tile(U variant, U width, U rows) {
     if (ssm_qkv(width, rows)) {
         if (variant == TRIPLE_QKV2_S3072 || variant == TRIPLE_MIX_S2048 || variant == TRIPLE_MIX_S4096 ||
             variant == TRIPLE_QGU_BLOCK || variant == TRIPLE_QGU_S256 ||
-            (variant >= TRIPLE_JOIN_SHARED && variant <= TRIPLE_POOL_ROUTER)) return QKV2_S3072;
+            (variant >= TRIPLE_JOIN_SHARED && variant <= TRIPLE_NARROW_BLOCK)) return QKV2_S3072;
         if (variant == TRIPLE_QKV2_S6144) return QKV2_S6144;
         if (variant == TRIPLE_QKV4_ADJACENT) return QKV4_ADJACENT;
         if (variant == TRIPLE_QKV4_STRIPED) return QKV4_STRIPED;
@@ -667,6 +670,17 @@ static int mixer_down(Matrix m) {
     return m.width == 8192 && (m.rows == 260 || m.rows == 256);
 }
 
+// The narrow list is the overlap list with block loads in the mixer down,
+// shared gate/up and binary16 router kernels. Grids and weights stay.
+// `shared` is the recorder tag of the shared expert projections.
+static U narrow_block(U variant, U op, Matrix m, int shared) {
+    if (variant != TRIPLE_NARROW_BLOCK) return op;
+    if (op == ROUTER3 && m.kind == 1) return ROUTER3_BLOCK;
+    if (op == DENSE3 && (mixer_down(m) || (shared && m.width == 2048 && m.rows == 512)))
+        return DENSE3_BLOCK;
+    return op;
+}
+
 static void prepare_mix_pool(Engine *e, U n, const Command *commands) {
     if (e->mix_pool) return;
     size_t total = 0, offsets[MAX_MAT] = {0};
@@ -807,7 +821,7 @@ static int accesses_conflict(const Access *a, const Access *b) {
 enum { LEVEL = 8 };
 static int join_level(U variant, const Command *commands, U i, U *first) {
     const Command *c = commands+i;
-    if (variant < TRIPLE_OVERLAP || variant > TRIPLE_POOL_ROUTER || !i ||
+    if (variant < TRIPLE_OVERLAP || variant > TRIPLE_NARROW_BLOCK || !i ||
         (!c->p[29] && !c->p[31])) {
         *first = i;
         return 0;
@@ -856,7 +870,7 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
     const int folded = (specialized && mode != TRIPLE_BASE) || quad_tiled;
     const U expected_tiles = folded ? 123u : 0u;
     U delta_count = 0, dense_count = 0, tile_count = 0, routers[2] = {0};
-    U joined = 0, level = 0;
+    U joined = 0, level = 0, narrowed = 0;
     U qkv_count = 0, mixer_count = 0, block_count = 0;
     U fused = 0, grouped = 0, projected = 0, selection = 0;
     U *members = NULL;
@@ -964,10 +978,10 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
                     fail("Missing half input producer");
             }
             data = op == DENSE3_SIGNED || planar_tile3(op) ? e->signed_weights[cmd->weight] : m.data;
-            if ((variant >= TRIPLE_POOL_UP && variant <= TRIPLE_POOL_ROUTER) && m.kind == 66 &&
+            if ((variant >= TRIPLE_POOL_UP && variant <= TRIPLE_NARROW_BLOCK) && m.kind == 66 &&
                 (mixer_up(m.width, m.rows) || (variant >= TRIPLE_POOL_BOTH && mixer_down(m))))
                 data = e->pooled[cmd->weight];
-            if ((variant >= TRIPLE_POOL_SHARED && variant <= TRIPLE_POOL_ROUTER) &&
+            if ((variant >= TRIPLE_POOL_SHARED && variant <= TRIPLE_NARROW_BLOCK) &&
                 (cmd->p[30] == 1 || (variant >= TRIPLE_POOL_SSM && cmd->p[30] == 2))) {
                 if (!extra_shape(cmd->p[30], m) || op != DENSE3) fail("Unexpected pool binding");
                 data = e->pooled[cmd->weight];
@@ -977,6 +991,9 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
             if (variant == MTP_POOL_FULL || variant == MTP_POOL_PRIME)
                 data = e->pooled[cmd->weight];
             if (!data) fail("Missing projection data");
+            const U narrow_op = narrow_block(variant, op, m, cmd->p[30] == 1);
+            narrowed += narrow_op != op;
+            op = narrow_op;
             p[6] = m.stride;
             p[11] = m.depth;
             p[12] = 256;
@@ -1012,10 +1029,14 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
         }
         ZE(zeCommandListAppendLaunchKernel(list, kernel, &groups, NULL, 0, NULL));
     }
-    if (variant >= TRIPLE_JOIN_SHARED && variant <= TRIPLE_POOL_ROUTER) {
+    if (variant >= TRIPLE_JOIN_SHARED && variant <= TRIPLE_NARROW_BLOCK) {
         if (!joined) fail("Empty sibling experiment");
         fprintf(stderr, "variant=%u joined_barriers=%u\n", variant, joined);
     }
+    // Each layer has a router, two mixers and a shared gate and up.
+    // The output head adds one mixer.
+    if (narrowed != (variant == TRIPLE_NARROW_BLOCK ? 5u*LAYERS+1 : 0u))
+        fail("Incomplete narrow schedule");
     if (reuse && projected != LAYERS) fail("Incomplete grouped expert schedule");
     if (delta_width && delta_count != 30) fail("Incomplete SIMD16 recurrence schedule");
     if (specialized && (dense_count != 415 || tile_count != expected_tiles ||
@@ -1054,9 +1075,9 @@ U bs_record(Engine *e, U variant, U count, const Command *commands) {
         commands[0].op != EMBED || commands[count-1].op != WINNER ||
         e->lists[variant] || e->lists[MTP_FULL] || e->lists[MTP_PRIME]) fail("Invalid graph");
     cache_projections(e, variant, count, commands);
-    if (variant >= TRIPLE_POOL_UP && variant <= TRIPLE_POOL_ROUTER)
+    if (variant >= TRIPLE_POOL_UP && variant <= TRIPLE_NARROW_BLOCK)
         prepare_mix_pool(e, count, commands);
-    if (variant >= TRIPLE_POOL_SHARED && variant <= TRIPLE_POOL_ROUTER)
+    if (variant >= TRIPLE_POOL_SHARED && variant <= TRIPLE_NARROW_BLOCK)
         prepare_extra_pool(e, count, commands);
     if (variant == TRIPLE_POOL_ROUTER) prepare_router_pool(e, count, commands);
     return record_list(e, variant, count, commands);

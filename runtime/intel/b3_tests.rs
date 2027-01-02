@@ -269,9 +269,9 @@ unsafe extern "C" fn bs_reset(e: *mut c_void, _: *const f32, _: usize, arm: u32)
     let m = &mut *e.cast::<Mock>();
     m.cursor = 0;
     LAST_TARGET_MODE.store(arm as usize, Ordering::Relaxed);
-    let base = [(2, 2), (4, 2), (66, 3), (68, 3), (84, 3), (85, 3), (86, 3)];
+    let base = [(2, 2), (4, 2), (66, 3), (68, 3), (84, 3), (85, 3), (88, 3), (86, 3)];
     let extra = m.recorded.strip_prefix(&base[..]);
-    m.bad = !matches!(arm,66|68|84|85|86|87) ||
+    m.bad = !matches!(arm,66|68|84|85|86|87|88) ||
         !(extra == Some(&[(87, 3)][..]) || (arm != 87 && extra == Some(&[][..])));
 }
 
@@ -332,6 +332,9 @@ fn session_records_both_widths_resets_and_releases() {
     assert!(pooled.matches_replay(&control));
     let router = session.router_trial(&mut Source).unwrap();
     assert_eq!(modes(), (87, 1));
+    let narrow = session.qkv_trial(&mut Source, engine::Qkv::NarrowBlock).unwrap();
+    assert_eq!(modes(), (88, 1));
+    assert!(narrow.matches_replay(&control));
     assert!(router.matches_replay(&control));
     let mut snapshot = Vec::new();
     assert!(session.state_matches(&[(2, 4)], &mut snapshot).unwrap());

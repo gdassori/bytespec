@@ -654,6 +654,27 @@ reordering it directly would corrupt data. The recorder therefore checks the
 arena spans of every command that skips a barrier. It stops if the command
 depends on anything launched since the last one.
 
+## Block loads for matrices with few rows
+
+The mixer down projection has 260 rows and the router 256, so one SIMD16
+subgroup per row runs about two threads per execution unit, and a thread
+that waits for a load leaves its unit idle. The opt-in `narrow_block` list
+is the `overlap` list with two other kernels. Grids, weights, buffers and
+barriers stay the same:
+
+- `dense3_block` replaces `dense3` for mixer down and for the shared gate
+  and up. It reads the activations and the packed codes with subgroup block
+  reads, and loads the codes and scales of the next block pair before the
+  arithmetic of the current pair.
+- `router3_block` replaces `router3` for the binary16 router. One block
+  read supplies the 128 weights of a block, two blocks ahead of their use.
+
+Both keep every multiply-add, scale and reduction in the order of their
+control, so the outputs are bitwise identical. `tests/test_intel_narrow.py`
+checks that on the CPU. No device has run these kernels yet, so there is no
+timing. The hosted build prints the load messages of all four kernels. A
+gain needs fewer gathers than the control in the inner loop and no spills.
+
 ## Long contexts
 
 TG64 holds 65 context positions. `Target::load_context`, `Draft::load_context`

@@ -26,6 +26,20 @@ static uint block_reads;
 #define intel_sub_group_block_read8(ptr) (++block_reads, (uint8){ \
     BLOCK_WORD(ptr, 0), BLOCK_WORD(ptr, 1), BLOCK_WORD(ptr, 2), BLOCK_WORD(ptr, 3), \
     BLOCK_WORD(ptr, 4), BLOCK_WORD(ptr, 5), BLOCK_WORD(ptr, 6), BLOCK_WORD(ptr, 7)})
+// The narrow kernels also read one, four or eight elements per lane, as
+// words, bytes or binary16 values. Count those reads separately.
+typedef uint uint4 __attribute__((vector_size(16)));
+typedef ushort ushort8 __attribute__((vector_size(16)));
+// The device needs a four-byte boundary for each of them, bytes included.
+static uint narrow_reads, unaligned_reads;
+#define NARROW_READ(ptr) (unaligned_reads += (uintptr_t)(ptr) % 4 != 0, ++narrow_reads)
+#define intel_sub_group_block_read(ptr) (NARROW_READ(ptr), BLOCK_WORD(ptr, 0))
+#define intel_sub_group_block_read_uc(ptr) (NARROW_READ(ptr), BLOCK_WORD(ptr, 0))
+#define intel_sub_group_block_read4(ptr) (NARROW_READ(ptr), (uint4){ \
+    BLOCK_WORD(ptr, 0), BLOCK_WORD(ptr, 1), BLOCK_WORD(ptr, 2), BLOCK_WORD(ptr, 3)})
+#define intel_sub_group_block_read_us8(ptr) (NARROW_READ(ptr), (ushort8){ \
+    BLOCK_WORD(ptr, 0), BLOCK_WORD(ptr, 1), BLOCK_WORD(ptr, 2), BLOCK_WORD(ptr, 3), \
+    BLOCK_WORD(ptr, 4), BLOCK_WORD(ptr, 5), BLOCK_WORD(ptr, 6), BLOCK_WORD(ptr, 7)})
 #define barrier(flags) do { if (filling) return; } while (0)
 static uint active_lane, group[3], grid[3], result_index;
 static int filling;
