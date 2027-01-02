@@ -365,26 +365,6 @@ pub fn split_record(trial: usize, run: &Run) -> String {
             sum(|s| s.verify_ns), parts[3], sum(|s| s.prime_ns[0] + s.prime_ns[1]))
 }
 
-/// One checked trial of the best path with an exact change of its draft
-/// steps (GUI-165), next to the `best` run of the same trial. `applied`
-/// says whether the change ran, `same_blocks` whether every block has the
-/// size, the acceptance and the origin of the control. The other fields
-/// are those of `split_record`.
-pub fn draft_exact_record(trial: usize, change: &str, applied: bool, run: &Run, control: &Run) -> String {
-    let wall = run.elapsed_ns + run.warm_ns - run.first_token_ns;
-    let sum = |f: fn(&Step) -> u64| run.steps.iter().map(f).sum::<u64>();
-    let blocks = |r: &Run| r.steps.iter().map(|s| (s.batch, s.committed, s.copied)).collect::<Vec<_>>();
-    let full = run.steps.iter().filter(|s| !s.copied).map(|s| s.batch - 1).sum::<usize>();
-    let rows = run.steps.iter().filter(|s| s.row_ns != 0).count();
-    let primes = run.steps.iter().map(|s| s.committed - 1).sum::<usize>();
-    format!("draft_exact trial={trial} change={change} applied={} same_blocks={} decode_wall_ns={wall} \
-             decode_tok_s={:.5} draft_wall_ns={} full_steps={full} full_queue_ns={} row_primes={rows} \
-             row_queue_ns={} prime_wall_ns={} primes={primes} prime_queue_ns={}\n",
-            applied as u8, (blocks(run) == blocks(control)) as u8, rate(DECODE, wall), sum(|s| s.draft_wall_ns),
-            sum(|s| s.predict_ns[0] + s.predict_ns[1]), sum(|s| s.row_ns), sum(|s| s.prime_wall_ns),
-            sum(|s| s.prime_ns[0] + s.prime_ns[1]))
-}
-
 /// The draft steps of one untimed decode by command (GUI-165): a line for
 /// the full steps and one for the primes. `wall_ns` is the host time of
 /// the code around those steps in `run`, `queue_ns` their queue time with
@@ -582,20 +562,6 @@ mod tests {
                                   prime_queue_ns=256 remainder_ns=1999994240\n"), "{line}");
         assert_eq!(field("late_ns=") + field("draft_wall_ns=") + field("gather_ns=") + field("verify_wall_ns=")
                    + field("prime_wall_ns=") + field("remainder_ns="), field("decode_wall_ns="));
-    }
-
-    #[test]
-    fn draft_exact_record_compares_the_blocks_with_the_control() {
-        let mut control = run(&[3, 1]);
-        for s in &mut control.steps { (s.draft_wall_ns, s.prime_wall_ns, s.predict_ns, s.prime_ns) = (30, 5, [9, 8], [2, 1]); }
-        let mut exact = run(&[3, 1]);
-        for s in &mut exact.steps { (s.draft_wall_ns, s.prime_wall_ns, s.predict_ns, s.prime_ns) = (30, 5, [9, 8], [2, 1]); }
-        assert_eq!(draft_exact_record(2, "kv_prime", true, &exact, &control),
-                   "draft_exact trial=2 change=kv_prime applied=1 same_blocks=1 decode_wall_ns=2000000100 \
-                    decode_tok_s=127.99999 draft_wall_ns=3840 full_steps=254 full_queue_ns=2176 row_primes=0 \
-                    row_queue_ns=0 prime_wall_ns=640 primes=128 prime_queue_ns=384\n");
-        exact.steps[0].copied = true;
-        assert!(draft_exact_record(0, "kv_prime", false, &exact, &control).contains(" applied=0 same_blocks=0 "));
     }
 
     #[test]

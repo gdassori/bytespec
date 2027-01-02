@@ -1304,19 +1304,23 @@ step with those two launches in place of op12, on a scratch of 144 floats
 per context position that the draft engine allocates on the first use.
 The step gains one launch and one barrier.
 
-After each `best` and `split` line the same path runs again with each
-change and with both, in an order that turns with the trial, and a line
-`draft_exact trial=... change=kv_prime|attention|both applied=...
-same_blocks=... decode_wall_ns=... decode_tok_s=... draft_wall_ns=...
-full_steps=... full_queue_ns=... row_primes=... row_queue_ns=...
-prime_wall_ns=... primes=... prime_queue_ns=...` follows. Its tokens are
-checked like those of a trial. `applied` is 0 where the change did not
-run, and `same_blocks` is 0 where a block differs from the `best` run in
-size, acceptance or origin. After `draft_prime`, a second untimed pass
+Run 53311767816 compared both changes with the best path in the same run,
+three trials each. Every block and every token stayed the same.
+
+| Time in the 256-token answer | Trial 1 | Trial 2 | Trial 3 |
+| --- | --- | --- | --- |
+| primes, without the query | -35% | -38% | -32% |
+| draft steps, attention kernels | -23% | -22% | -20% |
+| whole decode, both | -3.0% | -2.1% | -3.0% |
+
+So the best path of the long run, its chat included, uses both, and the
+comparison is gone: the `best`, `split` and `best_chat` lines keep their
+fields. The run stops if a change does not run in a `best` trial. Both
+stay off by default in `Session`. After `draft_prime`, a second untimed pass
 with both changes gives `draft_full_exact` and `draft_prime_exact` with
 the same fields; the twin of the query-free prime has no command 8, so
 its `c8_ticks` is zero, and `c12_ticks` of the full step holds both
-attention launches. No device has run this.
+attention launches.
 
 No prompt has been timed on this list, so the numbers below are a budget,
 not a result. Per position of a 1,000-token prompt, from run 53263507484,

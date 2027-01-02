@@ -157,12 +157,19 @@ fn milestone(root: &std::path::Path, prompt: &[u32], prompt_sha256: &str) -> io:
             }
             session.copy = if copying { milestone::COPY } else { 0 };
             // The best path also batches its draft rows and reads the prompt
-            // in groups of 128 positions where that list exists.
+            // in groups of 128 positions where that list exists. Its draft
+            // steps use both exact changes (GUI-165).
             (session.wide, session.rows, session.layers) = (wide, best, best && layered);
+            (session.kv_primes, session.draft_attention) = (best, best);
             let run = session.generate(&mut model.gather, list, prompt, DECODE);
             (session.wide, session.rows, session.layers) = (false, false, false);
+            (session.kv_primes, session.draft_attention) = (false, false);
             let run = run.map_err(|_| invalid())?;
             session.copy = 0;
+            if best && !(session.query_free() && session.attended()) {
+                eprintln!("milestone trial {trial}: the exact draft changes did not run");
+                return Err(invalid());
+            }
             let available = guard::available_kib()?;
             match memory.last_mut() {
                 // These runs keep the number of samples of the memory record.
@@ -180,30 +187,6 @@ fn milestone(root: &std::path::Path, prompt: &[u32], prompt_sha256: &str) -> io:
             if best {
                 text += &milestone::best_record(trial, position, &run);
                 text += &milestone::split_record(trial, &run);
-                // The same path once more with each exact change of its
-                // draft steps (GUI-165), checked like the run before it.
-                let control = first.as_ref().ok_or_else(invalid)?;
-                // The order of the changes turns with the trial.
-                for i in 0..3 {
-                    let change = ["kv_prime", "attention", "both"][(i + trial) % 3];
-                    eprintln!("milestone trial {trial}, draft change {change}");
-                    session.copy = milestone::COPY;
-                    (session.wide, session.rows, session.layers) = (true, true, layered);
-                    (session.kv_primes, session.draft_attention) = (change != "attention", change != "kv_prime");
-                    let exact = session.generate(&mut model.gather, list, prompt, DECODE);
-                    (session.wide, session.rows, session.layers) = (false, false, false);
-                    (session.copy, session.kv_primes, session.draft_attention) = (0, false, false);
-                    let exact = exact.map_err(|_| invalid())?;
-                    let available = guard::available_kib()?;
-                    if let Some(last) = memory.last_mut() { *last = available.min(*last); }
-                    if let Err(reason) = milestone::check_copy(&exact, reference, control, target.top_k as usize) {
-                        eprintln!("milestone trial {trial}, draft change {change}: {reason}");
-                        return Err(invalid());
-                    }
-                    let applied = (change == "attention" || session.query_free())
-                        && (change == "kv_prime" || session.attended());
-                    text += &milestone::draft_exact_record(trial, change, applied, &exact, &run);
-                }
             } else if wide {
                 text += &milestone::wide_record(trial, position, &run);
             } else if long {
@@ -257,6 +240,7 @@ fn milestone(root: &std::path::Path, prompt: &[u32], prompt_sha256: &str) -> io:
     // A chat has no groups of 128 positions, but it batches its draft rows.
     let mut earlier: Option<Vec<b3::Run>> = None;
     (session.copy, session.wide, session.rows) = (milestone::COPY, true, true);
+    (session.kv_primes, session.draft_attention) = (true, true);
     for trial in 0..3 {
         eprintln!("chat trial {trial}, every opt-in path");
         let (runs, _) = session.chat(&mut model.gather, Qkv::LongAttention, &rounds, milestone::CHAT)
@@ -274,6 +258,7 @@ fn milestone(root: &std::path::Path, prompt: &[u32], prompt_sha256: &str) -> io:
     // window in one submission (GUI-248). These trials follow all others, so
     // no earlier record changes, and they keep the number of memory samples.
     (session.copy, session.wide, session.rows) = (0, true, true);
+    (session.kv_primes, session.draft_attention) = (false, false);
     for trial in 0..3 {
         eprintln!("milestone trial {trial}, batched draft rows");
         let run = session.generate(&mut model.gather, Qkv::NarrowBlock, prompt, DECODE).map_err(|_| invalid())?;
