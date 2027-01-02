@@ -297,6 +297,8 @@ fn copies_need_an_earlier_occurrence_with_two_successors() {
     assert_eq!(copied(&[1, 2, 1, 2], 2), Some([1, 2]));
     assert_eq!(copied(&[1, 2, 3, 4, 1, 2], 0), None);
     assert_eq!(copied(&[1, 2, 3, 4, 1, 2], 3), None);
+    assert_eq!(copied(&[1, 2, 3, 4, 1, 2], usize::MAX), None);
+    assert_eq!(copied(&[1], 1), None);
     assert_eq!(copied(&[1, 2, 3, 4, 9, 2], 2), None);
     assert_eq!(copied(&[1, 2, VOCAB, 4, 1, 2], 2), None);
     assert_eq!(copied(&[1, 2, 3, VOCAB, 1, 2], 2), None);

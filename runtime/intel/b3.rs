@@ -121,7 +121,7 @@ pub unsafe fn generate<G: Gather>(
 /// vocabulary all give nothing.
 pub fn copied(history: &[u32], order: usize) -> Option<[u32; 2]> {
     let n = history.len();
-    if order == 0 || n < order + 2 { return None; }
+    if order == 0 || order > n.saturating_sub(2) { return None; }
     let suffix = &history[n - order..];
     let end = (order..=n - 2).rev().find(|&end| history[end - order..end] == *suffix)?;
     let found = [history[end], history[end + 1]];
