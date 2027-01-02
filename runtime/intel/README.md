@@ -645,6 +645,12 @@ three must write the same bits. Each list holds 1.61e9 multiply-adds and
 21.5 MB of distinct weights, or 2.7 MB in the cached case, so the cached
 times give the arithmetic rate of each kernel with the weights out of the way.
 
+Two further cases, `wide_r2w8` and `wide_r2w12`, run `dense_r2w8` and
+`dense_r2w12` over the same matrices and positions, with 1,024 row groups
+and 6 or 4 Z groups per launch. They are appended after `wide_w16` with the
+same fields and must write the same bits as the other three. The fields and
+the order of the earlier cases do not change.
+
 ## Overlapped feed-forward schedule
 
 In each layer, the shared expert and the routed experts read the same hidden
@@ -727,6 +733,57 @@ them between inaccessible pages. The hosted build
 compiles both for the target GPU with 128 registers and no spill. No device
 has run them, so the timing is unknown. The memory probe times them against
 `dense3`.
+
+### Two rows per subgroup
+
+The probe of run 53272001099 gives `dense_w16` 2.82 to 2.85 ms and
+`dense_w8` 2.78 to 2.80 ms for 1.61e9 multiply-adds, with cached and
+distinct weights alike. That is 0.57e12 multiply-adds per second, about
+30 % of 1,024 FP32 lanes at 1.9 GHz. `dense_w8` decodes every weight twice
+as often per multiply-add as `dense_w16` and is not slower, so decoding and
+arithmetic do not set the time. What both share is one eight-word
+activation read per eight multiply-adds of a subgroup: 6.4 GB per list, or
+about 150 bytes per cycle and Xe-core. The 48 input vectors take 393 KB,
+and Intel documents 160 KB of L1 cache per Xe-core for this GPU family.
+Whether the reads are bound by their count, by their bytes or by L1 misses
+is not known.
+
+`dense_r2w8` and `dense_r2w12` (GUI-248) test this. One SIMD16 subgroup owns
+two adjacent rows for 8 or 12 consecutive positions. X and Y select the row
+pair, so a launch needs half of the row groups, rounded up, and Z selects
+the positions as before. Each activation read feeds both rows, which halves
+the reads per multiply-add, and each weight is still decoded once for all
+positions of the subgroup. The weight layout, the parameters and the guard
+are those of `dense_w8`. The two chains of a position advance together, and
+each keeps the multiply, the seven multiply-adds, the scale and the
+reduction of `mat66`. With an odd row count the last subgroup computes its
+row twice and stores it once.
+
+A subgroup holds `2*count` sums, 16 decoded weights, 8 activation words, 2
+partial sums and 4 code words of the next block as SIMD16 values of two
+registers each: 92 registers for 8 positions and 108 for 12, before
+addresses and counters, of 128. Three rows or 16 positions for two rows do
+not fit. The hosted build prints the register count, any spill and the
+instruction, MAD and load counts of all four wide kernels. A kernel that
+spills is not a candidate.
+
+`tests/test_intel_wide.py` compares both kernels with the serial
+projection, `dense3`, `dense_w8` and `dense_w16`, bit for bit, for the
+shapes of the wide list, odd row counts, one row and overflowing sums. It
+checks wrong shapes, the load counts and reads between inaccessible pages,
+and that eight injected faults are caught. No list selects the kernels and
+no device has run them. Limits set before the probe run, for the median of
+the cached case of one list (1.61e9 multiply-adds), against 2.8 ms today:
+
+- at most 2.1 ms for either kernel: the reads do set the time. Continue
+  with a selection in the wide list and with the same change for the
+  routed experts.
+- 2.5 ms or more for both: the reads do not set the time. Remove both.
+- in between: keep the kernels only if a timed prompt gains with them.
+
+By instruction count alone, with free reads, the estimate is 1.5 to 1.7 ms:
+decoding two rows costs as many instructions as six positions of
+multiply-adds. It is an estimate, not a measurement.
 
 ## Wide prompt experts
 
