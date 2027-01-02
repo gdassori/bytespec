@@ -78,11 +78,6 @@ fn milestone(root: &std::path::Path, prompt: &[u32], prompt_sha256: &str) -> io:
                                  capacity,target.arena.extra())?
     };
     if session.device[0]!=0x8086 { return Err(invalid()); }
-    // Opt in to copied proposals with the number of tokens that must repeat.
-    let copy = match env::var("BYTESPEC_COPY") {
-        Ok(order) => order.parse::<usize>().ok().filter(|n| (1..=64).contains(n)).ok_or_else(invalid)?,
-        Err(_) => 0,
-    };
     // Memory is sampled between the runs, never inside a timed interval.
     let mut memory = vec![guard::available_kib()?];
     // The 65-token controls use the first slots of the long context.
@@ -97,17 +92,24 @@ fn milestone(root: &std::path::Path, prompt: &[u32], prompt_sha256: &str) -> io:
     let mut first = None;
     for trial in 0..3 {
         eprintln!("milestone trial {trial}");
-        session.copy = copy;
         let run = session.generate(&mut model.gather, Qkv::NarrowBlock, prompt, DECODE).map_err(|_| invalid())?;
-        session.copy = 0;
         memory.push(guard::available_kib()?);
         if let Err(reason) = milestone::check(&run, reference, first.as_ref(), target.top_k as usize) {
             eprintln!("milestone trial {trial}: {reason}");
             return Err(invalid());
         }
         text += &milestone::records(trial, &run, &sha256(&milestone::output(&run))?, peak_rss()?);
-        if copy > 0 { text += &milestone::copy_record(trial, copy, &run); }
-        first.get_or_insert(run);
+        let first = &*first.get_or_insert(run);
+        // The same work again with copied proposals, right after its control.
+        session.copy = milestone::COPY;
+        let run = session.generate(&mut model.gather, Qkv::NarrowBlock, prompt, DECODE).map_err(|_| invalid())?;
+        session.copy = 0;
+        memory.push(guard::available_kib()?);
+        if let Err(reason) = milestone::check_copy(&run, reference, first, target.top_k as usize) {
+            eprintln!("milestone copy trial {trial}: {reason}");
+            return Err(invalid());
+        }
+        text += &milestone::copy_record(trial, milestone::COPY, &run);
     }
     if let Some(run) = &first { text += &milestone::output_record(run); }
     for tokens in LENGTHS {
