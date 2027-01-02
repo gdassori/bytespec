@@ -56,6 +56,14 @@ impl Arena {
         Ok(base)
     }
 
+    /// Take scratch below every address used so far. It cannot alias the
+    /// recycled temporaries, which stay above the previous watermark.
+    pub fn private(&mut self, n: usize) -> io::Result<u32> {
+        if n == 0 || n > self.floor - self.initial.len() { return Err(invalid()); }
+        self.floor -= n;
+        Ok(self.floor as u32)
+    }
+
     pub fn recycle(&mut self) { self.top = LIMIT; }
 
     pub fn state(&mut self, name: &str, n: usize) -> io::Result<u32> {
@@ -96,4 +104,15 @@ fn scratch_reuse_preserves_old_programs() {
     assert_eq!(arena.constant("scale", &[1., 2.]).unwrap(), 6);
     assert!(arena.scratch(usize::MAX, 3, 2).is_err());
     assert_eq!(arena.scratch(2, 3, 2).unwrap() as usize, LIMIT - 12);
+}
+
+#[test]
+fn private_scratch_stays_below_recycled_temporaries() {
+    let mut arena = Arena::default();
+    assert_eq!(arena.scratch(100, 1, 1).unwrap() as usize, LIMIT - 100);
+    arena.recycle();
+    assert_eq!(arena.private(40).unwrap() as usize, LIMIT - 140);
+    assert!(arena.private(0).is_err());
+    assert!(arena.private(LIMIT - 141).is_err());
+    assert_eq!(arena.private(LIMIT - 142).unwrap(), 2);
 }

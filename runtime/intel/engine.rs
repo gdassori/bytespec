@@ -11,9 +11,10 @@ const TRIPLE_GU_WG32: u32 = 68;
 #[repr(u32)]
 pub enum Qkv {
     Control = TRIPLE_DELTA_MIXER,
-    PoolShared = 83,
     PoolBoth = 82,
     PoolSsm = 84,
+    Overlap = 85,
+    OverlapOnce = 86,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -94,10 +95,10 @@ impl<'a> Session<'a> {
     /// matrix order and offsets for this immutable core. Both target lists
     /// must share the target matrix index and the draft must use quad ingress MTP.
     pub unsafe fn prepare(file: &File, dir: &Directory, main: Graph<'a>, mtp: Graph<'a>,
-                          verifier: &[Command], fused_layers: u32)
+                          verifier: &[Command], overlapped: [&[Command]; 2], fused_layers: u32)
         -> io::Result<Self>
     {
-        if !(2..=4096).contains(&verifier.len()) || !(2..=4096).contains(&main.program.len()) || mtp.program.len() != 41
+        if [verifier, overlapped[0], overlapped[1]].iter().any(|p| !(2..=4096).contains(&p.len())) || !(2..=4096).contains(&main.program.len()) || mtp.program.len() != 41
             || mtp.weights.len() != 20 || main.weights.len() > 1024
         {
             return Err(invalid());
@@ -114,8 +115,8 @@ impl<'a> Session<'a> {
             }
         }
         for (variant, program) in [(TUNED,fp32.as_slice()),(KV16,main.program),(TRIPLE_DELTA_MIXER,verifier),(TRIPLE_GU_WG32,verifier),
-                                   (Qkv::PoolShared as u32, verifier), (Qkv::PoolBoth as u32, verifier),
-                                   (Qkv::PoolSsm as u32, verifier)] {
+                                   (Qkv::PoolSsm as u32, verifier), (Qkv::Overlap as u32, overlapped[0]),
+                                   (Qkv::OverlapOnce as u32, overlapped[1])] {
             if bs_record(target.0.as_ptr(), variant, program.len() as u32,
                          program.as_ptr()) != fused_layers {
                 return Err(invalid());

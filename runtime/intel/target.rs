@@ -15,6 +15,8 @@ pub struct Target {
     pub weights: Vec<String>,
     pub serial: Vec<Command>,
     pub triple: Vec<Command>,
+    /// Scratch for the transforms of the overlapped schedule.
+    pub private: u32,
 }
 
 struct Builder<'a> {
@@ -247,7 +249,8 @@ impl Target {
         let n = b.r.weights.len();
         let serial = b.record(1)?;
         if n!=b.r.weights.len() || n>1024 || serial.len()!=triple.len() { return Err(bad()); }
-        Ok(Self { arena:b.r.arena, hidden,lookup,winners,weights:b.r.weights,serial,triple })
+        let private = b.r.arena.private(super::overlap::PRIVATE as usize)?;
+        Ok(Self { arena:b.r.arena, hidden,lookup,winners,weights:b.r.weights,serial,triple,private })
     }
 }
 

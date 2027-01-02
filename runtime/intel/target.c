@@ -43,7 +43,8 @@ enum { BASELINE, PAIRED, TUNED, HALF_INPUT, KV16, RESTORE_SHARED, RESTORE_MIXER,
        TRIPLE_DM_QKV_FIXED, TRIPLE_DM_QKV_BLOCK, TRIPLE_QKV4_ADJACENT, TRIPLE_QKV4_STRIPED,
        TRIPLE_QKV2_S3072, TRIPLE_QKV2_S6144, TRIPLE_MIX_S2048, TRIPLE_MIX_S4096,
        TRIPLE_QGU_BLOCK, TRIPLE_QGU_S256, TRIPLE_JOIN_SHARED, TRIPLE_JOIN_ALL,
-       TRIPLE_POOL_UP, TRIPLE_POOL_BOTH, TRIPLE_POOL_SHARED, TRIPLE_POOL_SSM, LISTS,
+       TRIPLE_POOL_UP, TRIPLE_POOL_BOTH, TRIPLE_POOL_SHARED, TRIPLE_POOL_SSM,
+       TRIPLE_OVERLAP, TRIPLE_OVERLAP_ONCE, LISTS,
        MTP_FULL = LISTS, MTP_PRIME, MTP_QUAD_FULL, MTP_QUAD_PRIME, ALL_LISTS };
 enum { MTP_PREFIX = 12, MTP_COMMANDS = 41, MTP_ROW = 1280, MTP_ROWS = 40960,
        MTP_HC_BYTES = HIDDEN*sizeof(float), MTP_FRAME_BYTES = MTP_ROW+3*MTP_HC_BYTES };
@@ -76,12 +77,12 @@ static int is_triple_trace(U variant) {
 
 static int is_triple(U variant) {
     return (variant >= TRIPLE_BASE && variant <= TRACE_TRIPLE_BOTH) ||
-           (variant >= TRIPLE_GU2 && variant <= TRIPLE_POOL_SSM);
+           (variant >= TRIPLE_GU2 && variant <= TRIPLE_OVERLAP_ONCE);
 }
 
 static int is_down4(U variant) {
     return variant == TRIPLE_DOWN4 || variant == TRACE_DOWN4 ||
-           (variant >= TRIPLE_SELECTIVE4 && variant <= TRIPLE_POOL_SSM);
+           (variant >= TRIPLE_SELECTIVE4 && variant <= TRIPLE_OVERLAP_ONCE);
 }
 
 static int is_fixed(U variant) {
@@ -89,13 +90,13 @@ static int is_fixed(U variant) {
 }
 
 static int is_selective(U variant) {
-    return variant >= TRIPLE_SELECTIVE && variant <= TRIPLE_POOL_SSM;
+    return variant >= TRIPLE_SELECTIVE && variant <= TRIPLE_OVERLAP_ONCE;
 }
 
 static int uses_fixed_delta(U variant) {
     return variant == TRIPLE_QKV_DELTA || variant == TRACE_QKV_DELTA ||
            variant == TRIPLE_DELTA_MIXER || variant == TRACE_DELTA_MIXER ||
-           variant == TRIPLE_GU_WG32 || (variant >= TRIPLE_DM_QKV_FIXED && variant <= TRIPLE_POOL_SSM);
+           variant == TRIPLE_GU_WG32 || (variant >= TRIPLE_DM_QKV_FIXED && variant <= TRIPLE_OVERLAP_ONCE);
 }
 
 static int is_block_gate_up(U variant) {
@@ -471,7 +472,7 @@ static int ssm_qkv(U width, U rows) {
 static U selective_tile(U variant, U width, U rows) {
     const int mixer_reads = variant == TRIPLE_MIXER_READS || variant == TRACE_MIXER_READS ||
                             variant == TRIPLE_DELTA_MIXER || variant == TRACE_DELTA_MIXER ||
-           variant == TRIPLE_GU_WG32 || (variant >= TRIPLE_DM_QKV_FIXED && variant <= TRIPLE_POOL_SSM);
+           variant == TRIPLE_GU_WG32 || (variant >= TRIPLE_DM_QKV_FIXED && variant <= TRIPLE_OVERLAP_ONCE);
     if (mixer_up(width, rows)) {
         if (variant == TRIPLE_MIX_S2048) return MIX_S2048;
         if (variant == TRIPLE_MIX_S4096) return MIX_S4096;
@@ -480,7 +481,7 @@ static U selective_tile(U variant, U width, U rows) {
     if (ssm_qkv(width, rows)) {
         if (variant == TRIPLE_QKV2_S3072 || variant == TRIPLE_MIX_S2048 || variant == TRIPLE_MIX_S4096 ||
             variant == TRIPLE_QGU_BLOCK || variant == TRIPLE_QGU_S256 ||
-            (variant >= TRIPLE_JOIN_SHARED && variant <= TRIPLE_POOL_SSM)) return QKV2_S3072;
+            (variant >= TRIPLE_JOIN_SHARED && variant <= TRIPLE_OVERLAP_ONCE)) return QKV2_S3072;
         if (variant == TRIPLE_QKV2_S6144) return QKV2_S6144;
         if (variant == TRIPLE_QKV4_ADJACENT) return QKV4_ADJACENT;
         if (variant == TRIPLE_QKV4_STRIPED) return QKV4_STRIPED;
@@ -705,6 +706,64 @@ static void prepare_extra_pool(Engine *e, U n, const Command *commands) {
     fprintf(stderr, "extra_pool_bytes=%zu shared=%u ssm=%u\n", total, counts[1], counts[2]);
 }
 
+typedef struct { U start, length; } Span;
+typedef struct { Span reads[6], writes[3]; } Access;
+
+// Arena spans of the B3 commands that may overlap. Zero lengths are unused.
+// Routing tables live outside the arena, so they get addresses above it.
+static int command_access(const Command *c, Access *a) {
+    const U *p = c->p;
+    *a = (Access){0};
+    if (c->op == 4) {
+        const U n = p[2]*c->y;
+        *a = (Access){.reads={{p[0], n}, {p[4], p[4] ? p[2] : 0}}, .writes={{p[1], n}}};
+    } else if (c->op == 5) {
+        *a = (Access){.reads={{p[0], 3*p[3]}}, .writes={{p[1], 3*p[4]}, {p[2], 3*p[4]}}};
+    } else if (c->op == 6) {
+        *a = (Access){.reads={{p[0], c->y*p[4]}, {p[1], c->y*p[4]}}, .writes={{p[2], c->y*p[3]}}};
+    } else if (c->op == GROUP) {
+        *a = (Access){.reads={{p[0], p[2]}}, .writes={{ARENA+64*p[1], 64}}};
+    } else if (c->op == ROUTE_GU) {
+        *a = (Access){.reads={{p[0], 3*p[2]}, {p[8], 24}, {p[9], 256}, {p[13], 256},
+                              {ARENA, ROUTE_WORDS}},
+                      .writes={{p[1], 24*p[3]}, {p[16], 24*p[3]}}};
+    } else if (c->op == 16 && p[4] == 3 && !p[7]) {
+        *a = (Access){.reads={{p[0], 3*p[2]}}, .writes={{p[1], 3*p[3]}}};
+    } else return 0;
+    return 1;
+}
+
+static int spans_meet(Span a, Span b) {
+    return a.length && b.length && a.start < b.start+b.length && b.start < a.start+a.length;
+}
+
+static int accesses_conflict(const Access *a, const Access *b) {
+    for (U i=0; i<3; ++i) {
+        for (U j=0; j<3; ++j) if (spans_meet(a->writes[i], b->writes[j])) return 1;
+        for (U j=0; j<6; ++j)
+            if (spans_meet(a->writes[i], b->reads[j]) || spans_meet(b->writes[i], a->reads[j])) return 1;
+    }
+    return 0;
+}
+
+// A command may skip its barrier only if it is independent of everything
+// launched since the last one. An unsafe request is a schedule error.
+enum { LEVEL = 8 };
+static int join_level(U variant, const Command *commands, U i, U *first) {
+    const Command *c = commands+i;
+    if (variant < TRIPLE_OVERLAP || variant > TRIPLE_OVERLAP_ONCE || !i ||
+        (!c->p[29] && !c->p[31])) {
+        *first = i;
+        return 0;
+    }
+    Access mine, other;
+    if (i-*first >= LEVEL || !command_access(c, &mine)) fail("Unsupported overlapped command");
+    for (U j=*first; j<i; ++j)
+        if (!command_access(commands+j, &other) || accesses_conflict(&mine, &other))
+            fail("Dependent commands cannot overlap");
+    return 1;
+}
+
 static U record_list(Engine *e, U variant, U count, const Command *commands) {
     const int mtp = variant >= LISTS;
     const int quad_ingress = variant == MTP_QUAD_FULL || variant == MTP_QUAD_PRIME;
@@ -727,7 +786,7 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
     const int folded = (specialized && mode != TRIPLE_BASE) || quad_tiled;
     const U expected_tiles = folded ? 123u : 0u;
     U delta_count = 0, dense_count = 0, tile_count = 0, routers[2] = {0};
-    U joined = 0;
+    U joined = 0, level = 0;
     U qkv_count = 0, mixer_count = 0, block_count = 0;
     U fused = 0, grouped = 0, projected = 0, selection = 0;
     U *members = NULL;
@@ -742,6 +801,7 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
         memcpy(p, cmd->p, PARAMS*sizeof(U));
         U op = cmd->op;
         if (op == 16 && width == 3) p[30] = p[31] = 0; // Never expose recorder hints to kernels.
+        if (width == 3) p[29] = 0;
         void *data = NULL;
         ze_group_count_t groups = {cmd->x, cmd->y, cmd->z};
         ze_kernel_handle_t kernel = NULL;
@@ -834,11 +894,11 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
                     fail("Missing half input producer");
             }
             data = op == DENSE3_SIGNED || planar_tile3(op) ? e->signed_weights[cmd->weight] : m.data;
-            if ((variant >= TRIPLE_POOL_UP && variant <= TRIPLE_POOL_SSM) && m.kind == 66 &&
+            if ((variant >= TRIPLE_POOL_UP && variant <= TRIPLE_OVERLAP_ONCE) && m.kind == 66 &&
                 (mixer_up(m.width, m.rows) || (variant >= TRIPLE_POOL_BOTH && mixer_down(m))))
                 data = e->pooled[cmd->weight];
-            if ((variant == TRIPLE_POOL_SHARED || variant == TRIPLE_POOL_SSM) &&
-                (cmd->p[30] == 1 || (variant == TRIPLE_POOL_SSM && cmd->p[30] == 2))) {
+            if ((variant >= TRIPLE_POOL_SHARED && variant <= TRIPLE_OVERLAP_ONCE) &&
+                (cmd->p[30] == 1 || (variant >= TRIPLE_POOL_SSM && cmd->p[30] == 2))) {
                 if (!extra_shape(cmd->p[30], m) || op != DENSE3) fail("Unexpected pool binding");
                 data = e->pooled[cmd->weight];
             }
@@ -876,7 +936,8 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
         if (!kernel) kernel = bind_kernel(e, op, p, data);
         if (op == GROUP_DOWN || op == GROUP_DOWN2 || op == GROUP_DOWN4)
             ZE(zeKernelSetArgumentValue(kernel, 3, sizeof(members), &members));
-        if (!tracing && join_projection(variant, commands, i)) ++joined;
+        const int independent = join_level(variant, commands, i, &level);
+        if (!tracing && (independent || join_projection(variant, commands, i))) ++joined;
         else ZE(zeCommandListAppendBarrier(list, NULL, 0, NULL));
         if (tracing) {
             ZE(zeCommandListAppendWriteGlobalTimestamp(list, e->timestamps+i, NULL, 0, NULL));
@@ -884,7 +945,7 @@ static U record_list(Engine *e, U variant, U count, const Command *commands) {
         }
         ZE(zeCommandListAppendLaunchKernel(list, kernel, &groups, NULL, 0, NULL));
     }
-    if (variant >= TRIPLE_JOIN_SHARED && variant <= TRIPLE_POOL_SSM) {
+    if (variant >= TRIPLE_JOIN_SHARED && variant <= TRIPLE_OVERLAP_ONCE) {
         if (!joined) fail("Empty sibling experiment");
         fprintf(stderr, "variant=%u joined_barriers=%u\n", variant, joined);
     }
@@ -926,9 +987,9 @@ U bs_record(Engine *e, U variant, U count, const Command *commands) {
         commands[0].op != EMBED || commands[count-1].op != WINNER ||
         e->lists[variant] || e->lists[MTP_FULL] || e->lists[MTP_PRIME]) fail("Invalid graph");
     cache_projections(e, variant, count, commands);
-    if (variant >= TRIPLE_POOL_UP && variant <= TRIPLE_POOL_SSM)
+    if (variant >= TRIPLE_POOL_UP && variant <= TRIPLE_OVERLAP_ONCE)
         prepare_mix_pool(e, count, commands);
-    if (variant == TRIPLE_POOL_SHARED || variant == TRIPLE_POOL_SSM)
+    if (variant >= TRIPLE_POOL_SHARED && variant <= TRIPLE_OVERLAP_ONCE)
         prepare_extra_pool(e, count, commands);
     return record_list(e, variant, count, commands);
 }
