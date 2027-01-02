@@ -19,7 +19,7 @@ enum { ARENA = 66u*1024*1024, FRAME = 3456, HIDDEN = 8192, VOCAB = 248320,
        GROUP_DOWN4 = 110, GROUP_GU2_BLOCK = 111, MAT8_QUAD = 112,
        DELTA16_B3 = 113, TILE3_PLANES_BLOCK = 114, GROUP_GU_WG32 = 115, QKV4_ADJACENT = 116, QKV4_STRIPED = 117,
        QKV2_S3072 = 118, QKV2_S6144 = 119, MIX_S2048 = 120, MIX_S4096 = 121, GROUP_GU_S256 = 122,
-       DENSE3_BLOCK = 123, ROUTER3_BLOCK = 124, KERNELS = ROUTER3_BLOCK,
+       DENSE3_BLOCK = 123, ROUTER3_BLOCK = 124, MTP_KV_PRIME_KERNEL = 127, KERNELS = MTP_KV_PRIME_KERNEL,
        SIGNED_LIMIT = 1536u*1024*1024,
        LAYERS = 40, ROUTE_WORDS = 64*LAYERS,
        SLOTS = 65, MAX_CONTEXT = 2048, ROW_FLOATS = HIDDEN + 2*512*LAYERS,
@@ -48,7 +48,7 @@ enum { BASELINE, PAIRED, TUNED, HALF_INPUT, KV16, RESTORE_SHARED, RESTORE_MIXER,
        TRIPLE_POOL_UP, TRIPLE_POOL_BOTH, TRIPLE_POOL_SHARED, TRIPLE_POOL_SSM,
        TRIPLE_OVERLAP, TRIPLE_OVERLAP_ONCE, TRIPLE_POOL_ROUTER, TRIPLE_NARROW_BLOCK, TRIPLE_NARROW_ROUTER, LISTS,
        MTP_FULL = LISTS, MTP_PRIME, MTP_QUAD_FULL, MTP_QUAD_PRIME, MTP_POOL_FULL, MTP_POOL_PRIME,
-       HEADLESS, ALL_LISTS };
+       MTP_POOL_KV_PRIME, HEADLESS, ALL_LISTS };
 enum { MTP_PREFIX = 12, MTP_COMMANDS = 41, MTP_ROW = 1280, MTP_ROWS = 40960,
        MTP_HC_BYTES = HIDDEN*sizeof(float), MTP_FRAME_BYTES = MTP_ROW+3*MTP_HC_BYTES };
 _Static_assert(MTP_FRAME_BYTES >= 4*FRAME && MTP_ROW % 64 == 0 && sizeof(float) == 4,
@@ -331,12 +331,13 @@ static ze_kernel_handle_t get_kernel(Engine *e, U op) {
         else if (op == MAT8_QUAD) strcpy(name, "mat8_quad");
         else if (op == DENSE3_BLOCK) strcpy(name, "dense3_block");
         else if (op == ROUTER3_BLOCK) strcpy(name, "router3_block");
+        else if (op == MTP_KV_PRIME_KERNEL) strcpy(name, "mtp_kv_prime");
         else if (op >= MAT_BASE) snprintf(name, sizeof(name), "mat%u", op-MAT_BASE);
         else snprintf(name, sizeof(name), "op%u", op);
         ze_kernel_desc_t desc = {.stype = ZE_STRUCTURE_TYPE_KERNEL_DESC, .pKernelName=name};
         ZE(zeKernelCreate(e->module, &desc, &e->kernels[op]));
         U size = op == WINNER ? 1 : (op == GROUP || op == GROUP_GU_WG32 || tiled_triple(op) || op == TILE4) ? 32 :
-                 op == WIDE66 || op == MTP_PAIR || op < CONTROL ? 128 : 16;
+                 op == WIDE66 || op == MTP_PAIR || op == MTP_KV_PRIME_KERNEL || op < CONTROL ? 128 : 16;
         ZE(zeKernelSetGroupSize(e->kernels[op], size, 1, 1));
         ZE(zeKernelSetArgumentValue(e->kernels[op], 0, sizeof(e->arena), &e->arena));
     }
@@ -861,11 +862,35 @@ static void check_kv(const Engine *e, const Command *cmd, U batch, U compact) {
         fail("Invalid KV storage layout");
 }
 
+// Query scratch must not alias anything consumed or persisted by the prime.
+static int mtp_prime_layout(const Engine *e, const Command *c) {
+    const U *q = c[8].p, *k = c[9].p, *v = c[10].p, *rope = c[11].p;
+    const U cache = context_rows(e)*512;
+    if (q[1] != rope[0] || k[1] != rope[1] || v[1] != rope[2] ||
+        q[0] != k[0] || q[0] != v[0] || rope[14]) return 0;
+    const U scratch[][2] = {{q[1], 8192}, {rope[5], 4096}};
+    const U live[][2] = {{k[0], 2048}, {k[1], 512}, {v[1], 512},
+        {rope[4], 256}, {rope[6], cache}, {rope[7], cache},
+        {e->hidden, HIDDEN}, {e->winners, 2}};
+    for (U i=0; i<sizeof(scratch)/sizeof(scratch[0]); ++i) {
+        if (!span(scratch[i][0], scratch[i][1])) return 0;
+        for (U j=0; j<sizeof(live)/sizeof(live[0]); ++j) {
+            if (!span(live[j][0], live[j][1])) return 0;
+            if (scratch[i][0] < live[j][0]+live[j][1] &&
+                live[j][0] < scratch[i][0]+scratch[i][1]) return 0;
+        }
+    }
+    return 1;
+}
+
 // A nonzero `keep` also records the first `keep` commands as the headless
 // list. Every command still passes all binding and count checks.
 static U record_list(Engine *e, U variant, U keep, U count, const Command *commands) {
     const int mtp = variant >= LISTS;
-    const int quad_ingress = variant >= MTP_QUAD_FULL && variant <= MTP_POOL_PRIME;
+    const int kv_prime = variant == MTP_POOL_KV_PRIME;
+    const int quad_ingress = variant >= MTP_QUAD_FULL && variant <= MTP_POOL_KV_PRIME;
+    if (kv_prime && (count != MTP_PREFIX || keep || !mtp_prime_layout(e, commands)))
+        fail("Invalid query-free MTP prime");
     const U width = verification_width(variant);
     const U batch = width ? width : variant == PAIRED ? 2 : 1;
     U tracing = is_trace(variant);
@@ -1004,7 +1029,7 @@ static U record_list(Engine *e, U variant, U keep, U count, const Command *comma
             }
             if (uses_router_pool(variant) && op == ROUTER3 && m.kind == 1)
                 data = e->pooled[cmd->weight];
-            if (variant == MTP_POOL_FULL || variant == MTP_POOL_PRIME)
+            if (variant == MTP_POOL_FULL || variant == MTP_POOL_PRIME || kv_prime)
                 data = e->pooled[cmd->weight];
             if (!data) fail("Missing projection data");
             const U narrow_op = narrow_block(variant, op, m, cmd->p[30] == 1);
@@ -1025,6 +1050,10 @@ static U record_list(Engine *e, U variant, U keep, U count, const Command *comma
                 fail("Invalid half scratch consumer");
         } else if (op == 11 || op == 12) {
             check_kv(e, cmd, batch, compact);
+            if (kv_prime && i == MTP_PREFIX-1) {
+                op = MTP_KV_PRIME_KERNEL;
+                groups.groupCountX = p[10];
+            }
         } else if (op == EMBED || op == WINNER) {
             if (cmd->y != batch || cmd->z != 1 || cmd->x != (op == EMBED ? 16u : 1u) ||
                 p[0] != (op == EMBED ? e->hidden : e->winners)) fail("Invalid frame geometry");
@@ -1033,6 +1062,8 @@ static U record_list(Engine *e, U variant, U keep, U count, const Command *comma
         if (!groups.groupCountX || groups.groupCountX > 65535 ||
             !groups.groupCountY || groups.groupCountY > 65535 ||
             !groups.groupCountZ || groups.groupCountZ > 8*batch) fail("Invalid dispatch");
+        // All original matrix binding checks still run for the omitted Q.
+        if (kv_prime && i == 8) continue;
         if (!kernel) kernel = bind_kernel(e, op, p, data);
         if (op == GROUP_DOWN || op == GROUP_DOWN2 || op == GROUP_DOWN4)
             ZE(zeKernelSetArgumentValue(kernel, 3, sizeof(members), &members));
@@ -1074,7 +1105,7 @@ static U record_list(Engine *e, U variant, U keep, U count, const Command *comma
     if (tracing) ZE(zeCommandListAppendWriteGlobalTimestamp(list, e->timestamps+count, NULL, 0, NULL));
     ZE(zeCommandListClose(list));
     e->lists[variant] = list;
-    e->dispatches[variant] = count - (U)quad_ingress;
+    e->dispatches[variant] = count - (U)quad_ingress - (U)kv_prime;
     if (keep) {
         ZE(zeCommandListAppendBarrier(headless, NULL, 0, NULL));
         ZE(zeCommandListClose(headless));
@@ -1214,9 +1245,24 @@ size_t bs_mtp_prepare_pool(Engine *e) {
     return total;
 }
 
+// Record the extra list only for an explicitly selected experiment.
+U bs_mtp_prepare_kv_prime(Engine *e) {
+    if (!e || !e->mtp_pool || !e->lists[MTP_POOL_FULL] || !e->lists[MTP_POOL_PRIME])
+        fail("Missing pooled MTP control");
+    if (!e->lists[MTP_POOL_KV_PRIME]) {
+        check_mtp(e, e->mtp_program, MTP_PREFIX);
+        check_mtp_quad(e, e->mtp_program);
+        record_list(e, MTP_POOL_KV_PRIME, 0, MTP_PREFIX, e->mtp_program);
+    }
+    if (e->dispatches[MTP_POOL_KV_PRIME]+1 != e->dispatches[MTP_POOL_PRIME])
+        fail("Unexpected query-free MTP dispatch count");
+    return e->dispatches[MTP_POOL_KV_PRIME];
+}
+
 void bs_mtp_reset_mode(Engine *e, const float *initial, size_t n, U quad) {
-    if (!e || !initial || quad > 2 ||
-        (quad == 2 && (!e->lists[MTP_POOL_FULL] || !e->lists[MTP_POOL_PRIME])) || !e->lists[MTP_FULL] || !e->lists[MTP_PRIME] ||
+    if (!e || !initial || quad > 3 ||
+        (quad == 3 && !e->lists[MTP_POOL_KV_PRIME]) ||
+        (quad >= 2 && (!e->lists[MTP_POOL_FULL] || !e->lists[MTP_POOL_PRIME])) || !e->lists[MTP_FULL] || !e->lists[MTP_PRIME] ||
         (quad && (!e->lists[MTP_QUAD_FULL] || !e->lists[MTP_QUAD_PRIME])) ||
         n < e->mtp_perm+VOCAB || n > ARENA) fail("Invalid MTP initial state");
     reset_state(e, initial, n, MTP_FULL);
@@ -1328,7 +1374,8 @@ static uint64_t mtp_step(Engine *e, U position, U prime, const unsigned char *to
         position > e->cursor || position >= context_rows(e)-1 || !token_row || !hc ||
         (prime ? id != NULL || out != NULL : !id || !out))
         fail("Invalid MTP step");
-    const U selected = (e->mtp_quad == 2 ? MTP_POOL_FULL : e->mtp_quad ? MTP_QUAD_FULL : MTP_FULL)+prime;
+    const U selected = e->mtp_quad == 3 && prime ? MTP_POOL_KV_PRIME :
+        (e->mtp_quad >= 2 ? MTP_POOL_FULL : e->mtp_quad ? MTP_QUAD_FULL : MTP_FULL)+prime;
     if (!e->lists[selected]) fail("Missing MTP command list");
     for (U i=0; i<HIDDEN; ++i) if (!isfinite(hc[i])) fail("Invalid MTP input residual");
     if (token_row != e->frames) memcpy(e->frames, token_row, MTP_ROW);
