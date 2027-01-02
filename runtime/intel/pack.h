@@ -100,6 +100,47 @@ static inline int bs_signed_u27_planes(const unsigned char *src, unsigned char *
     return 1;
 }
 
+// Recode packed ternary (kind 67) or five-level (kind 64) rows for the
+// signed expert kernels. A lane keeps its two or three bytes in the same
+// planes, but digit j becomes the two's-complement weight in bits 2j..2j+1
+// or 3j..3j+2 of that lane's little-endian word. Row size, scales and
+// padding are unchanged, so src may equal dst; otherwise they must not
+// overlap. Digits outside 0..2 or 0..4 have no signed form: the whole call
+// is rejected before anything is written.
+static inline int bs_signed_code_rows(uint32_t kind, uint32_t width, size_t rows,
+                                      const unsigned char *src, unsigned char *dst) {
+    const size_t stride = packed_row_bytes(kind, width);
+    if ((kind != 64 && kind != 67) || !src || !dst || !stride || !rows ||
+        rows > SIZE_MAX / stride) return 0;
+    const uintptr_t a = (uintptr_t)src, b = (uintptr_t)dst;
+    if (a != b && (a < b ? b-a : a-b) < rows*stride) return 0;
+    const int pentary = kind == 64;
+    const unsigned bytes = pentary ? 48 : 32, bias = pentary ? 2 : 1, limit = 2*bias;
+    const size_t blocks = width / 128;
+    for (int write = 0; write < 2; ++write)
+        for (size_t row = 0; row < rows; ++row) {
+            const unsigned char *in = src + row*stride;
+            unsigned char *out = dst + row*stride;
+            for (size_t i = 0; i < 16*blocks; ++i) {
+                const size_t at = bytes*(i/16) + i%16;
+                const unsigned low = in[at] | ((unsigned)in[at+16] << 8);
+                const unsigned high = pentary ? in[at+32] : 0;
+                uint32_t word = 0;
+                for (unsigned j = 0; j < 8; ++j) {
+                    const unsigned digit = ((low >> (2*j)) & 3u) | (((high >> j) & 1u) << 2);
+                    if (digit > limit) return 0;
+                    word |= ((digit - bias) & (pentary ? 7u : 3u)) << ((pentary ? 3 : 2)*j);
+                }
+                if (!write) continue;
+                out[at] = (unsigned char)word;
+                out[at+16] = (unsigned char)(word >> 8);
+                if (pentary) out[at+32] = (unsigned char)(word >> 16);
+            }
+            if (write && a != b) memcpy(out + bytes*blocks, in + bytes*blocks, stride - bytes*blocks);
+        }
+    return 1;
+}
+
 // Build tables once per worker, independent of weight count. For each group
 // of 32 columns, table entry k contributes a disjoint set of bits to the
 // sixteen packed pairs. The two fragments from columns 30..31 share a

@@ -231,7 +231,7 @@ typedef void (*DownKernel)(float *, const uint *, const uchar *, const uint *);
 
 static uint simulate_reuse_grid(float *arena, const uint *p, const uchar *lo, const uchar *hi,
                                 const uchar *up_lo, const uchar *up_hi, const uint *members,
-                                uint groups_x, DownKernel down, int block_input) {
+                                uint groups_x, DownKernel down, int mode) {
     // Keep launch geometry independent of the descriptor under test.
     grid[0] = groups_x;
     grid[1] = 1;
@@ -244,7 +244,8 @@ static uint simulate_reuse_grid(float *arena, const uint *p, const uchar *lo, co
             for (active_lane = 16; active_lane--;) {
                 result_index = 0;
                 if (down) down(arena, p, lo, members);
-                else if (block_input) reuse_gu2_block(arena, p, lo, hi, up_lo, up_hi, members);
+                else if (mode == 1) reuse_gu2_block(arena, p, lo, hi, up_lo, up_hi, members);
+                else if (mode == 2) reuse_gu2_signed(arena, p, lo, hi, up_lo, up_hi, members);
                 else reuse_gu2(arena, p, lo, hi, up_lo, up_hi, members);
             }
             // Lane zero consumes one reduction per output row and slot.
@@ -273,6 +274,82 @@ uint simulate_reuse_gu2_block(float *arena, const uint *p, const uchar *gate_lo,
     // Four reductions per member; sixteen blocks and sixteen simulated
     // lanes each issue one eight-word read. No reads on rejected groups.
     return block_reads == reductions*64 ? reductions : UINT32_MAX;
+}
+
+// The signed kernels read rows recoded by recode_signed.
+uint simulate_reuse_gu2_signed(float *arena, const uint *p, const uchar *gate_lo, const uchar *gate_hi,
+                               const uchar *up_lo, const uchar *up_hi, const uint *members) {
+    return simulate_reuse_grid(arena, p, gate_lo, gate_hi, up_lo, up_hi, members, 256, NULL, 2);
+}
+
+uint simulate_reuse_down4_signed(float *arena, const uint *p, const uchar *weights, const uint *members) {
+    return simulate_reuse_grid(arena, p, weights, NULL, NULL, NULL, members, 512, reuse_down4_signed, 0);
+}
+
+int recode_signed(uint kind, uint width, size_t rows, const uchar *src, uchar *dst) {
+    return bs_signed_code_rows(kind, width, rows, src, dst);
+}
+
+// Visit every 16-bit ternary or 24-bit five-level lane word in every lane.
+// A word made only of valid digits must decode to the same eight weights
+// in both layouts. Any other word must be rejected without a write.
+// Returns the number of valid words, or zero after the first disagreement.
+uint check_signed_words(int pentary) {
+    const uint kind = pentary ? 64 : 67, width = pentary ? 128 : 512;
+    const uint planes = pentary ? 3 : 2, limit = pentary ? 4 : 2;
+    const size_t stride = packed_row_bytes(kind, width);
+    // Scales and padding follow the digit planes and must be copied verbatim.
+    const size_t codes = 16*planes*(width/128);
+    uchar row[136] = {0}, out[136], bad[136], untouched[136];
+    if (stride < codes + 2 || stride > sizeof(row)) return 0;
+    row[codes] = 0x31;
+    row[stride-1] = 0x7c;
+    uint valid = 0, pending = 0;
+    memset(untouched, 0xa5, sizeof(untouched));
+    for (uint word = 0; word < 1u << (8*planes); ++word) {
+        int ok = 1;
+        for (uint j = 0; j < 8; ++j)
+            ok &= (((word >> (2*j)) & 3u) | (((word >> (16+j)) & 1u) << 2)) <= limit;
+        if (ok) {
+            // Fill the sixteen lanes of block zero with consecutive valid words.
+            for (uint k = 0; k < planes; ++k) row[16*k + pending] = (uchar)(word >> (8*k));
+            ++valid;
+            if (++pending < 16 && word + 1 < 1u << (8*planes)) continue;
+        } else {
+            memset(bad, 0, sizeof(bad));
+            const uint lane = word % 16;
+            for (uint k = 0; k < planes; ++k) bad[16*k + lane] = (uchar)(word >> (8*k));
+            memcpy(out, untouched, sizeof(out));
+            if (bs_signed_code_rows(kind, width, 1, bad, out) || memcmp(out, untouched, sizeof(out)))
+                return 0;
+            if (word + 1 < 1u << (8*planes)) continue;
+        }
+        if (!pending) continue;
+        if (!bs_signed_code_rows(kind, width, 1, row, out) ||
+            memcmp(out + codes, row + codes, stride - codes)) return 0;
+        for (active_lane = 0; active_lane < pending; ++active_lane) {
+            const uint before = bs_row_codes(row, active_lane, pentary, 0);
+            const uint after = bs_row_codes(out, active_lane, pentary, 1);
+            for (uint j = 0; j < 8; ++j) {
+                const float want = bs_row_weight(before, j, pentary, 0);
+                const float got = bs_row_weight(after, j, pentary, 1);
+                if (memcmp(&want, &got, 4)) return 0;
+            }
+        }
+        memset(row, 0, 16*planes);
+        pending = 0;
+    }
+    active_lane = 0;
+    return valid;
+}
+
+void probe_signed_grid(const uint *p, int down, uint x, uint y, uint z) {
+    grid[0] = x;
+    grid[1] = y;
+    grid[2] = z;
+    group[0] = group[1] = group[2] = active_lane = 0;
+    if (down) reuse_down4_signed(NULL, p, NULL, NULL);
+    else reuse_gu2_signed(NULL, p, NULL, NULL, NULL, NULL, NULL);
 }
 
 uint simulate_reuse_gu2_wg32(float *arena, const uint *p, const uchar *gate_lo, const uchar *gate_hi,

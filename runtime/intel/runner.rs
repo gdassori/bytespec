@@ -142,7 +142,7 @@ fn milestone(root: &std::path::Path, prompt: &[u32], prompt_sha256: &str) -> io:
         // The wide prompt list runs after the control, and before it in the
         // second trial. The other runs keep their positions.
         order.insert(if trial == 1 { 2 } else { 3 }, (false, Qkv::NarrowBlock, true));
-        // All three together always run last, so the others keep their
+        // All paths together always run last, so the others keep their
         // positions and a slowdown over time counts against them.
         order.push((true, Qkv::LongAttention, true));
         for (position, (copying, list, wide)) in order.into_iter().enumerate() {
@@ -156,9 +156,11 @@ fn milestone(root: &std::path::Path, prompt: &[u32], prompt_sha256: &str) -> io:
                 eprintln!("milestone trial {trial}, copying {copying}, long attention {long}");
             }
             session.copy = if copying { milestone::COPY } else { 0 };
-            session.wide = wide;
+            // The best path also batches its draft rows and reads the prompt
+            // in groups of 128 positions where that list exists.
+            (session.wide, session.rows, session.layers) = (wide, best, best && layered);
             let run = session.generate(&mut model.gather, list, prompt, DECODE);
-            session.wide = false;
+            (session.wide, session.rows, session.layers) = (false, false, false);
             let run = run.map_err(|_| invalid())?;
             session.copy = 0;
             let available = guard::available_kib()?;
@@ -177,6 +179,7 @@ fn milestone(root: &std::path::Path, prompt: &[u32], prompt_sha256: &str) -> io:
             }
             if best {
                 text += &milestone::best_record(trial, position, &run);
+                text += &milestone::split_record(trial, &run);
             } else if wide {
                 text += &milestone::wide_record(trial, position, &run);
             } else if long {
@@ -227,8 +230,9 @@ fn milestone(root: &std::path::Path, prompt: &[u32], prompt_sha256: &str) -> io:
     // The same chat with every opt-in path. Copying may change the blocks, so
     // these trials are compared with the serial pass and with each other.
     let (_, winners) = chat.ok_or_else(invalid)?;
+    // A chat has no groups of 128 positions, but it batches its draft rows.
     let mut earlier: Option<Vec<b3::Run>> = None;
-    (session.copy, session.wide) = (milestone::COPY, true);
+    (session.copy, session.wide, session.rows) = (milestone::COPY, true, true);
     for trial in 0..3 {
         eprintln!("chat trial {trial}, every opt-in path");
         let (runs, _) = session.chat(&mut model.gather, Qkv::LongAttention, &rounds, milestone::CHAT)
@@ -297,6 +301,24 @@ fn milestone(root: &std::path::Path, prompt: &[u32], prompt_sha256: &str) -> io:
     }
     text += &milestone::block_record(&profile);
     text += &milestone::launch_record(&session.launch_cost());
+    // The decode of the best path once more, with every draft step on the
+    // twin of its list (GUI-165). Timed by nothing.
+    eprintln!("draft steps profile");
+    (session.copy, session.wide) = (milestone::COPY, true);
+    let steps = session.profile_steps(&mut model.gather, Qkv::LongAttention, prompt, DECODE);
+    (session.copy, session.wide) = (0, false);
+    let (run, steps) = steps.map_err(|_| invalid())?;
+    let available = guard::available_kib()?;
+    if let Some(last) = memory.last_mut() { *last = available.min(*last); }
+    let checked = match &first {
+        Some(control) => milestone::check_copy(&run, reference, control, target.top_k as usize),
+        None => Err("no control run".into()),
+    };
+    if let Err(reason) = checked {
+        eprintln!("draft steps profile: {reason}");
+        return Err(invalid());
+    }
+    text += &milestone::steps_record(&run, &steps);
     // After everything else: the long prompt in layer-major order, in
     // groups of 128 positions with batched draft rows (GUI-248), and then
     // one untimed pass with its groups on their twin.

@@ -1,7 +1,7 @@
 //! Milestone benchmark records: a 1,000-token prompt, then 256 decoded tokens.
 //! Every interval comes from the run. This module does not measure anything.
 //! Build it against the b3 library: rustc --edition=2021 --test --extern b3=libb3.rlib milestone.rs
-use b3::{engine::{BlockProfile, LaunchCost, LayersProfile, RowsProfile, WideProfile}, Run, Step, GROUP, VOCAB, WINDOW};
+use b3::{engine::{BlockProfile, LaunchCost, LayersProfile, RowsProfile, StepsProfile, WideProfile}, Run, Step, GROUP, VOCAB, WINDOW};
 use std::fmt::Write as _;
 
 pub const PROMPT: usize = 1000;
@@ -325,7 +325,8 @@ pub fn launch_record(c: &LaunchCost) -> String {
 }
 
 /// One checked trial with every opt-in path at once: wide prompt windows,
-/// the attention kernels for long contexts and copied proposals.
+/// groups of 128 positions, batched draft rows, the attention kernels for
+/// long contexts and copied proposals.
 pub fn best_record(trial: usize, position: usize, run: &Run) -> String {
     let wall = run.elapsed_ns + run.warm_ns - run.first_token_ns;
     let blocks = |copied| run.steps.iter().filter(move |s| s.batch == 3 && s.copied == copied).count();
@@ -336,6 +337,47 @@ pub fn best_record(trial: usize, position: usize, run: &Run) -> String {
 
 /// The 257 generated token IDs, so that the text can be read after the run.
 /// Every checked trial returns the same ones.
+/// Where the decode wall time of a timed run went (GUI-165). `late_ns`,
+/// the four wall fields and `remainder_ns` add up to `decode_wall_ns`. A
+/// queue field lies inside the wall field before it, or inside
+/// `draft_wall_ns` for the full steps and the rows of copied blocks.
+pub fn split_record(trial: usize, run: &Run) -> String {
+    let wall = run.elapsed_ns + run.warm_ns - run.first_token_ns;
+    let sum = |f: fn(&Step) -> u64| run.steps.iter().map(f).sum::<u64>();
+    let full = run.steps.iter().filter(|s| !s.copied).map(|s| s.batch - 1).sum::<usize>();
+    let rows = run.steps.iter().filter(|s| s.row_ns != 0).count();
+    let primes = run.steps.iter().map(|s| s.committed - 1).sum::<usize>();
+    let parts = [sum(|s| s.draft_wall_ns), sum(|s| s.gather_ns), sum(|s| s.verify_wall_ns), sum(|s| s.prime_wall_ns)];
+    let remainder = run.elapsed_ns - parts.iter().map(|&ns| ns as u128).sum::<u128>();
+    format!("split trial={trial} decode_wall_ns={wall} late_ns={} late_draft_ns={} steps={} \
+             draft_wall_ns={} full_steps={full} full_queue_ns={} row_primes={rows} row_queue_ns={} \
+             gather_ns={} verify_wall_ns={} verify_queue_ns={} prime_wall_ns={} primes={primes} \
+             prime_queue_ns={} remainder_ns={remainder}\n",
+            run.warm_ns - run.first_token_ns, run.late_draft_ns, run.steps.len(), parts[0],
+            sum(|s| s.predict_ns[0] + s.predict_ns[1]), sum(|s| s.row_ns), parts[1], parts[2],
+            sum(|s| s.verify_ns), parts[3], sum(|s| s.prime_ns[0] + s.prime_ns[1]))
+}
+
+/// The draft steps of one untimed decode by command (GUI-165): a line for
+/// the full steps and one for the primes. `wall_ns` is the host time of
+/// the code around those steps in `run`, `queue_ns` their queue time with
+/// the timestamps. Command 2 is folded into command 1, and a prime ends
+/// after command 11.
+pub fn steps_record(run: &Run, p: &StepsProfile) -> String {
+    let sum = |f: fn(&Step) -> u64| run.steps.iter().map(f).sum::<u64>();
+    let wall = [sum(|s| if s.copied { 0 } else { s.draft_wall_ns }),
+                sum(|s| s.prime_wall_ns + if s.copied { s.draft_wall_ns } else { 0 })];
+    let mut text = String::new();
+    for (kind, name) in ["draft_full", "draft_prime"].into_iter().enumerate() {
+        write!(text, "{name} steps={} wall_ns={} queue_ns={}", p.steps[kind], wall[kind], p.queue_ns[kind]).unwrap();
+        for (i, ticks) in p.ticks[kind].iter().take(if kind == 0 { 41 } else { 12 }).enumerate() {
+            write!(text, " c{i}_ticks={ticks}").unwrap();
+        }
+        text += "\n";
+    }
+    text
+}
+
 pub fn output_record(run: &Run) -> String {
     let ids: Vec<_> = std::iter::once(run.first).chain(run.tokens.iter().copied()).map(|id| id.to_string()).collect();
     format!("output tokens={} ids={}\n", ids.len(), ids.join(","))
@@ -491,6 +533,45 @@ mod tests {
         assert_eq!(wide_record(2, 3, &run(&[3])),
                    "wide trial=2 position=3 prefill_wall_ns=5000000000 prefill_queue_ns=4000000000 \
                     prefill_tok_s=200.00000\n");
+    }
+
+    #[test]
+    fn split_record_adds_up_to_the_decode_wall_time() {
+        let mut best = run(&[3, 1]);
+        for (i, s) in best.steps.iter_mut().enumerate() {
+            (s.draft_wall_ns, s.gather_ns, s.verify_wall_ns, s.prime_wall_ns) = (30, 2, 8, 5);
+            s.copied = i % 4 == 0 && s.batch == 3;
+            if s.copied { s.row_ns = 3; } else { s.predict_ns = [11, 12]; }
+            if s.committed == 3 { s.prime_ns = [2, 2]; }
+        }
+        let line = split_record(1, &best);
+        let field = |name: &str| -> u128 {
+            line.split(' ').find_map(|f| f.strip_prefix(name)).unwrap().trim().parse().unwrap()
+        };
+        assert!(line.starts_with("split trial=1 decode_wall_ns=2000000100 late_ns=100 late_draft_ns=60 steps=128 \
+                                  draft_wall_ns=3840 full_steps=190 full_queue_ns=2208 row_primes=32 row_queue_ns=96 \
+                                  gather_ns=256 verify_wall_ns=1024 verify_queue_ns=896 prime_wall_ns=640 primes=128 \
+                                  prime_queue_ns=256 remainder_ns=1999994240\n"), "{line}");
+        assert_eq!(field("late_ns=") + field("draft_wall_ns=") + field("gather_ns=") + field("verify_wall_ns=")
+                   + field("prime_wall_ns=") + field("remainder_ns="), field("decode_wall_ns="));
+    }
+
+    #[test]
+    fn steps_record_has_a_line_for_full_steps_and_one_for_primes() {
+        let mut best = run(&[3]);
+        for s in &mut best.steps { (s.draft_wall_ns, s.prime_wall_ns) = (30, 5); }
+        best.steps[0].copied = true;
+        let mut p = StepsProfile { steps: [170, 171], queue_ns: [7, 9], ticks: [[0; 41]; 2] };
+        for i in 0..41 { p.ticks[0][i] = i as u64; p.ticks[1][i] = 100 + i as u64; }
+        (p.ticks[0][2], p.ticks[1][2]) = (0, 0);
+        let text = steps_record(&best, &p);
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with("draft_full steps=170 wall_ns=2550 queue_ns=7 c0_ticks=0 c1_ticks=1 c2_ticks=0 c3_ticks=3 "));
+        assert!(lines[0].ends_with(" c40_ticks=40"));
+        assert_eq!(lines[1], "draft_prime steps=171 wall_ns=460 queue_ns=9 c0_ticks=100 c1_ticks=101 c2_ticks=0 \
+                              c3_ticks=103 c4_ticks=104 c5_ticks=105 c6_ticks=106 c7_ticks=107 c8_ticks=108 \
+                              c9_ticks=109 c10_ticks=110 c11_ticks=111");
     }
 
     #[test]
