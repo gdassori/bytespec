@@ -346,7 +346,10 @@ impl<'a> Session<'a> {
     fn batch_rows(&mut self) -> bool {
         if !(self.wide && self.rows) { return false; }
         if !self.recorded_rows {
-            self.recorded_rows = unsafe { bs_mtp_record_rows(self.draft.0.as_ptr()) } == 12 * super::WINDOW as u32;
+            // A stage and the prime of each row, with or without its query.
+            let launches = unsafe { bs_mtp_record_rows(self.draft.0.as_ptr()) };
+            self.recorded_rows = [11, 12].contains(&(launches / super::WINDOW as u32))
+                && launches % super::WINDOW as u32 == 0;
         }
         self.recorded_rows
     }

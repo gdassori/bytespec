@@ -23,6 +23,8 @@ static struct { ze_kernel_handle_t kernel; void *args[3]; ze_group_count_t group
 static unsigned char bias_marker = 0xff;
 static U id;
 enum { OK, BAD_TOKEN, BAD_SCORE, BAD_HIDDEN, LOW_TIER };
+// A row of the rows list: its stage and the quad prime without command 8.
+enum { ROW_LAUNCHES = MTP_PREFIX-1 };
 static int fault;
 
 typedef struct {
@@ -102,9 +104,10 @@ ze_result_t zeCommandListAppendLaunchKernel(ze_command_list_handle_t list, ze_ke
     last_launch.kernel = handle;
     memcpy(last_launch.args, k->args, sizeof(last_launch.args));
     last_launch.groups = *groups;
-    // The rows list repeats a stage and the quad prime once per row.
+    // The rows list repeats a stage and the quad prime once per row,
+    // without the query projection: ROW_LAUNCHES launches a row.
     const int rows = recording == MTP_PRIME_ROWS;
-    const U round = rows ? dispatch / MTP_PREFIX : 0, step = rows ? dispatch % MTP_PREFIX : dispatch+1;
+    const U round = rows ? dispatch / ROW_LAUNCHES : 0, step = rows ? dispatch % ROW_LAUNCHES : dispatch+1;
     assert(rows ? round < WINDOW : dispatch < MTP_COMMANDS);
     if (!step) {
         assert(!strcmp(k->name, "mtp_stage") && k->size == 128 && k->args[0] == arena &&
@@ -114,12 +117,15 @@ ze_result_t zeCommandListAppendLaunchKernel(ze_command_list_handle_t list, ze_ke
         return ZE_RESULT_SUCCESS;
     }
     const int quad = recording == MTP_QUAD_FULL || recording == MTP_QUAD_PRIME || rows;
-    const U index = step-1 + (quad && step > 2);
+    U index = step-1 + (quad && step > 2);
+    index += rows && index >= 8;
     const Command *c = commands+index;
     U *p = params + ((rows ? MTP_QUAD_PRIME : recording)*MAX_OP+index)*PARAMS;
     assert(k->args[0] == arena && k->args[1] == p);
     assert(groups->groupCountY == (c->x == MTP_ROWS ? 2 : c->y) && groups->groupCountZ == c->z);
-    assert(groups->groupCountX == (c->x == MTP_ROWS ? 32768 : c->x));
+    // The keys and values of a row take the two KV groups of op11.
+    const int kv = rows && index == MTP_PREFIX-1;
+    assert(groups->groupCountX == (c->x == MTP_ROWS ? 32768 : kv ? 2 : c->x));
     char name[32];
     if (c->op == 16) {
         Matrix m = engine.matrices[c->weight];
@@ -132,6 +138,7 @@ ze_result_t zeCommandListAppendLaunchKernel(ze_command_list_handle_t list, ze_ke
             strcpy(name, "mtp_pair");
             assert(k->args[2] == (rows ? staged_rows + round*MTP_ROW : frames));
         } else if (c->op == WINNER) strcpy(name, "winner");
+        else if (kv) strcpy(name, "mtp_kv_prime");
         else snprintf(name, sizeof(name), "op%u", c->op);
         assert(k->size == (c->op == WINNER ? 1u : 128u) && !memcmp(p, c->p, sizeof(c->p)));
     }
@@ -142,14 +149,14 @@ ze_result_t zeCommandListAppendLaunchKernel(ze_command_list_handle_t list, ze_ke
 
 ze_result_t zeCommandListClose(ze_command_list_handle_t list) {
     if ((uintptr_t)list == MTP_ROWS_TRACE) {
-        assert(twin_launches == WINDOW*MTP_PREFIX && twin_stamps == twin_launches+1 &&
+        assert(twin_launches == WINDOW*ROW_LAUNCHES && twin_stamps == twin_launches+1 &&
                twin_barriers == 2*twin_stamps-1 && !twin_closed++);
         return ZE_RESULT_SUCCESS;
     }
     assert((uintptr_t)list == recording && barriers == dispatch+1);
     const int quad = recording == MTP_QUAD_FULL || recording == MTP_QUAD_PRIME;
     const int full = recording == MTP_FULL || recording == MTP_QUAD_FULL;
-    assert(dispatch == (recording == MTP_PRIME_ROWS ? WINDOW*MTP_PREFIX :
+    assert(dispatch == (recording == MTP_PRIME_ROWS ? WINDOW*ROW_LAUNCHES :
                         (full ? MTP_COMMANDS : MTP_PREFIX) - (U)quad));
     if (record_both && !quad) recording += MTP_QUAD_FULL-MTP_FULL;
     return ZE_RESULT_SUCCESS;
@@ -190,12 +197,13 @@ ze_result_t zeCommandQueueExecuteCommandLists(ze_command_queue_handle_t queue, U
         assert(engine.cursor == position);
         if (engine.rows_profile) {
             // The stage takes 13 ticks and command i takes i+1, on a 32-bit
-            // clock that wraps on the way. The quad ingress skips command 2.
+            // clock that wraps on the way. The quad ingress skips command 2
+            // and the query-free rows command 8.
             uint64_t tick = 0xffffff00u;
-            for (U i=0; i<=WINDOW*MTP_PREFIX; ++i) {
+            for (U i=0; i<=WINDOW*ROW_LAUNCHES; ++i) {
                 stamps[i] = tick & 0xffffffffu;
-                const U r = i % MTP_PREFIX;
-                tick += r ? r + (r > 2) : MTP_PREFIX+1;
+                const U r = i % ROW_LAUNCHES;
+                tick += r ? r + (r > 2) + (r > 7) : MTP_PREFIX+1;
             }
             ++twin_runs;
         }
@@ -297,8 +305,8 @@ static void check_rows(void) {
     engine.timestamps = stamps;
     MUST_FAIL(engine.lists[MTP_QUAD_PRIME] = NULL; bs_mtp_record_rows(&engine));
     MUST_FAIL(engine.mtp_program[11].p[11] = 32; bs_mtp_record_rows(&engine));
-    assert(bs_mtp_record_rows(&engine) == WINDOW*MTP_PREFIX && !engine.prime_pooled);
-    assert(engine.dispatches[MTP_PRIME_ROWS] == WINDOW*MTP_PREFIX);
+    assert(bs_mtp_record_rows(&engine) == WINDOW*ROW_LAUNCHES && !engine.prime_pooled);
+    assert(engine.dispatches[MTP_PRIME_ROWS] == WINDOW*ROW_LAUNCHES);
     MUST_FAIL(bs_mtp_record_rows(&engine));
     MUST_FAIL(rows_step(1));
     MUST_FAIL(bs_mtp_prime_rows(NULL, 0, window_rows, window_states));
@@ -334,7 +342,7 @@ static void check_rows(void) {
     rows_step(5);
     rows_step(21);
     assert(twin_runs == 2 && bs_rows_profile_read(&engine, ticks) == 2);
-    for (U i=0; i<MTP_PREFIX; ++i) assert(ticks[i] == (i == 2 ? 0u : 2u*WINDOW*(i+1)));
+    for (U i=0; i<MTP_PREFIX; ++i) assert(ticks[i] == (i == 2 || i == 8 ? 0u : 2u*WINDOW*(i+1)));
     assert(ticks[MTP_PREFIX] == 2u*WINDOW*(MTP_PREFIX+1));
     bs_rows_profile(&engine, 0);
     rows_step(37);

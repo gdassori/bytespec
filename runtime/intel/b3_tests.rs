@@ -761,7 +761,7 @@ unsafe extern "C" fn bs_mtp_record_rows(e: *mut c_void) -> u32 {
     let m = &mut *e.cast::<Mock>();
     if m.rows_list || !m.pooled { return 0; }
     m.rows_list = true;
-    12 * WINDOW as u32
+    11 * WINDOW as u32
 }
 
 #[no_mangle]

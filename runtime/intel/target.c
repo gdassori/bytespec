@@ -1044,10 +1044,13 @@ static void stamp(Engine *e, ze_command_list_handle_t list, U slot) {
 
 static U record_list(Engine *e, U variant, U keep, U count, const Command *commands) {
     const int mtp = variant >= LISTS;
-    const int kv_prime = variant == MTP_POOL_KV_PRIME;
     // One list primes WINDOW rows: the commands of the quad or pooled prime
-    // once per row, each time after the stage of that row.
+    // once per row, each time after the stage of that row. A primed row
+    // never uses its query, so the rows are query-free like the KV prime
+    // wherever the query scratch aliases nothing that lives on.
     const U rounds = variant == MTP_PRIME_ROWS ? WINDOW : 1;
+    const int kv_prime = variant == MTP_POOL_KV_PRIME ||
+        (rounds > 1 && count == MTP_PREFIX && mtp_prime_layout(e, commands));
     const U slot = rounds > 1 ? (e->prime_pooled ? MTP_POOL_PRIME : MTP_QUAD_PRIME) : variant;
     const int quad_ingress = (variant >= MTP_QUAD_FULL && variant <= MTP_POOL_KV_PRIME) || rounds > 1;
     if (kv_prime && (count != MTP_PREFIX || keep || !mtp_prime_layout(e, commands)))
@@ -1214,7 +1217,7 @@ static U record_list(Engine *e, U variant, U keep, U count, const Command *comma
             }
             if (uses_router_pool(variant) && op == ROUTER3 && m.kind == 1)
                 data = e->pooled[cmd->weight];
-            if (variant == MTP_POOL_FULL || variant == MTP_POOL_PRIME || kv_prime ||
+            if (variant == MTP_POOL_FULL || variant == MTP_POOL_PRIME || variant == MTP_POOL_KV_PRIME ||
                 (rounds > 1 && e->prime_pooled))
                 data = e->pooled[cmd->weight];
             if (!data) fail("Missing projection data");
@@ -1824,6 +1827,8 @@ U bs_mtp_prepare_kv_prime(Engine *e) {
 // Opt-in (GUI-248): record one list that primes WINDOW consecutive draft
 // rows. It repeats the launches of the quad ingress prime, with the pooled
 // weights if the pool exists, so every row gets the bits of bs_mtp_step.
+// Where the query-free prime is valid the rows omit the query projection:
+// only a full step reads its scratch, after writing it.
 U bs_mtp_record_rows(Engine *e) {
     if (!e || !e->lists[MTP_QUAD_PRIME] || e->lists[MTP_PRIME_ROWS] ||
         (e->mtp_pool && !e->lists[MTP_POOL_PRIME])) fail("Invalid MTP rows recording");
@@ -1996,8 +2001,8 @@ static uint64_t mtp_step(Engine *e, U position, U prime, const unsigned char *to
 }
 
 // Prime the rows `position` to `position+WINDOW-1` with one submission:
-// the same launches, in the same order, as WINDOW calls of bs_mtp_step with
-// prime set. `rows` holds WINDOW token rows and `hc` WINDOW verified states.
+// the launches, in the same order, of WINDOW calls of bs_mtp_step with
+// prime set, but for the queries that no prime uses. `rows` holds WINDOW token rows and `hc` WINDOW verified states.
 uint64_t bs_mtp_prime_rows(Engine *e, U position, const unsigned char *rows, const float *hc) {
     if (!e || !e->arena || !e->frames || e->chosen != MTP_FULL || !e->lists[MTP_PRIME_ROWS] ||
         (e->mtp_quad != 1 && e->mtp_quad != 2) || (e->mtp_quad == 2) != e->prime_pooled ||

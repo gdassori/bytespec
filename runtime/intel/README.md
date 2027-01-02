@@ -952,6 +952,35 @@ cursor, the token row in the frame buffer and the arena are as after 16
 calls of `bs_mtp_step`, so the rows, and a chat that continues, do not
 change. Rows outside a wide window, the seed and the tail keep today's path.
 
+The rows are query-free. Run 53290460363 has 0.895 ms per row, and 0.352 ms
+of it is command 8, the query projection (8,192 rows of 2,048 weights). A
+prime ends at command 11 and never attends, so nothing uses its queries.
+Where `mtp_prime_layout` holds, the condition of the query-free prime
+list, the rows list omits command 8 and gives command 11 to `mtp_kv_prime`,
+which runs the two KV groups of `op11` with the same code. Every row then
+has 11 launches, and its keys and values are the same bits. Two scratch
+spans now keep older floats: the 8,192 query outputs of command 8 and
+the 4,096 rotated queries of command 11. Only command 12 reads them, and
+only in a full draft step, after commands 8 and 11 of that step have
+written both; `mtp_prime_layout` requires that they meet no input of the
+key and value projections, no norm gain, cache, hidden row or winner.
+Otherwise the list keeps the query. `draft.rs` checks the readers of both
+spans in the program, and `tests/test_intel_kv.py` the kernel against `op11`.
+
+Commands 1 and 4 take 0.158 and 0.169 ms a row for 33.5e6 and 2.1e6
+multiply-adds. They are the ingress (`mat8_quad`, 2,048 rows of 4,096
+weights for four lanes) and the attention mixer down (`mat8`, 260 rows of
+8,192). The Q8 kernels gather one byte and one activation per lane for
+every 16 columns, and every command of the prime fits about 0.3 us per such
+step and subgroup, times the waves of 1,024 threads: command 1 has 256
+steps in two waves, command 4 has 512 steps and leaves 764 threads idle
+(derived from the ticks of one run). A prime lowered for 16 rows would
+fill them: about 43 us a row for command 4 and half of the 46 us of the
+key and value projections, but nothing for command 1, which is full.
+It is not written: `mat8` takes one or two positions, so it needs a
+draft program lowered for 16 rows, 16 sets of scratch, and a Q8 kernel
+over positions with its CPU test. The estimate is 0.2 ms a row.
+
 The arithmetic and the launches of a row are unchanged, and each row gains
 one launch, so this saves only the 15 submissions and waits of a window
 and their host work. The shapes of the prime give 57e6 multiply-adds per
@@ -1044,7 +1073,7 @@ it. The line `rows_profile windows=... rows=... queue_ns=...
 stage_ticks=... c0_ticks=... ... c11_ticks=...` holds the ticks of the
 stage launch and of each of the twelve prime commands, summed over all
 rows. Command 2 is folded into command 1 by the quad ingress and stays at
-zero. Both passes run after every trial. `tests/wide_record.c` and
+zero, and so does command 8 of query-free rows. Both passes run after every trial. `tests/wide_record.c` and
 `tests/mtp_host.c` check the classes, the twin and the sums with driver
 stubs. No device has run them.
 
