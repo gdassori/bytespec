@@ -645,7 +645,7 @@ fn session_records_both_widths_resets_and_releases() {
     assert_eq!((runs[0].first, &runs[0].tokens[..], runs[1].first), (501, &PROMPTED[..], 801));
     assert_eq!((&transcript[..6], transcript[6], &transcript[16..18]), (&PROMPT[..], 501, &[700, 800][..]));
     assert_eq!((ARM.load(Ordering::Relaxed), LAST_DRAFT_MODE.load(Ordering::Relaxed)), (88, 2));
-    for (rounds, count) in [(vec![], 9), (vec![vec![]], 9), (vec![vec![100]], 0), (vec![vec![100; 123]], 9)] {
+    for (rounds, count) in [(vec![], 9), (vec![vec![]], 9), (vec![vec![100]], 0), (vec![vec![100; 123]], 9), (vec![vec![100]], usize::MAX)] {
         assert!(matches!(session.chat(&mut Source, &rounds, count), Err(Error::InvalidPrompt)));
     }
     SKIPPED.store(0, Ordering::Relaxed);
