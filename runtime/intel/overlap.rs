@@ -35,52 +35,59 @@ fn level(out: &mut Vec<Command>, commands: &[Command]) {
 }
 
 fn layer(ops: &[Command], base: u32, once: bool, out: &mut Vec<Command>) -> io::Result<()> {
-    if ops.len() != LAYER.len() || ops.iter().zip(LAYER).any(|(c, want)| (c.op, c.y) != want) {
-        return Err(bad());
+    // PRISM transforms exist only for weights named by the GGUF. Do not
+    // synthesize a transform for a projection that consumes x directly.
+    let mut layout = [Command::default(); 18];
+    let mut stream = ops.iter().peekable();
+    for (slot, expected) in layout.iter_mut().zip(LAYER) {
+        if expected.0 == 4 && stream.peek().map(|c| c.op) != Some(4) { continue; }
+        *slot = *stream.next().ok_or_else(bad)?;
+        if (slot.op, slot.y) != expected { return Err(bad()); }
     }
+    if stream.next().is_some() { return Err(bad()); }
     let [mut router_in, mut router, selection, groups, mut expert_in, mut expert, activation,
          mut down_in, mut down, mut shared_in, mut gate, mut up, common, mut common_in,
-         mut shared_down, mut score_in, mut score, reduce]: [Command; 18] =
-        ops.try_into().map_err(|_| bad())?;
-    if router.params[0] != router_in.params[1] || expert.params[0] != expert_in.params[1]
-        || down.params[0] != down_in.params[1] || gate.params[0] != shared_in.params[1]
-        || up.params[0] != shared_in.params[1] || shared_down.params[0] != common_in.params[1]
-        || score.params[0] != score_in.params[1] || common_in.params[0] != common.params[2]
-        || down_in.params[0] != activation.params[2] { return Err(bad()); }
+         mut shared_down, mut score_in, mut score, reduce] = layout;
     up.params[31] = 0;
+    let x = if router_in.op == 4 { router_in.params[0] } else { router.params[0] };
+    let mut inputs: Vec<Command> = Vec::new();
     for (index, (transform, users)) in [
         (&mut router_in, vec![&mut router]), (&mut expert_in, vec![&mut expert]),
         (&mut shared_in, vec![&mut gate, &mut up]), (&mut score_in, vec![&mut score]),
         (&mut common_in, vec![&mut shared_down]), (&mut down_in, vec![&mut down]),
     ].into_iter().enumerate() {
-        let (offset, size) = match index {
-            0..=3 => (index as u32 * INPUT, INPUT),
-            4 => (4 * INPUT, SHARED),
-            _ => (4 * INPUT + SHARED, SLOTS),
+        let (offset, size, src) = match index {
+            0..=3 => (index as u32 * INPUT, INPUT, x),
+            4 => (4 * INPUT, SHARED, common.params[2]),
+            _ => (4 * INPUT + SHARED, SLOTS, activation.params[2]),
         };
-        if transform.params[2] * transform.y != size { return Err(bad()); }
-        transform.params[1] = base + offset;
-        for user in users { user.params[0] = base + offset; }
-    }
-    let mut inputs = vec![router_in];
-    for (transform, users) in [(expert_in, vec![&mut expert]),
-                               (shared_in, vec![&mut gate, &mut up]),
-                               (score_in, vec![&mut score])] {
-        if once && same_transform(&router_in, &Command {
-            params: { let mut p = transform.params; p[1] = router_in.params[1]; p }, ..transform }) {
-            for user in users { user.params[0] = router_in.params[1]; }
-        } else {
-            inputs.push(transform);
+        if transform.op == 0 {
+            if users.iter().any(|u| u.params[0] != src) { return Err(bad()); }
+            continue;
         }
+        if transform.params[2].checked_mul(transform.y) != Some(size)
+            || transform.params[0] != src
+            || users.iter().any(|u| u.params[0] != transform.params[1]) { return Err(bad()); }
+        let mut dst = base.checked_add(offset).ok_or_else(bad)?;
+        transform.params[1] = dst;
+        if index < 4 {
+            if let Some(previous) = inputs.iter().find(|p| once && same_transform(p, transform)) {
+                dst = previous.params[1];
+            } else {
+                inputs.push(*transform);
+            }
+        }
+        for user in users { user.params[0] = dst; }
     }
     level(out, &inputs);
     level(out, &[router, gate, up, score]);
     // Grouping must directly follow the selection it consumes.
     level(out, &[common, selection]);
-    level(out, &[groups, common_in]);
+    if common_in.op == 4 { level(out, &[groups, common_in]); }
+    else { level(out, &[groups]); }
     level(out, &[expert, shared_down]);
     level(out, &[activation]);
-    level(out, &[down_in]);
+    if down_in.op == 4 { level(out, &[down_in]); }
     level(out, &[down]);
     level(out, &[reduce]);
     Ok(())
@@ -93,10 +100,16 @@ pub fn overlap(program: &[Command], base: u32, once: bool) -> io::Result<Vec<Com
     let mut out = Vec::with_capacity(program.len());
     let (mut done, mut layers) = (0, 0);
     for (i, _) in program.iter().enumerate().filter(|(_, c)| c.op == 5) {
-        let start = i.checked_sub(2).filter(|&s| s >= done).ok_or_else(bad)?;
-        let end = start + LAYER.len();
+        let router = i.checked_sub(1).filter(|&r| r >= done).ok_or_else(bad)?;
+        let start = if router > done && program[router-1].op == 4 { router-1 } else { router };
+        let end = program[start..].iter().take(LAYER.len()).position(|c| c.op == 7)
+            .map(|n| start+n+1).ok_or_else(bad)?;
         out.extend_from_slice(&program[done..start]);
-        layer(program.get(start..end).ok_or_else(bad)?, base, once, &mut out)?;
+        layer(&program[start..end], base, once, &mut out).map_err(|err| {
+            eprintln!("FFN layer {layers} layout {:?}", program[start..end].iter()
+                .map(|c| (c.op,c.y,c.params[2],c.params[3])).collect::<Vec<_>>());
+            err
+        })?;
         done = end;
         layers += 1;
     }
@@ -179,4 +192,23 @@ fn keeps_transforms_that_differ_and_rejects_other_layouts() {
     assert!(overlap(&program, 400_000, true).is_err());
     let program = sample();
     assert!(overlap(&program[..program.len() - 30], 400_000, false).is_err());
+}
+
+#[test]
+fn raw_routers_keep_original_input_and_other_transforms_can_share() {
+    let mut program = sample();
+    for i in (0..40).rev() {
+        let start = 1 + i*18;
+        for offset in [15, 0] {
+            let input = program.remove(start + offset).params[0];
+            program[start + offset].params[0] = input;
+        }
+    }
+    for once in [false, true] {
+        let result = overlap(&program, 400_000, once).unwrap();
+        assert_eq!(result.len(), 2+40*if once {15} else {16});
+        assert_eq!(result.iter().filter(|c| c.op == 16 && c.params[0] == 100_000).count(), 80);
+    }
+    program[1].params[0] += 1;
+    assert!(overlap(&program, 400_000, true).is_err());
 }
