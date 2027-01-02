@@ -1190,19 +1190,17 @@ BS_MAT_INLINE float bs_gu_weight(uint bits, uint j, int pentary) {
 
 // Opt-in signed layout. A lane's bytes occupy the same planes, but its
 // eight digits are consecutive two's-complement fields of two (ternary) or
-// three (five-level) bits. The top plane is sign-extended while loading, so
-// a field needs at most two shifts and no mask, bias or plane merge.
+// three (five-level) bits. Load the unsigned word and use the same signed
+// bit-field extraction for all eight digits. The unrolled caller gives
+// constant shifts, allowing the compiler to select native extraction.
 BS_MAT_INLINE uint bs_signed_codes(global const uchar *src, uint lane, int pentary) {
-    const uint top = (uint)(int)as_char(src[(pentary ? 32 : 16) + lane]);
-    if (pentary) return src[lane] | ((uint)src[16 + lane] << 8) | (top << 16);
-    return src[lane] | (top << 8);
+    const uint low = (uint)src[lane] | ((uint)src[16 + lane] << 8);
+    return pentary ? low | ((uint)src[32 + lane] << 16) : low;
 }
 
 BS_MAT_INLINE float bs_signed_weight(uint bits, uint j, int pentary) {
     const uint size = pentary ? 3 : 2;
-    // Field seven already ends at the sign bits, so its left shift is zero.
-    const uint left = j == 7 ? 0 : 32 - size*(j+1);
-    return (float)((int)(bits << left) >> (j == 7 ? 7*size : 32 - size));
+    return (float)((int)(bits << (32 - size*(j+1))) >> (32 - size));
 }
 
 BS_MAT_INLINE uint bs_row_codes(global const uchar *src, uint lane, int pentary, int recoded) {

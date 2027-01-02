@@ -69,6 +69,10 @@ extern "C" {
     fn bs_mtp_record_rows(engine: *mut c_void) -> u32;
     fn bs_wide_profile(engine: *mut c_void, on: u32);
     fn bs_wide_profile_read(engine: *mut c_void, ticks: *mut u64, launches: *mut u32) -> u32;
+    fn bs_wide_arm(engine: *mut c_void, arm: u32);
+    fn bs_wide_shapes_read(engine: *mut c_void, ticks: *mut u64, launches: *mut u32) -> u32;
+    fn bs_rows_profile(engine: *mut c_void, on: u32);
+    fn bs_rows_profile_read(engine: *mut c_void, ticks: *mut u64) -> u32;
     fn bs_block_profile(engine: *mut c_void, mode: u32);
     fn bs_block_profile_read(engine: *mut c_void, blocks: *mut u32, queue: *mut u64, ticks: *mut u64,
                              levels: *mut u32, launches: *mut u32) -> u32;
@@ -130,6 +134,28 @@ pub struct WideProfile {
     pub queue_ns: u64,
     pub ticks: [u64; 6],
     pub launches: [u32; 6],
+    /// The same ticks and launches by shape: QKV, mixer down, mixer up,
+    /// 4096 by 2048, shared expert, attention and other dense projections,
+    /// the router, expert items, gate/up and down, then every other command
+    /// by its operation number from 0.
+    pub shape_ticks: [u64; SHAPES],
+    pub shape_launches: [u32; SHAPES],
+}
+
+/// Arms of the wide list, see `Session::wide_arm`.
+pub const WIDE_ARMS: u32 = 3;
+
+/// Shape classes of `WideProfile`: eleven named ones and twenty operations.
+pub const SHAPES: usize = 31;
+
+/// Where the batched draft rows of one pass spent their time: GPU timestamp
+/// ticks of each of the twelve prime commands and of the stage launch
+/// summed over all rows of `windows` windows, and their queue time.
+pub struct RowsProfile {
+    pub windows: u32,
+    pub queue_ns: u64,
+    pub ticks: [u64; 12],
+    pub stage_ticks: u64,
 }
 
 /// Where the verified blocks of three of one decode spent their time
@@ -423,6 +449,15 @@ impl<'a> Session<'a> {
         }
     }
 
+    /// Select the dense kernels of the wide windows that follow (GUI-248):
+    /// 0 is `dense_r2w8` everywhere, 1 gives matrices of at most 512 rows
+    /// `dense_w8`, 2 is `dense_w16` everywhere. All compute the same rows.
+    pub fn wide_arm(&mut self, arm: u32) -> io::Result<()> {
+        if !self.recorded_wide || arm >= WIDE_ARMS { return Err(invalid()); }
+        unsafe { bs_wide_arm(self.target.0.as_ptr(), arm) };
+        Ok(())
+    }
+
     /// Read `prompt` once as `generate` does with `wide`, on a twin of the
     /// wide list with a GPU timestamp before every command (GUI-248), and
     /// decode nothing. The timestamps and their barriers slow the windows,
@@ -439,11 +474,37 @@ impl<'a> Session<'a> {
         let run = self.generate(gather, mode, prompt, 0);
         let (mut sums, mut launches) = ([0u64; 7], [0u32; 6]);
         let windows = unsafe { bs_wide_profile_read(target, sums.as_mut_ptr(), launches.as_mut_ptr()) };
+        let (mut shape_ticks, mut shape_launches) = ([0; SHAPES], [0; SHAPES]);
+        let shapes = unsafe { bs_wide_shapes_read(target, shape_ticks.as_mut_ptr(), shape_launches.as_mut_ptr()) };
         unsafe { bs_wide_profile(target, 0) };
         (self.wide, self.rows) = before;
+        if shapes as usize != SHAPES { return Err(Error::InvalidPrompt); }
         let mut ticks = [0; 6];
         ticks.copy_from_slice(&sums[..6]);
-        Ok((run?, WideProfile { windows, queue_ns: sums[6], ticks, launches }))
+        Ok((run?, WideProfile { windows, queue_ns: sums[6], ticks, launches, shape_ticks, shape_launches }))
+    }
+
+    /// Read `prompt` once as `generate` does with `wide` and `rows`, with
+    /// the draft rows of every window on a twin of their list that has a
+    /// GPU timestamp before every launch (GUI-248). Never a timed run.
+    pub fn profile_rows<G: Gather>(&mut self, gather: &mut G, mode: Qkv, prompt: &[u32])
+        -> Result<(Run, RowsProfile), Error<G::Error>>
+    {
+        if !self.recorded_wide { return Err(Error::InvalidPrompt); }
+        let draft = self.draft.0.as_ptr();
+        let before = (self.wide, self.rows);
+        (self.wide, self.rows) = (true, true);
+        // The pool comes first, as in `generate`, so the list uses it.
+        let ready = self.prepare_mtp_pool() != 0 && self.batch_rows();
+        if ready { unsafe { bs_rows_profile(draft, 1) }; }
+        let run = if ready { self.generate(gather, mode, prompt, 0) } else { Err(Error::InvalidPrompt) };
+        let mut sums = [0u64; 14];
+        let windows = if ready { unsafe { bs_rows_profile_read(draft, sums.as_mut_ptr()) } } else { 0 };
+        if ready { unsafe { bs_rows_profile(draft, 0) }; }
+        (self.wide, self.rows) = before;
+        let mut ticks = [0; 12];
+        ticks.copy_from_slice(&sums[..12]);
+        Ok((run?, RowsProfile { windows, queue_ns: sums[13], ticks, stage_ticks: sums[12] }))
     }
 
     /// Decode as `generate` does on `Qkv::LongAttention`, twice: first with

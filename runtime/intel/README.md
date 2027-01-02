@@ -1016,6 +1016,85 @@ the width the device reports, which the sums take into account.
 `tests/wide_record.c` checks the twin, the classes and the sums with driver
 stubs. No device has run it.
 
+### Shapes of a wide window and the draft rows
+
+Run 53285117473 puts 4.07 ms per position in the `dense` class and 3.76 ms
+in `experts`, and neither says which launches cost it. The twin of the
+wide list therefore also sums its ticks by a finer class, printed as one
+more line, `wide_shapes arm=... windows=... queue_ns=...` with `<class>_ticks=...` and
+`<class>_launches=...`. The `wide_profile` line does not change.
+
+| Class | Commands |
+| --- | --- |
+| `qkv` | 2,048 by 12,288 |
+| `mixer_down`, `mixer_up` | 8,192 by 260 or 256, and 256 by 8,192 |
+| `ssm` | 4,096 by 2,048 |
+| `shared` | the 2,048 by 512 and 512 by 2,048 projections between the routed down of a layer and its reduction |
+| `attention` | the other 2,048 by 8,192 and 2,048 by 512 projections |
+| `rest` | every other U27_1 projection |
+| `router` | `router_wide` |
+| `items`, `expert_gu`, `expert_down` | `expert_items`, `wide_gu`, `wide_down` |
+| `op<N>` | every other command by its operation number, if the list launches it |
+
+The batched draft rows cost about 0.9 ms per row in the same run, far
+more than their arithmetic. `bs_mtp_record_rows` now also records a twin
+of the rows list with a timestamp before every launch, and
+`Session::profile_rows` reads the prompt once with every window of rows on
+it. The line `rows_profile windows=... rows=... queue_ns=...
+stage_ticks=... c0_ticks=... ... c11_ticks=...` holds the ticks of the
+stage launch and of each of the twelve prime commands, summed over all
+rows. Command 2 is folded into command 1 by the quad ingress and stays at
+zero. Both passes run after every trial. `tests/wide_record.c` and
+`tests/mtp_host.c` check the classes, the twin and the sums with driver
+stubs. No device has run them.
+
+### Dense kernel by shape
+
+Run 53285117473 reads the prompt no faster with `dense_r2w8` than with
+`dense_w16` (91.6 to 92.7 against 92.2 tok/s), although the probe has it
+at 2.1 against 2.8 ms. The probe uses 2,048 rows of 2,048 weights. In the
+list, 162 of the 412 dense launches are mixers. One hardware thread runs
+one SIMD16 subgroup and the GPU has 1,024 threads, so the subgroups of a
+launch at 16 positions say how much of it a shape can fill:
+
+| Shape | `dense_r2w8` | `dense_w16` | `dense_w8` |
+| --- | --- | --- | --- |
+| mixer down, 260 rows | 260 | 260 | 520 |
+| shared gate and up, attention K and V, 512 rows | 512 | 512 | 1,024 |
+| every shape of 2,048 rows or more | at least 2,048 | at least 2,048 | at least 4,096 |
+
+Mixer down has as few subgroups with two rows as it had before, so it did
+not lose threads, but it leaves three quarters of them idle with either
+kernel. Only `dense_w8` doubles them. Mixer up fills the threads with any
+kernel, and each subgroup has only two blocks of weights for 4,096
+multiply-adds, so its cost is the start of 8,192 subgroups and no kernel
+here lowers it.
+
+`bs_record_wide` therefore records three arms of the list, each with its
+twin, and `bs_wide_arm` selects one. They differ only in the dense kernel
+and its grid, and all write the same bits:
+
+| Arm | Dense kernels |
+| --- | --- |
+| 0 | `dense_r2w8` everywhere, as before |
+| 1 | `dense_w8` for at most 512 rows, `dense_r2w8` otherwise |
+| 2 | `dense_w16` everywhere, the choice before `dense_r2w8` |
+
+The milestone benchmark reads the prompt three times on each arm, in a
+rotating order, and prints `wide_arm trial=... arm=... prefill_wall_ns=...
+prefill_queue_ns=... prefill_tok_s=...`. It then prints one `wide_shapes
+arm=...` line per arm, so one run gives the ticks of every shape under
+each kernel. Arm 0 stays the default and eight-position verification does
+not change. `tests/wide_record.c` checks that the other arms repeat arm 0
+launch by launch but for the dense kernel and grid. No device has run them.
+
+A kernel for mixer up is not written. It would give one subgroup eight
+rows for eight positions: the 16 activation words of a position are read
+once for eight rows, and 1,024 subgroups of 32,768 multiply-adds replace
+8,192 of 4,096. The sixteen code words of the rows and the eight
+accumulators per row do not fit in 128 registers at once by estimate, so the rows
+would run in two halves of four, each with the order of `mat66`.
+
 ### Profile of a decode block
 
 Full verification takes about 60 ms of queue time for a block of three
@@ -1368,9 +1447,10 @@ not bind them yet. They read rows recoded by `bs_signed_code_rows` in
 `pack.h`. Row size, plane offsets, scales and padding do not change. Within a
 lane's two or three bytes, digit `j` becomes the weight itself as a
 two's-complement field: bits `2j..2j+1` for ternary rows and `3j..3j+2` for
-five-level rows. The kernel sign-extends the top plane while loading and
-extracts a weight with a left shift, an arithmetic right shift and one
-conversion. The control needs a shift, a mask and a bias for a ternary
+five-level rows. The kernel loads the unsigned packed word and extracts each signed field
+with constant left and arithmetic right shifts and one conversion. This
+canonical form gives the compiler an opportunity to use native bit-field
+extraction. The control needs a shift, a mask and a bias for a ternary
 digit, and two planes, a merge and a bias for a five-level digit. The
 activation loads, the MAD chains, the scale FMAs and the SIMD16 reductions
 are the same source lines in both kernels, so the FP32 order is unchanged.

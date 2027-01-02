@@ -15,6 +15,11 @@ static U update, record_both;
 static unsigned char window_rows[WINDOW*MTP_ROW], staged_rows[WINDOW*MTP_ROW];
 static float window_states[WINDOW*HIDDEN], staged_states[WINDOW*HIDDEN];
 static U stage_params[WINDOW*PARAMS], row_lists;
+// The twin of the rows list: its barriers, timestamps and launches, the
+// last launch of the rows list, and the windows that ran on the twin.
+static U rows_created, twin_barriers, twin_stamps, twin_launches, twin_closed, twin_runs;
+static uint64_t stamps[WINDOW*(MTP_PREFIX+1)+1];
+static struct { ze_kernel_handle_t kernel; void *args[3]; ze_group_count_t groups; } last_launch;
 static unsigned char bias_marker = 0xff;
 static U id;
 enum { OK, BAD_TOKEN, BAD_SCORE, BAD_HIDDEN, LOW_TIER };
@@ -52,6 +57,11 @@ ze_result_t zeKernelSetArgumentValue(ze_kernel_handle_t handle, U i, size_t size
 ze_result_t zeCommandListCreate(ze_context_handle_t ctx, ze_device_handle_t dev,
                                 const ze_command_list_desc_t *desc, ze_command_list_handle_t *list) {
     assert(!ctx && !dev && desc->commandQueueGroupOrdinal == engine.ordinal);
+    // The second list of the rows recording is its twin.
+    if (recording == MTP_PRIME_ROWS && rows_created++) {
+        *list = (ze_command_list_handle_t)(uintptr_t)MTP_ROWS_TRACE;
+        return ZE_RESULT_SUCCESS;
+    }
     dispatch = barriers = 0;
     *list = (ze_command_list_handle_t)(uintptr_t)recording;
     return ZE_RESULT_SUCCESS;
@@ -59,21 +69,39 @@ ze_result_t zeCommandListCreate(ze_context_handle_t ctx, ze_device_handle_t dev,
 
 ze_result_t zeCommandListAppendBarrier(ze_command_list_handle_t list, ze_event_handle_t event,
                                       U count, ze_event_handle_t *wait) {
-    assert((uintptr_t)list == recording && !event && !count && !wait);
+    assert(!event && !count && !wait);
+    if ((uintptr_t)list == MTP_ROWS_TRACE) {
+        ++twin_barriers;
+        return ZE_RESULT_SUCCESS;
+    }
+    assert((uintptr_t)list == recording);
     ++barriers;
     return ZE_RESULT_SUCCESS;
 }
 
 ze_result_t zeCommandListAppendWriteGlobalTimestamp(ze_command_list_handle_t list, uint64_t *dst,
                  ze_event_handle_t event, U count, ze_event_handle_t *wait) {
-    (void)list; (void)dst; (void)event; (void)count; (void)wait;
-    abort();
+    // Only in the twin, between the two barriers before a launch or the end.
+    assert((uintptr_t)list == MTP_ROWS_TRACE && !event && !count && !wait && !twin_closed);
+    assert(dst == stamps + twin_stamps && twin_stamps == twin_launches && twin_barriers == 2*twin_stamps+1);
+    ++twin_stamps;
+    return ZE_RESULT_SUCCESS;
 }
 
 ze_result_t zeCommandListAppendLaunchKernel(ze_command_list_handle_t list, ze_kernel_handle_t handle,
                   const ze_group_count_t *groups, ze_event_handle_t event, U count, ze_event_handle_t *wait) {
-    assert((uintptr_t)list == recording && !event && !count && !wait && barriers == dispatch+1);
     Kernel *k = (Kernel *)handle;
+    if ((uintptr_t)list == MTP_ROWS_TRACE) {
+        // The launch that the rows list has just received, with its bindings.
+        assert(twin_stamps == ++twin_launches && twin_barriers == 2*twin_stamps && twin_launches == dispatch);
+        assert(handle == last_launch.kernel && !memcmp(k->args, last_launch.args, sizeof(last_launch.args)));
+        assert(!memcmp(groups, &last_launch.groups, sizeof(*groups)));
+        return ZE_RESULT_SUCCESS;
+    }
+    assert((uintptr_t)list == recording && !event && !count && !wait && barriers == dispatch+1);
+    last_launch.kernel = handle;
+    memcpy(last_launch.args, k->args, sizeof(last_launch.args));
+    last_launch.groups = *groups;
     // The rows list repeats a stage and the quad prime once per row.
     const int rows = recording == MTP_PRIME_ROWS;
     const U round = rows ? dispatch / MTP_PREFIX : 0, step = rows ? dispatch % MTP_PREFIX : dispatch+1;
@@ -113,6 +141,11 @@ ze_result_t zeCommandListAppendLaunchKernel(ze_command_list_handle_t list, ze_ke
 }
 
 ze_result_t zeCommandListClose(ze_command_list_handle_t list) {
+    if ((uintptr_t)list == MTP_ROWS_TRACE) {
+        assert(twin_launches == WINDOW*MTP_PREFIX && twin_stamps == twin_launches+1 &&
+               twin_barriers == 2*twin_stamps-1 && !twin_closed++);
+        return ZE_RESULT_SUCCESS;
+    }
     assert((uintptr_t)list == recording && barriers == dispatch+1);
     const int quad = recording == MTP_QUAD_FULL || recording == MTP_QUAD_PRIME;
     const int full = recording == MTP_FULL || recording == MTP_QUAD_FULL;
@@ -153,7 +186,19 @@ ze_result_t zeCommandQueueExecuteCommandLists(ze_command_queue_handle_t queue, U
     assert(!queue && count == 1 && !fence);
     if (row_lists) {
         // One submission holds the whole window, staged outside the frames.
-        assert(*lists == engine.lists[MTP_PRIME_ROWS] && engine.cursor == position);
+        assert(*lists == engine.lists[engine.rows_profile ? MTP_ROWS_TRACE : MTP_PRIME_ROWS]);
+        assert(engine.cursor == position);
+        if (engine.rows_profile) {
+            // The stage takes 13 ticks and command i takes i+1, on a 32-bit
+            // clock that wraps on the way. The quad ingress skips command 2.
+            uint64_t tick = 0xffffff00u;
+            for (U i=0; i<=WINDOW*MTP_PREFIX; ++i) {
+                stamps[i] = tick & 0xffffffffu;
+                const U r = i % MTP_PREFIX;
+                tick += r ? r + (r > 2) : MTP_PREFIX+1;
+            }
+            ++twin_runs;
+        }
         assert(!memcmp(staged_rows, window_rows, sizeof(window_rows)));
         assert(!memcmp(staged_states, window_states, sizeof(window_states)));
         for (U j=0; j<WINDOW; ++j)
@@ -248,6 +293,8 @@ static void check_rows(void) {
     MUST_FAIL(rows_step(0));
     recording = MTP_PRIME_ROWS;
     engine.props.maxMemAllocSize = sizeof(staged_states);
+    engine.props.timestampValidBits = 32;
+    engine.timestamps = stamps;
     MUST_FAIL(engine.lists[MTP_QUAD_PRIME] = NULL; bs_mtp_record_rows(&engine));
     MUST_FAIL(engine.mtp_program[11].p[11] = 32; bs_mtp_record_rows(&engine));
     assert(bs_mtp_record_rows(&engine) == WINDOW*MTP_PREFIX && !engine.prime_pooled);
@@ -275,6 +322,26 @@ static void check_rows(void) {
     rows_step(21);
     rows_step(37);
     MUST_FAIL(rows_step(54));
+    // The profile is off by default. While it is on, a window runs the twin,
+    // leaves the same state and adds its ticks and queue time to the sums.
+    uint64_t ticks[MTP_PREFIX+2];
+    assert(twin_closed == 1 && !twin_runs && !bs_rows_profile_read(&engine, ticks));
+    MUST_FAIL(bs_rows_profile(&engine, 2));
+    MUST_FAIL(engine.lists[MTP_ROWS_TRACE] = NULL; bs_rows_profile(&engine, 1));
+    MUST_FAIL(engine.props.timestampValidBits = 0; bs_rows_profile(&engine, 1));
+    MUST_FAIL(bs_rows_profile_read(&engine, NULL));
+    bs_rows_profile(&engine, 1);
+    rows_step(5);
+    rows_step(21);
+    assert(twin_runs == 2 && bs_rows_profile_read(&engine, ticks) == 2);
+    for (U i=0; i<MTP_PREFIX; ++i) assert(ticks[i] == (i == 2 ? 0u : 2u*WINDOW*(i+1)));
+    assert(ticks[MTP_PREFIX] == 2u*WINDOW*(MTP_PREFIX+1));
+    bs_rows_profile(&engine, 0);
+    rows_step(37);
+    assert(twin_runs == 2 && bs_rows_profile_read(&engine, ticks) == 2);
+    bs_rows_profile(&engine, 1);
+    assert(!bs_rows_profile_read(&engine, ticks) && !ticks[0] && !ticks[MTP_PREFIX+1]);
+    bs_rows_profile(&engine, 0);
     rows_step(48); // The last window of a 65-slot context.
     MUST_FAIL(rows_step(49));
     step(63, 0);
