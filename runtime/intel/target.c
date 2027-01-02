@@ -227,6 +227,8 @@ typedef struct {
     // launches of each level, and the sums over `block_count[mode-1]` blocks.
     U block_mode, block_now, block_levels, block_count[2];
     unsigned char block_class[MAX_OP], block_launches[MAX_OP];
+    unsigned char block_split[MAX_OP];
+    uint64_t score_ticks, value_ticks;
     uint64_t block_ticks[BLOCK_CLASSES], block_queue[2];
     Command mtp_prefix[MTP_PREFIX], mtp_program[MTP_COMMANDS];
     unsigned char *mtp_pool;
@@ -291,7 +293,7 @@ Engine *bs_create(U hidden, U winners, uint64_t *info) {
     // The headless list binds the parameters of its base list.
     e->params = shared(e, HEADLESS*MAX_OP*PARAMS*sizeof(U));
     e->routes = shared(e, ROUTE_WORDS*sizeof(U));
-    e->timestamps = shared(e, (MAX_OP+1)*sizeof(uint64_t));
+    e->timestamps = shared(e, (MAX_OP+ATTENTION_LAYERS+1)*sizeof(uint64_t));
     e->hidden = hidden;
     e->winners = winners;
     return e;
@@ -1106,6 +1108,7 @@ static U record_list(Engine *e, U variant, U keep, U count, const Command *comma
     // The decode list has a twin with one timestamp per level (GUI-165).
     ze_command_list_handle_t twin = NULL;
     U head = count;
+    U midpoints = 0;
     if (variant == TRIPLE_ATTENTION) {
         ZE(zeCommandListCreate(e->ctx, e->dev, &desc, &twin));
         // Only the output head follows the last injection.
@@ -1296,8 +1299,9 @@ static U record_list(Engine *e, U variant, U keep, U count, const Command *comma
         if (twin) {
             if (!join) {
                 ZE(zeCommandListAppendBarrier(twin, NULL, 0, NULL));
-                ZE(zeCommandListAppendWriteGlobalTimestamp(twin, e->timestamps+e->block_levels, NULL, 0, NULL));
+                ZE(zeCommandListAppendWriteGlobalTimestamp(twin, e->timestamps+e->block_levels+midpoints, NULL, 0, NULL));
                 ZE(zeCommandListAppendBarrier(twin, NULL, 0, NULL));
+                e->block_split[e->block_levels] = 0;
                 e->block_class[e->block_levels] = BLOCK_SMALL;
                 e->block_launches[e->block_levels++] = 0;
             }
@@ -1326,6 +1330,12 @@ static U record_list(Engine *e, U variant, U keep, U count, const Command *comma
             ZE(zeCommandListAppendBarrier(list, NULL, 0, NULL));
             if (twin) {
                 ZE(zeCommandListAppendLaunchKernel(twin, scores, &grid, NULL, 0, NULL));
+                ZE(zeCommandListAppendBarrier(twin, NULL, 0, NULL));
+                // Split the traced interval only. Keep the original level and launch counts.
+                if (midpoints >= ATTENTION_LAYERS) fail("Too many attention midpoints");
+                e->block_split[e->block_levels-1] = 1;
+                ZE(zeCommandListAppendWriteGlobalTimestamp(twin, e->timestamps+e->block_levels+midpoints, NULL, 0, NULL));
+                ++midpoints;
                 ZE(zeCommandListAppendBarrier(twin, NULL, 0, NULL));
             }
         }
@@ -1384,7 +1394,7 @@ static U record_list(Engine *e, U variant, U keep, U count, const Command *comma
     e->lists[variant] = list;
     if (twin) {
         ZE(zeCommandListAppendBarrier(twin, NULL, 0, NULL));
-        ZE(zeCommandListAppendWriteGlobalTimestamp(twin, e->timestamps+e->block_levels, NULL, 0, NULL));
+        ZE(zeCommandListAppendWriteGlobalTimestamp(twin, e->timestamps+e->block_levels+midpoints, NULL, 0, NULL));
         ZE(zeCommandListClose(twin));
         e->lists[BLOCK_TRACE] = twin;
     }
@@ -2000,8 +2010,18 @@ static uint64_t consume(Engine *e, U selected, U batch, const unsigned char *raw
     if (mode) {
         // A profiled decode block: the twin computes the same values.
         const uint64_t mask = UINT64_MAX >> (64-e->props.timestampValidBits);
-        if (mode == 1) for (U i=0; i<e->block_levels; ++i)
-            e->block_ticks[e->block_class[i]] += (e->timestamps[i+1]-e->timestamps[i]) & mask;
+        if (mode == 1) for (U i=0, at=0; i<e->block_levels; ++i) {
+            uint64_t ticks = (e->timestamps[at+1]-e->timestamps[at]) & mask;
+            ++at;
+            if (e->block_split[i]) {
+                const uint64_t values = (e->timestamps[at+1]-e->timestamps[at]) & mask;
+                ++at;
+                e->score_ticks += ticks;
+                e->value_ticks += values;
+                ticks += values;
+            }
+            e->block_ticks[e->block_class[i]] += ticks;
+        }
         e->block_queue[mode-1] += elapsed;
         ++e->block_count[mode-1];
     }
@@ -2428,6 +2448,7 @@ void bs_block_profile(Engine *e, U mode) {
     if (!mode) return;
     memset(e->block_count, 0, sizeof(e->block_count));
     memset(e->block_queue, 0, sizeof(e->block_queue));
+    e->score_ticks = e->value_ticks = 0;
     memset(e->block_ticks, 0, sizeof(e->block_ticks));
 }
 
@@ -2440,6 +2461,13 @@ U bs_block_profile_read(Engine *e, U *blocks, uint64_t *queue, uint64_t *ticks, 
         fail("Invalid block profile read");
     memcpy(blocks, e->block_count, sizeof(e->block_count));
     memcpy(queue, e->block_queue, sizeof(e->block_queue));
+    if (e->block_count[0]) {
+        const uint64_t total = e->block_ticks[BLOCK_ATTENTION];
+        if (e->score_ticks + e->value_ticks > total) fail("Invalid attention profile");
+        fprintf(stderr, "verified_attention blocks=%u op11_ticks=%llu scores_ticks=%llu values_ticks=%llu\n",
+                e->block_count[0], (unsigned long long)(total - e->score_ticks - e->value_ticks),
+                (unsigned long long)e->score_ticks, (unsigned long long)e->value_ticks);
+    }
     memcpy(ticks, e->block_ticks, sizeof(e->block_ticks));
     memset(levels, 0, BLOCK_CLASSES*sizeof(U));
     memset(launches, 0, BLOCK_CLASSES*sizeof(U));
